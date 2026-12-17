@@ -28,6 +28,7 @@ git -C src apply "$repo/patches/kernel/ufs-resume.patch"
 git -C src apply --exclude='KernelSU/*' "$repo/patches/kernel/seccomp-detached-filter.patch"
 git -C src apply "$repo/patches/thinlto/kernel.patch"
 git -C src apply "$repo/patches/thinlto/mihw-memlat.patch"
+git -C src apply "$repo/patches/kernel/oplus-pressure-readaround.patch"
 test ! -e src/drivers/mihw
 test ! -e src/include/linux/mihw_memlat.h
 cp -R "$repo/drivers/mihw" src/drivers/
