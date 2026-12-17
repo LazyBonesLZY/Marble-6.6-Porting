@@ -1,0 +1,23 @@
+{
+  "kernel_release": "6.6.165-4k-marble-cos",
+  "toolchain": "Android Clang 18.0.0 r510928",
+  "config_sha256": "c0451ae1d72960f61d5e9dd64de2e15bbaa5e27c5db69462f8c58866172de39a",
+  "config": "rootless ARM64; CONFIG_IKHEADERS=m unchanged",
+  "observed_full_build_failure": "make Image exited 2 before linking because kernel/gen_kheaders.sh reported: 'cpio' could not be found.",
+  "deb": {
+    "origin": "Debian archive-signed trixie main amd64 index",
+    "package": "cpio",
+    "version": "2.15+dfsg-2",
+    "sha256": "d8faece250bcf72e91ac15a5fef198be173af18c9f48bae257e7ee937fbc6cdc",
+    "use": "private build PATH extraction; not installed system-wide or distributed"
+  },
+  "after": {
+    "kheaders_object": "AArch64 relocatable ELF",
+    "tar_xz_integrity": "passed",
+    "archive_entries": 7008,
+    "required_entries_present": ["./include/linux/sched.h", "./include/generated/autoconf.h"],
+    "validated_archive_sha256": "ef139f40de3e65d12338ac80548d4559294548e45217952000749a562a8864d8",
+    "preflight_unit_tests": 4
+  },
+  "bounds": "Observed and repaired host dependency; this record verifies the archive and object, not the final Image, driver package, or a device."
+}

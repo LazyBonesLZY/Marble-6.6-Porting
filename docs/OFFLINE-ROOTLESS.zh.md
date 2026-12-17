@@ -23,6 +23,10 @@ bash "$AUDIT/ci/marble-sources.sh" --offline-rootless "$WORK_ROOT"
 
 [独立实编记录](../verification/kbuild-dts-override.json)包含普通 DTS 和覆盖层的环境、命令行、安装及合成验证。普通内树样本在修复前后逐字节一致；测试没有改 Marble 设备描述，也不替代目标 ROM 的 DTBO 或真机验收。
 
+## 完整 Image 的内核头归档依赖
+
+当前 rootless 配置保留 `CONFIG_IKHEADERS=m`。即使只构建 `Image`，Kbuild 也可能生成 `kernel/kheaders_data.tar.xz`；缺少 `cpio` 时只编译几个对象未必能发现，完整构建会报 `'cpio' could not be found`。在本地完整构建前确认 PATH 内有 GNU cpio、Perl、GNU tar 和 xz，Debian/Ubuntu 对应 `cpio perl tar xz-utils`。不要用关闭 IKHEADERS 来绕过缺少主机工具。托管 rootless 流程显式安装这些依赖，并在完整编译前按实际配置预检。 [构建故障与恢复验证](../verification/rootless-kheaders-host-preflight.json)。
+
 ## 核对版本与对象编译
 
 使用锁定的 Android Clang r510928 及正常 Linux Kbuild 主机依赖。显式指向新输出目录的配置，避免 shell 中其他项目的 `KCONFIG_CONFIG` 影响构建。

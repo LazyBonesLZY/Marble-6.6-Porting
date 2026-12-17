@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -46,6 +47,14 @@ def sequence(root):
             raise ValueError((folder, deps - available, opts))
         yield folder, opts, deps
         available.add(folder / "Module.symvers")
+
+
+def require_kheaders_tools(actual):
+    if not {"CONFIG_IKHEADERS=y", "CONFIG_IKHEADERS=m"} & actual:
+        return
+    missing = [name for name in ("cpio", "perl", "tar", "xz") if shutil.which(name) is None]
+    if missing:
+        raise SystemExit("CONFIG_IKHEADERS requires host tools: " + ", ".join(missing))
 
 
 def build(stage):
@@ -116,6 +125,8 @@ def build(stage):
             raise ValueError(f"Unexpected root or MGLRU setting: {line}")
     if "CONFIG_QCOM_HYP_CORE_CTL=y" not in actual:
         print("::warning::Haven hyp_core_ctl unavailable on this tree. WALT core_ctl only.", flush=True)
+    if not nova:
+        require_kheaders_tools(actual)
     subprocess.run(base + ["Image", "modules"], check=True)
     # The built-in policy must never depend on the modular sampling driver.
     exports = {row[1]: row[2:4] for row in
