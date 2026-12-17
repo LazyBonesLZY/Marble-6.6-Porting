@@ -1,0 +1,96 @@
+diff --git a/kernel/sched/walt/sysctl.c b/kernel/sched/walt/sysctl.c
+--- a/kernel/sched/walt/sysctl.c
++++ b/kernel/sched/walt/sysctl.c
+@@ -64,6 +64,7 @@
+ unsigned int sysctl_sched_task_unfilter_period;
+ unsigned int sysctl_walt_low_latency_task_threshold; /* disabled by default */
+ unsigned int __read_mostly sysctl_marked_prev_idle_exit_us;
++unsigned int __read_mostly sysctl_marked_rt_idle_exit_us;
+ unsigned int sysctl_sched_conservative_pl;
+ unsigned int sysctl_sched_min_task_util_for_boost;
+ unsigned int sysctl_sched_min_task_util_for_uclamp;
+@@ -1586,6 +1587,15 @@
+ 		.extra2		= &max_cfs_boost_prio,
+ 	},
+ 	{
++		.procname	= "marked_rt_idle_exit_us",
++		.data		= &sysctl_marked_rt_idle_exit_us,
++		.maxlen		= sizeof(sysctl_marked_rt_idle_exit_us),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_INT_MAX,
++	},
++	{
+ 		.procname	= "marked_prev_idle_exit_us",
+ 		.data		= &sysctl_marked_prev_idle_exit_us,
+ 		.maxlen		= sizeof(sysctl_marked_prev_idle_exit_us),
+diff --git a/kernel/sched/walt/walt.h b/kernel/sched/walt/walt.h
+--- a/kernel/sched/walt/walt.h
++++ b/kernel/sched/walt/walt.h
+@@ -466,6 +466,7 @@
+ extern unsigned int sysctl_sched_task_unfilter_period;
+ extern unsigned int sysctl_walt_low_latency_task_threshold; /* disabled by default */
+ extern unsigned int sysctl_marked_prev_idle_exit_us;
++extern unsigned int sysctl_marked_rt_idle_exit_us;
+ extern unsigned int sysctl_sched_sync_hint_enable;
+ extern unsigned int sysctl_sched_suppress_region2;
+ extern unsigned int sysctl_sched_skip_sp_newly_idle_lb;
+diff --git a/kernel/sched/walt/walt_rt.c b/kernel/sched/walt/walt_rt.c
+--- a/kernel/sched/walt/walt_rt.c
++++ b/kernel/sched/walt/walt_rt.c
+@@ -106,7 +106,9 @@
+ 	int cluster;
+ 	int order_index = (boost_on_big && num_sched_clusters > 1) ? 1 : 0;
+ 	int end_index = 0;
+-	bool best_cpu_lt = true;
++	struct walt_task_struct *wts = (struct walt_task_struct *)task->android_vendor_data1;
++	bool best_cpu_lt = true, skipped_deep = false;
++	unsigned int budget_us;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+@@ -114,11 +116,17 @@
+ 	if (!ret)
+ 		return; /* No targets found */
+ 
++	/* Never reinterpret a target supplied by another caller. */
++	budget_us = *best_cpu == -1 ? READ_ONCE(sysctl_marked_rt_idle_exit_us) : 0;
++	if (budget_us && !(READ_ONCE(wts->low_latency) & WALT_LOW_LATENCY_PROCFS_BIT))
++		budget_us = 0;
++
+ 	rcu_read_lock();
+ 
+ 	if (soc_feat(SOC_ENABLE_SILVER_RT_SPREAD_BIT) && order_index == 0)
+ 		end_index = 1;
+ 
++retry:
+ 	for (cluster = 0; cluster < num_sched_clusters; cluster++) {
+ 		for_each_cpu_and(cpu, lowest_mask, &cpu_array[order_index][cluster]) {
+ 			bool lt;
+@@ -136,6 +144,13 @@
+ 
+ 			if (__cpu_overutilized(cpu, tutil))
+ 				continue;
++
++			/* Do not alter the caller's mask, priority or capacity tests. */
++			if (unlikely(budget_us) && available_idle_cpu(cpu) &&
++			    walt_get_idle_exit_latency(cpu_rq(cpu)) > budget_us) {
++				skipped_deep = true;
++				continue;
++			}
+ 
+ 			util = cpu_util(cpu);
+ 
+@@ -197,6 +212,11 @@
+ 			break;
+ 	}
+ 
++	/* If every usable CPU was deferred, make the original WALT choice. */
++	if (*best_cpu == -1 && skipped_deep && budget_us) {
++		budget_us = 0;
++		goto retry;
++	}
+ 	rcu_read_unlock();
+ }
+ 

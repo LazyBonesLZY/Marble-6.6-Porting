@@ -30,6 +30,7 @@ git -C src apply "$repo/patches/thinlto/kernel.patch"
 git -C src apply "$repo/patches/thinlto/mihw-memlat.patch"
 git -C src apply "$repo/patches/kernel/oplus-pressure-readaround.patch"
 git -C src apply "$repo/patches/kernel/oplus-walt-marked-idle-exit.patch"
+git -C src apply "$repo/patches/kernel/oplus-walt-marked-rt-idle-exit.patch"
 test ! -e src/drivers/mihw
 test ! -e src/include/linux/mihw_memlat.h
 cp -R "$repo/drivers/mihw" src/drivers/
