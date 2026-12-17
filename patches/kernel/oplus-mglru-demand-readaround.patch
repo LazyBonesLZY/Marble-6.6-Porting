@@ -1,0 +1,296 @@
+diff --git a/mm/internal.h b/mm/internal.h
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -374,6 +374,11 @@
+ 
+ void page_cache_ra_order(struct readahead_control *, struct file_ra_state *,
+ 		unsigned int order);
++void page_cache_ra_mmap_readaround(struct readahead_control *ractl,
++		struct file_ra_state *ra, pgoff_t fault_index);
++int filemap_add_folio_readaround(struct address_space *mapping,
++		struct folio *folio, pgoff_t index, gfp_t gfp);
++void folio_add_lru_readaround(struct folio *folio);
+ void force_page_cache_ra(struct readahead_control *, unsigned long nr);
+ static inline void force_page_cache_readahead(struct address_space *mapping,
+ 		struct file *file, pgoff_t index, unsigned long nr_to_read)
+diff --git a/mm/filemap.c b/mm/filemap.c
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -992,8 +992,8 @@
+ }
+ ALLOW_ERROR_INJECTION(__filemap_add_folio, ERRNO);
+ 
+-int filemap_add_folio(struct address_space *mapping, struct folio *folio,
+-				pgoff_t index, gfp_t gfp)
++static int filemap_add_folio_lru(struct address_space *mapping,
++		struct folio *folio, pgoff_t index, gfp_t gfp, bool auxiliary)
+ {
+ 	void *shadow = NULL;
+ 	int ret;
+@@ -1022,11 +1022,26 @@
+ 			}
+ 		}
+ 		trace_android_vh_filemap_adjust_folio_flags(mapping, folio, index);
+-		folio_add_lru(folio);
++		if (auxiliary)
++			folio_add_lru_readaround(folio);
++		else
++			folio_add_lru(folio);
+ 	}
+ 	return ret;
+ }
++
++int filemap_add_folio(struct address_space *mapping, struct folio *folio,
++				pgoff_t index, gfp_t gfp)
++{
++	return filemap_add_folio_lru(mapping, folio, index, gfp, false);
++}
+ EXPORT_SYMBOL_GPL(filemap_add_folio);
++
++int filemap_add_folio_readaround(struct address_space *mapping,
++		struct folio *folio, pgoff_t index, gfp_t gfp)
++{
++	return filemap_add_folio_lru(mapping, folio, index, gfp, true);
++}
+ 
+ #ifdef CONFIG_NUMA
+ struct folio *filemap_alloc_folio(gfp_t gfp, unsigned int order)
+@@ -3347,7 +3362,7 @@
+ 	trace_android_vh_page_cache_read(file->f_inode, ra->start, ra->size);
+ 	trace_android_vh_page_cache_readahead_start(file, vmf->pgoff,
+ 			ra->size, true);
+-	page_cache_ra_order(&ractl, ra, 0);
++	page_cache_ra_mmap_readaround(&ractl, ra, vmf->pgoff);
+ 	trace_android_vh_page_cache_readahead_end(file, vmf->pgoff);
+ 	return fpin;
+ }
+diff --git a/mm/readahead.c b/mm/readahead.c
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -125,6 +125,7 @@
+ #include <linux/syscalls.h>
+ #include <linux/file.h>
+ #include <linux/mm_inline.h>
++#include <linux/moduleparam.h>
+ #include <linux/blk-cgroup.h>
+ #include <linux/fadvise.h>
+ #include <linux/sched/mm.h>
+@@ -198,6 +199,33 @@
+ 	BUG_ON(readahead_count(rac));
+ }
+ 
++/*
++ * Native counterpart to the OPlus MGLRU distinction between faults and
++ * prefetched neighbours. Carry the requested index only within this call
++ * chain; filesystem readahead_control and its ABI are left unchanged.
++ */
++static bool marble_mglru_demand_readaround __read_mostly;
++core_param(marble_mglru_demand_readaround, marble_mglru_demand_readaround, bool, 0644);
++
++static inline bool readaround_auxiliary(pgoff_t index, unsigned long nr,
++		const pgoff_t *demand)
++{
++	return demand && (*demand < index || *demand - index >= nr);
++}
++
++static inline int readahead_add_folio(struct address_space *mapping,
++		struct folio *folio, pgoff_t index, gfp_t gfp,
++		const pgoff_t *demand)
++{
++	if (readaround_auxiliary(index, folio_nr_pages(folio), demand))
++		return filemap_add_folio_readaround(mapping, folio, index, gfp);
++	return filemap_add_folio(mapping, folio, index, gfp);
++}
++
++static void page_cache_ra_unbounded_internal(struct readahead_control *ractl,
++		unsigned long nr_to_read, unsigned long lookahead_size,
++		const pgoff_t *demand);
++
+ /**
+  * page_cache_ra_unbounded - Start unchecked readahead.
+  * @ractl: Readahead control.
+@@ -214,6 +242,14 @@
+  */
+ void page_cache_ra_unbounded(struct readahead_control *ractl,
+ 		unsigned long nr_to_read, unsigned long lookahead_size)
++{
++	page_cache_ra_unbounded_internal(ractl, nr_to_read, lookahead_size, NULL);
++}
++EXPORT_SYMBOL_GPL(page_cache_ra_unbounded);
++
++static void page_cache_ra_unbounded_internal(struct readahead_control *ractl,
++		unsigned long nr_to_read, unsigned long lookahead_size,
++		const pgoff_t *demand)
+ {
+ 	struct address_space *mapping = ractl->mapping;
+ 	unsigned long index = readahead_index(ractl);
+@@ -264,8 +300,8 @@
+ 			break;
+ 		trace_android_vh_readahead_add_folio(folio, mapping);
+ 		trace_android_vh_page_cache_ra_mark(folio, nr_to_read - lookahead_size, i);
+-		if (filemap_add_folio(mapping, folio, index + i,
+-					gfp_mask) < 0) {
++		if (readahead_add_folio(mapping, folio, index + i,
++					gfp_mask, demand) < 0) {
+ 			folio_put(folio);
+ 			read_pages(ractl);
+ 			ractl->_index++;
+@@ -291,7 +327,6 @@
+ 	filemap_invalidate_unlock_shared(mapping);
+ 	memalloc_nofs_restore(nofs);
+ }
+-EXPORT_SYMBOL_GPL(page_cache_ra_unbounded);
+ 
+ /*
+  * do_page_cache_ra() actually reads a chunk of disk.  It allocates
+@@ -301,7 +336,7 @@
+  */
+ static void do_page_cache_ra(struct readahead_control *ractl,
+ 		unsigned long nr_to_read, unsigned long lookahead_size,
+-		bool forced)
++		bool forced, const pgoff_t *demand)
+ {
+ 	struct inode *inode = ractl->mapping->host;
+ 	unsigned long index = readahead_index(ractl);
+@@ -318,7 +353,7 @@
+ 	if (nr_to_read > end_index - index)
+ 		nr_to_read = end_index - index + 1;
+ 
+-	page_cache_ra_unbounded(ractl, nr_to_read, lookahead_size);
++	page_cache_ra_unbounded_internal(ractl, nr_to_read, lookahead_size, demand);
+ #ifdef CONFIG_64BIT
+ 	if (forced && lru_gen_enabled()) {
+ 		struct address_space *mapping = ractl->mapping;
+@@ -367,7 +402,7 @@
+ 		if (this_chunk > nr_to_read)
+ 			this_chunk = nr_to_read;
+ 		ractl->_index = index;
+-		do_page_cache_ra(ractl, this_chunk, 0, true);
++		do_page_cache_ra(ractl, this_chunk, 0, true, NULL);
+ 
+ 		index += this_chunk;
+ 		nr_to_read -= this_chunk;
+@@ -502,7 +537,7 @@
+ }
+ 
+ static inline int ra_alloc_folio(struct readahead_control *ractl, pgoff_t index,
+-		pgoff_t mark, unsigned int order, gfp_t gfp)
++		pgoff_t mark, unsigned int order, gfp_t gfp, const pgoff_t *demand)
+ {
+ 	int err;
+ 	struct folio *folio = filemap_alloc_folio(gfp, order);
+@@ -513,7 +548,7 @@
+ 	if (index == mark)
+ 		folio_set_readahead(folio);
+ 	trace_android_vh_readahead_add_folio(folio, ractl->mapping);
+-	err = filemap_add_folio(ractl->mapping, folio, index, gfp);
++	err = readahead_add_folio(ractl->mapping, folio, index, gfp, demand);
+ 	if (err) {
+ 		folio_put(folio);
+ 		return err;
+@@ -524,8 +559,9 @@
+ 	return 0;
+ }
+ 
+-void page_cache_ra_order(struct readahead_control *ractl,
+-		struct file_ra_state *ra, unsigned int new_order)
++static void page_cache_ra_order_internal(struct readahead_control *ractl,
++		struct file_ra_state *ra, unsigned int new_order,
++		const pgoff_t *demand)
+ {
+ 	struct address_space *mapping = ractl->mapping;
+ 	pgoff_t index = readahead_index(ractl);
+@@ -566,7 +602,7 @@
+ 		/* Don't allocate pages past EOF */
+ 		while (index + (1UL << order) - 1 > limit)
+ 			order--;
+-		err = ra_alloc_folio(ractl, index, mark, order, gfp);
++		err = ra_alloc_folio(ractl, index, mark, order, gfp, demand);
+ 		if (err)
+ 			break;
+ 		index += 1UL << order;
+@@ -589,7 +625,25 @@
+ 	if (!err)
+ 		return;
+ fallback:
+-	do_page_cache_ra(ractl, ra->size, ra->async_size, false);
++	do_page_cache_ra(ractl, ra->size, ra->async_size, false, demand);
++}
++
++void page_cache_ra_order(struct readahead_control *ractl,
++		struct file_ra_state *ra, unsigned int new_order)
++{
++	page_cache_ra_order_internal(ractl, ra, new_order, NULL);
++}
++
++void page_cache_ra_mmap_readaround(struct readahead_control *ractl,
++		struct file_ra_state *ra, pgoff_t fault_index)
++{
++	const pgoff_t *demand = NULL;
++
++	if (unlikely(READ_ONCE(marble_mglru_demand_readaround)) &&
++	    lru_gen_enabled() && lru_gen_in_fault())
++		demand = &fault_index;
++
++	page_cache_ra_order_internal(ractl, ra, 0, demand);
+ }
+ 
+ /*
+@@ -690,7 +744,7 @@
+ 	 * standalone, small random read
+ 	 * Read as is, and do not pollute the readahead state.
+ 	 */
+-	do_page_cache_ra(ractl, req_size, 0, false);
++	do_page_cache_ra(ractl, req_size, 0, false, NULL);
+ 	return;
+ 
+ initial_readahead:
+diff --git a/mm/swap.c b/mm/swap.c
+--- a/mm/swap.c
++++ b/mm/swap.c
+@@ -495,6 +495,8 @@
+ }
+ EXPORT_SYMBOL(folio_mark_accessed);
+ 
++static void folio_add_lru_context(struct folio *folio, bool auxiliary);
++
+ /**
+  * folio_add_lru - Add a folio to an LRU list.
+  * @folio: The folio to be added to the LRU.
+@@ -505,6 +507,17 @@
+  * have the folio added to the active list using folio_mark_accessed().
+  */
+ void folio_add_lru(struct folio *folio)
++{
++	folio_add_lru_context(folio, false);
++}
++EXPORT_SYMBOL(folio_add_lru);
++
++void folio_add_lru_readaround(struct folio *folio)
++{
++	folio_add_lru_context(folio, true);
++}
++
++static void folio_add_lru_context(struct folio *folio, bool auxiliary)
+ {
+ 	struct folio_batch *fbatch;
+ 
+@@ -519,7 +532,9 @@
+ 		bool bypass = false;
+ 
+ 		trace_android_vh_folio_add_lru_folio_activate(folio, &bypass);
+-		if (!bypass)
++		/* Preserve restoration and accesses independent of read-around. */
++		if (!bypass && (!auxiliary || folio_test_workingset(folio) ||
++				folio_test_referenced(folio)))
+ 			folio_set_active(folio);
+ 	}
+ 
+@@ -529,7 +544,6 @@
+ 	folio_batch_add_and_move(fbatch, folio, lru_add_fn);
+ 	local_unlock(&cpu_fbatches.lock);
+ }
+-EXPORT_SYMBOL(folio_add_lru);
+ 
+ /**
+  * folio_add_lru_vma() - Add a folio to the appropate LRU list for this VMA.

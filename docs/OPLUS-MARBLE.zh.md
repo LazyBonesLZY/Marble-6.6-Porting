@@ -2,7 +2,7 @@
 
 这份移植基于 `LazyBonesLZY/Marble-6.6-Porting` 的 `marble66-cos17` 提交
 `b0daf106b4e30d755f5c87d5c0b271c0bd1e759d`。这是用于复现源码的仓库，不是手机镜像。
-四个控制项均默认关闭。它们不是整套 OPlus 模块或私有 proc ABI 的替代品。
+五个控制项均默认关闭。它们不是整套 OPlus 模块或私有 proc ABI 的替代品。
 
 ## mmap 随机读附近的预读窗口
 
@@ -17,6 +17,14 @@ mmap 读缺页时的普通 read-around 窗口。不改显式顺序读、超大�
 Marble 版在 ARM64 的 TLB 批量释放阶段取一次开关和 MGLRU 状态，复用本内核已声明的 `deactivate_file_folio()`；不改变页表清除、TLB 刷新或交换缓存引用的顺序。只在准备排队时处理已进入某一 LRU 世代、无用户映射、无近期访问标记的普通干净文件缓存基础页。匿名、shmem/swap-backed、大页、脏页、正在回写、mlock 或不可回收的页不进队。现有队列执行时会再检查是否已重新映射、是否不可回收；若随后变脏，由原有写回规则处理。这个提示不是立刻回收、强制清缓存或关闭内存保护；尚未实测缺页率、回收速度、卡顿或能耗。
 
 `python3 verification/test-oplus-cold-unmap.py <内核树>` 使用生产筛选及释放循环核对 32,768 组条件和批次编码；三份实际内存组件 `swap_state.o`、`swap.o`、`mmu_gather.o` 已按同一 Marble ThinLTO/CFI 配置部分链接为 AArch64 对象。不是整内核或实机验证。
+
+## MGLRU：同步 mmap 围读只给实际请求优先级
+
+[一加 MGLRU 的固定实现](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/mglru_opt/mglru_opt.c#L128-L148)将文件实际缺页和在缺页处理中顺便加入页缓存的 folio 分开。原实现使用全局钩子和厂商激活回调；Marble 不照搬这些入口。
+
+`marble_mglru_demand_readaround`（默认关闭）的作用限于 MGLRU 开启且为有局部性的普通同步 mmap 围读。对不含故障页号、没有独立访问/工作集证据的 folio，取消“因为当前线程在处理缺页，所以自动晋升到最年轻世代”的优先级。包含真实故障页的整个 folio 保留原策略；已重访或已记录访问的 folio 也保留。以后被实际访问的页仍交给原生 MGLRU 访问跟踪，不阻止晋升。大 folio 分配和回退到普通页均传递同一故障页号。
+
+不改变预读范围、I/O 提交、显式顺序读、异步预读、THP 专用路径、小米驱动、厂商回调或公开结构布局。该参数可与 `marble_pressure_readaround` 分开使用；后者调整窗口大小，此项只调整初始缓存优先级。主机测试使用真实准入、分配及回退函数：`python3 verification/test-oplus-demand-readaround.py <内核树>` 覆盖 61,440 组输入和最高页号边界。六个相关内存组件已用目标配置编译并部分链接；没有真机命中率或缺页率数据。
 
 ## WALT：已标记普通线程的前核唤醒捷径
 
