@@ -87,6 +87,16 @@ Marble 的批量唤醒分支原先只看上一核是否在任务亲和掩码内�
 
 `python3 verification/test-oplus-walt-rt-class-order.py <内核树>` 在独立排序参照下对比真实选择函数。1,179,648 组主机快照中修正 12,564 个跨类别并列选择，保留 40,800 个必须回到原候选掩码的深睡兜底；另外验证四核簇的更低负载备选不再丢失。此前深睡预算的独立差分测试也继续通过。WALT 按目标 ARM64 ThinLTO/CFI 配置重编链接为可重定位对象，不是装载或真机性能验证。
 
+## WALT：RT 簇内打包不跨簇、不跳过优先级准入
+
+[一加 sa_fair.c](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c#L543-L552)以实际簇掩码收窄候选；[一加 sa_common.c](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_common.c#L1468-L1489)在原实时搜索确有候选后才调整选择。Marble 两个 RT 打包分支原先分别从簇首按编号递增，可以选到簇外，甚至在 CPU 优先级搜索没有返回候选时快返。已核对原厂 CN OS3.0.5.0.VMRCNXM 和 Global OS3.0.4.0.VMRMIXM 的 `cpu-map`：两者均有 4+3+1 布局，但代码沿用 WALT 从真实拓扑生成的簇掩码，不固化 CPU 编号区间。
+
+两条 RT 路径现在共用一个簇内扫描。每个备选必须属于原簇及任务的调度域，实际在线、活跃、未暂停，并允许任务在该核运行（含 32 位兼容范围和原缩小掩码）。它必须满足现有容量约束及相应的实时运行数上限，且最高排队 RT 优先级必须低于待放置任务。备选仍使用原簇的利用率和频率条件，不从簇首继承该核并不满足的阈值。
+
+`cpupri` 的最低优先级掩码只代表已找到的最优优先级组，不是全部可抢占核。如果强行与该掩码相交，在其他簇有空闲核时就可能丢失合法的低优先级同簇打包。因此快路径要求搜索成功，再逐核检查优先级，而不把最低组当成额外亲和性限制。无合法打包目标时，保持原有完整搜索、优先级优先的容量兜底、默认开关、同步唤醒和通用队列复核。普通搜索仍可合法跨簇；没有改调频和热策略。
+
+`python3 verification/test-oplus-walt-rt-cluster-packing.py <内核树>` 使用固定的真实 CPU 优先级代码及两条原/新调用路径。196,608 组唤醒/推送快照中拒绝了旧的 24,576 个越簇快返和 33,280 个无 CPU 优先级候选快返（两类可重叠），保留 10,480 个原打包结果；另核对仍可合法打包到最低组外的同簇核、容量兜底和同步唤醒。WALT 已按 ARM64 ThinLTO/CFI 配置重新编译和部分链接；没有真机延迟或能耗结论。
+
 ## 回收：只在轻量直接回收中避开繁忙的文件反向映射锁
 
 [一加 kshrink_lruvecd](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/async_reclaim_opt/kshrink_lruvecd/kshrink_lruvecd.c#L213-L268)
