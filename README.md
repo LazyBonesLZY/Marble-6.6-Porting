@@ -4,6 +4,7 @@ Redmi Note 12 Turbo／POCO F5（Marble）的 Android 内核适配审计仓库。
 
 - [修复过程与 A–E 实机对照](docs/FIX-HISTORY.zh.md)
 - [从锁定源码复现修复](docs/REPRODUCE.zh.md)
+- [OPlus 调度与内存适配、开关及验证](docs/OPLUS-MARBLE.zh.md)
 - [M16T 面板物理 DPI 兼容修复](docs/REPRODUCE.zh.md#marble-m16t-面板物理-dpi)
 - [用户态兼容层源码、构建和显示库适配说明](docs/USERSPACE-COMPAT.zh.md)
 - [需自备的二进制与历史差异](docs/VENDOR-INPUTS.zh.md)

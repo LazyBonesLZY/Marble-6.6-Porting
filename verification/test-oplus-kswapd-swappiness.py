@@ -150,6 +150,11 @@ with tempfile.TemporaryDirectory() as d:
     p = out / name
     p.parent.mkdir()
     p.write_text(source)
+    # The later file-rmap patch extends the same VM sysctl table.
+    later_patch = patch.with_name("oplus-marble-reclaim-file-trylock.patch")
+    if "sysctl_marble_reclaim_file_trylock" in source:
+        subprocess.run(["git", "apply", "--reverse", "--include=mm/vmscan.c", str(later_patch)],
+                       cwd=out, check=True)
     subprocess.run(["git", "apply", "--reverse", str(patch)], cwd=out, check=True)
     old = p.read_text()
     before = extract(old, "get_swappiness", "before_get_swappiness")

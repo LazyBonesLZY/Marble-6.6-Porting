@@ -2,7 +2,7 @@
 
 这份移植基于 `LazyBonesLZY/Marble-6.6-Porting` 的 `marble66-cos17` 提交
 `b0daf106b4e30d755f5c87d5c0b271c0bd1e759d`。这是用于复现源码的仓库，不是手机镜像。
-六个控制项均默认关闭。它们不是整套 OPlus 模块或私有 proc ABI 的替代品。
+七个控制项均默认关闭。它们不是整套 OPlus 模块或私有 proc ABI 的替代品。
 
 ## mmap 随机读附近的预读窗口
 
@@ -86,6 +86,17 @@ Marble 的批量唤醒分支原先只看上一核是否在任务亲和掩码内�
 只修正原 WALT 候选扫描中的判断顺序。同类型候选仍按瞬时负载、前核、空闲退出延迟、累计负载的原有顺序取舍；某一类没有候选时不删除另一类。原 CPU 优先级与亲和掩码、活动/暂停筛选、集群走访、深睡预算及其兜底、同步唤醒与打包快路径均未改；不新增开关、调频或线程。
 
 `python3 verification/test-oplus-walt-rt-class-order.py <内核树>` 在独立排序参照下对比真实选择函数。1,179,648 组主机快照中修正 12,564 个跨类别并列选择，保留 40,800 个必须回到原候选掩码的深睡兜底；另外验证四核簇的更低负载备选不再丢失。此前深睡预算的独立差分测试也继续通过。WALT 按目标 ARM64 ThinLTO/CFI 配置重编链接为可重定位对象，不是装载或真机性能验证。
+
+## 回收：只在轻量直接回收中避开繁忙的文件反向映射锁
+
+[一加 kshrink_lruvecd](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/async_reclaim_opt/kshrink_lruvecd/kshrink_lruvecd.c#L213-L268)
+用厂商钩子尝试获取反向映射读锁，再把部分隔离页交给独立线程。Marble 的访问引用检查本身已有 trylock；真正解除映射时，还可能等同一把锁。这里借鉴「本轮不等繁忙读锁」，不接管隔离页的生命周期。未移入私有页位、额外线程、绑核或回收特权，也未照搬 [kshrink_slabd 的单槽替换](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/async_reclaim_opt/kshrink_slabd/kshrink_slabd.c#L75-L100)：单槽已被占用时，该实现仍可跳过调用者的同步 slab 回收。
+
+`/proc/sys/vm/marble_reclaim_file_trylock` 仅接受 0 或 1，默认 0。开启后，只在用户任务的普通、允许进入文件系统的全局 order-0 直接回收中，且扫描优先级仍在默认值时尝试。MGLRU 可根据可回收页数量直接降低初始优先级，此时沿用原策略。已用完轻量扫描后的完整重试、紧急/较高压力回收、休眠、内存组限制或主动回收、kswapd、无文件系统路径及已经接管 trylock 的厂商回调不采用这个选项。
+
+只处理映射着的干净、没有回写、非 swap-backed 的普通文件基础页。读锁空闲时执行原解除映射；遇到原生锁争用且仍映射时，以现有 LRU 流程归还该页，不把它当作已释放页。其他未能解除映射的原因仍按原规则处理。PTE、TLB 刷新、原有映射保护和换出顺序不改；这不是整个回收过程都不会等待的承诺。
+
+`python3 verification/test-oplus-reclaim-file-trylock.py <内核树>` 使用真实回收分支和真实文件反向映射遍历，对比是否等待、是否调用解除映射、是否持锁和是否误算释放。含 MEMCG / 不含 MEMCG 共验证 4,194,304 个入口条件、5,120 个锁和页状态，覆盖锁忙且仍映射、锁忙期间映射已由其他路径移除、非锁失败、厂商优先及默认路径。目标配置的 `vmscan.o` 和 `rmap.o` 已用 Android Clang r510928 编译并部分链接成 ARM64 对象。还没有真机分配延迟、功耗或压力吞吐数据。
 
 ### 复核范围
 

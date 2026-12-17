@@ -1,0 +1,200 @@
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -210,6 +210,7 @@
+ 
+ /* Zero inherits the existing swappiness for every reclaim context. */
+ static int sysctl_marble_kswapd_swappiness __read_mostly;
++static int sysctl_marble_reclaim_file_trylock __read_mostly;
+ 
+ LIST_HEAD(shrinker_list);
+ DECLARE_RWSEM(shrinker_rwsem);
+@@ -1838,6 +1839,34 @@
+ }
+ 
+ /*
++ * Adapt OPlus' avoidance of a contended reverse-map lock without
++ * parking isolated folios in an out-of-band worker. Only the mild
++ * allocator pass may defer; every stronger pass and full retry uses
++ * the ordinary reclaim and unmap path.
++ */
++static bool marble_reclaim_trylock_rmap(struct scan_control *sc,
++					bool ignore_references)
++{
++	const gfp_t reclaim_fs = __GFP_DIRECT_RECLAIM | __GFP_FS;
++
++	if (!IS_ENABLED(CONFIG_MMU) ||
++	    likely(!READ_ONCE(sysctl_marble_reclaim_file_trylock)) ||
++	    ignore_references || !sc->may_unmap || sc->order ||
++	    sc->priority != DEF_PRIORITY || !sc->nr_to_reclaim ||
++	    sc->memcg_full_walk || sc->force_deactivate ||
++	    sc->memcg_low_reclaim || sc->hibernation_mode || sc->proactive ||
++	    cgroup_reclaim(sc) || current_is_kswapd() ||
++	    (current->flags & (PF_KTHREAD | PF_USER_WORKER)) ||
++	    (sc->gfp_mask & reclaim_fs) != reclaim_fs)
++		return false;
++
++	/* Leave an existing Android trylock or async reclaim owner alone. */
++	return !trace_android_vh_do_folio_trylock_enabled() &&
++	       !trace_android_vh_get_folio_trylock_result_enabled() &&
++	       !trace_android_vh_handle_trylock_failed_folio_enabled();
++}
++
++/*
+  * shrink_folio_list() returns the number of reclaimed pages
+  */
+ static unsigned int shrink_folio_list(struct list_head *folio_list,
+@@ -1850,6 +1879,7 @@
+ 	unsigned int nr_reclaimed = 0;
+ 	unsigned int pgactivate = 0;
+ 	bool do_demote_pass;
++	bool try_rmap = marble_reclaim_trylock_rmap(sc, ignore_references);
+ 	struct swap_iocb *plug = NULL;
+ 
+ 	memset(stat, 0, sizeof(*stat));
+@@ -2110,6 +2140,7 @@
+ 		if (folio_mapped(folio)) {
+ 			enum ttu_flags flags = TTU_BATCH_FLUSH;
+ 			bool was_swapbacked = folio_test_swapbacked(folio);
++			bool contended = false;
+ 
+ 			if (folio_test_pmd_mappable(folio))
+ 				flags |= TTU_SPLIT_HUGE_PMD;
+@@ -2130,9 +2161,17 @@
+ 
+ 			if (!ignore_references)
+ 				trace_android_vh_folio_trylock_set(folio);
+-			try_to_unmap(folio, flags);
++			if (unlikely(try_rmap) && !was_swapbacked && !dirty &&
++			    !writeback && !folio_test_anon(folio) &&
++			    !folio_test_large(folio)) {
++				contended = try_to_unmap_rmap_trylock(folio, flags);
++			} else {
++				try_to_unmap(folio, flags);
++			}
+ 			if (folio_mapped(folio)) {
+ 				stat->nr_unmap_fail += nr_pages;
++				if (contended)
++					goto keep_locked;
+ 				if (!was_swapbacked &&
+ 				    folio_test_swapbacked(folio))
+ 					stat->nr_lazyfree_fail += nr_pages;
+@@ -8436,8 +8475,9 @@
+ 	pgdat_kswapd_unlock(pgdat);
+ }
+ 
++#if defined(CONFIG_SWAP) || defined(CONFIG_MMU)
++static struct ctl_table vm_marble_reclaim_table[] = {
+ #ifdef CONFIG_SWAP
+-static struct ctl_table vm_marble_kswapd_table[] = {
+ 	{
+ 		.procname	= "marble_kswapd_swappiness",
+ 		.data		= &sysctl_marble_kswapd_swappiness,
+@@ -8447,6 +8487,18 @@
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_TWO_HUNDRED,
+ 	},
++#endif
++#ifdef CONFIG_MMU
++	{
++		.procname	= "marble_reclaim_file_trylock",
++		.data		= &sysctl_marble_reclaim_file_trylock,
++		.maxlen		= sizeof(sysctl_marble_reclaim_file_trylock),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++#endif
+ 	{ }
+ };
+ #endif
+@@ -8456,8 +8508,8 @@
+ 	int nid;
+ 
+ 	swap_setup();
+-#ifdef CONFIG_SWAP
+-	register_sysctl_init("vm", vm_marble_kswapd_table);
++#if defined(CONFIG_SWAP) || defined(CONFIG_MMU)
++	register_sysctl_init("vm", vm_marble_reclaim_table);
+ #endif
+ 	for_each_node_state(nid, N_MEMORY)
+  		kswapd_run(nid);
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -2017,6 +2017,25 @@
+ 	return !folio_mapped(folio);
+ }
+ 
++static bool __try_to_unmap(struct folio *folio, enum ttu_flags flags,
++			   bool try_lock)
++{
++	struct rmap_walk_control rwc = {
++		.rmap_one = try_to_unmap_one,
++		.arg = (void *)flags,
++		.done = folio_not_mapped,
++		.anon_lock = folio_lock_anon_vma_read,
++		.try_lock = try_lock,
++	};
++
++	if (flags & TTU_RMAP_LOCKED)
++		rmap_walk_locked(folio, &rwc);
++	else
++		rmap_walk(folio, &rwc);
++
++	return rwc.contended;
++}
++
+ /**
+  * try_to_unmap - Try to remove all page table mappings to a folio.
+  * @folio: The folio to unmap.
+@@ -2030,17 +2049,17 @@
+  */
+ void try_to_unmap(struct folio *folio, enum ttu_flags flags)
+ {
+-	struct rmap_walk_control rwc = {
+-		.rmap_one = try_to_unmap_one,
+-		.arg = (void *)flags,
+-		.done = folio_not_mapped,
+-		.anon_lock = folio_lock_anon_vma_read,
+-	};
++	__try_to_unmap(folio, flags, false);
++}
+ 
+-	if (flags & TTU_RMAP_LOCKED)
+-		rmap_walk_locked(folio, &rwc);
+-	else
+-		rmap_walk(folio, &rwc);
++/*
++ * As above, but return true if the native reverse-map walk could not
++ * acquire its read lock without waiting. Other failures to unmap are
++ * still reported by folio_mapped(). The PTE operation can still wait.
++ */
++bool try_to_unmap_rmap_trylock(struct folio *folio, enum ttu_flags flags)
++{
++	return __try_to_unmap(folio, flags, true);
+ }
+ 
+ /*
+--- a/include/linux/rmap.h
++++ b/include/linux/rmap.h
+@@ -649,6 +649,7 @@
+ 
+ void try_to_migrate(struct folio *folio, enum ttu_flags flags);
+ void try_to_unmap(struct folio *, enum ttu_flags flags);
++bool try_to_unmap_rmap_trylock(struct folio *folio, enum ttu_flags flags);
+ 
+ int make_device_exclusive_range(struct mm_struct *mm, unsigned long start,
+ 				unsigned long end, struct page **pages,
+@@ -795,6 +796,12 @@
+ {
+ }
+ 
++static inline bool try_to_unmap_rmap_trylock(struct folio *folio,
++					     enum ttu_flags flags)
++{
++	return false;
++}
++
+ static inline int folio_mkclean(struct folio *folio)
+ {
+ 	return 0;
