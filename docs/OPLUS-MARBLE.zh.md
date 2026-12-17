@@ -36,6 +36,18 @@ Marble 版在 ARM64 的 TLB 批量释放阶段取一次开关和 MGLRU 状态，
 
 `python3 verification/test-oplus-kswapd-swappiness.py <内核树>` 对比补丁前后的实际 MGLRU 函数和两种回收的权重入口，在 MEMCG 有/无的主机替身上共通过 2,752,512 组输入（每组检查 MGLRU 和传统入口）。实际 `vmscan.o`、`memcontrol.o`、`swapfile.o` 已按同一 ARM64 ThinLTO/CFI 配置部分链接。没有整机、真实 ZRAM I/O 或延迟/功耗测量。
 
+## WALT：pipeline 主选与备选 CPU 使用同一准入检查
+
+[一加固定源码 sa_fair.c](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c#L543-L552)在选核前把任务亲和性和活动 CPU 相交，并按平台配置去除暂停核。Marble 原先只对最初分配的 pipeline 核检查这些条件；若它已有 pipeline 任务，切换到前核或扫描其他备选时没有复用同一检查。
+
+修复后以任务当时允许的 CPU 集合、活动状态和 WALT 暂停状态筛选所有候选，保留原先的选择顺序：优先无其他 pipeline 任务的前核，其次首个符合条件的 pipeline 核，无合适备选则保留合法主选。若最初分配也不可用，沿用普通 WALT 选核。原唤醒和迁移兜底、CPU 亲和性、拓扑、调频/热控制均不变，不新增线程或开关。选核跟踪中的 idle 提示也在快路径前写入；没有把快路径越过通用的最终核验。该修复不声称消除后续状态变化的所有竞态。
+
+`python3 verification/test-oplus-walt-pipeline-candidates.py <内核树>` 在 37,748,736 组主机快照上对比实际旧、新选择器，过滤 530,432 个旧的不合格选择，保留 16,246,784 个旧的合法比较结果。变更后的 WALT 已按 ARM64 ThinLTO/CFI 编译并部分链接；没有在手机上模拟调频、暂停 CPU 或测量收益。
+
+### 为什么暂不增加全局高阶预读绕过
+
+一加同一份 [zram_opt.c:231–237](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/zram_opt/zram_opt.c#L231-L237)的该钩子无条件改用普通页。Marble 的锁定配置已启用 THP 和 EROFS，raw EROFS 映射确实能申请大 folio；但压缩 EROFS、当前树的 ext4/f2fs 不占用这个路径。对官方 Global OS3.0.4.0.VMRMIXM 与 CN OS3.0.5.0.VMRCNXM 已校验 OTA 数据范围的 vendor 样本查 inode 布局：Global 1650 个（压缩 1621，raw 29，其中 raw ≥16 KiB 两个固件相关库），CN 286 个（压缩 259，raw 27，其中 raw ≥16 KiB 为零）。样本不是整分区，也不是当前 ColorOS 17 安装的运行追踪。尚无数据表明这个钩子适合全局启用；保留真实缺页、顺序读和 THP 的原分配策略。
+
 ## WALT：已标记普通线程的前核唤醒捷径
 
 一加 [sa_audio.c](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_audio.c#L595-L613)
