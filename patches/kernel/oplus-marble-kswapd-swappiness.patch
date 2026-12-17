@@ -1,0 +1,108 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -208,6 +208,9 @@
+  */
+ int vm_swappiness = 60;
+ 
++/* Zero inherits the existing swappiness for every reclaim context. */
++static int sysctl_marble_kswapd_swappiness __read_mostly;
++
+ LIST_HEAD(shrinker_list);
+ DECLARE_RWSEM(shrinker_rwsem);
+ 
+@@ -536,6 +539,44 @@
+ 	return READ_ONCE(vm_swappiness);
+ }
+ #endif
++
++/*
++ * OPlus separates background and direct-reclaim swappiness. In Marble
++ * this is only an optional kswapd policy for the global setting. Keep
++ * the existing vendor callback's input and precedence unchanged.
++ */
++static int tune_reclaim_swappiness(struct scan_control *sc,
++		struct mem_cgroup *memcg, int swappiness, long min_swap_pages)
++{
++	int background = READ_ONCE(sysctl_marble_kswapd_swappiness);
++	int original = swappiness;
++	bool vendor_tuned = background && trace_android_vh_tune_swappiness_enabled();
++	long usable_swap;
++
++	trace_android_vh_tune_swappiness(&swappiness);
++	if (likely(!background) || vendor_tuned || swappiness != original ||
++	    !swappiness || !current_is_kswapd() || !sc->may_swap ||
++	    sc->proactive || cgroup_reclaim(sc) || sc->priority <= 0 ||
++	    !(sc->gfp_mask & __GFP_IO))
++		return swappiness;
++
++	/* A vendor policy owns this decision even if it retained the input. */
++	if (trace_android_vh_tune_swappiness_enabled() ||
++	    trace_android_vh_use_vm_swappiness_enabled() ||
++	    trace_android_vh_can_reclaim_anon_pages_enabled())
++		return swappiness;
++
++#ifdef CONFIG_MEMCG
++	/* v1 can have an independent non-root memory.swappiness setting. */
++	if (memcg && !mem_cgroup_disabled() && !mem_cgroup_is_root(memcg) &&
++	    !cgroup_subsys_on_dfl(memory_cgrp_subsys))
++		return swappiness;
++#endif
++
++	/* A demotion-only path or a configured zram module is not available swap. */
++	usable_swap = memcg ? mem_cgroup_get_nr_swap_pages(memcg) : get_nr_swap_pages();
++	return usable_swap >= min_swap_pages ? background : swappiness;
++}
+ 
+ static void set_task_reclaim_state(struct task_struct *task,
+ 				   struct reclaim_state *rs)
+@@ -3256,7 +3297,7 @@
+ 	}
+ 
+ 
+-	trace_android_vh_tune_swappiness(&swappiness);
++	swappiness = tune_reclaim_swappiness(sc, memcg, swappiness, SWAP_CLUSTER_MAX);
+ 	/*
+ 	 * Global reclaim will swap to prevent OOM even with no
+ 	 * swappiness, but memcg users want to use this knob to
+@@ -3532,9 +3573,7 @@
+ 		return 0;
+ 
+ 	swappiness = sc_swappiness(sc, memcg);
+-	trace_android_vh_tune_swappiness(&swappiness);
+-
+-	return swappiness;
++	return tune_reclaim_swappiness(sc, memcg, swappiness, MIN_LRU_BATCH);
+ }
+ 
+ static int get_nr_gens(struct lruvec *lruvec, int type)
+@@ -8397,11 +8436,29 @@
+ 	pgdat_kswapd_unlock(pgdat);
+ }
+ 
++#ifdef CONFIG_SWAP
++static struct ctl_table vm_marble_kswapd_table[] = {
++	{
++		.procname	= "marble_kswapd_swappiness",
++		.data		= &sysctl_marble_kswapd_swappiness,
++		.maxlen		= sizeof(sysctl_marble_kswapd_swappiness),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_TWO_HUNDRED,
++	},
++	{ }
++};
++#endif
++
+ static int __init kswapd_init(void)
+ {
+ 	int nid;
+ 
+ 	swap_setup();
++#ifdef CONFIG_SWAP
++	register_sysctl_init("vm", vm_marble_kswapd_table);
++#endif
+ 	for_each_node_state(nid, N_MEMORY)
+  		kswapd_run(nid);
+ 	return 0;

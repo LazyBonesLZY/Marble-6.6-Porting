@@ -33,6 +33,7 @@ git -C src apply "$repo/patches/kernel/oplus-walt-marked-idle-exit.patch"
 git -C src apply "$repo/patches/kernel/oplus-walt-marked-rt-idle-exit.patch"
 git -C src apply "$repo/patches/kernel/oplus-mglru-cool-unmap.patch"
 git -C src apply "$repo/patches/kernel/oplus-mglru-demand-readaround.patch"
+git -C src apply "$repo/patches/kernel/oplus-marble-kswapd-swappiness.patch"
 test ! -e src/drivers/mihw
 test ! -e src/include/linux/mihw_memlat.h
 cp -R "$repo/drivers/mihw" src/drivers/
