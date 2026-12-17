@@ -3,6 +3,7 @@
 这份移植基于 `LazyBonesLZY/Marble-6.6-Porting` 的 `marble66-cos17` 提交
 `b0daf106b4e30d755f5c87d5c0b271c0bd1e759d`。这是用于复现源码的仓库，不是手机镜像。
 八个控制项均默认关闭。它们不是整套 OPlus 模块或私有 proc ABI 的替代品。
+本地已取得锁定源码时，可用 [现行 Rootless 离线入口](OFFLINE-ROOTLESS.zh.md)复用 CI 的同一补丁和配置顺序；不要直接复制历史 r31 配置。
 
 ## mmap 随机读附近的预读窗口
 

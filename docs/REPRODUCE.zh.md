@@ -1,5 +1,7 @@
 # 离线复现 r31‑E 的修复
 
+本页的 r31 手工步骤保留作历史对照，不能生成当前 ColorOS 17 的内核版本。当前 OPlus rootless 内核请按 [6.6.165 离线准备](OFFLINE-ROOTLESS.zh.md) 的共享构建入口执行。
+
 ## 1. 固定源码和编译环境
 
 在 WSL ext4 建立两份互相独立的工作树和输出目录。按 [锁定清单](../config/upstream-lock.json)取得内核、外置驱动、设备树和 Nova 的精确 Git 提交，选 Android Clang r510928（Clang 18）。确认 `git rev-parse HEAD` 与清单一致，生成两份 `Module.symvers`。若某个上游镜像不可用，请从能验证同一 Git 对象的来源取得源码。

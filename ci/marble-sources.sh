@@ -1,9 +1,31 @@
 #!/usr/bin/env bash
 set -euo pipefail
-: "${GITHUB_WORKSPACE:?}" "${RUNNER_TEMP:?}"
-repo=$GITHUB_WORKSPACE
-root=$RUNNER_TEMP/marble
-mkdir -p "$root"
+
+usage() {
+    echo "Usage: bash ci/marble-sources.sh [--offline-rootless WORK_ROOT]" >&2
+    echo "Offline mode requires a pristine pinned Git worktree at WORK_ROOT/src and no WORK_ROOT/out." >&2
+    exit 2
+}
+
+fail() { echo "$*" >&2; exit 1; }
+
+offline_rootless=0
+if [[ "${1-}" == --offline-rootless ]]; then
+    [[ $# == 2 ]] || usage
+    offline_rootless=1
+    repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+    root=$(cd -- "$2" && pwd -P)
+    VARIANT=rootless
+    [[ "$root$repo" != *[[:space:]]* ]] || fail "The Kbuild paths must not contain whitespace"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+    export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=
+else
+    [[ $# == 0 ]] || usage
+    : "${GITHUB_WORKSPACE:?}" "${RUNNER_TEMP:?}"
+    repo=$GITHUB_WORKSPACE
+    root=$RUNNER_TEMP/marble
+    mkdir -p "$root"
+fi
 cd "$root"
 lock() { jq -er --arg name "$1" --arg field "$2" '.sources[$name][$field]' "$repo/config/upstream-lock.json"; }
 nova_lock() { jq -er --arg name "$1" --arg field "$2" '.[$name][$field]' "$repo/config/nova-lock.json"; }
@@ -18,9 +40,21 @@ fetch_pinned() {
     test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
 }
 fetch_source() { fetch_pinned "$1" "$(lock "$2" url)" "$(lock "$2" revision)"; }
-fetch_source src kernel
-fetch_source modules vendor_modules
-ln -s src sm8450
+if (( offline_rootless )); then
+    # Refuse to mix this recipe with a prepared source or output tree.
+    [[ -d src && ! -L src && ! -e out && ! -L out ]] ||
+        fail "Offline mode needs WORK_ROOT/src and no WORK_ROOT/out"
+    [[ "$(git -C src rev-parse --show-toplevel)" == "$root/src" ]] ||
+        fail "WORK_ROOT/src must be the root of its own Git worktree"
+    [[ "$(git -C src rev-parse HEAD)" == "$(lock kernel revision)" ]] ||
+        fail "WORK_ROOT/src is not the locked kernel revision"
+    state=$(git -C src status --porcelain --untracked-files=all --ignored=matching)
+    [[ -z "$state" ]] || fail "WORK_ROOT/src is not pristine; use a fresh detached worktree"
+else
+    fetch_source src kernel
+    fetch_source modules vendor_modules
+    ln -s src sm8450
+fi
 git -C src apply --index "$repo/patches/kernel/stable-6.6.165.patch"
 test "$(git -C src write-tree)" = "$(jq -r '.stable.merged_tree' "$repo/config/upstream-lock.json")"
 grep -qx 'SUBLEVEL = 165' src/Makefile
@@ -46,9 +80,11 @@ test ! -e src/include/linux/mihw_memlat.h
 cp -R "$repo/drivers/mihw" src/drivers/
 cp "$repo/include/linux/mihw_memlat.h" src/include/linux/
 sha256sum --quiet -c "$repo/config/mihw-sources.sha256"
-git -C modules apply "$repo/patches/drivers/0001-0002-group-e.mbox"
-git -C modules apply "$repo/patches/thinlto/drivers.patch"
-sha256sum --quiet -c "$repo/config/thinlto-sources.sha256"
+if (( ! offline_rootless )); then
+    git -C modules apply "$repo/patches/drivers/0001-0002-group-e.mbox"
+    git -C modules apply "$repo/patches/thinlto/drivers.patch"
+    sha256sum --quiet -c "$repo/config/thinlto-sources.sha256"
+fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 cp "$repo/drivers/input/fingerprint/xiaomi_fingerprint.c" src/drivers/input/fingerprint/
 case "$VARIANT" in
@@ -82,7 +118,14 @@ if [ "$VARIANT" = nova ]; then
     fragments+=("$repo/config/kernels/nova-full.fragment")
 fi
 fragments+=("$repo/config/kernels/marble-cos.fragment")
-bash src/scripts/kconfig/merge_config.sh -m -O out "${fragments[@]}"
+# Keep merge_config from inheriting an unrelated output config or prefix.
+KCONFIG_CONFIG="$root/out/.config" CONFIG_=CONFIG_ \
+    bash -f src/scripts/kconfig/merge_config.sh -m -O out "${fragments[@]}"
+
+if (( offline_rootless )); then
+    echo "Prepared rootless $root/src and $root/out/.config (kernel sources only; use the pinned Clang)."
+    exit 0
+fi
 
 url=$(lock clang url)
 rev=$(lock clang revision)

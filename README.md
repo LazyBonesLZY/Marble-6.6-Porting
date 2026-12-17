@@ -3,7 +3,8 @@
 Redmi Note 12 Turbo／POCO F5（Marble）的 Android 内核适配审计仓库。以已验收的 r31 Group E 为基准，记录出厂 5.10 到 6.6 的修复、原厂 Android 用户态输入和离线回归方法。裸 GKI 与 Nova 使用同一套经过 ABI 核对的 Group E 驱动。
 
 - [修复过程与 A–E 实机对照](docs/FIX-HISTORY.zh.md)
-- [从锁定源码复现修复](docs/REPRODUCE.zh.md)
+- [当前 6.6.165 Rootless 内核的离线准备](docs/OFFLINE-ROOTLESS.zh.md)
+- [历史 r31 修复和驱动资料](docs/REPRODUCE.zh.md)
 - [OPlus 调度与内存适配、开关及验证](docs/OPLUS-MARBLE.zh.md)
 - [M16T 面板物理 DPI 兼容修复](docs/REPRODUCE.zh.md#marble-m16t-面板物理-dpi)
 - [用户态兼容层源码、构建和显示库适配说明](docs/USERSPACE-COMPAT.zh.md)

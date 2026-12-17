@@ -1,0 +1,22 @@
+{
+  "kernel_revision": "828187e31c110a2b29df6927cf7e07aaaf287242",
+  "verified_stable_index_tree": "817611fab6bd61e2e38767e95662e347322a13a8",
+  "historical_manual_kernelrelease": "6.6.164-4k-marble-r1",
+  "integrated_offline_rootless_kernelrelease": "6.6.165-4k-marble-cos",
+  "required_kernelrelease": "6.6.165-4k-marble-cos",
+  "prepare_via": "ci/marble-sources.sh --offline-rootless WORK_ROOT",
+  "offline_check": "Git transports and curl were blocked for the actual preparation; no external module tree or Nova was fetched",
+  "safety_checks": [
+    "existing output rejected unchanged",
+    "wrong Git revision rejected without creating output",
+    "dirty pinned worktree rejected",
+    "incoming alternate KCONFIG_CONFIG was not overwritten"
+  ],
+  "scope": "r510928 ARM64 ThinLTO/CFI WALT, MM, MI DCVS + memlat compiled and partially linked together with the integrated rootless config; Xiaomi fingerprint and touch C objects compiled",
+  "scope_object_sha256": {
+    "kernel/sched/walt/sched-walt.o": "890d24c6d7feaa19a503f1ca096c698b737c5064961c4cabe79b9418c5a8dbe1",
+    "xiaomi-dcvs-memlat-scope.o": "b958bdcca4704518bc028e76eabe419b35e472ef99683ee8f13f0191ae6a30fc",
+    "marble-mm-scope.o": "3c6e5cbc6747732573392423bea54d033e718afdfe370560f6833478a3ab954b"
+  },
+  "limit": "Scoped compile and linking, not a full Image, signed module archive, external module set or device test"
+}
