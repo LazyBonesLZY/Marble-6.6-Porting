@@ -1,0 +1,32 @@
+# Marble 6.6：OPlus 已移植的策略
+
+这份移植基于 `LazyBonesLZY/Marble-6.6-Porting` 的 `marble66-cos17` 提交
+`b0daf106b4e30d755f5c87d5c0b271c0bd1e759d`。这是用于复现源码的仓库，不是手机镜像。
+两个策略均默认关闭。它们不是整套 OPlus 模块或私有 proc ABI 的替代品。
+
+## mmap 随机读附近的预读窗口
+
+`marble_pressure_readaround` 针对普通任务：空闲页低于全局保留页估计时，缩小
+mmap 读缺页时的普通 read-around 窗口。不改显式顺序读、超大页、实时或 deadline 任务。
+[一加固定源码](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/dynamic_readahead/dynamic_readahead.c) 使用自家 UX 标记和钩子；这里没有假定那些接口已移植。
+
+## WALT：已标记普通线程的前核唤醒捷径
+
+一加 [sa_audio.c](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_audio.c#L595-L613)
+按任务的音频标记检查候选 CPU 的空闲退出延迟，阈值为 60 微秒；
+[sa_common.c](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_common.c#L1560-L1565)
+用该判定过滤候选。**这里借鉴的是深睡退出延迟的判定，不是照搬该候选掩码或整个音频调度器。**
+
+在 Marble 的 WALT fair 路径中，之前的 CPU 只要空闲且满足原有约束，可以不再遍历候选。
+新增的 `/proc/sys/walt/marked_prev_idle_exit_us` 是此捷径的退出延迟预算（微秒，可由管理员设置）：
+
+- `0`：默认，保持原有快路径，不读 cpuidle 状态。
+- 正值：仅对已有 `/proc/sys/walt/sched_low_latency` 显式标记的线程生效。前核的空闲退出延迟**大于**该值时，回到原 WALT 候选搜索；等于预算不放弃捷径。60 是一加的参考值，不是 Marble 的实测推荐。
+- 不按进程名猜测音频身份。已有标记不只可能用于音频；启用预算前应核对当前系统哪些线程使用此标记。不用为了启用它修改全局利用率阈值。
+- 这不是 CPU 黑名单、更改亲和性或修改 cpuidle 状态。原 CPU 仍可能最终被选中。没有新调度钩子、CPU 编号、频率表、总线/内存延迟投票，没有修改小米 MI DCVS 或 WALT smart_freq。实时调度路径没有在本项中修改。
+
+### 复核范围
+
+在已应用补丁的内核源码旁，可运行 `python3 verification/test-oplus-idle-shortcut.py <内核树>`。
+它提取生产快路径，使用模拟的 WALT 输入验证：禁用、未标记、不同标记位组合、边界延迟、亲和性、在线/空闲/暂停/保留以及集群约束。
+主机分支测试不等于调度器实机行为。Android Clang r510928（18.0.0）、ARM64、rootless 配置加项目 ThinLTO 和 COS 片段，已编译/部分链接整个 `kernel/sched/walt/sched-walt.o`。不是可装载 KO、整机镜像或跑分；音频掉帧、唤醒延迟和功耗仍需设备上对照测量。
