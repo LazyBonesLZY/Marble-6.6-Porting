@@ -1,0 +1,46 @@
+diff --git a/kernel/sched/walt/walt_rt.c b/kernel/sched/walt/walt_rt.c
+--- a/kernel/sched/walt/walt_rt.c
++++ b/kernel/sched/walt/walt_rt.c
+@@ -165,30 +165,26 @@
+ 				continue;
+ 
+ 			/*
+-			 * Either both are sutilable or unsuitable, load takes
+-			 * precedence.
++			 * Only compare load and locality within the same
++			 * latency class. Otherwise even a same-load previous
++			 * CPU could defeat one not hosting latency-sensitive work.
+ 			 */
+-			if (!(best_cpu_lt ^ lt) && (util > best_cpu_util))
++			if (best_cpu_lt == lt && util > best_cpu_util)
++				continue;
++
++			if (best_cpu_lt == lt && best_cpu_util == util &&
++			    *best_cpu == task_cpu(task))
+ 				continue;
+ 
+ 			/*
+-			 * If the previous CPU has same load, keep it as
+-			 * best_cpu.
+-			 */
+-			if (best_cpu_util == util && *best_cpu == task_cpu(task))
+-				continue;
+-
+-			/*
+-			 * If candidate CPU is the previous CPU, select it.
+-			 * Otherwise, if its load is same with best_cpu and in
+-			 * a shallower C-state, select it.  If all above
+-			 * conditions are same, select the least cumulative
+-			 * window demand CPU.
++			 * Break remaining same-class, same-load ties by the
++			 * previous CPU, idle exit latency and cumulative demand.
+ 			 */
+ 			cpu_idle_exit_latency = walt_get_idle_exit_latency(cpu_rq(cpu));
+ 
+ 			util_cum = cpu_util_cum(cpu);
+-			if (cpu != task_cpu(task) && best_cpu_util == util) {
++			if (best_cpu_lt == lt && cpu != task_cpu(task) &&
++			    best_cpu_util == util) {
+ 				if (best_idle_exit_latency < cpu_idle_exit_latency)
+ 					continue;
+ 

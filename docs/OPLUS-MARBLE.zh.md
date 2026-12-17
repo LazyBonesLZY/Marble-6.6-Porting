@@ -79,6 +79,14 @@ Marble 的批量唤醒分支原先只看上一核是否在任务亲和掩码内�
 
 在已应用补丁的内核源码上执行 `python3 verification/test-oplus-rt-idle.py <内核树>`，比较真实修改前后的选择函数以及只剔除超预算深睡状态后的参照选择。固定运行队列快照的 524,288 组情况中，13,758 组改选目标，10,722 组回到原目标。它验证选择逻辑，不衡量音频时延或能耗。
 
+## WALT：实时选核先比较低延迟保护类别
+
+[一加 sa_common.c](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_common.c#L1543-L1578)先避开已有重型或动画等低延迟工作的候选 CPU，必要时保留原候选。Marble 自己的 RT 候选扫描有相似的分类，但同负载时沿用前核、比较退出延迟或累计负载的并列规则没有限制在同一类别。当首个候选正在服务低延迟任务时，这些规则可能错过随后遍历到的更适合的核。
+
+只修正原 WALT 候选扫描中的判断顺序。同类型候选仍按瞬时负载、前核、空闲退出延迟、累计负载的原有顺序取舍；某一类没有候选时不删除另一类。原 CPU 优先级与亲和掩码、活动/暂停筛选、集群走访、深睡预算及其兜底、同步唤醒与打包快路径均未改；不新增开关、调频或线程。
+
+`python3 verification/test-oplus-walt-rt-class-order.py <内核树>` 在独立排序参照下对比真实选择函数。1,179,648 组主机快照中修正 12,564 个跨类别并列选择，保留 40,800 个必须回到原候选掩码的深睡兜底；另外验证四核簇的更低负载备选不再丢失。此前深睡预算的独立差分测试也继续通过。WALT 按目标 ARM64 ThinLTO/CFI 配置重编链接为可重定位对象，不是装载或真机性能验证。
+
 ### 复核范围
 
 在已应用补丁的内核源码旁，可运行 `python3 verification/test-oplus-idle-shortcut.py <内核树>`。
