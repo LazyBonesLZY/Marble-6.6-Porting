@@ -17,6 +17,12 @@ bash "$AUDIT/ci/marble-sources.sh" --offline-rootless "$WORK_ROOT"
 
 入口要求 `src` 为锁定提交的干净工作树（包括没有忽略的旧构建文件），并拒绝任何已有的 `out`。路径不能含空白。脚本沿用生产流程中的 6.6.165 稳定补丁、Marble 基础修复、OPlus 补丁列表和配置片段，不另维护一份版本。它只准备 rootless 的 `src` 和 `out/.config`，不准备外置驱动、DTBO、工具链或镜像，也不需要签名私钥。
 
+## DTS/DTBO 构建入口
+
+锁定源码的 Makefile 有两套同名设备树规则。前一套把环境传入的 `dtstree` 和外置模块的 `KBUILD_EXTMOD_DTS` 覆盖回默认目录，后一套的 `.dtbo` 目标又只对内树可见。补丁归并为内树与外置模块共用的入口，保留默认目录和命令行参数，允许环境覆写；已选定外置 DTS 目录时，仍不会默默变成编译整棵内树。编译和安装仍用 Kbuild、DTC 及原有检查依赖。
+
+[独立实编记录](../verification/kbuild-dts-override.json)包含普通 DTS 和覆盖层的环境、命令行、安装及合成验证。普通内树样本在修复前后逐字节一致；测试没有改 Marble 设备描述，也不替代目标 ROM 的 DTBO 或真机验收。
+
 ## 核对版本与对象编译
 
 使用锁定的 Android Clang r510928 及正常 Linux Kbuild 主机依赖。显式指向新输出目录的配置，避免 shell 中其他项目的 `KCONFIG_CONFIG` 影响构建。

@@ -58,6 +58,7 @@ fi
 git -C src apply --index "$repo/patches/kernel/stable-6.6.165.patch"
 test "$(git -C src write-tree)" = "$(jq -r '.stable.merged_tree' "$repo/config/upstream-lock.json")"
 grep -qx 'SUBLEVEL = 165' src/Makefile
+git -C src apply "$repo/patches/kernel/marble-kbuild-dts-override.patch"
 git -C src apply "$repo/patches/kernel/ufs-resume.patch"
 git -C src apply --exclude='KernelSU/*' "$repo/patches/kernel/seccomp-detached-filter.patch"
 git -C src apply "$repo/patches/thinlto/kernel.patch"

@@ -1,0 +1,33 @@
+{
+  "kernel_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+  "kernel_release": "6.6.165-4k-marble-cos",
+  "clang": "Android Clang 18.0.0 r510928",
+  "variant": "rootless, arm64, 4KiB pages",
+  "makefile_blobs": {
+    "before": "16453e0f021def3b470d64834b9bff56a8e28b53",
+    "after": "ae5332e7611cf05b7d76aa53fc044130a0a555d0"
+  },
+  "before_observed": [
+    "dtstree in environment was reset to arch/arm64/boot/dts and the requested external DTB failed",
+    "KBUILD_EXTMOD_DTS in environment was reset to arch/arm64/boot/dts under the external module and the requested DTB failed",
+    "explicit external command-line DTS directory built its DTB, but the external named DTBO target was not defined",
+    "the standard in-tree invocation reported overriding and ignored recipe pairs for four targets"
+  ],
+  "after_observed": [
+    "ordinary dtstree environment and command-line selections both compiled fixture DTB and DTBO",
+    "external KBUILD_EXTMOD_DTS environment and command-line selections both compiled fixture DTB and DTBO",
+    "the default external module directory still built a byte-identical fixture DTB",
+    "external module without a DTS directory still declined an unknown DTB target",
+    "standard qcom/sm8450-hdk.dtb built byte-identically before and after",
+    "dtbs_install to a temporary directory copied external fixture DTB and DTBO byte-for-byte",
+    "fdtoverlay combined the installed fixtures and dtc decoded both expected fixture properties",
+    "kernelrelease was unchanged and repeated-target recipe warnings disappeared"
+  ],
+  "artifact_sha256": {
+    "fixture_dtb": "812dd62f301d1692aceb1cfed60dc6e7cd9aee096c9b7cb7c2c80fa725b403f1",
+    "fixture_dtbo": "33c8e6b65292b07a74d9b9ab5f0f93fd0ea6657b83b5629b5172d3fb98523eeb",
+    "merged_fixture_dtb": "b85f9f3d9f931a4c3b827ca80a9693679918d16eda2af5cfda1505b80bbf702a",
+    "unchanged_reference_dtb": "97eae99a9607b89541fd3f531d08bbe2337a9cb54af5ad3a5ba0deff987a270f"
+  },
+  "bounds": "Build-rule verification with synthetic fixtures and a stock reference DTB; no Marble firmware, production DTBO, schema package, external driver package, or device test."
+}
