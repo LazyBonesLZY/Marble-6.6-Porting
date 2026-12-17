@@ -385,42 +385,51 @@ int main(void)
 }
 """
 
-with tempfile.TemporaryDirectory() as directory:
-    work = pathlib.Path(directory)
-    for path, source in src.items():
-        p = work / path
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(source)
-    subprocess.run(["git", "apply", "--reverse", str(
-        repo / "patches/kernel/oplus-walt-rt-cluster-packing.patch")], cwd=work, check=True)
-    old_rt, old_h = (work / walt).read_text(), (work / header).read_text()
-    rt, h = src[walt], src[header]
-    assert extract(rt, "walt_rt_energy_aware_wake_cpu") == extract(old_rt, "walt_rt_energy_aware_wake_cpu")
-    enums = rt[rt.index("enum rt_fastpaths"):rt.index("static void walt_select_task_rq_rt")]
-    code = (
-        prelude + "".join(extract(cpupri, name) for name in
-                          ("convert_prio", "__cpupri_find", "cpupri_find", "cpupri_find_fitness")) +
-        extract(h, "walt_cluster_packing_freq_ok") +
-        extract(old_h, "walt_find_and_choose_cluster_packing_cpu", "before_anchor") +
-        extract(h, "cpu_cluster") +
-        extract(h, "walt_find_and_choose_cluster_packing_cpu") +
-        extract(rt, "walt_rt_task_fits_capacity") +
-        extract(rt, "walt_rt_cluster_packing_cpu") +
-        extract(rt, "walt_should_honor_rt_sync") +
-        enums +
-        extract(rt, "walt_select_task_rq_rt") +
-        extract(rt, "walt_rt_find_lowest_rq") +
-        extract(old_rt, "walt_select_task_rq_rt", "before_wake").replace(
-            "walt_find_and_choose_cluster_packing_cpu(0, task)", "before_anchor(0, task)") +
-        extract(old_rt, "walt_rt_find_lowest_rq", "before_push").replace(
-            "walt_find_and_choose_cluster_packing_cpu(0, task)", "before_anchor(0, task)") +
-        cases
-    )
-    exe = work / "rtpack"
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing",
-                    "-Wno-unused-parameter", "-Wno-unused-but-set-variable",
-                    "-Wno-sign-compare", "-Wno-maybe-uninitialized",
-                    "-fsanitize=undefined", "-fno-sanitize-recover=all",
-                    "-x", "c", "-", "-o", str(exe)],
-                   input=code, text=True, check=True)
-    subprocess.run([str(exe)], check=True)
+def main():
+    with tempfile.TemporaryDirectory() as directory:
+        work = pathlib.Path(directory)
+        for path, source in src.items():
+            p = work / path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(source)
+        # Isolate this change from the later optional budget in the same helpers.
+        if "static int walt_rt_pack_or_find_cpu(" in src[walt]:
+            subprocess.run(["git", "apply", "--reverse", str(
+                repo / "patches/kernel/oplus-walt-rt-packing-idle-budget.patch")], cwd=work, check=True)
+        rt, h = (work / walt).read_text(), (work / header).read_text()
+        subprocess.run(["git", "apply", "--reverse", str(
+            repo / "patches/kernel/oplus-walt-rt-cluster-packing.patch")], cwd=work, check=True)
+        old_rt, old_h = (work / walt).read_text(), (work / header).read_text()
+        assert extract(rt, "walt_rt_energy_aware_wake_cpu") == extract(old_rt, "walt_rt_energy_aware_wake_cpu")
+        enums = rt[rt.index("enum rt_fastpaths"):rt.index("static void walt_select_task_rq_rt")]
+        code = (
+            prelude + "".join(extract(cpupri, name) for name in
+                              ("convert_prio", "__cpupri_find", "cpupri_find", "cpupri_find_fitness")) +
+            extract(h, "walt_cluster_packing_freq_ok") +
+            extract(old_h, "walt_find_and_choose_cluster_packing_cpu", "before_anchor") +
+            extract(h, "cpu_cluster") +
+            extract(h, "walt_find_and_choose_cluster_packing_cpu") +
+            extract(rt, "walt_rt_task_fits_capacity") +
+            extract(rt, "walt_rt_cluster_packing_cpu") +
+            extract(rt, "walt_should_honor_rt_sync") +
+            enums +
+            extract(rt, "walt_select_task_rq_rt") +
+            extract(rt, "walt_rt_find_lowest_rq") +
+            extract(old_rt, "walt_select_task_rq_rt", "before_wake").replace(
+                "walt_find_and_choose_cluster_packing_cpu(0, task)", "before_anchor(0, task)") +
+            extract(old_rt, "walt_rt_find_lowest_rq", "before_push").replace(
+                "walt_find_and_choose_cluster_packing_cpu(0, task)", "before_anchor(0, task)") +
+            cases
+        )
+        exe = work / "rtpack"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-fno-strict-aliasing",
+                        "-Wno-unused-parameter", "-Wno-unused-but-set-variable",
+                        "-Wno-sign-compare", "-Wno-maybe-uninitialized",
+                        "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                        "-x", "c", "-", "-o", str(exe)],
+                       input=code, text=True, check=True)
+        subprocess.run([str(exe)], check=True)
+
+
+if __name__ == "__main__":
+    main()

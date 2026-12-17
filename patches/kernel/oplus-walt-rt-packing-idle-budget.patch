@@ -1,0 +1,155 @@
+--- a/kernel/sched/walt/walt_rt.c
++++ b/kernel/sched/walt/walt_rt.c
+@@ -237,6 +237,22 @@
+ }
+ #endif
+ 
++static bool walt_rt_packing_over_idle_budget(int cpu, unsigned int budget_us)
++{
++	bool over_budget;
++
++	if (likely(!budget_us))
++		return false;
++
++	/* The find_lowest_rq hook need not already hold an RCU read lock. */
++	rcu_read_lock();
++	over_budget = available_idle_cpu(cpu) &&
++		      walt_get_idle_exit_latency(cpu_rq(cpu)) > budget_us;
++	rcu_read_unlock();
++
++	return over_budget;
++}
++
+ /*
+  * Like the ordinary RT search, decline to pick a new target if cpupri
+  * found none. Its lowest mask is only a priority class, not the full
+@@ -245,7 +261,8 @@
+  */
+ static int walt_rt_cluster_packing_cpu(struct task_struct *task,
+ 				       const struct walt_task_struct *wts,
+-				       int ret, unsigned int max_rt_running)
++				       int ret, unsigned int max_rt_running,
++				       unsigned int budget_us, bool *deferred)
+ {
+ 	const struct walt_sched_cluster *cluster;
+ 	const struct root_domain *rd;
+@@ -287,6 +304,11 @@
+ 		     !walt_cluster_packing_freq_ok(cpu)))
+ 			continue;
+ 
++		if (walt_rt_packing_over_idle_budget(cpu, budget_us)) {
++			*deferred = true;
++			continue;
++		}
++
+ 		return cpu;
+ 	}
+ 
+@@ -294,6 +316,48 @@
+ }
+ 
+ /*
++ * Return a packing CPU, or leave the ordinary wake result in *target.
++ * A budget only defers legal packing candidates: if ordinary search
++ * cannot give us a usable, in-budget target, try the original packing
++ * decision again with fresh eligibility checks and no budget.
++ */
++static int walt_rt_pack_or_find_cpu(struct task_struct *task,
++				    const struct walt_task_struct *wts,
++				    struct cpumask *lowest_mask, int ret,
++				    int *target, unsigned int max_rt_running,
++				    bool may_not_preempt)
++{
++	struct cpumask lowest_mask_reduced = { CPU_BITS_NONE };
++	unsigned int budget_us;
++	bool deferred = false;
++	int packing_cpu;
++
++	budget_us = *target == -1 ? READ_ONCE(sysctl_marked_rt_idle_exit_us) : 0;
++	if (budget_us && !(READ_ONCE(wts->low_latency) & WALT_LOW_LATENCY_PROCFS_BIT))
++		budget_us = 0;
++
++	packing_cpu = walt_rt_cluster_packing_cpu(task, wts, ret, max_rt_running,
++						 budget_us, &deferred);
++	if (packing_cpu >= 0)
++		return packing_cpu;
++
++	cpumask_and(&lowest_mask_reduced, lowest_mask, &wts->reduce_mask);
++	if (!cpumask_empty(&lowest_mask_reduced))
++		walt_rt_energy_aware_wake_cpu(task, &lowest_mask_reduced, ret, target);
++	if (*target == -1)
++		walt_rt_energy_aware_wake_cpu(task, lowest_mask, ret, target);
++
++	if (deferred &&
++	    (*target == -1 ||
++	     (!may_not_preempt && task->prio >= READ_ONCE(cpu_rq(*target)->rt.highest_prio.curr)) ||
++	     walt_rt_packing_over_idle_budget(*target, budget_us)))
++		packing_cpu = walt_rt_cluster_packing_cpu(task, wts, ret, max_rt_running,
++							 0, &deferred);
++
++	return packing_cpu;
++}
++
++/*
+  * walt specific should_honor_rt_sync (see rt.c).  this will honor
+  * the sync flag regardless of whether the current waker is cfs or rt
+  */
+@@ -323,7 +387,6 @@
+ 	struct cpumask *lowest_mask = NULL;
+ 	int packing_cpu = -1;
+ 	int fastpath = NONE;
+-	struct cpumask lowest_mask_reduced = { CPU_BITS_NONE };
+ 	struct walt_task_struct *wts;
+ 
+ 	if (unlikely(walt_disabled))
+@@ -384,19 +447,14 @@
+ 	ret = cpupri_find_fitness(&task_rq(task)->rd->cpupri, task,
+ 				lowest_mask, walt_rt_task_fits_capacity);
+ 
+-	packing_cpu = walt_rt_cluster_packing_cpu(task, wts, ret, 1);
++	packing_cpu = walt_rt_pack_or_find_cpu(task, wts, lowest_mask, ret, &target,
++					      1, may_not_preempt);
+ 	if (packing_cpu >= 0) {
+ 		fastpath = CLUSTER_PACKING_FASTPATH;
+ 		*new_cpu = packing_cpu;
+ 		goto unlock;
+ 	}
+ 
+-	cpumask_and(&lowest_mask_reduced, lowest_mask, &wts->reduce_mask);
+-	if (!cpumask_empty(&lowest_mask_reduced))
+-		walt_rt_energy_aware_wake_cpu(task, &lowest_mask_reduced, ret, &target);
+-	if (target == -1)
+-		walt_rt_energy_aware_wake_cpu(task, lowest_mask, ret, &target);
+-
+ 	/*
+ 	 * If cpu is non-preemptible, prefer remote cpu
+ 	 * even if it's running a higher-prio task.
+@@ -431,26 +489,20 @@
+ 	int packing_cpu = -1;
+ 	int fastpath = 0;
+ 	struct walt_task_struct *wts;
+-	struct cpumask lowest_mask_reduced = { CPU_BITS_NONE };
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
+ 	wts = (struct walt_task_struct *) task->android_vendor_data1;
+ 
+-	packing_cpu = walt_rt_cluster_packing_cpu(task, wts, ret, 2);
++	packing_cpu = walt_rt_pack_or_find_cpu(task, wts, lowest_mask, ret, best_cpu,
++					      2, false);
+ 	if (packing_cpu >= 0) {
+ 		fastpath = CLUSTER_PACKING_FASTPATH;
+ 		*best_cpu = packing_cpu;
+ 		goto out;
+ 	}
+ 
+-	cpumask_and(&lowest_mask_reduced, lowest_mask, &wts->reduce_mask);
+-	if (!cpumask_empty(&lowest_mask_reduced))
+-		walt_rt_energy_aware_wake_cpu(task, &lowest_mask_reduced, ret, best_cpu);
+-	if (*best_cpu == -1)
+-		walt_rt_energy_aware_wake_cpu(task, lowest_mask, ret, best_cpu);
+-
+ 	/*
+ 	 * Walt was not able to find a non-halted best cpu. Ensure that
+ 	 * find_lowest_rq doesn't use a halted cpu going forward, but
