@@ -1,0 +1,75 @@
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -882,11 +882,18 @@
+ 	return capacity_orig_of(cpu) - cpu_util(cpu);
+ }
+ 
+-static bool walt_pipeline_cpu_allowed(struct task_struct *p, int cpu)
++static bool walt_wake_cpu_eligible(struct task_struct *p, int cpu)
+ {
+ 	return cpu >= 0 && cpu < nr_cpu_ids &&
+ 	       cpumask_test_cpu(cpu, p->cpus_ptr) &&
+ 	       cpu_active(cpu) && !cpu_halted(cpu);
++}
++
++static inline bool walt_bulk_wake_eligible(struct task_struct *p, int prev_cpu,
++					   int sibling_count_hint)
++{
++	return walt_is_many_wakeup(sibling_count_hint) &&
++	       walt_wake_cpu_eligible(p, prev_cpu);
+ }
+ 
+ /*
+@@ -899,19 +906,19 @@
+ {
+ 	int cpu;
+ 
+-	if (!walt_pipeline_cpu_allowed(p, assigned_cpu))
++	if (!walt_wake_cpu_eligible(p, assigned_cpu))
+ 		return -1;
+ 
+ 	if (!walt_pipeline_low_latency_task(READ_ONCE(cpu_rq(assigned_cpu)->curr)))
+ 		return assigned_cpu;
+ 
+-	if (prev_cpu != assigned_cpu && walt_pipeline_cpu_allowed(p, prev_cpu) &&
++	if (prev_cpu != assigned_cpu && walt_wake_cpu_eligible(p, prev_cpu) &&
+ 	    cpumask_test_cpu(prev_cpu, &cpus_for_pipeline) &&
+ 	    !walt_pipeline_low_latency_task(READ_ONCE(cpu_rq(prev_cpu)->curr)))
+ 		return prev_cpu;
+ 
+ 	for_each_cpu(cpu, &cpus_for_pipeline) {
+-		if (cpu == assigned_cpu || !walt_pipeline_cpu_allowed(p, cpu))
++		if (cpu == assigned_cpu || !walt_wake_cpu_eligible(p, cpu))
+ 			continue;
+ 
+ 		if (!walt_pipeline_low_latency_task(READ_ONCE(cpu_rq(cpu)->curr)))
+@@ -944,9 +951,15 @@
+ 	struct compute_energy_output output;
+ 	struct walt_task_struct *wts;
+ 	bool force_energy_eval = false;
+-
+-	if (walt_is_many_wakeup(sibling_count_hint) && prev_cpu != cpu &&
+-			cpumask_test_cpu(prev_cpu, p->cpus_ptr))
++	bool bulk_wakeup;
++
++	/*
++	 * An unavailable previous CPU cannot carry this batch's placement
++	 * hint. Keep the normal search, including the waker's CPU, in that
++	 * case. Use the same decision for the shortcut and the later scan.
++	 */
++	bulk_wakeup = walt_bulk_wake_eligible(p, prev_cpu, sibling_count_hint);
++	if (bulk_wakeup && prev_cpu != cpu)
+ 		return prev_cpu;
+ 
+ 	if (unlikely(!cpu_array))
+@@ -1021,8 +1034,7 @@
+ 	fbt_env.end_index = end_index;
+ 	fbt_env.strict_max = is_rtg &&
+ 		(task_boost == TASK_BOOST_STRICT_MAX);
+-	fbt_env.skip_cpu = walt_is_many_wakeup(sibling_count_hint) ?
+-			   cpu : -1;
++	fbt_env.skip_cpu = bulk_wakeup ? cpu : -1;
+ 
+ 	walt_find_best_target(NULL, candidates, p, &fbt_env, &force_energy_eval);
+ 

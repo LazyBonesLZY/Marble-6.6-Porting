@@ -104,14 +104,16 @@ with tempfile.TemporaryDirectory() as d:
     p = work / name
     p.parent.mkdir(parents=True)
     p.write_text(text)
-    subprocess.run(["git", "apply", "--reverse", str(patch)], cwd=work, check=True)
+    later = patch.with_name("oplus-walt-bulk-wakeup-eligibility.patch")
+    for replay in (later, patch):
+        subprocess.run(["git", "apply", "--reverse", str(replay)], cwd=work, check=True)
     previous = p.read_text()
     begin = previous.index("\tif (pipeline_in_progress() &&",
                            previous.index("int walt_find_energy_efficient_cpu("))
     end = previous.index("\n\t\tbest_energy_cpu = pipeline_cpu;", begin)
     old = ("static int before(struct task_struct *p, int prev_cpu, int pipeline_cpu)\n{\n"
            + previous[begin:end] + "\n\t\treturn pipeline_cpu;\n\t}\n\treturn -1;\n}\n")
-    code = (stub + definition(text, "static bool walt_pipeline_cpu_allowed(") +
+    code = (stub + definition(text, "static bool walt_wake_cpu_eligible(") +
             definition(text, "static int walt_choose_pipeline_cpu(") + old + main)
     exe = work / "matrix"
     subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",

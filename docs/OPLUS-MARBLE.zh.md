@@ -44,6 +44,14 @@ Marble 版在 ARM64 的 TLB 批量释放阶段取一次开关和 MGLRU 状态，
 
 `python3 verification/test-oplus-walt-pipeline-candidates.py <内核树>` 在 37,748,736 组主机快照上对比实际旧、新选择器，过滤 530,432 个旧的不合格选择，保留 16,246,784 个旧的合法比较结果。变更后的 WALT 已按 ARM64 ThinLTO/CFI 编译并部分链接；没有在手机上模拟调频、暂停 CPU 或测量收益。
 
+## WALT：批量唤醒的上一核候选
+
+Marble 的批量唤醒分支原先只看上一核是否在任务亲和掩码内。如果上一核已暂停、退出活动状态或不再允许，这次批量提示不能成为提前返回上一核的理由，也不能成为常规搜索中排除唤醒者所在 CPU 的理由。
+
+按上一节相同的一加候选过滤原则复用已校验的 CPU 准入函数，并且让早退与扫描排除共用一次批量判断。有效上一核仍走原有捷径，有效的同核分流仍按原规则进行；不合格则走原有普通 WALT 选择，不因失败的批量提示排除一个本可考虑的 CPU。没有新增设置、未改现有阈值（默认 1000，允许 2–1000）、亲和性、暂停策略、拓扑、调频或最终通用唤醒兜底。
+
+`python3 verification/test-oplus-walt-bulk-wakeup.py <内核树>` 用真实前后分支验证 2,949,120 组主机快照：过滤 276,480 个旧的无效快返，46,080 个模拟状态中恢复考虑唤醒者 CPU 的机会，1,105,920 个有效或普通确有对照的状态保持原结果。上一个 pipeline 验证也重跑。WALT 已按目标 ARM64 ThinLTO/CFI 配置编译并部分链接；尚无真机延迟或功耗数据。
+
 ### 为什么暂不增加全局高阶预读绕过
 
 一加同一份 [zram_opt.c:231–237](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/zram_opt/zram_opt.c#L231-L237)的该钩子无条件改用普通页。Marble 的锁定配置已启用 THP 和 EROFS，raw EROFS 映射确实能申请大 folio；但压缩 EROFS、当前树的 ext4/f2fs 不占用这个路径。对官方 Global OS3.0.4.0.VMRMIXM 与 CN OS3.0.5.0.VMRCNXM 已校验 OTA 数据范围的 vendor 样本查 inode 布局：Global 1650 个（压缩 1621，raw 29，其中 raw ≥16 KiB 两个固件相关库），CN 286 个（压缩 259，raw 27，其中 raw ≥16 KiB 为零）。样本不是整分区，也不是当前 ColorOS 17 安装的运行追踪。尚无数据表明这个钩子适合全局启用；保留真实缺页、顺序读和 THP 的原分配策略。
