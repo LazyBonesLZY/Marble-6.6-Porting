@@ -2,13 +2,21 @@
 
 这份移植基于 `LazyBonesLZY/Marble-6.6-Porting` 的 `marble66-cos17` 提交
 `b0daf106b4e30d755f5c87d5c0b271c0bd1e759d`。这是用于复现源码的仓库，不是手机镜像。
-三个控制项均默认关闭。它们不是整套 OPlus 模块或私有 proc ABI 的替代品。
+四个控制项均默认关闭。它们不是整套 OPlus 模块或私有 proc ABI 的替代品。
 
 ## mmap 随机读附近的预读窗口
 
 `marble_pressure_readaround` 针对普通任务：空闲页低于全局保留页估计时，缩小
 mmap 读缺页时的普通 read-around 窗口。不改显式顺序读、超大页、实时或 deadline 任务。
 [一加固定源码](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/dynamic_readahead/dynamic_readahead.c) 使用自家 UX 标记和钩子；这里没有假定那些接口已移植。
+
+## MGLRU：取消映射后的冷文件页
+
+`marble_mglru_cool_unmap` 是内核布尔参数，默认关闭。[一加固定实现](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/mglru_opt/mglru_opt.c#L149-L155)在最后一个 PTE 映射移除后将未映射的文件页列为较早回收的候选。这里没有移植厂商的私有符号查找、额外钩子或引用计数实现。
+
+Marble 版在 ARM64 的 TLB 批量释放阶段取一次开关和 MGLRU 状态，复用本内核已声明的 `deactivate_file_folio()`；不改变页表清除、TLB 刷新或交换缓存引用的顺序。只在准备排队时处理已进入某一 LRU 世代、无用户映射、无近期访问标记的普通干净文件缓存基础页。匿名、shmem/swap-backed、大页、脏页、正在回写、mlock 或不可回收的页不进队。现有队列执行时会再检查是否已重新映射、是否不可回收；若随后变脏，由原有写回规则处理。这个提示不是立刻回收、强制清缓存或关闭内存保护；尚未实测缺页率、回收速度、卡顿或能耗。
+
+`python3 verification/test-oplus-cold-unmap.py <内核树>` 使用生产筛选及释放循环核对 32,768 组条件和批次编码；三份实际内存组件 `swap_state.o`、`swap.o`、`mmu_gather.o` 已按同一 Marble ThinLTO/CFI 配置部分链接为 AArch64 对象。不是整内核或实机验证。
 
 ## WALT：已标记普通线程的前核唤醒捷径
 

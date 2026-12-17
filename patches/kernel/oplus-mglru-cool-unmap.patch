@@ -1,0 +1,73 @@
+diff --git a/mm/swap_state.c b/mm/swap_state.c
+--- a/mm/swap_state.c
++++ b/mm/swap_state.c
+@@ -14,6 +14,8 @@
+ #include <linux/swapops.h>
+ #include <linux/init.h>
+ #include <linux/pagemap.h>
++#include <linux/moduleparam.h>
++#include <linux/mm_inline.h>
+ #include <linux/backing-dev.h>
+ #include <linux/blkdev.h>
+ #include <linux/migrate.h>
+@@ -304,16 +306,49 @@
+ }
+ 
+ /*
++ * OPlus MGLRU uses the last PTE unmap as a cold-file hint. Check the
++ * Marble TLB release batch instead: these folios are still referenced,
++ * and we need neither a vendor hook nor an action inside the PTE lock.
++ */
++#ifdef CONFIG_LRU_GEN
++static bool marble_mglru_cool_unmap __read_mostly;
++core_param(marble_mglru_cool_unmap, marble_mglru_cool_unmap, bool, 0644);
++
++static inline bool marble_mglru_cooling_enabled(void)
++{
++	return unlikely(READ_ONCE(marble_mglru_cool_unmap)) && lru_gen_enabled();
++}
++
++static inline bool marble_mglru_cold_file(struct folio *folio)
++{
++	/* Do not age shared, hot, dirty, large or non-file-backed pages. */
++	return !folio_test_large(folio) && !folio_test_anon(folio) &&
++		folio_is_file_lru(folio) && folio_test_lru(folio) &&
++		folio_lru_gen(folio) >= 0 && !folio_test_unevictable(folio) &&
++		!folio_test_mlocked(folio) && !folio_test_dirty(folio) &&
++		!folio_test_writeback(folio) && !folio_test_referenced(folio) &&
++		!folio_lru_refs(folio) && !folio_mapped(folio) &&
++		folio_mapping(folio);
++}
++#else
++static inline bool marble_mglru_cooling_enabled(void) { return false; }
++static inline bool marble_mglru_cold_file(struct folio *folio) { return false; }
++#endif
++
++/*
+  * Passed an array of pages, drop them all from swapcache and then release
+  * them.  They are removed from the LRU and freed if this is their last use.
+  */
+ void free_pages_and_swap_cache(struct encoded_page **pages, int nr)
+ {
++	bool cool_unmapped = marble_mglru_cooling_enabled();
++
+ 	lru_add_drain();
+ 	for (int i = 0; i < nr; i++) {
+ 		struct page *page = encoded_page_ptr(pages[i]);
+-
+-		trace_android_vh_free_pages_and_swap_cache(page_folio(page));
++		struct folio *folio = page_folio(page);
++
++		trace_android_vh_free_pages_and_swap_cache(folio);
+ 		/*
+ 		 * Skip over the "nr_pages" entry. It's sufficient to call
+ 		 * free_swap_cache() only once per folio.
+@@ -322,6 +357,8 @@
+ 			     ENCODED_PAGE_BIT_NR_PAGES_NEXT))
+ 			i++;
+ 
++		if (unlikely(cool_unmapped) && marble_mglru_cold_file(folio))
++			deactivate_file_folio(folio);
+ 		free_swap_cache(page);
+ 	}
+ 	release_pages(pages, nr);
