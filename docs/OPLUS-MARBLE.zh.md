@@ -2,7 +2,7 @@
 
 这份移植基于 `LazyBonesLZY/Marble-6.6-Porting` 的 `marble66-cos17` 提交
 `b0daf106b4e30d755f5c87d5c0b271c0bd1e759d`。这是用于复现源码的仓库，不是手机镜像。
-七个控制项均默认关闭。它们不是整套 OPlus 模块或私有 proc ABI 的替代品。
+八个控制项均默认关闭。它们不是整套 OPlus 模块或私有 proc ABI 的替代品。
 
 ## mmap 随机读附近的预读窗口
 
@@ -115,6 +115,16 @@ Marble 的批量唤醒分支原先只看上一核是否在任务亲和掩码内�
 只处理映射着的干净、没有回写、非 swap-backed 的普通文件基础页。读锁空闲时执行原解除映射；遇到原生锁争用且仍映射时，以现有 LRU 流程归还该页，不把它当作已释放页。其他未能解除映射的原因仍按原规则处理。PTE、TLB 刷新、原有映射保护和换出顺序不改；这不是整个回收过程都不会等待的承诺。
 
 `python3 verification/test-oplus-reclaim-file-trylock.py <内核树>` 使用真实回收分支和真实文件反向映射遍历，对比是否等待、是否调用解除映射、是否持锁和是否误算释放。含 MEMCG / 不含 MEMCG 共验证 4,194,304 个入口条件、5,120 个锁和页状态，覆盖锁忙且仍映射、锁忙期间映射已由其他路径移除、非锁失败、厂商优先及默认路径。目标配置的 `vmscan.o` 和 `rmap.o` 已用 Android Clang r510928 编译并部分链接成 ARM64 对象。还没有真机分配延迟、功耗或压力吞吐数据。
+
+## 分配：只收敛普通高阶 kvmalloc 试探的后台唤醒
+
+[一加 kswapd_opt.c](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/kswapd_opt/kswapd_opt.c#L144-L160)在高阶分配钩子中清除整组回收标志。Marble 的 `kvmalloc_node()` 已默认不让普通大块连续试探做直接回收，但仍可借 `__GFP_KSWAPD_RECLAIM` 为该次高阶试探唤醒后台回收和整理。这里只借鉴后半步，不移植全局 GFP 屏蔽。
+
+`/proc/sys/vm/marble_kvmalloc_probe_nowake` 仅支持 0 或 1，默认 0。开启后，仅对确有连续分配试探、也能走原 vmalloc 回退的高阶普通 GFP_KERNEL 请求生效（Marble 的 4 KiB 页配置下，低端边界为严格大于 32 KiB）。需要优先争取连续内存的 RETRY_MAYFAIL、NOFAIL、其他特殊标志、不可抢占或受限回收上下文，以及已由这条路径上的 Android 分配回调接管的请求均不变。寻常的清零和内存组记账标志也不改。
+
+仅首次 kmalloc 试探被去掉这一后台唤醒请求；原试探仍执行，非连续回退用调用者原来的标志、NUMA 目标及映射模式。直接 kmalloc、用户态/文件系统其他分配、DMA 和回收水位公式均未改。这个选项可能减少一次投机的高阶整理，也可能减少为将来同阶申请提前整理的机会；实际回退仍可能按原策略唤醒后台线程。没有真机时延、碎片或功耗结论。
+
+`python3 verification/test-oplus-kvmalloc-probe-nowake.py <内核树>` 对比真实旧、新 `kvmalloc_node()` 和页分配标志转换，4 KiB 与 64 KiB 主机替身共验证 6,537,216 组调用条件；改变只发生在 126 个合格试探，保留所有原 `vmalloc` 调用及其标志。目标是 4 KiB ARM64：`util.o`、`slab_common.o`、`page_alloc.o` 和 `vmalloc.o` 已用同一 r510928 ThinLTO/CFI 配置编译并部分链接，不是整内核或实机验证。
 
 ### 复核范围
 
