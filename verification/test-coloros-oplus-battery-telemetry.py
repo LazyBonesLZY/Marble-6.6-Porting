@@ -1,34 +1,26 @@
 #!/usr/bin/env python3
-"""Check the actual Marble OPlus battery helpers against benign host test doubles."""
-import os
+"""Replay the actual typed QTI compatibility helpers against benign local test doubles."""
 from pathlib import Path
-import re
-import shlex
-import subprocess
-import sys
-from tempfile import TemporaryDirectory
+import os,re,shlex,subprocess,sys,tempfile
 
-kernel = Path(sys.argv[1]) / "drivers/power/supply"
-src = (kernel / "qti_battery_charger.c").read_text()
-hdr = (kernel / "qti_battery_charger.h").read_text()
-
-
-def find(pattern, text=src):
-    match = re.search(pattern, text, re.M | re.S)
-    if not match:
-        raise ValueError(pattern)
-    return match.group()
-
-
-def function(name):
-    return find(r"^[^\n]+\b" + name + r"\([^;{}]*?\n\{.*?^\}")
-
-
-props = find(r"enum battery_property_id \{.*?^\};", hdr)
-callback = find(r"if \(len == sizeof\(\*resp_msg\) &&\s+"
-                r"\(resp_msg->property_id == BATT_SOH \|\|.*?"
-                r"resp_msg->value\);")
-shim = r"""
+srcdir=Path(sys.argv[1])/'drivers/power/supply'
+src=(srcdir/'qti_battery_charger.c').read_text()
+hdr=(srcdir/'qti_battery_charger.h').read_text()
+def grab(pattern,source=src):
+    hit=re.search(pattern,source,re.M|re.S)
+    assert hit,pattern
+    return hit.group()
+for node in ('battery_fcc','typec_cc_orientation'):
+    assert 'static DEVICE_ATTR_RO(%s);' % node in src
+    assert '&dev_attr_%s.attr,' % node in src
+for op in ('BC_BATTERY_STATUS_GET','BC_XM_STATUS_GET'):
+    seq=grab(r'\tcase '+op+r':\n\t\tpst = &bcdev->psy_list\[[^\n]+\n.*?\n\tcase [^\n]+')
+    assert seq.count('oplus_chg_capture_reply(bcdev, resp_msg, len);')==1,op
+    assert seq.index('validate_message(')<seq.index('oplus_chg_capture_reply(')<seq.rindex('ack_set = true;'),op
+header='\n'.join([grab(r'^#define '+op+r'\s+[^\n]+',hdr) for op in ('BC_BATTERY_STATUS_GET','BC_XM_STATUS_GET')] +
+    [grab(r'^enum (?:battery_property_id|xm_property_id) \{.*?^\};',hdr),
+     grab(r'^enum xm_property_id \{.*?^\};',hdr)])
+shim=r'''
 #include <assert.h>
 #include <errno.h>
 #include <limits.h>
@@ -44,6 +36,8 @@ shim = r"""
 #define MSG_OWNER_BC 32778
 #define MSG_TYPE_REQ_RESP 1
 #define PSY_TYPE_BATTERY 0
+#define PSY_TYPE_XM 1
+#define BIT(n) (1UL << (n))
 #define upper_32_bits(x) ((u32)((x) >> 32))
 #define lower_32_bits(x) ((u32)(x))
 #define pr_debug(...) do {} while (0)
@@ -52,31 +46,38 @@ shim = r"""
 #define atomic_read(p) atomic_load(p)
 #define atomic64_read(p) atomic_load(p)
 #define atomic64_set(p, n) atomic_store(p, n)
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((long)(intptr_t)(p))
+#define ERR_PTR(n) ((void *)(intptr_t)(n))
+#define dev_warn(...) (++warnings)
 typedef uint32_t u32;
+typedef int32_t s32;
 typedef uint64_t u64;
+typedef _Atomic u64 atomic64_t;
 struct hdr_stub { u32 owner, type, opcode; };
 struct battery_charger_req_msg { struct hdr_stub hdr; u32 property_id, battery_id, value; };
-struct response { u32 property_id, value; };
+struct battery_charger_resp_msg { struct hdr_stub hdr; u32 property_id, value, ret_code; };
 struct class { int live; };
 struct device { void *data; };
 struct device_attribute;
 struct psy_state { struct device *psy; u32 prop_count, opcode_get; };
 struct battery_chg_dev {
-    struct device *dev, *oplus_battery_dev;
-    struct class *oplus_battery_class;
-    struct psy_state psy_list[1];
-    int state_sem, rw_lock, ack;
-    _Atomic int state;
-    _Atomic u64 oplus_battery_reply;
-    bool initialized, debug_battery_detected, block_tx, error_prop;
-    void *client;
+	struct device *dev, *oplus_battery_dev, *oplus_usb_dev;
+	struct class *oplus_battery_class;
+	struct psy_state psy_list[2];
+	int state_sem, rw_lock, ack;
+	_Atomic int state;
+	atomic64_t oplus_battery_reply, oplus_usb_reply;
+	bool initialized, debug_battery_detected, block_tx, error_prop;
+	void *client;
 };
 static struct battery_chg_dev *target;
-static u32 sent_property, response_value;
-enum transport { OK, WRONG_PROPERTY, NO_PROPERTY, SEND_ERROR, TIMEOUT, REMOTE_ERROR };
+static u32 sent_property, sent_opcode, response_value;
+enum transport { OK, WRONG_PROPERTY, OTHER_COMPLETION, OTHER_OPCODE, SEND_ERROR, TIMEOUT, REMOTE_ERROR, FOLLOWED_BY_OTHER_OPCODE };
 static enum transport mode;
 static int txs;
-static void accept_reply(struct battery_chg_dev *, struct response *, unsigned int);
+static void oplus_chg_capture_reply(struct battery_chg_dev *,
+				 const struct battery_charger_resp_msg *, size_t);
 static void down_read(int *p) { assert(!*p); ++*p; }
 static void up_read(int *p) { assert(*p == 1); --*p; }
 static void mutex_lock(int *p) { down_read(p); }
@@ -84,190 +85,252 @@ static void mutex_unlock(int *p) { up_read(p); }
 static void reinit_completion(int *p) { *p = 0; }
 static int pmic_glink_write(void *client, const void *data, int len)
 {
-    const struct battery_charger_req_msg *req = data;
-    struct response reply = { req->property_id, response_value };
-    assert(target->rw_lock == 1 && !target->state_sem);
-    assert(client == target->client && len == sizeof(*req));
-    assert(req->hdr.owner == MSG_OWNER_BC && req->hdr.type == MSG_TYPE_REQ_RESP);
-    assert(req->hdr.opcode == 50 && !req->battery_id && !req->value);
-    sent_property = req->property_id;
-    ++txs;
-    switch (mode) {
-    case WRONG_PROPERTY:
-        reply.property_id = req->property_id == BATT_SOH ? BATT_CYCLE_COUNT : BATT_SOH;
-        accept_reply(target, &reply, sizeof(reply));
-        break;
-    case NO_PROPERTY:
-        /* An ordinary completion for another native request doesn't provide a value. */
-        break;
-    case SEND_ERROR:
-        return -EIO;
-    case TIMEOUT:
-        return 0;
-    case REMOTE_ERROR:
-        target->error_prop = true;
-        break;
-    case OK:
-        accept_reply(target, &reply, sizeof(reply));
-        break;
-    }
-    target->ack = 1;
-    return 0;
+	const struct battery_charger_req_msg *req = data;
+	struct battery_charger_resp_msg reply = { .hdr= req->hdr, .property_id= req->property_id,
+						 .value= response_value };
+	assert(target->rw_lock == 1 && !target->state_sem);
+	assert(client == target->client && len == sizeof(*req));
+	assert(req->hdr.owner == MSG_OWNER_BC && req->hdr.type == MSG_TYPE_REQ_RESP);
+	assert(req->hdr.opcode == BC_BATTERY_STATUS_GET || req->hdr.opcode == BC_XM_STATUS_GET);
+	assert(!req->battery_id && !req->value);
+	sent_property = req->property_id;
+	sent_opcode = req->hdr.opcode;
+	++txs;
+	switch (mode) {
+	case WRONG_PROPERTY:
+		reply.property_id = req->property_id == BATT_SOH ? BATT_CYCLE_COUNT : BATT_SOH;
+		oplus_chg_capture_reply(target, &reply, sizeof(reply));
+		break;
+	case OTHER_COMPLETION:
+		break;
+	case OTHER_OPCODE:
+		if (req->hdr.opcode == BC_XM_STATUS_GET) {
+			reply.hdr.opcode = BC_BATTERY_STATUS_GET;
+			reply.property_id = BATT_SOH;
+		} else {
+			reply.hdr.opcode = BC_XM_STATUS_GET;
+			reply.property_id = XM_PROP_CC_ORIENTATION;
+		}
+		oplus_chg_capture_reply(target, &reply, sizeof(reply));
+		break;
+	case SEND_ERROR:
+		return -EIO;
+	case TIMEOUT:
+		return 0;
+	case REMOTE_ERROR:
+		target->error_prop = true;
+		break;
+	case OK:
+		oplus_chg_capture_reply(target, &reply, sizeof(reply));
+		break;
+	case FOLLOWED_BY_OTHER_OPCODE:
+		oplus_chg_capture_reply(target, &reply, sizeof(reply));
+		if (req->hdr.opcode==BC_BATTERY_STATUS_GET) {
+			reply.hdr.opcode=BC_XM_STATUS_GET;
+			reply.property_id=XM_PROP_CC_ORIENTATION;
+			reply.value=2;
+		} else {
+			reply.hdr.opcode=BC_BATTERY_STATUS_GET;
+			reply.property_id=BATT_SOH;
+			reply.value=93;
+		}
+		oplus_chg_capture_reply(target, &reply, sizeof(reply));
+		break;
+	}
+	target->ack = 1;
+	return 0;
 }
 static int wait_for_completion_timeout(int *p, int t)
 {
-    assert(t == BC_WAIT_TIME_MS);
-    return *p;
+	assert(t == BC_WAIT_TIME_MS);
+	return *p;
 }
-
-#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
-#define PTR_ERR(p) ((long)(intptr_t)(p))
-#define ERR_PTR(n) ((void *)(intptr_t)(n))
-#define dev_warn(...) (++warnings)
-static int class_failure, device_failure, warnings, live_devices;
+static int class_failure, battery_failure, usb_failure, warnings, live_devices, unbound[2], unbind_count;
 static struct class object;
-static struct device child;
-static void *oplus_battery_groups = &object;
+static struct device battery_child, usb_child;
+static void *oplus_battery_groups = &battery_child, *oplus_usb_groups = &usb_child;
 static struct class *class_create(const char *name)
 {
-    assert(!strcmp(name, "oplus_chg") && !object.live);
-    if (class_failure)
-        return ERR_PTR(-EEXIST);
-    object.live = 1;
-    return &object;
+	assert(!strcmp(name, "oplus_chg") && !object.live);
+	if (class_failure)
+		return ERR_PTR(-EEXIST);
+	object.live = 1;
+	return &object;
 }
 static void class_destroy(struct class *class)
 {
-    assert(class == &object && object.live && !live_devices);
-    object.live = 0;
+	assert(class == &object && object.live && !live_devices);
+	object.live = 0;
 }
 static struct device *device_create_with_groups(const struct class *class, struct device *parent,
-                                             u64 devt, void *data, void *groups, const char *name)
+					 u64 devt, void *data, void *groups, const char *name)
 {
-    assert(class == &object && object.live && parent == target->dev);
-    assert(!devt && data == target && groups == oplus_battery_groups && !strcmp(name, "battery"));
-    if (device_failure)
-        return ERR_PTR(-ENOMEM);
-    ++live_devices;
-    child.data = data;
-    return &child;
+	struct device *d;
+	assert(class == &object && object.live && parent == target->dev);
+	assert(!devt && data == target);
+	if (!strcmp(name,"battery")) {
+		assert(groups == oplus_battery_groups && live_devices == 0);
+		if (battery_failure)
+			return ERR_PTR(-ENOMEM);
+		d=&battery_child;
+	} else {
+		assert(!strcmp(name,"usb") && groups == oplus_usb_groups && live_devices == 1);
+		if (usb_failure)
+			return ERR_PTR(-EEXIST);
+		d=&usb_child;
+	}
+	++live_devices;
+	d->data = data;
+	return d;
 }
 static void device_unregister(struct device *device)
 {
-    assert(device == &child && object.live && live_devices == 1 && target->initialized);
-    --live_devices;
+	assert((device == &battery_child || device == &usb_child) && object.live && target->initialized);
+	assert(live_devices > 0 && unbind_count < 2);
+	unbound[unbind_count++] = device == &usb_child;
+	--live_devices;
 }
 static void *dev_get_drvdata(struct device *device) { return device->data; }
 static int sysfs_emit(char *buf, const char *format, int value)
 {
-    return snprintf(buf, 64, format, value);
+	return snprintf(buf, 64, format, value);
 }
-"""
-end = r"""
+'''
+tests=r'''
+static void expect_orientation(char *out,int expected)
+{
+	char want[64];
+	int n=snprintf(want,sizeof(want),"%d\n",expected);
+	memset(out,0x55,64);
+	assert(typec_cc_orientation_show(&usb_child,NULL,out)==n && !strcmp(out,want));
+}
+
 int main(void)
 {
-    struct device parent = {};
-    struct battery_chg_dev provider = {
-        .dev = &parent, .initialized = true, .state = 1,
-        .psy_list = { { .prop_count = BATT_PROP_MAX, .opcode_get = 50 } }
-    };
-    target = &provider;
-    struct psy_state *p = &provider.psy_list[PSY_TYPE_BATTERY];
-    char out[64];
+	struct device parent={};
+	struct battery_chg_dev provider={
+		.dev=&parent,.initialized=true,.state=1,
+		.psy_list={
+			[PSY_TYPE_BATTERY]={.prop_count=BATT_PROP_MAX,.opcode_get=BC_BATTERY_STATUS_GET},
+			[PSY_TYPE_XM]={.prop_count=XM_PROP_CC_ORIENTATION+1,.opcode_get=BC_XM_STATUS_GET}
+		}
+	};
+	target=&provider;
+	struct psy_state *b=&provider.psy_list[PSY_TYPE_BATTERY];
+	struct psy_state *xm=&provider.psy_list[PSY_TYPE_XM];
+	char out[64];
 
-    class_failure = 1;
-    oplus_battery_register(&provider);
-    assert(warnings == 1 && !object.live && !live_devices && !provider.oplus_battery_dev && !txs);
-    class_failure = 0; device_failure = 1;
-    oplus_battery_register(&provider);
-    assert(warnings == 2 && !object.live && !live_devices && !provider.oplus_battery_dev && !txs);
-    device_failure = 0;
-    oplus_battery_register(&provider);
-    assert(object.live && live_devices == 1 && provider.oplus_battery_dev == &child && !txs);
+	class_failure=1;
+	oplus_battery_register(&provider);
+	assert(warnings==1 && !object.live && live_devices==0 && !provider.oplus_usb_dev && !txs);
+	class_failure=0; battery_failure=1;
+	oplus_battery_register(&provider);
+	assert(warnings==2 && !object.live && live_devices==0 && !provider.oplus_battery_dev && !txs);
+	battery_failure=0; usb_failure=1;
+	oplus_battery_register(&provider);
+	assert(warnings==3 && object.live && live_devices==1 && provider.oplus_battery_dev==&battery_child);
+	assert(!provider.oplus_usb_dev && !txs);
+	oplus_battery_unregister(&provider);
+	assert(!object.live && live_devices==0 && unbind_count==1 && !unbound[0]);
+	provider.oplus_battery_dev=NULL;
+	unbind_count=0; usb_failure=0;
+	oplus_battery_register(&provider);
+	assert(object.live && live_devices==2 && provider.oplus_usb_dev==&usb_child && !txs);
 
-    response_value = 93;
-    assert(oplus_battery_metric(&child, BATT_SOH, out) == 3 && !strcmp(out, "93\n") &&
-           sent_property == BATT_SOH);
-    response_value = 0;
-    assert(oplus_battery_metric(&child, BATT_CYCLE_COUNT, out) == 2 && !strcmp(out, "0\n") &&
-           sent_property == BATT_CYCLE_COUNT);
-    response_value = 4999999;
-    assert(oplus_battery_metric(&child, BATT_CHG_FULL_DESIGN, out) == 5 && !strcmp(out, "4999\n") &&
-           sent_property == BATT_CHG_FULL_DESIGN);
+	const u32 raw[]={0,1,2,INT_MAX,1U<<31,UINT32_MAX};
+	for (unsigned i=0; i<sizeof(raw)/sizeof(raw[0]); ++i) {
+		response_value=raw[i];
+		expect_orientation(out,(s32)raw[i]);
+		assert(sent_opcode==BC_XM_STATUS_GET && sent_property==XM_PROP_CC_ORIENTATION);
+	}
+	const int errors[]={-ENODATA,-ENODATA,-ENODATA,-EIO,-ETIMEDOUT,-ENODATA};
+	for (mode=WRONG_PROPERTY; mode<=REMOTE_ERROR; ++mode) {
+		/* An old, formerly successful read cannot make a new missing response succeed. */
+		atomic_store(&provider.oplus_usb_reply,((u64)BIT(31)<<32)|1);
+		expect_orientation(out,errors[mode-1]);
+		assert(!provider.rw_lock && !provider.state_sem);
+		memset(out,0x55,sizeof(out));
+		assert(oplus_battery_metric(&battery_child,BATT_SOH,out)==errors[mode-1] && out[0]==0x55);
+		memset(out,0x55,sizeof(out));
+		assert(battery_fcc_show(&battery_child,NULL,out)==errors[mode-1] && out[0]==0x55);
+	}
+	mode=OK;
+	int before=txs;
+	provider.state=0;
+	assert(oplus_battery_metric(&battery_child,BATT_SOH,out)==-ENOTCONN && txs==before);
+	assert(battery_fcc_show(&battery_child,NULL,out)==-ENOTCONN && txs==before);
+	expect_orientation(out,-ENOTCONN);
+	assert(read_property_id(&provider,b,BATT_SOH)==0 && txs==before);
+	provider.state=1; provider.initialized=false;
+	assert(oplus_battery_metric(&battery_child,BATT_SOH,out)==-ENOTCONN && txs==before);
+	expect_orientation(out,-ENOTCONN);
+	provider.initialized=true; provider.debug_battery_detected=provider.block_tx=true;
+	assert(oplus_battery_metric(&battery_child,BATT_SOH,out)==-EAGAIN && txs==before);
+	assert(battery_fcc_show(&battery_child,NULL,out)==-EAGAIN && txs==before);
+	expect_orientation(out,-EAGAIN);
+	assert(read_property_id(&provider,b,BATT_SOH)==0 && txs==before);
+	provider.debug_battery_detected=provider.block_tx=false;
+	xm->prop_count=XM_PROP_CC_ORIENTATION;
+	expect_orientation(out,-EOPNOTSUPP);
+	assert(txs==before);
+	xm->prop_count=XM_PROP_CC_ORIENTATION+1;
 
-    response_value = 4687999;
-    assert(battery_fcc_show(&child, NULL, out) == 5 && !strcmp(out, "4687\n") &&
-           sent_property == BATT_CHG_FULL);
-    response_value = 5100550;
-    assert(battery_fcc_show(&child, NULL, out) == 5 && !strcmp(out, "5100\n"));
-    for (u32 n = 0; n < 8192; n++) {
-        int expected = n < 1000 ? -ENODATA : (int)(n / 1000);
-        assert(oplus_battery_decode(BATT_CHG_FULL, n) == expected);
-    }
-    assert(oplus_battery_decode(BATT_CHG_FULL, INT_MAX) == INT_MAX / 1000);
-    assert(oplus_battery_decode(BATT_CHG_FULL, INT_MAX + 1U) == -ENODATA);
-    assert(oplus_battery_decode(BATT_CHG_FULL, UINT32_MAX) == -ENODATA);
-    u32 cases[] = {0, 1, 100, 101, INT_MAX, INT_MAX + 1U, UINT32_MAX};
-    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        u32 n = cases[i];
-        assert(oplus_battery_decode(BATT_SOH, n) == (n > 0 && n <= 100 ? (int)n : -ENODATA));
-        assert(oplus_battery_decode(BATT_CYCLE_COUNT, n) == (n <= INT_MAX ? (int)n : -ENODATA));
-        assert(oplus_battery_decode(BATT_CHG_FULL_DESIGN, n) ==
-               (n >= 1000 && n <= INT_MAX ? (int)(n / 1000) : -ENODATA));
-    }
-    assert(oplus_battery_decode(BATT_CHG_FULL_DESIGN, 999) == -ENODATA);
-    assert(oplus_battery_decode(BATT_CHG_FULL_DESIGN, 1000) == 1);
-    assert(oplus_battery_decode(BATT_PRESENT, 1) == -EINVAL);
+	b->prop_count=BATT_SOH;
+	assert(oplus_battery_metric(&battery_child,BATT_SOH,out)==-EOPNOTSUPP && txs==before);
+	b->prop_count=BATT_CHG_FULL;
+	assert(battery_fcc_show(&battery_child,NULL,out)==-EOPNOTSUPP && txs==before);
+	b->prop_count=BATT_PROP_MAX;
 
-    response_value = 99;
-    const int failures[] = { -ENODATA, -ENODATA, -EIO, -ETIMEDOUT, -ENODATA };
-    for (mode = WRONG_PROPERTY; mode <= REMOTE_ERROR; ++mode) {
-        atomic_store(&provider.oplus_battery_reply, ((u64)(BATT_SOH + 1) << 32) | 100);
-        memset(out, 0x55, sizeof(out));
-        assert(oplus_battery_metric(&child, BATT_SOH, out) == failures[mode - 1] && out[0] == 0x55);
-        assert(!provider.rw_lock && !provider.state_sem);
-        memset(out, 85, sizeof(out));
-        assert(battery_fcc_show(&child, NULL, out) == failures[mode - 1] && out[0] == 85);
-    }
-    mode = OK;
-    int before = txs;
-    provider.state = 0;
-    assert(oplus_battery_metric(&child, BATT_SOH, out) == -ENOTCONN && txs == before);
-    assert(battery_fcc_show(&child, NULL, out) == -ENOTCONN && txs == before);
-    assert(read_property_id(&provider, p, BATT_SOH) == 0 && txs == before);
-    provider.state = 1; provider.initialized = false;
-    assert(oplus_battery_metric(&child, BATT_SOH, out) == -ENOTCONN && txs == before);
-    provider.initialized = true; provider.debug_battery_detected = provider.block_tx = true;
-    assert(oplus_battery_metric(&child, BATT_SOH, out) == -EAGAIN && txs == before);
-    assert(read_property_id(&provider, p, BATT_SOH) == 0 && txs == before);
-    assert(battery_fcc_show(&child, NULL, out) == -EAGAIN && txs == before);
-    provider.debug_battery_detected = provider.block_tx = false;
-    p->prop_count = BATT_SOH;
-    assert(oplus_battery_metric(&child, BATT_SOH, out) == -EOPNOTSUPP && txs == before);
-    p->prop_count = BATT_CHG_FULL;
-    assert(battery_fcc_show(&child, NULL, out) == -EOPNOTSUPP && txs == before);
-    p->prop_count = BATT_PROP_MAX;
-    assert(oplus_battery_metric(&child, BATT_SOH, out) == 3 && !strcmp(out, "99\n") && txs == before + 1);
+	response_value=93;
+	assert(oplus_battery_metric(&battery_child,BATT_SOH,out)==3 && !strcmp(out,"93\n"));
+	assert(sent_opcode==BC_BATTERY_STATUS_GET && sent_property==BATT_SOH);
+	response_value=0;
+	assert(oplus_battery_metric(&battery_child,BATT_CYCLE_COUNT,out)==2 && !strcmp(out,"0\n"));
+	response_value=4999999;
+	assert(oplus_battery_metric(&battery_child,BATT_CHG_FULL_DESIGN,out)==5 && !strcmp(out,"4999\n"));
+	response_value=4687999;
+	assert(battery_fcc_show(&battery_child,NULL,out)==5 && !strcmp(out,"4687\n"));
+	for (u32 i=0; i<8192; ++i)
+		assert(oplus_battery_decode(BATT_CHG_FULL,i)==(i<1000?-ENODATA:(int)(i/1000)));
+	assert(oplus_battery_decode(BATT_CHG_FULL, INT_MAX)==INT_MAX/1000);
+	assert(oplus_battery_decode(BATT_CHG_FULL, INT_MAX+1U)==-ENODATA);
+	assert(oplus_battery_decode(BATT_CHG_FULL, UINT32_MAX)==-ENODATA);
 
-    oplus_battery_unregister(&provider);
-    assert(!object.live && !live_devices);
-    puts("PASS: four original-name readings, 8195 FCC conversion boundaries, stale/missing/blocked transport rejection and existing lifecycle");
-    return 0;
+	/* Keep all prior SOH, cycle-count, and design-capacity validation. */
+	const u32 battery_limits[]={0, 1, 100, 101, INT_MAX, INT_MAX+1U, UINT32_MAX};
+	for (unsigned i=0; i<sizeof(battery_limits)/sizeof(battery_limits[0]); ++i) {
+		u32 n=battery_limits[i];
+		assert(oplus_battery_decode(BATT_SOH,n)==(n>0 && n<=100?(int)n:-ENODATA));
+		assert(oplus_battery_decode(BATT_CYCLE_COUNT,n)==(n<=INT_MAX?(int)n:-ENODATA));
+		assert(oplus_battery_decode(BATT_CHG_FULL_DESIGN,n)==
+			(n>=1000 && n<=INT_MAX?(int)(n/1000):-ENODATA));
+	}
+	assert(oplus_battery_decode(BATT_CHG_FULL_DESIGN,999)==-ENODATA);
+	assert(oplus_battery_decode(BATT_CHG_FULL_DESIGN,1000)==1);
+	assert(oplus_battery_decode(BATT_PRESENT,1)==-EINVAL);
+	response_value=2;
+	expect_orientation(out,2);
+	mode=FOLLOWED_BY_OTHER_OPCODE;
+	response_value=1;
+	expect_orientation(out,1);
+	response_value=97;
+	assert(oplus_battery_metric(&battery_child,BATT_SOH,out)==3 && !strcmp(out,"97\n"));
+	mode=OK;
+
+	oplus_battery_unregister(&provider);
+	assert(!object.live && live_devices==0 && unbind_count==2 && unbound[0] && !unbound[1]);
+	puts("PASS: 18 live-read/error cases, isolated cross-opcode replies, USB-only failure and unregister order; four battery metrics, all frozen error/limit checks and 8195 FCC conversion checks preserved");
+	return 0;
 }
-"""
-order = ("battery_chg_xfer", "battery_read_property", "read_property_id",
-         "oplus_battery_decode", "oplus_battery_metric", "battery_fcc_show", "oplus_battery_register",
-         "oplus_battery_unregister")
-unit = (props + "\n" + shim + "\n" +
-        "static void accept_reply(struct battery_chg_dev *bcdev, struct response *resp_msg, unsigned int len){\n"
-        + callback + "\n}\n" + "\n".join(map(function, order)) + "\n" + end)
-assert "static DEVICE_ATTR_RO(battery_fcc);" in src
-assert "&dev_attr_battery_fcc.attr," in src
-with TemporaryDirectory(prefix="oplus-batt-host-") as tmp:
-    f = Path(tmp) / "check.c"
-    exe = Path(tmp) / "check"
-    f.write_text(unit)
-    subprocess.run(shlex.split(os.environ.get("CC", "cc")) +
-                   ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-Wno-unused-parameter", "-O2", "-g",
-                    "-fsanitize=undefined", "-fno-sanitize-recover=all", str(f), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+'''
+order=("oplus_chg_reply_key","oplus_chg_reply_slot","oplus_chg_capture_reply","battery_chg_xfer","battery_read_property",
+       "read_property_id","oplus_battery_decode","oplus_battery_metric","battery_fcc_show",
+       "typec_cc_orientation_show","oplus_battery_register","oplus_battery_unregister")
+func=lambda name: grab(r'^[^\n]+\b'+name+r'\([^;{}]*?\n\{.*?^\}')
+with tempfile.TemporaryDirectory(prefix="oplus-cc-orientation-") as tmp:
+    tmp=Path(tmp); f=tmp/'fixture.c'; exe=tmp/'check'
+    f.write_text(header+"\n"+shim+"\n"+"\n".join(map(func,order))+"\n"+tests)
+    flags=["-std=gnu11","-O2","-g","-Wall","-Wextra","-Werror","-Wno-unused-parameter",
+           "-Wno-missing-field-initializers","-fsanitize=undefined","-fno-sanitize-recover=all"]
+    subprocess.run(shlex.split(os.environ.get("CC","cc"))+flags+[str(f),"-o",str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)

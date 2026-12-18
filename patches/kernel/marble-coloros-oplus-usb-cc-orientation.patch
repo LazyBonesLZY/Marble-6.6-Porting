@@ -1,0 +1,197 @@
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+index a1a3614..9229907 100644
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -179,9 +179,55 @@ static int battery_chg_fw_write(struct battery_chg_dev *bcdev, void *data,
+ 	return rc;
+ }
+ 
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++static u32 oplus_chg_reply_key(u32 opcode, u32 property)
++{
++	if (opcode == BC_XM_STATUS_GET)
++		return property == XM_PROP_CC_ORIENTATION ? BIT(31) : 0;
++	if (opcode != BC_BATTERY_STATUS_GET)
++		return 0;
++
++	switch (property) {
++	case BATT_SOH:
++	case BATT_CYCLE_COUNT:
++	case BATT_CHG_FULL:
++	case BATT_CHG_FULL_DESIGN:
++		return property + 1;
++	default:
++		return 0;
++	}
++}
++
++static atomic64_t *oplus_chg_reply_slot(struct battery_chg_dev *bcdev, u32 opcode)
++{
++	if (opcode == BC_XM_STATUS_GET)
++		return &bcdev->oplus_usb_reply;
++	return &bcdev->oplus_battery_reply;
++}
++
++static void oplus_chg_capture_reply(struct battery_chg_dev *bcdev,
++				    const struct battery_charger_resp_msg *resp,
++				    size_t len)
++{
++	u32 key;
++
++	/* Only these scalar readings participate in synchronous telemetry. */
++	if (len != sizeof(*resp) || resp->ret_code)
++		return;
++	key = oplus_chg_reply_key(resp->hdr.opcode, resp->property_id);
++	if (key)
++		atomic64_set(oplus_chg_reply_slot(bcdev, resp->hdr.opcode),
++			     ((u64)key << 32) | resp->value);
++}
++#endif
++
+ static int battery_chg_xfer(struct battery_chg_dev *bcdev, void *data,
+ 			    int len, u32 *battery_reply)
+ {
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++	atomic64_t *reply_slot = NULL;
++	u32 key = 0;
++#endif
+ 	int rc;
+ 
+ 	/*
+@@ -203,8 +249,17 @@ static int battery_chg_xfer(struct battery_chg_dev *bcdev, void *data,
+ 
+ 	mutex_lock(&bcdev->rw_lock);
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+-	if (battery_reply)
+-		atomic64_set(&bcdev->oplus_battery_reply, 0);
++	if (battery_reply) {
++		const struct battery_charger_req_msg *req = data;
++
++		key = oplus_chg_reply_key(req->hdr.opcode, req->property_id);
++		if (!key) {
++			mutex_unlock(&bcdev->rw_lock);
++			return -EOPNOTSUPP;
++		}
++		reply_slot = oplus_chg_reply_slot(bcdev, req->hdr.opcode);
++		atomic64_set(reply_slot, 0);
++	}
+ #endif
+ 	reinit_completion(&bcdev->ack);
+ 	bcdev->error_prop = false;
+@@ -233,12 +288,11 @@ static int battery_chg_xfer(struct battery_chg_dev *bcdev, void *data,
+ 		}
+ 	}
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+-	if (!rc && battery_reply) {
+-		const struct battery_charger_req_msg *req = data;
+-		u64 reply = atomic64_read(&bcdev->oplus_battery_reply);
++	if (!rc && reply_slot) {
++		u64 reply = atomic64_read(reply_slot);
+ 
+-		/* A shared completion alone is not a battery property response. */
+-		if (upper_32_bits(reply) != req->property_id + 1)
++		/* A shared completion is not a reply for this opcode and property. */
++		if (!key || upper_32_bits(reply) != key)
+ 			rc = -ENODATA;
+ 		else
+ 			*battery_reply = lower_32_bits(reply);
+@@ -542,14 +596,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
+ 		    resp_msg->property_id < pst->prop_count) {
+ 			pst->prop[resp_msg->property_id] = resp_msg->value;
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+-			if (len == sizeof(*resp_msg) &&
+-			    (resp_msg->property_id == BATT_SOH ||
+-			     resp_msg->property_id == BATT_CYCLE_COUNT ||
+-			     resp_msg->property_id == BATT_CHG_FULL ||
+-			     resp_msg->property_id == BATT_CHG_FULL_DESIGN))
+-				atomic64_set(&bcdev->oplus_battery_reply,
+-					((u64)(resp_msg->property_id + 1) << 32) |
+-					resp_msg->value);
++			oplus_chg_capture_reply(bcdev, resp_msg, len);
+ #endif
+ 			ack_set = true;
+ 		}
+@@ -608,6 +655,9 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
+ 		}
+ 		if (validate_message(bcdev, resp_msg, len) && resp_msg->property_id < pst->prop_count) {
+ 			pst->prop[resp_msg->property_id] = resp_msg->value;
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++			oplus_chg_capture_reply(bcdev, resp_msg, len);
++#endif
+ 			ack_set = true;
+ 		}
+ 		break;
+@@ -1597,10 +1647,33 @@ static struct attribute *oplus_battery_attrs[] = {
+ };
+ ATTRIBUTE_GROUPS(oplus_battery);
+ 
++static ssize_t typec_cc_orientation_show(struct device *dev,
++					 struct device_attribute *attr,
++					 char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
++	u32 val;
++	int rc;
++
++	/* Use Xiaomi's physical CC reporter, not USB ONLINE or charger type. */
++	rc = battery_read_property(bcdev, pst, XM_PROP_CC_ORIENTATION, &val);
++
++	/* The vendor ABI prints a signed decimal even for provider errors. */
++	return sysfs_emit(buf, "%d\n", rc < 0 ? rc : (s32)val);
++}
++static DEVICE_ATTR_RO(typec_cc_orientation);
++
++static struct attribute *oplus_usb_attrs[] = {
++	&dev_attr_typec_cc_orientation.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(oplus_usb);
++
+ static void oplus_battery_register(struct battery_chg_dev *bcdev)
+ {
+ 	struct class *class;
+-	struct device *battery;
++	struct device *battery, *usb;
+ 
+ 	class = class_create("oplus_chg");
+ 	if (IS_ERR(class)) {
+@@ -1616,6 +1689,14 @@ static void oplus_battery_register(struct battery_chg_dev *bcdev)
+ 	}
+ 	bcdev->oplus_battery_class = class;
+ 	bcdev->oplus_battery_dev = battery;
++
++	usb = device_create_with_groups(class, bcdev->dev, 0, bcdev,
++					oplus_usb_groups, "usb");
++	if (IS_ERR(usb)) {
++		dev_warn(bcdev->dev, "OPlus USB orientation device: %ld\n", PTR_ERR(usb));
++		return;
++	}
++	bcdev->oplus_usb_dev = usb;
+ }
+ 
+ static void oplus_battery_unregister(struct battery_chg_dev *bcdev)
+@@ -1624,6 +1705,8 @@ static void oplus_battery_unregister(struct battery_chg_dev *bcdev)
+ 		return;
+ 
+ 	/* Drain sysfs reads before the native GLINK provider is removed. */
++	if (bcdev->oplus_usb_dev)
++		device_unregister(bcdev->oplus_usb_dev);
+ 	device_unregister(bcdev->oplus_battery_dev);
+ 	class_destroy(bcdev->oplus_battery_class);
+ }
+diff --git a/drivers/power/supply/qti_battery_charger.h b/drivers/power/supply/qti_battery_charger.h
+index e4e23fc..79effe8 100644
+--- a/drivers/power/supply/qti_battery_charger.h
++++ b/drivers/power/supply/qti_battery_charger.h
+@@ -675,6 +675,10 @@ struct battery_chg_dev {
+ 	struct mutex thermal_lock;
+ 	int user_thermal_level;
+ #endif /* !#ifndef CONFIG_MI_CHARGER_M81 */
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++	struct device			*oplus_usb_dev;
++	atomic64_t			oplus_usb_reply;
++#endif
+ };
+ 
+ enum charger_notifier_events {
