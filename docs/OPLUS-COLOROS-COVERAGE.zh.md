@@ -11,7 +11,7 @@
 | 显示和同步 | 原名 /dev/oplus_sync 接入原生 fence；原名 power_status、dump_info 接到原生 DSI 只读状态。未移植整个 OPlus 显示栈。 | 需要目标 composer 与设备上的真实读取、休眠恢复、节点权限验证。 |
 | 调度与 UI | WALT/MI DCVS 仍是原有控制者；已有原名 Jank CPU 聚合忙时、最长 OPP 驻留。 sched_assist 的运行预算原则已接到原生 WALT MVP；未移植原厂调度模块。 | 原厂 sched_assist、frame_boost、CFBT 尚未完整移植。先对照真实帧事件、运行队列语义、锁生命周期和 WALT/thermal 请求仲裁，而不是加载第二套控制。 |
 | 调度类、HMBird 和调频 | 只做证据核对，未移植或启用。 | Common 的 SCHED_CLASS_EXT、Qualcomm OPlus 开关、HMBird DDK 和 hmbird governor 是不同层次；先建立 6.6 的可信接口和实际 CPUFreq 所有权。 |
-| 内存和压缩 | ShmemSwapped、真实 zstdn 已接入 rootless；默认 lz4 未变。另有保持原默认的 Marble 内存优化。 | 不把 zstdn_o、整个 mm_osvelte 或 hybridswap 作为完成；沿实际原厂依赖逐项查证。 |
+| 内存和压缩 | ShmemSwapped、真实 zstdn 已接入 rootless；默认 lz4 未变。另有保持原默认的 Marble 内存优化。 Rootless 也接入了普通直接回收达到目标后不跑最后一组可选 slab 的窄策略，未装原厂异步 worker。 | 不把 zstdn_o、整个 mm_osvelte 或 hybridswap 作为完成；沿实际原厂依赖逐项查证。 |
 | UFS | 原名 oplus_bsp_storage_io_metrics.ko 接入十个 UFS 读入口；未移植 block/F2FS 和调试控制。 | 需比对 6.6 请求切片完成、重试和计时所有权，不能写覆盖原生块层 io_start_time_ns。 |
 | 其他存储/工作队列 | 独立 storage_log、oplus_wq_dynamic_priority 尚未移植。 | storage_log 源码创建 /proc/storage/buf_log，和 UFS 统计不同，不能假定可复用其开放的原版访问。工作队列需先证明原生可用的类型化入口、真实影响和无宿主冲突。 |
 | 充电、电池、USB | 原名 battery_soh、battery_cc、design_capacity 接入已有 QTI 读事务；保留 Xiaomi/QTI、温度和限流，未替换充电栈。 | 原名 oplus_charger_present 是启动/模块字符串，不等于 USB ONLINE。真正充电 v2 环节逐项确认硬件和提供者后再接准确的非控制读取路径。 |

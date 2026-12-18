@@ -1,0 +1,102 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 11795fdb0b82823d09a25fb09c1fd2c973a3e7a0..db56aef3495d2c62fea8f3033df1564f79500e58 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -14,6 +14,7 @@
+ 
+ #include <linux/mm.h>
+ #include <linux/sched/mm.h>
++#include <linux/sched/rt.h>
+ #include <linux/module.h>
+ #include <linux/gfp.h>
+ #include <linux/kernel_stat.h>
+@@ -165,6 +166,9 @@ struct scan_control {
+ 	/* The highest zone to isolate folios for reclaim from */
+ 	s8 reclaim_idx;
+ 
++	/* True only for the normal allocator entry. Fits the alignment gap. */
++	bool direct_alloc;
++
+ 	/* This context's GFP mask */
+ 	gfp_t gfp_mask;
+ 
+@@ -1175,6 +1179,52 @@ out:
+ }
+ EXPORT_SYMBOL_GPL(shrink_slab);
+ 
++/*
++ * Preserve mandatory slab reclaim and the existing background owner. Leave
++ * only the last non-root group's discretionary slab visit to a subsequent
++ * ordinary pass, after actual LRU progress reached the allocator's goal.
++ */
++static bool marble_direct_slab_goal_done(struct scan_control *sc,
++					 struct mem_cgroup *memcg,
++					 unsigned long reclaimed_before)
++{
++	const gfp_t io_reclaim = __GFP_DIRECT_RECLAIM | __GFP_FS | __GFP_IO;
++	unsigned long goal;
++
++	if (!sc->direct_alloc || sc->order || sc->priority != DEF_PRIORITY ||
++	    !sc->nr_to_reclaim || sc->proactive || sc->hibernation_mode ||
++	    sc->memcg_full_walk || sc->force_deactivate || sc->memcg_low_reclaim ||
++	    sc->file_is_tiny || sc->nr.dirty || sc->nr.writeback ||
++	    sc->nr.congested || !sc->may_writepage || !sc->may_unmap ||
++	    !sc->may_swap || cgroup_reclaim(sc) || current_is_kswapd() ||
++	    (current->flags & (PF_KTHREAD | PF_USER_WORKER | PF_EXITING)) ||
++	    task_is_realtime(current) || rt_task(current) ||
++	    (sc->gfp_mask & io_reclaim) != io_reclaim)
++		return false;
++
++	/* Use the same exit goal as the native global MGLRU scan. */
++	goal = max(sc->nr_to_reclaim, compact_gap(sc->order));
++	if (reclaimed_before >= goal || sc->nr_reclaimed < goal ||
++	    mem_cgroup_disabled() || mem_cgroup_is_root(memcg))
++		return false;
++
++	/* Even an installed vendor observer gets the original slab visit. */
++	return !trace_android_vh_shrink_slab_bypass_enabled() &&
++	       !trace_android_vh_do_shrink_slab_enabled() &&
++	       !trace_android_vh_do_shrink_slab_ex_enabled();
++}
++
++static void shrink_slab_after_lru(struct scan_control *sc, pg_data_t *pgdat,
++				 struct mem_cgroup *memcg, unsigned long reclaimed,
++				 bool can_end_walk)
++{
++	if (can_end_walk && marble_direct_slab_goal_done(sc, memcg, reclaimed)) {
++		cond_resched();
++		return;
++	}
++	shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
++}
++
+ static unsigned long drop_slab_node(int nid)
+ {
+ 	unsigned long freed = 0;
+@@ -5818,7 +5868,7 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
+ 
+ 	success = try_to_shrink_lruvec(lruvec, sc);
+ 
+-	shrink_slab(sc->gfp_mask, pgdat->node_id, memcg, sc->priority);
++	shrink_slab_after_lru(sc, pgdat, memcg, reclaimed, true);
+ 
+ 	if (!sc->proactive)
+ 		vmpressure(sc->gfp_mask, memcg, false, sc->nr_scanned - scanned,
+@@ -6963,8 +7013,7 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
+ 
+ 		shrink_lruvec(lruvec, sc);
+ 
+-		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
+-			    sc->priority);
++		shrink_slab_after_lru(sc, pgdat, memcg, reclaimed, partial != NULL);
+ 
+ 		/* Record the group's reclaim efficiency */
+ 		if (!sc->proactive)
+@@ -7558,6 +7607,7 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
+ 		.order = order,
+ 		.nodemask = nodemask,
+ 		.priority = DEF_PRIORITY,
++		.direct_alloc = true,
+ 		.may_writepage = !laptop_mode,
+ 		.may_unmap = 1,
+ 		.may_swap = 1,

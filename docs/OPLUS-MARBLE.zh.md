@@ -45,6 +45,26 @@ Marble 版在 ARM64 的 TLB 批量释放阶段取一次开关和 MGLRU 状态，
 
 `python3 verification/test-oplus-kswapd-swappiness.py <内核树>` 对比补丁前后的实际 MGLRU 函数和两种回收的权重入口，在 MEMCG 有/无的主机替身上共通过 2,752,512 组输入（每组检查 MGLRU 和传统入口）。实际 `vmscan.o`、`memcontrol.o`、`swapfile.o` 已按同一 ARM64 ThinLTO/CFI 配置部分链接。没有整机、真实 ZRAM I/O 或延迟/功耗测量。
 
+## 普通直接回收达到分配目标后不再同步扫最后一组 slab
+
+[固定 OnePlus kshrink_slabd](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/async_reclaim_opt/kshrink_slabd/kshrink_slabd.c#L75-L100)
+及其 [DDK 定义](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/oplus_local_modules.bzl#L57-L64)
+区分调用者同步 slab 工作与后台处理。这里没有装它的 worker，也没有
+因为其单槽已占用就放弃必须的回收。本项只调整当前 Rootless 的普通
+分配路径，不新增开关、写口、全局回收池或调频策略。
+
+全局 order-0 普通直接回收的首次非紧急遍历中，如果刚处理的非根 memcg
+的 LRU 确实跨过原生退出目标，且该遍历按原条件可以结束，就不再在这次
+分配上补跑最后一组 slab；仍保留原生让出 CPU、回写、统计、组保护和
+回收记账。剩余 slab 不移交给一个新线程，交由之后正常回收。整组目标
+回收、内存低水位兜底、后台 kswapd、根 slab、显式强制回收、实际
+回写压力、禁 I/O/FS、实时/继承实时优先级及装有相关厂商钩子的位置
+均照旧。定向回收不吃这一优化。
+
+[验证记录](../verification/oplus-direct-slab-goal.json)包含实际 ARM64
+vmscan 对象、旧字段的 DWARF 布局对照以及主机准入/调用比对，不是
+SoC 真机缺页率、吞吐或卡顿百分比。Nova 未加此补丁。
+
 ## WALT：pipeline 主选与备选 CPU 使用同一准入检查
 
 [一加固定源码 sa_fair.c](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c#L543-L552)在选核前把任务亲和性和活动 CPU 相交，并按平台配置去除暂停核。Marble 原先只对最初分配的 pipeline 核检查这些条件；若它已有 pipeline 任务，切换到前核或扫描其他备选时没有复用同一检查。

@@ -1,0 +1,171 @@
+{
+  "arm64_build": "exit=0 UTC=2026-12-18T09:53:57Z kernel.release=6.6.165-4k-marble-cos",
+  "artifact": "mm/vmscan.o compiled and partially linked as AArch64 ET_REL",
+  "baseline_recipe": "40658cc7036c23dcef2d151761c214b94d192d57",
+  "baseline_recipe_tree": "bde335a02019af720ece866f1f11a402841ad56f",
+  "exclusions": "not a full Image, boot, process memory or latency benchmark; no on-device testing",
+  "feature": "Native slab-tail elision for ordinary direct order-0 allocation only after LRU itself crosses the existing exit goal. No new worker, no delayed target reclaim or new controls.",
+  "host_model_cases": 190080,
+  "host_model_tail_omissions": 62,
+  "kernel_config_sha256": "8f6029c2ec9e358d91f6cb9f41ce4f8db35da32521f9c3c674dc3cf46a3f9263",
+  "kernel_release": "6.6.165-4k-marble-cos",
+  "marble_kernel_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+  "marble_qcom_mem_hooks_blob": "e7b7560dcdc17cc74a06ae63e625f7692b4dfa2c",
+  "oneplus_kshrink_slabd_blob": "7370d88b42d1d33b2b2ca8d9a744eecc99c198f8",
+  "oneplus_mm_ddk_blob": "6bf67754567e04637bd356a267861fad18f24644",
+  "oneplus_modules_pin": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+  "partial_link_sha256": "528f79d1c6d08c5a8044add0cfda505420c8235551a8735a01a7b291583fa523",
+  "pre_change_layout_artifact_sha256": "96651bf5a1930ea8947ad29f337f71a72a83bbb9fcd051edcff6bcc2b4ceb6c9",
+  "source_layout_verified": {
+    "existing_members": {
+      "anon_cost": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 24
+      },
+      "cache_trim_mode": {
+        "bit_offset": 397,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "compaction_ready": {
+        "bit_offset": 396,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "file_cost": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 32
+      },
+      "file_is_tiny": {
+        "bit_offset": 398,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "force_deactivate": {
+        "bit_offset": 386,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "gfp_mask": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 56
+      },
+      "hibernation_mode": {
+        "bit_offset": 395,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "may_deactivate": {
+        "bit_offset": 384,
+        "bit_size": 2,
+        "byte_offset": null
+      },
+      "may_swap": {
+        "bit_offset": 390,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "may_unmap": {
+        "bit_offset": 389,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "may_writepage": {
+        "bit_offset": 388,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "memcg_full_walk": {
+        "bit_offset": 394,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "memcg_low_reclaim": {
+        "bit_offset": 392,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "memcg_low_skipped": {
+        "bit_offset": 393,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "no_demotion": {
+        "bit_offset": 399,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "nodemask": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 8
+      },
+      "nr": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 80
+      },
+      "nr_reclaimed": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 72
+      },
+      "nr_scanned": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 64
+      },
+      "nr_to_reclaim": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 0
+      },
+      "order": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 50
+      },
+      "priority": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 51
+      },
+      "proactive": {
+        "bit_offset": 391,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "proactive_swappiness": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 40
+      },
+      "reclaim_idx": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 52
+      },
+      "skipped_deactivate": {
+        "bit_offset": 387,
+        "bit_size": 1,
+        "byte_offset": null
+      },
+      "target_mem_cgroup": {
+        "bit_offset": null,
+        "bit_size": null,
+        "byte_offset": 16
+      }
+    },
+    "existing_members_preserved": 28,
+    "new_bytes": 136,
+    "new_member_offset_bytes": 53,
+    "old_bytes": 136,
+    "struct": "scan_control"
+  },
+  "source_patch_sha256": "b42e33b2f2e9325b4e61fee4fdd86905ff6d6e7507fb190087d12a5ff6ee12bd",
+  "source_sha256": "c17bfaa410d719ecc06a5a7f070a892e911d0e82b938f9db2a2588c47e1c6893",
+  "target": "Android Clang r510928, ARM64, ThinLTO, CFI, rootless, CONFIG_MEMCG and CONFIG_LRU_GEN_ENABLED"
+}

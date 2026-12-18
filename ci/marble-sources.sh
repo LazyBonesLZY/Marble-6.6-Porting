@@ -117,6 +117,7 @@ rootless)
     git -C src apply "$repo/patches/kernel/oplus-walt-mvp-runnable-budget.patch"
     git -C src apply "$repo/patches/kernel/marble-walt-mvp-cooldown.patch"
     git -C src apply "$repo/patches/kernel/oplus-walt-sync-binder-ux.patch"
+    git -C src apply "$repo/patches/kernel/oplus-marble-direct-slab-after-goal.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-sync-fence.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-jank-freq-duration.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-cpu-load.patch"
