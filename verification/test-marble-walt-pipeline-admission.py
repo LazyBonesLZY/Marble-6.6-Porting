@@ -17,7 +17,7 @@ wake = (src / "kernel/sched/walt/walt_cfs.c").read_text()
 
 
 def definition(code, fun):
-    start = re.search(r"(?m)^(?:static (?:inline )?)?(?:bool|int|void) " + fun + r"\(", code)
+    start = re.search(r"(?m)^(?:static (?:inline )?)?(?:bool |int |void |struct walt_task_struct \*\n)" + fun + r"\(", code)
     assert start, fun
     stop = code.index("\n}", start.start()) + 2
     return code[start.start():stop] + "\n"
@@ -38,6 +38,8 @@ stub = r"""
 #define BIT(i) (1u << (i))
 #define READ_ONCE(x) (x)
 #define MAX_NR_PIPELINE 3
+#define SCHED_NORMAL 0
+#define MAX_RT_PRIO 100
 #define WALT_LOW_LATENCY_HEAVY_BIT BIT(2)
 #define AUTO_PIPELINE 1
 #define SOC_ENABLE_FORCE_SPECIAL_PIPELINE_PINNING 7
@@ -45,7 +47,7 @@ stub = r"""
 typedef unsigned int cpumask_t;
 typedef unsigned long long u64;
 struct cpumask { cpumask_t bits; };
-struct task_struct { const cpumask_t *cpus_ptr; bool fits_lower; };
+struct task_struct { const cpumask_t *cpus_ptr; bool fits_lower; int policy, prio; };
 struct walt_task_struct {
     struct task_struct p;
     int pipeline_cpu;
@@ -100,6 +102,10 @@ static int cpumask_last(const cpumask_t *m)
 {
     return *m ? 31 - (int)__builtin_clz(*m) : nr_cpu_ids;
 }
+static inline int cpumask_weight(const cpumask_t *m) { return __builtin_popcount(*m); }
+static inline bool is_migration_disabled(struct task_struct *p) { (void)p; return false; }
+static inline bool task_reject_partialhalt_cpu(struct task_struct *p, int c)
+{ (void)p; (void)c; return false; }
 static bool cpu_active(int c) { return cpumask_test_cpu(c, &active); }
 static bool cpu_halted(int c) { return cpumask_test_cpu(c, &halted); }
 static bool should_pipeline_pin_special(void) { return fixture_special; }
@@ -131,12 +137,17 @@ new_shared += definition(after, "pipeline_find_available_cpu")
 new_shared += exact_both("assign_heaviest_topapp")
 new_shared += definition(before, "swap_pipeline_with_prime_locked").replace(
     "swap_pipeline_with_prime_locked","old_swap_pipeline_with_prime_locked",1)
+if "pipeline_exchange_cpus_eligible(" in after:
+    new_shared += definition(after, "pipeline_exchange_cpus_eligible")
 new_shared += definition(after, "swap_pipeline_with_prime_locked")
 new_shared += definition(after, "find_prime_and_max_tasks")
 new_shared += definition(after, "is_prime_worthy")
 new_shared += definition(before, "rearrange_heavy").replace(
     "rearrange_heavy","old_rearrange_heavy",1).replace(
     "swap_pipeline_with_prime_locked","old_swap_pipeline_with_prime_locked")
+if "pipeline_find_auto_exchange_retry(" in after:
+    new_shared += definition(after, "pipeline_auto_retry_fit")
+    new_shared += definition(after, "pipeline_find_auto_exchange_retry")
 new_shared += definition(after, "rearrange_heavy")
 
 
@@ -154,7 +165,7 @@ static struct result run_alloc(void (*assign)(bool), const cpumask_t allowed[3],
     struct result out = {0};
     for (int i=0;i<3;++i) {
         t[i] = (struct walt_task_struct){
-            .p={&allowed[i], true}, .pipeline_cpu=old_hints[i],
+            .p={.cpus_ptr=&allowed[i],.fits_lower=true,.prio=120}, .pipeline_cpu=old_hints[i],
             .low_latency=WALT_LOW_LATENCY_HEAVY_BIT|BIT(1), .demand=(unsigned long)(16-i)};
         heavy_wts[i]=&t[i];
     }
@@ -186,7 +197,7 @@ int main(void)
     for (unsigned int s=0;s<cases;++s) {
         online=state[s][0]; active=state[s][1]; halted=state[s][2]; cpus_for_pipeline=state[s][3];
         for (cpumask_t allowed=0;allowed<=ALL;++allowed) {
-            struct walt_task_struct w={.p={&allowed,true}};
+            struct walt_task_struct w={.p={.cpus_ptr=&allowed,.fits_lower=true,.prio=120}};
             const unsigned int exact=allowed & active & ~halted;
             for (int cpu=-1;cpu<=nr_cpu_ids;++cpu)
                 assert(walt_wake_cpu_eligible(&w.p,cpu)==pipeline_hint_cpu_eligible(&w,cpu)
@@ -268,8 +279,8 @@ int main(void)
         for (unsigned b=0;b<=ALL;++b)
         for (unsigned demand=0;demand<3;++demand) {
             const unsigned prime=7, other=6;
-            struct walt_task_struct orig_a={.p={&a,true}, .pipeline_cpu=(int)prime, .demand=1};
-            struct walt_task_struct orig_b={.p={&b,false}, .pipeline_cpu=(int)other, .demand=demand};
+            struct walt_task_struct orig_a={.p={.cpus_ptr=&a,.fits_lower=true,.prio=120}, .pipeline_cpu=(int)prime, .demand=1};
+            struct walt_task_struct orig_b={.p={.cpus_ptr=&b,.fits_lower=false,.prio=120}, .pipeline_cpu=(int)other, .demand=demand};
             struct walt_task_struct x=orig_a,y=orig_b;
             const bool ok=demand>1 && oracle_allowed(a&active&~halted,other)
                     && oracle_allowed(b&active&~halted,prime);
@@ -286,7 +297,7 @@ int main(void)
             ++swaps;
         }
         for (unsigned allowed=0;allowed<=ALL;++allowed) {
-            struct walt_task_struct t={.p={&allowed,false}, .pipeline_cpu=6};
+            struct walt_task_struct t={.p={.cpus_ptr=&allowed,.fits_lower=false,.prio=120}, .pipeline_cpu=6};
             bool ok=oracle_allowed(allowed&active&~halted,7);
             pipeline_swap_traces=0;
             swap_pipeline_with_prime_locked(NULL,&t);
@@ -295,7 +306,7 @@ int main(void)
             ++promotions;
             for (unsigned pool=0;pool<=ALL;++pool) {
                 const unsigned low=pool & allowed & active & ~halted;
-                struct walt_task_struct old={.p={&allowed,true},.pipeline_cpu=7};
+                struct walt_task_struct old={.p={.cpus_ptr=&allowed,.fits_lower=true,.prio=120},.pipeline_cpu=7};
                 struct walt_task_struct now=old;
                 cpus_for_pipeline=0x7e;
                 have_heavy_list=1;
