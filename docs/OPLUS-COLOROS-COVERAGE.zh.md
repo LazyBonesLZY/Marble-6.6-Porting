@@ -126,6 +126,24 @@ pushable 任务的源，即使加锁后候选对目标不合格也会放弃。
 已通过。主机事件是模拟，不是真机后台卡顿数据；不是完整 mm_osvelte，
 不新增同名空节点，也不默认开启 WBT 或要求 ROM 改用 cgroup v2。
 
+
+### 调度与后台压力：减少 PSI 状态判断的热路径开销
+
+固定的 [OnePlus SM8850 Common PSI 实现](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/kernel/sched/psi.c#L240-L264)
+已采用 [Tvrtko Ursulin 的上游判断改动](https://github.com/torvalds/linux/commit/0ec208ce9834929769ace0e2a506106192d08069)。
+Marble Rootless 的实际配置 `CONFIG_PSI=y`、`PSI_DEFAULT_DISABLED=n`，调度切换
+及 I/O／内存 stall 都会走已有 PSI 记账。只把逐状态判断和 switch 换成一次
+生成相同的位图；保留 6.6 的时钟、每组同步、reclaim 与 IRQ 记账、Android
+hooks、唤醒及 /proc/pressure 接口。当前默认命令行含
+`cgroup_disable=pressure`，所以不能把 v2 分组压力统计作为默认已启用；
+系统级 PSI 和原有 LMKD 读数/阈值没有重配。没有新增 OPlus 节点。
+
+双 IRQ 配置的实际 C 用 UBSan 对比 82,944 个状态与 6,144 个变更；在原
+Rootless ARM64 ThinLTO/KCFI 配置下编译并重链接整个调度器 utility 对象，
+该函数 972→940 字节，181 项对外定义与 241 项引用的名称、类型一致。
+见 [验证记录](../verification/marble-oplus-psi-state-mask.json)；不是新版
+全编/KMI、目标 ROM 或真机流畅度结论。
+
 ## 网络：原生 FQ 冷流记录回收
 
 参考 [OnePlus SM8850 Common FQ](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/net/sched/sch_fq.c)

@@ -122,6 +122,7 @@ rootless)
     git -C src apply "$repo/patches/kernel/oplus-marble-walt-cgroup-per-destination.patch"
     git -C src apply "$repo/patches/kernel/oplus-marble-direct-slab-after-goal.patch"
     git -C src apply "$repo/patches/kernel/marble-oplus-madvise-pte-latency.patch"
+    git -C src apply "$repo/patches/kernel/marble-oplus-psi-state-mask.patch"
     git -C src apply "$repo/patches/kernel/oplus-walt-newidle-mvp-tiebreak.patch"
     git -C src apply "$repo/patches/kernel/marble-walt-newidle-rt-source-retry.patch"
     git -C src apply "$repo/patches/kernel/marble-walt-pipeline-admission.patch"

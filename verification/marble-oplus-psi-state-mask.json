@@ -1,0 +1,55 @@
+{
+  "after": {
+    "arm64_relocatable_elf_sha256": "3c6d411212b7f890807bd99b16109d267812d64547835497f148b433c19a1710",
+    "bitcode_sha256": "93428d11b170815e23ba17293b3db768337960ad13162d8cfc331703d3076d61",
+    "clang_exit": 0,
+    "external_definitions": 181,
+    "external_references": 241,
+    "ld_lld_exit": 0,
+    "psi_group_change_text_bytes": 940,
+    "source_sha256": "eafa67bbb2f2966666f4611e72f0bcf3c4485ce9b7f10601443b4a1e8593a8e7"
+  },
+  "before": {
+    "arm64_relocatable_elf_sha256": "987129b541eb6a8eaba71e4305542dd666a188d55dd012304f9f712d55268e53",
+    "bitcode_sha256": "26a56a87243d7b19c6e44ebf38e4203568f62968c1e1644ea8ba37d57d1c5b99",
+    "clang_exit": 0,
+    "external_definitions": 181,
+    "external_references": 241,
+    "ld_lld_exit": 0,
+    "psi_group_change_text_bytes": 972,
+    "source_sha256": "7967f7e6729954d178dda75f0eabbfbcf263f9d8a9df44748f9c0424407f3a5d"
+  },
+  "before_prepared_kernel_scm": "4f7b580c4cddf8bbfe9a17756c28cb8bde481701",
+  "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+  "donor": {
+    "file_sha256": "d0726f3ba00b5e78ee55367e47f6260a5dcc0d517d5b2b51b22dba29901fba7c",
+    "path": "kernel/sched/psi.c",
+    "pin": "4f5102fdbc811bcc0fd952daaa584db66d40c725",
+    "scope": "classification-only adaptation",
+    "upstream_change": "0ec208ce9834929769ace0e2a506106192d08069"
+  },
+  "external_symbol_name_type_sets_equal": true,
+  "frozen_prepared_config_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+  "host_fixture": {
+    "accounting_transitions_per_variant": 3072,
+    "actual_source_functions": true,
+    "covered": "on/off CPU, normal and queued work, disabled and re-enabled cgroup PSI, current-task reclaim, I/O and memory stall, IRQ/RESCHEDULE exclusion, boundary counters and modulo timestamps",
+    "cpu_irq_variants": [
+      "with IRQ accounting",
+      "without IRQ accounting"
+    ],
+    "exit": 0,
+    "state_masks_per_variant": 41472,
+    "ubsan": true
+  },
+  "input_patch_sha256": "e17796ab9473bb896c0be7db200534263d196da5ba8d789a8a85437a612d64c3",
+  "kbuild_scope": "kernel/sched/build_utility.o compiled with its exact ARM64 ThinLTO/KCFI flags",
+  "limits": [
+    "Same external symbol names/types, not a separately recomputed whole-image KMI.",
+    "AArch64 aggregate object and native mock validation only for the new candidate.",
+    "The earlier 47-commit Image and 442 modules are unchanged; do not mix releases.",
+    "No on-device performance, boot or target-ROM UI/LMKD validation."
+  ],
+  "native_file_sha256": "7967f7e6729954d178dda75f0eabbfbcf263f9d8a9df44748f9c0424407f3a5d",
+  "recipe_parent_47": "78be8ade776190e6a382034751606da9752e11e8"
+}
