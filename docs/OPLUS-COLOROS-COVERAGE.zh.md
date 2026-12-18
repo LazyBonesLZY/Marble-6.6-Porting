@@ -128,6 +128,22 @@ pushable 任务的源，即使加锁后候选对目标不合格也会放弃。
 
 ## 存储和电源
 
+### F2FS 压缩文件读取：四页簇减少两次指针表分配
+
+[OnePlus SM8850 Common 的 F2FS 上下文](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/fs/f2fs/f2fs.h#L1735-L1739)
+把页面指针表放进上下文。Marble 6.6 仅对恰好四页且实际压缩页数为 1–3 的簇
+把 raw/compressed 两个指针表内联；临时页数组和延后释放仍留原路径。
+较大的 8–256 页簇、诊断分配故障点和小缓存未创建的情形仍用原机制。
+已核对的原厂 Marble CN/Global fstab 对 /data 使用 F2FS、compress_mode=user、
+compress_cache；未验证目标 ROM 的具体挂载和压缩文件比例。
+减少的是普通成功路径两次对象/指针表分配和对应释放，不是少读两页或修改
+磁盘格式、校验、加解密、fs-verity、回写/GC、低内存模式，也不代表总内存
+下降、吞吐或真机时间改善。
+
+[80,160 个源码级主机模拟检查和原生 ARM64 验证](../verification/marble-oplus-f2fs-small-dic.json)；
+此小改动不冒充完整 OPlus 动态工作队列或文件系统模块。
+
+
 - [原始 block metrics](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/common/io_metrics/block_metrics.c#L175-L279)
   和 [另一个 storage_log 模块](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/storage_feature_in_module/common/storage_log/storage_log.c#L192-L226)
   与 UFS 读口分别核对。不能用 UFS 汇总或 diskstats 代替 block 层分段完成；

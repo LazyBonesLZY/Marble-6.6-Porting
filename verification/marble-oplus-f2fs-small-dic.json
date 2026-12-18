@@ -1,0 +1,81 @@
+{
+  "arm64": {
+    "config": "6db991d5a5a6816af142a411a9dc146f566121816c22350992adc44ea3b2494d",
+    "external_composition": false,
+    "full_image_current_change": false,
+    "identity": {
+      "android_common_branch": "android15-6.6",
+      "arm64_page_size": 4096,
+      "kbuild_localversion_file": "-android15-8-g7a30ce80ab89-4k",
+      "kernel_release": "6.6.165-android15-8-g7a30ce80ab89-4k",
+      "kernel_version_after_stable_overlay": "6.6.165",
+      "kmi_generation": 8,
+      "official_android_build_number": null,
+      "prepared_component_sources": {},
+      "prepared_source": {
+        "base": "828187e31c110a2b29df6927cf7e07aaaf287242",
+        "commit": "7a30ce80ab891e4382c4dcf0c5fbbca9ed3cc41f",
+        "tree": "43740b84f5b3e2ff8d9075ace6f33d241787fef9"
+      },
+      "stable_overlay_commit": "0ad7a9343d6d5b101c34035514f78da107e48a81",
+      "stable_overlay_tree": "817611fab6bd61e2e38767e95662e347322a13a8"
+    },
+    "kbuild": "pinned Clang ThinLTO/KCFI plus relocatable link",
+    "linked_aarch64_form_sha256": "266b0b7120c2765b28ee4d65aa5e089961114677033824d69744e5dad01b5eea",
+    "object_digests": {
+      "compress": "610bdbbf3f2a9fbaf73204a7cafbc50e368e617c3537069de46e56c28a8a1c09",
+      "data": "a6ced4f49e836ac6834938f720c6714fed6f30a984ab9623d0ec8de51587ce0f",
+      "super": "fc982afbdeba5fb38c1d13b3bd4e21edcec98ba13e1a136f401f8529d3e6d185"
+    }
+  },
+  "donor": {
+    "common_revision": "4f5102fdbc811bcc0fd952daaa584db66d40c725",
+    "selection": "arch/arm64/configs/gki_defconfig:678-680 selects F2FS compression",
+    "source": "fs/f2fs/f2fs.h:1735-1739"
+  },
+  "host": {
+    "diagnostic_candidates_saving_two_allocations": 0,
+    "independent_extracted_C_groups": 52224,
+    "limitations": "stubs for allocation, basic temp array ownership, and enqueue/free; no on-disk data, real mount, IRQ, remount or throughput",
+    "local_results": [
+      "fault-injection=0: cases=40080 reduced=72 regular_enomem=32016 larger_contexts=11952 deferred=6036",
+      "fault-injection=1: cases=40080 reduced=0 regular_enomem=32064 larger_contexts=11952 deferred=6012"
+    ],
+    "local_ubsan_exact_C_function_stub_cases": 80160,
+    "normal_candidates_saving_two_allocations": 72
+  },
+  "marble_stock": {
+    "coloros_runtime_authenticated": false,
+    "data_mount": "F2FS, compress_mode=user, compress_cache",
+    "fstab_content_sha256": "c19019a181e72c4f773d5f3db29df03a2a153c85f15ac2487e97b76c02ace372",
+    "observed_only": [
+      "OS3.0.5.0.VMRCNXM",
+      "OS3.0.4.0.VMRMIXM"
+    ],
+    "path": "first_stage_ramdisk/fstab.qcom"
+  },
+  "patch_sha256": "4ce9893bc0d8e239ae18fe88f81fb8102a538a68c91a5a13c86603a80fc5e9d3",
+  "real_device_or_performance_verification": false,
+  "scope": {
+    "common_success_allocations": [
+      4,
+      2
+    ],
+    "native_original_base_struct_bytes": 240,
+    "native_small_context_struct_bytes": 304,
+    "only_eligible_cluster": "exactly 4 pages, compressed count 1-3, optional slab available, diagnostic config not enabled",
+    "preserved": [
+      "write format and behavior",
+      "separate tpages allocation",
+      "old DIC base field layout",
+      "existing fault points in diagnostic config",
+      "view, read, integrity/checksum, encryption/verity, and async free ordering",
+      "larger clusters old allocations",
+      "contract on cache creation failure"
+    ]
+  },
+  "source_files": {
+    "compress.c": "5be2ddd93ec8baa49b70cc2f3f2b92a44fb6574069c83cc88914324baf50d9c9",
+    "f2fs.h": "4b0707f36e01e207a34ae9529892e0d79ab9aa9222f13e78ce32ba836a76a668"
+  }
+}

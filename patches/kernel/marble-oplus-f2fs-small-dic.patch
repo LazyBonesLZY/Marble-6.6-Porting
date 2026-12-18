@@ -1,0 +1,122 @@
+diff --git a/fs/f2fs/compress.c b/fs/f2fs/compress.c
+index 6feab7db65629ac6346ca3a8c280e7280714855b..ad511411f4d882d413c05ac4888f95deae35df23 100644
+--- a/fs/f2fs/compress.c
++++ b/fs/f2fs/compress.c
+@@ -22,6 +22,23 @@
+ 
+ static struct kmem_cache *cic_entry_slab;
+ static struct kmem_cache *dic_entry_slab;
++static struct kmem_cache *dic_inline_entry_slab;
++
++#define F2FS_INLINE_DIC_PAGES	(1U << MIN_COMPRESS_LOG_SIZE)
++
++struct f2fs_inline_dic {
++	struct decompress_io_ctx base;
++	struct page *rpages[F2FS_INLINE_DIC_PAGES];
++	struct page *cpages[F2FS_INLINE_DIC_PAGES];
++};
++
++static bool f2fs_dic_uses_inline(unsigned int cluster_size,
++				unsigned int nr_cpages)
++{
++	return dic_inline_entry_slab &&
++		cluster_size == F2FS_INLINE_DIC_PAGES &&
++		nr_cpages > 0 && nr_cpages < cluster_size;
++}
+ 
+ static void *page_array_alloc(struct f2fs_sb_info *sbi, int nr)
+ {
+@@ -1699,17 +1716,23 @@ static void f2fs_free_dic(struct decompress_io_ctx *dic,
+ struct decompress_io_ctx *f2fs_alloc_dic(struct compress_ctx *cc)
+ {
+ 	struct decompress_io_ctx *dic;
++	struct f2fs_inline_dic *idic = NULL;
+ 	pgoff_t start_idx = start_idx_of_cluster(cc);
+ 	struct f2fs_sb_info *sbi = F2FS_I_SB(cc->inode);
++	bool inline_pages = f2fs_dic_uses_inline(cc->cluster_size, cc->nr_cpages);
++	struct kmem_cache *cache = inline_pages ? dic_inline_entry_slab : dic_entry_slab;
+ 	int i, ret;
+ 
+-	dic = f2fs_kmem_cache_alloc(dic_entry_slab, GFP_F2FS_ZERO, false, sbi);
++	dic = f2fs_kmem_cache_alloc(cache, GFP_F2FS_ZERO, false, sbi);
+ 	if (!dic)
+ 		return ERR_PTR(-ENOMEM);
+ 
+-	dic->rpages = page_array_alloc(sbi, cc->cluster_size);
++	dic->inline_page_arrays = inline_pages;
++	if (inline_pages)
++		idic = container_of(dic, struct f2fs_inline_dic, base);
++	dic->rpages = idic ? idic->rpages : page_array_alloc(sbi, cc->cluster_size);
+ 	if (!dic->rpages) {
+-		kmem_cache_free(dic_entry_slab, dic);
++		kmem_cache_free(cache, dic);
+ 		return ERR_PTR(-ENOMEM);
+ 	}
+ 
+@@ -1730,7 +1753,7 @@ struct decompress_io_ctx *f2fs_alloc_dic(struct compress_ctx *cc)
+ 		dic->rpages[i] = cc->rpages[i];
+ 	dic->nr_rpages = cc->cluster_size;
+ 
+-	dic->cpages = page_array_alloc(sbi, dic->nr_cpages);
++	dic->cpages = idic ? idic->cpages : page_array_alloc(sbi, dic->nr_cpages);
+ 	if (!dic->cpages) {
+ 		ret = -ENOMEM;
+ 		goto out_free;
+@@ -1762,6 +1785,7 @@ static void f2fs_free_dic(struct decompress_io_ctx *dic,
+ 	int i;
+ 	/* use sbi in dic to avoid UFA of dic->inode*/
+ 	struct f2fs_sb_info *sbi = dic->sbi;
++	bool inline_pages = dic->inline_page_arrays;
+ 
+ 	f2fs_release_decomp_mem(dic, bypass_destroy_callback, true);
+ 
+@@ -1782,11 +1806,13 @@ static void f2fs_free_dic(struct decompress_io_ctx *dic,
+ 				continue;
+ 			f2fs_compress_free_page(dic->cpages[i]);
+ 		}
+-		page_array_free(sbi, dic->cpages, dic->nr_cpages);
++		if (!inline_pages)
++			page_array_free(sbi, dic->cpages, dic->nr_cpages);
+ 	}
+ 
+-	page_array_free(sbi, dic->rpages, dic->nr_rpages);
+-	kmem_cache_free(dic_entry_slab, dic);
++	if (!inline_pages)
++		page_array_free(sbi, dic->rpages, dic->nr_rpages);
++	kmem_cache_free(inline_pages ? dic_inline_entry_slab : dic_entry_slab, dic);
+ }
+ 
+ static void f2fs_late_free_dic(struct work_struct *work)
+@@ -2097,6 +2123,11 @@ int __init f2fs_init_compress_cache(void)
+ 					sizeof(struct decompress_io_ctx));
+ 	if (!dic_entry_slab)
+ 		goto free_cic;
++
++	/* Keep every existing allocation fault point in diagnostic builds. */
++	if (!IS_ENABLED(CONFIG_F2FS_FAULT_INJECTION))
++		dic_inline_entry_slab = f2fs_kmem_cache_create("f2fs_dic_inline_entry",
++						sizeof(struct f2fs_inline_dic));
+ 	return 0;
+ free_cic:
+ 	kmem_cache_destroy(cic_entry_slab);
+@@ -2105,6 +2136,8 @@ free_cic:
+ 
+ void f2fs_destroy_compress_cache(void)
+ {
++	if (dic_inline_entry_slab)
++		kmem_cache_destroy(dic_inline_entry_slab);
+ 	kmem_cache_destroy(dic_entry_slab);
+ 	kmem_cache_destroy(cic_entry_slab);
+ }
+diff --git a/fs/f2fs/f2fs.h b/fs/f2fs/f2fs.h
+index 552c45e423a2d56a990ccf4ad0546c51b4907968..337c9d129db099d2e3d1c572e5ac8cf57b407cf2 100644
+--- a/fs/f2fs/f2fs.h
++++ b/fs/f2fs/f2fs.h
+@@ -1628,6 +1628,7 @@ struct decompress_io_ctx {
+ 	bool failed;			/* IO error occurred before decompression? */
+ 	bool need_verity;		/* need fs-verity verification after decompression? */
+ 	unsigned char compress_algorithm;	/* backup algorithm type */
++	bool inline_page_arrays;	/* allocated from dic_inline_entry_slab */
+ 	void *private;			/* payload buffer for specified decompression algorithm */
+ 	void *private2;			/* extra payload buffer */
+ 	struct work_struct verity_work;	/* work to verify the decompressed pages */
