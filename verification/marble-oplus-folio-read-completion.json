@@ -1,0 +1,57 @@
+{
+  "aarch64_object_observation": {
+    "after_disassembly_sha256": "925368dce8679108ecc9bd3b04a0a23002b1eaf3f2206367652156f6352e4494",
+    "before_disassembly_sha256": "ec5cb8d5f873defe84a539e699cdd50e23613e862414729d2950b2ba096eb0cc",
+    "legacy_cpu_alternative_present": true,
+    "new_lse_uncontended_success": "one CASL atomic update, without the fallback standalone DMB",
+    "old_lse_success": "DMB ISHST then STSET and LDCLRL",
+    "try_compare_exchange_mismatch": "original mark and unlock path"
+  },
+  "added_symbols": [],
+  "after": {
+    "bitcode_sha256": "52c07672608eae075e244644999acce5362d2753e1a8debfcd23b2c445c5c1fa",
+    "clang_exit": 0,
+    "elf_sha256": "3a6147c33370ffeac569b26693b0f1e1059e25347a247e09d43ef317cbdb2952",
+    "link_exit": 0,
+    "source_sha256": "b0734b5f475db7ffb3eb3f2aec1448e35cc42df9972b5adeb22fe63ea65fb65a"
+  },
+  "before": {
+    "bitcode_sha256": "33f1fa880a63c6cb6cc6190578ceecba8c04047c07c305417c91dca1003e7a45",
+    "clang_exit": 0,
+    "elf_sha256": "0ba1b95fb3cfd751ae4f599a0940a5cf829731faa87af426545476e2ad1ea2c8",
+    "link_exit": 0,
+    "source_sha256": "30ddb9f7108a8f2592f7d3c60c66a77392d2109b2aa6a1a3d2629b0a7d5f101f"
+  },
+  "donor": {
+    "file_sha256": "f2a23cca679ba04decc5d470ea7ba940c1c5afa21ec5cd0e110d93cda7978af5",
+    "path": "mm/filemap.c",
+    "pin": "4f5102fdbc811bcc0fd952daaa584db66d40c725",
+    "scope": "combine publication of a successful buffered-read folio with releasing its lock; ARM64 single-CAS optimization, before/after flag update is not the donor XOR helper verbatim",
+    "upstream_change": "0410cd844ed0af3db3cb510d877d62c66d26e5cc"
+  },
+  "filemap_before_prepared_kernel_scm": "4f7b580c4cddf8bbfe9a17756c28cb8bde481701",
+  "frozen_config_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+  "host_fixture": {
+    "actual_old_and_new_function_bodies": true,
+    "exit": 0,
+    "host_threads_publication_handshakes": 8192,
+    "state_and_operation_comparisons": 4096,
+    "tested": "ARM64 flag enabled and disabled; successful/failed read; already Uptodate/clean; multiple unrelated flags; waiter wake; simulated compare failure; ordinary host release/acquire handshakes",
+    "ub_sanitizer": true
+  },
+  "input_patch_sha256": "da5a000341534e570f71a8fafc887bbde190ed97ce1a8201265381a3b93d9437",
+  "limits": [
+    "Host C fixtures are not kernel scheduling or physical concurrency tests.",
+    "This only reduces atomic publications in the uncontended path; no timing, on-device or throughput gain claimed.",
+    "Current BTF full kernel/442 modules continue to correspond to frozen recipe 47; this newer source was not yet fully linked or booted."
+  ],
+  "recipe_parent_49": "edd15e06ed4f62cfeacd4f00ff2ddd26dae105f4",
+  "removed_symbols": [],
+  "scope": "ARM64 ThinLTO/KCFI filemap.o via the genuine frozen Kbuild command, independently linked -r",
+  "source_invariants": [
+    "Only folio_end_read changes; same function signature and wait queue, writeback untouched.",
+    "The existing F2FS producer uses bio status after the required read/decrypt/verity stages; the compressed-cluster path is separate and unmodified.",
+    "Waiters added before the release CAS are observed in its prior flags or make it fail; late Linux folio lock waiters use the existing waiter-bit-then-recheck protocol. Fallback on compare mismatch uses the untouched ordinary native completion.",
+    "Release operation orders completed folio writes when the new readable and unlocked flags are published, preserving the existing reader-side test/barrier and unlock guarantees."
+  ]
+}

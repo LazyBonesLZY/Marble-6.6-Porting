@@ -1,0 +1,37 @@
+diff --git a/mm/filemap.c b/mm/filemap.c
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -1641,8 +1641,32 @@
+  */
+ void folio_end_read(struct folio *folio, bool success)
+ {
+-	if (likely(success))
++	if (likely(success)) {
++		if (IS_ENABLED(CONFIG_ARM64)) {
++			atomic_long_t *flags = (atomic_long_t *)folio_flags(folio, 0);
++			long old = atomic_long_read(flags);
++			long done = (old | BIT(PG_uptodate)) & ~BIT(PG_locked);
++
++			/*
++			 * Publish the completed data before readers can
++			 * observe Uptodate or an unlocked folio. A waiter
++			 * already registered at the transition is woken as
++			 * below. A later waiter rechecks the lock bit.
++			 *
++			 * Unlike XOR, the compare/exchange also tolerates
++			 * a previously set Uptodate. If flags changed,
++			 * keep the normal 6.6 completion path.
++			 */
++			VM_BUG_ON_FOLIO(!(old & BIT(PG_locked)), folio);
++			if ((old & BIT(PG_locked)) &&
++			    atomic_long_try_cmpxchg_release(flags, &old, done)) {
++				if (old & BIT(PG_waiters))
++					folio_wake_bit(folio, PG_locked);
++				return;
++			}
++		}
+ 		folio_mark_uptodate(folio);
++	}
+ 	folio_unlock(folio);
+ }
+ EXPORT_SYMBOL(folio_end_read);

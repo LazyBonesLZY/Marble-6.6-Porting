@@ -162,6 +162,22 @@ Marble 的 Rootless 配置启用 SWAP；普通映射以及 shmem 的换入预读
 见 [验证记录](../verification/marble-oplus-swap-cache-reuse-folio.json)；
 不是新增 OPlus 节点，也不是整编、新 ROM 启动或实机提速结论。
 
+
+### 前台读取：正常 F2FS 完成路径合并一次页状态发布
+
+固定 [OnePlus Common 的读完成](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/mm/filemap.c#L1575-L1590)
+携带 [Matthew Wilcox 的一次原子发布](https://github.com/torvalds/linux/commit/0410cd844ed0af3db3cb510d877d62c66d26e5cc)。
+Marble 原生普通 F2FS bio 只在既有 I/O、解密和完整性要求完成后把状态交给
+folio_end_read。保留这个边界、压缩簇通道、等待队列与写回。ARM64 的成功读
+无状态争用时，以一次 release CAS 同时发布 Uptodate 与解锁；比较不匹配、
+I/O 失败或其他架构继续走原 6.6，已设的 Uptodate 也不会被反转。现有等待者
+由原来的唤醒函数处理，在原子发布后加入的锁等待者仍由原代码检查锁状态。
+
+两份实际 C 主机 fixture 对照 4,096 个状态和 8,192 次普通并发发布交接；
+Rootless ARM64 ThinLTO/KCFI 对象实编和局部链接通过，对外符号不变。
+LSE 的无争用成功分支从两个原子写及单独屏障改为一个 release CAS；不能
+据此宣称设备时延或吞吐提升。见 [验证记录](../verification/marble-oplus-folio-read-completion.json)。
+
 ## 网络：原生 FQ 冷流记录回收
 
 参考 [OnePlus SM8850 Common FQ](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/net/sched/sch_fq.c)
