@@ -158,3 +158,14 @@ ID、调度准入、已有优先级、RT/DL、线程亲和性、权限、one-way
 亲和与频率均未改；无新接口、权限、队列或运行预算。见
 [功能与 ARM64 符号验证](../verification/oplus-walt-newidle-mvp-tiebreak.json)。
 主机比较和 ARM64 WALT 局部链接不等于已测真机流畅度或改善幅度。
+
+#### EROFS：只读压缩分区的 Zstandard 兼容
+
+[锁定的 OnePlus 6.12 Common GKI 配置](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/arch/arm64/configs/gki_defconfig#L703-L705)
+开启 EROFS Zstd。此前 Marble 6.6 的 EROFS 不识别该原厂格式。
+Rootless 接入[原厂流式读取解码器](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/fs/erofs/decompressor_zstd.c)
+及其输入/输出页切换，通过原生 6.6 解压分派和生命周期读取算法 3。
+已有 LZ4 和其他分支保留，Nova 未改；不写入、转换或制作分区镜像。
+本项是格式支持，不代表目标 ColorOS 镜像已证实使用 Zstd 或有实测提速。
+见[主机读回与 ARM64 开关验证](../verification/marble-erofs-zstd.json)；
+未做整核构建、挂载或实机测试。

@@ -1,0 +1,475 @@
+diff --git a/fs/erofs/Kconfig b/fs/erofs/Kconfig
+index bedb31517c445aae51aef5be1b92901630a42871..3f55a6f2d57a008c3c7ac03246924741bb608ff2 100644
+--- a/fs/erofs/Kconfig
++++ b/fs/erofs/Kconfig
+@@ -132,6 +132,16 @@
+ 
+ 	  If unsure, say N.
+ 
++config EROFS_FS_ZIP_ZSTD
++	bool "EROFS Zstandard compressed data support"
++	depends on EROFS_FS_ZIP
++	select ZSTD_DECOMPRESS
++	help
++	  Saying Y enables reading EROFS images containing Zstandard
++	  compressed data. Existing LZ4 images are unaffected.
++
++	  If unsure, say N.
++
+ config EROFS_FS_ONDEMAND
+ 	bool "EROFS fscache-based on-demand read support"
+ 	depends on CACHEFILES_ONDEMAND && (EROFS_FS=m && FSCACHE || EROFS_FS=y && FSCACHE=y)
+diff --git a/fs/erofs/Makefile b/fs/erofs/Makefile
+index 20d1ec42244354820fe50416690df62d8f3c332c..097d672e6b14379fff1a2fef6030d1270b6e7252 100644
+--- a/fs/erofs/Makefile
++++ b/fs/erofs/Makefile
+@@ -6,4 +6,5 @@
+ erofs-$(CONFIG_EROFS_FS_ZIP) += decompressor.o zmap.o zdata.o zutil.o
+ erofs-$(CONFIG_EROFS_FS_ZIP_LZMA) += decompressor_lzma.o
+ erofs-$(CONFIG_EROFS_FS_ZIP_DEFLATE) += decompressor_deflate.o
++erofs-$(CONFIG_EROFS_FS_ZIP_ZSTD) += decompressor_zstd.o
+ erofs-$(CONFIG_EROFS_FS_ONDEMAND) += fscache.o
+diff --git a/fs/erofs/erofs_fs.h b/fs/erofs/erofs_fs.h
+index a03ec70ba6f29d14ec93d52645b7ff706ea51867..4bc11602aac86a6c8c5a42ce8bbcf88baf9d072a 100644
+--- a/fs/erofs/erofs_fs.h
++++ b/fs/erofs/erofs_fs.h
+@@ -296,6 +296,7 @@
+ 	Z_EROFS_COMPRESSION_LZ4		= 0,
+ 	Z_EROFS_COMPRESSION_LZMA	= 1,
+ 	Z_EROFS_COMPRESSION_DEFLATE	= 2,
++	Z_EROFS_COMPRESSION_ZSTD	= 3,
+ 	Z_EROFS_COMPRESSION_MAX
+ };
+ #define Z_EROFS_ALL_COMPR_ALGS		((1 << Z_EROFS_COMPRESSION_MAX) - 1)
+@@ -321,6 +322,15 @@
+ 	u8 windowbits;			/* 8..15 for DEFLATE */
+ 	u8 reserved[5];
+ } __packed;
++
++/* 6 bytes (+ length field = 8 bytes) */
++struct z_erofs_zstd_cfgs {
++	u8 format;
++	u8 windowlog;           /* windowLog - ZSTD_WINDOWLOG_ABSOLUTEMIN(10) */
++	u8 reserved[4];
++} __packed;
++
++#define Z_EROFS_ZSTD_MAX_DICT_SIZE      Z_EROFS_PCLUSTER_MAX_SIZE
+ 
+ /*
+  * bit 0 : COMPACTED_2B indexes (0 - off; 1 - on)
+diff --git a/fs/erofs/compress.h b/fs/erofs/compress.h
+index 7cc5841577b240f90f9a623e64adc87c3fb24982..5dce6394b17431ed75209ad93dbeb1e2782fc2f3 100644
+--- a/fs/erofs/compress.h
++++ b/fs/erofs/compress.h
+@@ -92,6 +92,27 @@
+ 			 unsigned int padbufsize);
+ extern const struct z_erofs_decompressor erofs_decompressors[];
+ 
++#ifdef CONFIG_EROFS_FS_ZIP_ZSTD
++struct z_erofs_stream_dctx {
++	struct z_erofs_decompress_req *rq;
++	unsigned int inpages, outpages;	/* # of {en,de}coded pages */
++	int no, ni;			/* the current {en,de}coded page # */
++
++	unsigned int avail_out;		/* remaining bytes in the decoded buffer */
++	unsigned int inbuf_pos, inbuf_sz;
++					/* current status of the encoded buffer */
++	u8 *kin, *kout;			/* buffer mapped pointers */
++	void *bounce;			/* bounce buffer for inplace I/Os */
++	bool bounced;			/* is the bounce buffer used now? */
++};
++int z_erofs_stream_switch_bufs(struct z_erofs_stream_dctx *dctx, void **dst,
++			       void **src, struct page **pgpl);
++int z_erofs_load_zstd_config(struct super_block *sb,
++			     struct erofs_super_block *dsb, void *data, int size);
++int z_erofs_zstd_decompress(struct z_erofs_decompress_req *rq,
++			    struct page **pgpl);
++#endif
++
+ /* prototypes for specific algorithms */
+ int z_erofs_load_lzma_config(struct super_block *sb,
+ 			struct erofs_super_block *dsb, void *data, int size);
+diff --git a/fs/erofs/decompressor.c b/fs/erofs/decompressor.c
+index 274d21f8fecf425926d6742138bbe3fef9f85174..c129cc0f39565a31ade77b98d2d88e8294954fd3 100644
+--- a/fs/erofs/decompressor.c
++++ b/fs/erofs/decompressor.c
+@@ -344,6 +344,91 @@
+ 	DBG_BUGON(ni > nrpages_in);
+ 	return 0;
+ }
++
++#ifdef CONFIG_EROFS_FS_ZIP_ZSTD
++int z_erofs_stream_switch_bufs(struct z_erofs_stream_dctx *dctx, void **dst,
++			       void **src, struct page **pgpl)
++{
++	struct z_erofs_decompress_req *rq = dctx->rq;
++	struct super_block *sb = rq->sb;
++	struct page **pgo, *tmppage;
++	unsigned int j;
++
++	if (!dctx->avail_out) {
++		if (++dctx->no >= dctx->outpages || !rq->outputsize) {
++			erofs_err(sb, "insufficient space for decompressed data");
++			return -EFSCORRUPTED;
++		}
++
++		if (dctx->kout)
++			kunmap_local(dctx->kout);
++		dctx->avail_out = min(rq->outputsize, PAGE_SIZE - rq->pageofs_out);
++		rq->outputsize -= dctx->avail_out;
++		pgo = &rq->out[dctx->no];
++		if (!*pgo && rq->fillgaps) {		/* deduped */
++			*pgo = erofs_allocpage(pgpl, rq->gfp);
++			if (!*pgo) {
++				dctx->kout = NULL;
++				return -ENOMEM;
++			}
++			set_page_private(*pgo, Z_EROFS_SHORTLIVED_PAGE);
++		}
++		if (*pgo) {
++			dctx->kout = kmap_local_page(*pgo);
++			*dst = dctx->kout + rq->pageofs_out;
++		} else {
++			*dst = dctx->kout = NULL;
++		}
++		rq->pageofs_out = 0;
++	}
++
++	if (dctx->inbuf_pos == dctx->inbuf_sz && rq->inputsize) {
++		if (++dctx->ni >= dctx->inpages) {
++			erofs_err(sb, "invalid compressed data");
++			return -EFSCORRUPTED;
++		}
++		if (dctx->kout) /* unlike kmap(), take care of the orders */
++			kunmap_local(dctx->kout);
++		kunmap_local(dctx->kin);
++
++		dctx->inbuf_sz = min_t(u32, rq->inputsize, PAGE_SIZE);
++		rq->inputsize -= dctx->inbuf_sz;
++		dctx->kin = kmap_local_page(rq->in[dctx->ni]);
++		*src = dctx->kin;
++		dctx->bounced = false;
++		if (dctx->kout) {
++			j = (u8 *)*dst - dctx->kout;
++			dctx->kout = kmap_local_page(rq->out[dctx->no]);
++			*dst = dctx->kout + j;
++		}
++		dctx->inbuf_pos = 0;
++	}
++
++	/*
++	 * Handle overlapping: Use the given bounce buffer if the input data is
++	 * under processing; Or utilize short-lived pages from the on-stack page
++	 * pool, where pages are shared among the same request.  Note that only
++	 * a few inplace I/O pages need to be doubled.
++	 */
++	if (!dctx->bounced && rq->out[dctx->no] == rq->in[dctx->ni]) {
++		memcpy(dctx->bounce, *src, dctx->inbuf_sz);
++		*src = dctx->bounce;
++		dctx->bounced = true;
++	}
++
++	for (j = dctx->ni + 1; j < dctx->inpages; ++j) {
++		if (rq->out[dctx->no] != rq->in[j])
++			continue;
++		tmppage = erofs_allocpage(pgpl, rq->gfp);
++		if (!tmppage)
++			return -ENOMEM;
++		set_page_private(tmppage, Z_EROFS_SHORTLIVED_PAGE);
++		copy_highpage(tmppage, rq->in[j]);
++		rq->in[j] = tmppage;
++	}
++	return 0;
++}
++#endif
+ 
+ const struct z_erofs_decompressor erofs_decompressors[] = {
+ 	[Z_EROFS_COMPRESSION_SHIFTED] = {
+@@ -373,6 +458,13 @@
+ 		.name = "deflate"
+ 	},
+ #endif
++#ifdef CONFIG_EROFS_FS_ZIP_ZSTD
++	[Z_EROFS_COMPRESSION_ZSTD] = {
++		.config = z_erofs_load_zstd_config,
++		.decompress = z_erofs_zstd_decompress,
++		.name = "zstd",
++	},
++#endif
+ };
+ 
+ int z_erofs_parse_cfgs(struct super_block *sb, struct erofs_super_block *dsb)
+diff --git a/fs/erofs/internal.h b/fs/erofs/internal.h
+index 759170b1c2b473c1b503a1cbbd7a2eb586b0ca99..46d5ab0c9dc2a657c77c48537803cd3b523c2a76 100644
+--- a/fs/erofs/internal.h
++++ b/fs/erofs/internal.h
+@@ -498,6 +498,14 @@
+ static inline int z_erofs_deflate_exit(void) { return 0; }
+ #endif	/* !CONFIG_EROFS_FS_ZIP_DEFLATE */
+ 
++#ifdef CONFIG_EROFS_FS_ZIP_ZSTD
++int __init z_erofs_zstd_init(void);
++void z_erofs_zstd_exit(void);
++#else
++static inline int z_erofs_zstd_init(void) { return 0; }
++static inline void z_erofs_zstd_exit(void) {}
++#endif	/* !CONFIG_EROFS_FS_ZIP_ZSTD */
++
+ #ifdef CONFIG_EROFS_FS_ONDEMAND
+ int erofs_fscache_register_fs(struct super_block *sb);
+ void erofs_fscache_unregister_fs(struct super_block *sb);
+diff --git a/fs/erofs/super.c b/fs/erofs/super.c
+index 901f803db678681999c4f42baada4bece71ccbe1..d65a4d6fa31dc018c7aaf221de4055bcb0abbe81 100644
+--- a/fs/erofs/super.c
++++ b/fs/erofs/super.c
+@@ -856,6 +856,10 @@
+ 	if (err)
+ 		goto deflate_err;
+ 
++	err = z_erofs_zstd_init();
++	if (err)
++		goto zstd_err;
++
+ 	err = z_erofs_gbuf_init();
+ 	if (err)
+ 		goto gbuf_err;
+@@ -881,6 +885,8 @@
+ zip_err:
+ 	z_erofs_gbuf_exit();
+ gbuf_err:
++	z_erofs_zstd_exit();
++zstd_err:
+ 	z_erofs_deflate_exit();
+ deflate_err:
+ 	z_erofs_lzma_exit();
+@@ -900,6 +906,7 @@
+ 
+ 	erofs_exit_sysfs();
+ 	z_erofs_exit_zip_subsystem();
++	z_erofs_zstd_exit();
+ 	z_erofs_deflate_exit();
+ 	z_erofs_lzma_exit();
+ 	erofs_exit_shrinker();
+diff --git a/fs/erofs/decompressor_zstd.c b/fs/erofs/decompressor_zstd.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd344397e8f3c07a668df2d7d79d498b43ea3783
+--- /dev/null
++++ b/fs/erofs/decompressor_zstd.c
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include <linux/zstd.h>
++#include "compress.h"
++
++struct z_erofs_zstd {
++	struct z_erofs_zstd *next;
++	u8 bounce[PAGE_SIZE];
++	void *wksp;
++	unsigned int wkspsz;
++};
++
++static DEFINE_SPINLOCK(z_erofs_zstd_lock);
++static unsigned int z_erofs_zstd_max_dictsize;
++static unsigned int z_erofs_zstd_nstrms, z_erofs_zstd_avail_strms;
++static struct z_erofs_zstd *z_erofs_zstd_head;
++static DECLARE_WAIT_QUEUE_HEAD(z_erofs_zstd_wq);
++
++module_param_named(zstd_streams, z_erofs_zstd_nstrms, uint, 0444);
++
++static struct z_erofs_zstd *z_erofs_isolate_strms(bool all)
++{
++	struct z_erofs_zstd *strm;
++
++again:
++	spin_lock(&z_erofs_zstd_lock);
++	strm = z_erofs_zstd_head;
++	if (!strm) {
++		spin_unlock(&z_erofs_zstd_lock);
++		wait_event(z_erofs_zstd_wq, READ_ONCE(z_erofs_zstd_head));
++		goto again;
++	}
++	z_erofs_zstd_head = all ? NULL : strm->next;
++	spin_unlock(&z_erofs_zstd_lock);
++	return strm;
++}
++
++void z_erofs_zstd_exit(void)
++{
++	while (z_erofs_zstd_avail_strms) {
++		struct z_erofs_zstd *strm, *n;
++
++		for (strm = z_erofs_isolate_strms(true); strm; strm = n) {
++			n = strm->next;
++
++			kvfree(strm->wksp);
++			kfree(strm);
++			--z_erofs_zstd_avail_strms;
++		}
++	}
++}
++
++int __init z_erofs_zstd_init(void)
++{
++	/* by default, use # of possible CPUs instead */
++	if (!z_erofs_zstd_nstrms)
++		z_erofs_zstd_nstrms = num_possible_cpus();
++
++	for (; z_erofs_zstd_avail_strms < z_erofs_zstd_nstrms;
++	     ++z_erofs_zstd_avail_strms) {
++		struct z_erofs_zstd *strm;
++
++		strm = kzalloc(sizeof(*strm), GFP_KERNEL);
++		if (!strm) {
++			z_erofs_zstd_exit();
++			return -ENOMEM;
++		}
++		spin_lock(&z_erofs_zstd_lock);
++		strm->next = z_erofs_zstd_head;
++		z_erofs_zstd_head = strm;
++		spin_unlock(&z_erofs_zstd_lock);
++	}
++	return 0;
++}
++
++int z_erofs_load_zstd_config(struct super_block *sb,
++			struct erofs_super_block *dsb, void *data, int size)
++{
++	static DEFINE_MUTEX(zstd_resize_mutex);
++	struct z_erofs_zstd_cfgs *zstd = data;
++	unsigned int dict_size, wkspsz;
++	struct z_erofs_zstd *strm, *head = NULL;
++	void *wksp;
++
++	if (!zstd || size < sizeof(struct z_erofs_zstd_cfgs) || zstd->format) {
++		erofs_err(sb, "unsupported zstd format, size=%u", size);
++		return -EINVAL;
++	}
++
++	if (zstd->windowlog > ilog2(Z_EROFS_ZSTD_MAX_DICT_SIZE) - 10) {
++		erofs_err(sb, "unsupported zstd window log %u", zstd->windowlog);
++		return -EINVAL;
++	}
++	dict_size = 1U << (zstd->windowlog + 10);
++
++	/* in case 2 z_erofs_load_zstd_config() race to avoid deadlock */
++	mutex_lock(&zstd_resize_mutex);
++	if (z_erofs_zstd_max_dictsize >= dict_size) {
++		mutex_unlock(&zstd_resize_mutex);
++		return 0;
++	}
++
++	/* 1. collect/isolate all streams for the following check */
++	while (z_erofs_zstd_avail_strms) {
++		struct z_erofs_zstd *n;
++
++		for (strm = z_erofs_isolate_strms(true); strm; strm = n) {
++			n = strm->next;
++			strm->next = head;
++			head = strm;
++			--z_erofs_zstd_avail_strms;
++		}
++	}
++
++	/* 2. walk each isolated stream and grow max dict_size if needed */
++	wkspsz = zstd_dstream_workspace_bound(dict_size);
++	for (strm = head; strm; strm = strm->next) {
++		wksp = kvmalloc(wkspsz, GFP_KERNEL);
++		if (!wksp)
++			break;
++		kvfree(strm->wksp);
++		strm->wksp = wksp;
++		strm->wkspsz = wkspsz;
++	}
++
++	/* 3. push back all to the global list and update max dict_size */
++	spin_lock(&z_erofs_zstd_lock);
++	DBG_BUGON(z_erofs_zstd_head);
++	z_erofs_zstd_head = head;
++	spin_unlock(&z_erofs_zstd_lock);
++	z_erofs_zstd_avail_strms = z_erofs_zstd_nstrms;
++	wake_up_all(&z_erofs_zstd_wq);
++	if (!strm)
++		z_erofs_zstd_max_dictsize = dict_size;
++	mutex_unlock(&zstd_resize_mutex);
++	return strm ? -ENOMEM : 0;
++}
++
++int z_erofs_zstd_decompress(struct z_erofs_decompress_req *rq,
++				   struct page **pgpl)
++{
++	struct super_block *sb = rq->sb;
++	struct z_erofs_stream_dctx dctx = {
++		.rq = rq,
++		.inpages = PAGE_ALIGN(rq->inputsize) >> PAGE_SHIFT,
++		.outpages = PAGE_ALIGN(rq->pageofs_out + rq->outputsize)
++				>> PAGE_SHIFT,
++		.no = -1, .ni = 0,
++	};
++	zstd_in_buffer in_buf = { NULL, 0, 0 };
++	zstd_out_buffer out_buf = { NULL, 0, 0 };
++	struct z_erofs_zstd *strm;
++	zstd_dstream *stream;
++	int zerr, err;
++
++	/* 1. get the exact compressed size */
++	dctx.kin = kmap_local_page(*rq->in);
++	err = z_erofs_fixup_insize(rq, dctx.kin + rq->pageofs_in,
++			min(rq->inputsize, sb->s_blocksize - rq->pageofs_in));
++	if (err) {
++		kunmap_local(dctx.kin);
++		return err;
++	}
++
++	/* 2. get an available ZSTD context */
++	strm = z_erofs_isolate_strms(false);
++
++	/* 3. multi-call decompress */
++	stream = zstd_init_dstream(z_erofs_zstd_max_dictsize, strm->wksp, strm->wkspsz);
++	if (!stream) {
++		err = -EIO;
++		goto failed_zinit;
++	}
++
++	rq->fillgaps = true;	/* ZSTD doesn't support NULL output buffer */
++	in_buf.size = min_t(u32, rq->inputsize, PAGE_SIZE - rq->pageofs_in);
++	rq->inputsize -= in_buf.size;
++	in_buf.src = dctx.kin + rq->pageofs_in;
++	dctx.bounce = strm->bounce;
++
++	do {
++		dctx.avail_out = out_buf.size - out_buf.pos;
++		dctx.inbuf_sz = in_buf.size;
++		dctx.inbuf_pos = in_buf.pos;
++		err = z_erofs_stream_switch_bufs(&dctx, &out_buf.dst,
++						 (void **)&in_buf.src, pgpl);
++		if (err)
++			break;
++
++		if (out_buf.size == out_buf.pos) {
++			out_buf.size = dctx.avail_out;
++			out_buf.pos = 0;
++		}
++		in_buf.size = dctx.inbuf_sz;
++		in_buf.pos = dctx.inbuf_pos;
++
++		zerr = zstd_decompress_stream(stream, &out_buf, &in_buf);
++		if (zstd_is_error(zerr) || (!zerr && rq->outputsize)) {
++			erofs_err(sb, "failed to decompress in[%u] out[%u]: %s",
++				  rq->inputsize, rq->outputsize,
++				  zerr ? zstd_get_error_name(zerr) : "unexpected end of stream");
++			err = -EFSCORRUPTED;
++			break;
++		}
++	} while (rq->outputsize || out_buf.pos < out_buf.size);
++
++	if (dctx.kout)
++		kunmap_local(dctx.kout);
++failed_zinit:
++	kunmap_local(dctx.kin);
++	/* 4. push back ZSTD stream context to the global list */
++	spin_lock(&z_erofs_zstd_lock);
++	strm->next = z_erofs_zstd_head;
++	z_erofs_zstd_head = strm;
++	spin_unlock(&z_erofs_zstd_lock);
++	wake_up(&z_erofs_zstd_wq);
++	return err;
++}

@@ -1,0 +1,82 @@
+{
+  "component": "Rootless EROFS read-only standard Zstandard compatibility",
+  "not_verified": [
+    "whole Image or module rebuild",
+    "full new KMI",
+    "mounted ColorOS filesystem",
+    "actual target ROM filesystem codec",
+    "physical device",
+    "performance"
+  ],
+  "oneplus": {
+    "config": "CONFIG_EROFS_FS_ZIP_ZSTD=y",
+    "donor_blobs": {
+      "Kconfig": "6ea60661fa55bcf2ead09bb71b33c92c21270269",
+      "Makefile": "4331d53c7109550a0518f2ed8df456deecdd2f8c",
+      "compress.h": "7bfe251680ec028d33c4ca36f2ed43c1fa27497f",
+      "decompressor.c": "dc61a6a8f696527ad2baa24801a85111b07c4f7f",
+      "decompressor_zstd.c": "7e177304967e19ecd1ab009c701200165f9d9246",
+      "erofs_fs.h": "c8f2ae845bd29e84a5bf2739f49971370f8db15a"
+    },
+    "gki_config_blob": "f79304a005c3bff0408aeb1fe18df93daeadc893",
+    "kernel_commit": "4f5102fdbc811bcc0fd952daaa584db66d40c725",
+    "new_blobs": {
+      "Kconfig": "3f55a6f2d57a008c3c7ac03246924741bb608ff2",
+      "Makefile": "097d672e6b14379fff1a2fef6030d1270b6e7252",
+      "compress.h": "5dce6394b17431ed75209ad93dbeb1e2782fc2f3",
+      "decompressor.c": "c129cc0f39565a31ade77b98d2d88e8294954fd3",
+      "decompressor_zstd.c": "bd344397e8f3c07a668df2d7d79d498b43ea3783",
+      "erofs_fs.h": "4bc11602aac86a6c8c5a42ce8bbcf88baf9d072a",
+      "internal.h": "46d5ab0c9dc2a657c77c48537803cd3b523c2a76",
+      "super.c": "d65a4d6fa31dc018c7aaf221de4055bcb0abbe81"
+    },
+    "old_blobs": {
+      "Kconfig": "bedb31517c445aae51aef5be1b92901630a42871",
+      "Makefile": "20d1ec42244354820fe50416690df62d8f3c332c",
+      "compress.h": "7cc5841577b240f90f9a623e64adc87c3fb24982",
+      "decompressor.c": "274d21f8fecf425926d6742138bbe3fef9f85174",
+      "erofs_fs.h": "a03ec70ba6f29d14ec93d52645b7ff706ea51867",
+      "internal.h": "759170b1c2b473c1b503a1cbbd7a2eb586b0ca99",
+      "super.c": "901f803db678681999c4f42baada4bece71ccbe1"
+    },
+    "patch_sha256": "d14bb8fe668202adeb931bb4babe78fc99e77aa6ad69f66d93759e665d2b72a1",
+    "selection": "arch/arm64/configs/gki_defconfig:703-705"
+  },
+  "scope": "On-disk algorithm 3 and standard six-byte configuration; existing codecs and filesystem permissions unchanged. No image creation or write support.",
+  "target": {
+    "kernel_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+    "nova_changed": false,
+    "preceding_recipe_tree": "f88ced4e700a09e35f36ad7787ed44bf14d122e7",
+    "release": "6.6.165-4k-marble-cos"
+  },
+  "verified": {
+    "arm64": {
+      "command_scope": "olddefconfig; make fs/erofs/; ld.lld -r --whole-archive fs/erofs/built-in.a",
+      "disabled_contains_zstd_dependency": false,
+      "disabled_object_sha256": "5e310ca7ef45672b9250f78edbe726c78c8dcb1c42e115084984ed45fbb1eeb4",
+      "disabled_symbols": [
+        "z_erofs_lz4_decompress"
+      ],
+      "enabled_config_sha256": "ec4eec1fee972ab3d66101afc01a01e066e093c4b39daff6af2acca010c7c024",
+      "enabled_object_sha256": "81354b0395a2eeb2dc610a85085c040e048ac01256176dcbbd873964adf43bda",
+      "enabled_symbols": [
+        "z_erofs_lz4_decompress",
+        "z_erofs_zstd_decompress",
+        "z_erofs_zstd_init"
+      ],
+      "existing_erofs_ksymtab_unchanged": true,
+      "finished_utc": "2026-12-18T13:33:37Z",
+      "toolchain": "Android Clang r510928, ThinLTO/CFI"
+    },
+    "host": {
+      "implementation": "actual decoder, page switching and 6.6 fixup, with host page shims and libzstd 1.5.7",
+      "input": "valid frames only; byte comparison against original data",
+      "legal_overlap": 4,
+      "multi_input": 10,
+      "output_gaps": 2,
+      "partial_read": 6,
+      "sanitizers": "ASan and UBSan, host leak sanitizer disabled",
+      "streams": 18
+    }
+  }
+}
