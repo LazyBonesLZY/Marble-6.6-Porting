@@ -128,6 +128,19 @@ pushable 任务的源，即使加锁后候选对目标不合格也会放弃。
 
 ## 存储和电源
 
+### OPlus 电池只读：battery_fcc
+
+新增 /sys/class/oplus_chg/battery/battery_fcc（0444）。读取 Marble QTI 整包电量计
+自己的 CHARGE_FULL（学习后的满充容量），按 OPlus ABI 从微安时转整毫安时。
+与现有 design_capacity 的厂家设计值明确分开。不把相对库仑计当绝对剩余容量，
+不模仿供体的专属计量校正，也不写充电器、学习参数、温控、限制值或策略。
+
+[生产 C 辅助函数的 8,195 个主机转换边界和事务错误检查](../verification/test-coloros-oplus-battery-telemetry.py)；
+供体源码接口已核，隔离 QTI ARM64 组合模块重新链接与 103 CRC/3 导出实证见
+[构建证据](../verification/coloros-oplus-battery-fcc.json)。这不证明 ColorOS HAL 已读取
+或真机电池学习值已验证。
+
+
 ### 普通 I/O 提交：减少 I/O cgroup 的空队列对象
 
 [OnePlus SM8850 Common 的 I/O priority 路径](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/block/blk-ioprio.c#L134-L174)

@@ -136,6 +136,7 @@ rootless)
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-storage-ufs.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-storage-block.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-telemetry.patch"
+    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-fcc.patch"
     ;;
 *) exit 2 ;;
 esac

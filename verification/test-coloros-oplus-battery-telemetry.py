@@ -59,6 +59,7 @@ struct battery_charger_req_msg { struct hdr_stub hdr; u32 property_id, battery_i
 struct response { u32 property_id, value; };
 struct class { int live; };
 struct device { void *data; };
+struct device_attribute;
 struct psy_state { struct device *psy; u32 prop_count, opcode_get; };
 struct battery_chg_dev {
     struct device *dev, *oplus_battery_dev;
@@ -194,6 +195,18 @@ int main(void)
     assert(oplus_battery_metric(&child, BATT_CHG_FULL_DESIGN, out) == 5 && !strcmp(out, "4999\n") &&
            sent_property == BATT_CHG_FULL_DESIGN);
 
+    response_value = 4687999;
+    assert(battery_fcc_show(&child, NULL, out) == 5 && !strcmp(out, "4687\n") &&
+           sent_property == BATT_CHG_FULL);
+    response_value = 5100550;
+    assert(battery_fcc_show(&child, NULL, out) == 5 && !strcmp(out, "5100\n"));
+    for (u32 n = 0; n < 8192; n++) {
+        int expected = n < 1000 ? -ENODATA : (int)(n / 1000);
+        assert(oplus_battery_decode(BATT_CHG_FULL, n) == expected);
+    }
+    assert(oplus_battery_decode(BATT_CHG_FULL, INT_MAX) == INT_MAX / 1000);
+    assert(oplus_battery_decode(BATT_CHG_FULL, INT_MAX + 1U) == -ENODATA);
+    assert(oplus_battery_decode(BATT_CHG_FULL, UINT32_MAX) == -ENODATA);
     u32 cases[] = {0, 1, 100, 101, INT_MAX, INT_MAX + 1U, UINT32_MAX};
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         u32 n = cases[i];
@@ -213,40 +226,48 @@ int main(void)
         memset(out, 0x55, sizeof(out));
         assert(oplus_battery_metric(&child, BATT_SOH, out) == failures[mode - 1] && out[0] == 0x55);
         assert(!provider.rw_lock && !provider.state_sem);
+        memset(out, 85, sizeof(out));
+        assert(battery_fcc_show(&child, NULL, out) == failures[mode - 1] && out[0] == 85);
     }
     mode = OK;
     int before = txs;
     provider.state = 0;
     assert(oplus_battery_metric(&child, BATT_SOH, out) == -ENOTCONN && txs == before);
+    assert(battery_fcc_show(&child, NULL, out) == -ENOTCONN && txs == before);
     assert(read_property_id(&provider, p, BATT_SOH) == 0 && txs == before);
     provider.state = 1; provider.initialized = false;
     assert(oplus_battery_metric(&child, BATT_SOH, out) == -ENOTCONN && txs == before);
     provider.initialized = true; provider.debug_battery_detected = provider.block_tx = true;
     assert(oplus_battery_metric(&child, BATT_SOH, out) == -EAGAIN && txs == before);
     assert(read_property_id(&provider, p, BATT_SOH) == 0 && txs == before);
+    assert(battery_fcc_show(&child, NULL, out) == -EAGAIN && txs == before);
     provider.debug_battery_detected = provider.block_tx = false;
     p->prop_count = BATT_SOH;
     assert(oplus_battery_metric(&child, BATT_SOH, out) == -EOPNOTSUPP && txs == before);
+    p->prop_count = BATT_CHG_FULL;
+    assert(battery_fcc_show(&child, NULL, out) == -EOPNOTSUPP && txs == before);
     p->prop_count = BATT_PROP_MAX;
     assert(oplus_battery_metric(&child, BATT_SOH, out) == 3 && !strcmp(out, "99\n") && txs == before + 1);
 
     oplus_battery_unregister(&provider);
     assert(!object.live && !live_devices);
-    puts("PASS: three exact payloads, 24 decode boundaries, strict vs legacy replies, optional registration and drain order");
+    puts("PASS: four original-name readings, 8195 FCC conversion boundaries, stale/missing/blocked transport rejection and existing lifecycle");
     return 0;
 }
 """
 order = ("battery_chg_xfer", "battery_read_property", "read_property_id",
-         "oplus_battery_decode", "oplus_battery_metric", "oplus_battery_register",
+         "oplus_battery_decode", "oplus_battery_metric", "battery_fcc_show", "oplus_battery_register",
          "oplus_battery_unregister")
 unit = (props + "\n" + shim + "\n" +
         "static void accept_reply(struct battery_chg_dev *bcdev, struct response *resp_msg, unsigned int len){\n"
         + callback + "\n}\n" + "\n".join(map(function, order)) + "\n" + end)
+assert "static DEVICE_ATTR_RO(battery_fcc);" in src
+assert "&dev_attr_battery_fcc.attr," in src
 with TemporaryDirectory(prefix="oplus-batt-host-") as tmp:
     f = Path(tmp) / "check.c"
     exe = Path(tmp) / "check"
     f.write_text(unit)
     subprocess.run(shlex.split(os.environ.get("CC", "cc")) +
-                   ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-O2", "-g",
+                   ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-Wno-unused-parameter", "-O2", "-g",
                     "-fsanitize=undefined", "-fno-sanitize-recover=all", str(f), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)

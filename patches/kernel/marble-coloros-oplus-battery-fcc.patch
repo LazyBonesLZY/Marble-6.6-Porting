@@ -1,0 +1,45 @@
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -545,6 +545,7 @@
+ 			if (len == sizeof(*resp_msg) &&
+ 			    (resp_msg->property_id == BATT_SOH ||
+ 			     resp_msg->property_id == BATT_CYCLE_COUNT ||
++			     resp_msg->property_id == BATT_CHG_FULL ||
+ 			     resp_msg->property_id == BATT_CHG_FULL_DESIGN))
+ 				atomic64_set(&bcdev->oplus_battery_reply,
+ 					((u64)(resp_msg->property_id + 1) << 32) |
+@@ -1532,8 +1533,9 @@
+ 		return raw > 0 && raw <= 100 ? (int)raw : -ENODATA;
+ 	case BATT_CYCLE_COUNT:
+ 		return raw <= INT_MAX ? (int)raw : -ENODATA;
++	case BATT_CHG_FULL:
+ 	case BATT_CHG_FULL_DESIGN:
+-		/* power_supply reports uAh; the OPlus design_capacity ABI is mAh. */
++		/* Native charge values use uAh; OPlus exports integer mAh. */
+ 		return raw >= 1000 && raw <= INT_MAX ? (int)(raw / 1000) : -ENODATA;
+ 	default:
+ 		return -EINVAL;
+@@ -1571,6 +1573,14 @@
+ }
+ static DEVICE_ATTR_RO(battery_cc);
+ 
++static ssize_t battery_fcc_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	/* Use the pack gauge's learned full charge, not the nameplate. */
++	return oplus_battery_metric(dev, BATT_CHG_FULL, buf);
++}
++static DEVICE_ATTR_RO(battery_fcc);
++
+ static ssize_t design_capacity_show(struct device *dev,
+ 				    struct device_attribute *attr, char *buf)
+ {
+@@ -1581,6 +1591,7 @@
+ static struct attribute *oplus_battery_attrs[] = {
+ 	&dev_attr_battery_soh.attr,
+ 	&dev_attr_battery_cc.attr,
++	&dev_attr_battery_fcc.attr,
+ 	&dev_attr_design_capacity.attr,
+ 	NULL,
+ };

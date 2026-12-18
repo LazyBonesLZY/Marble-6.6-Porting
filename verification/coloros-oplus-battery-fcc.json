@@ -1,0 +1,42 @@
+{
+  "current_exact_C_host_replay": "PASS: four original-name readings, 8195 FCC conversion boundaries, stale/missing/blocked transport rejection and existing lifecycle",
+  "driver": "native Xiaomi QTI battery charger",
+  "independent_native_compound_rebuild": {
+    "before_after_strict_crc_equal": true,
+    "donor_configfs_blob": "34f0e0bfc7ac4be2c02089f8316d4d18f04f953c",
+    "donor_gauge_blob": "f64aa1745f7c838de8b69e474715e20d53b68bcb",
+    "metadata": [
+      "depends=qti_pmic_glink,panel_event_notifier",
+      "name=qti_battery_charger_main",
+      "vermagic=6.6.165-android15-8-g6441197c8e00-4k SMP preempt mod_unload modversions aarch64"
+    ],
+    "module": "qti_battery_charger_main.ko",
+    "module_sha256": "7d34378dac9782f9c0e8685a86fc1ba04df5cfd33aa385e09647df187bba40e6",
+    "module_size": 822528,
+    "native_source_blob": "ddf680a03ec6387aaf4c5fba3c1870f3916aeeb5",
+    "patch_sha256": "9e33880938251acad55efc2ba19eecbb0dc204c2a4d36d0aa98c9889cf1ba8f1",
+    "recomputed_native_charger_genksyms_matches": true,
+    "same_effective_configuration_baseline_sha256": "b847217bd19dde969d8f777f8d7a57c8e5a2ea0230b36cba94a275ef3164bd6c",
+    "scope": "Isolated rebuild of production compound QTI .ko (original Xiaomi object plus changed QTI unit), recomputed genksyms, native strict modpost and same compiler/KMI; not signed, installed, packaged, hardware tested, or a whole Image build. Compare two private rebuilds from the same current headers.",
+    "shared_prior_module_uses_different_earlier_release": true,
+    "symvers_sha256": "9c9b0da2ed176e6bf5808a7a32f6a6fb982a7e4105cac318603f8d9e66aa3f7a",
+    "verified_crc_imports": 103,
+    "verified_exports": [
+      "0x696c9e5f\tregister_hboost_event_notifier\tdrivers/power/supply/qti_battery_charger_main\tEXPORT_SYMBOL\t",
+      "0x16d662d9\tunregister_hboost_event_notifier\tdrivers/power/supply/qti_battery_charger_main\tEXPORT_SYMBOL\t",
+      "0x81c0a761\tqti_battery_charger_get_prop\tdrivers/power/supply/qti_battery_charger_main\tEXPORT_SYMBOL\t"
+    ]
+  },
+  "interface": "/sys/class/oplus_chg/battery/battery_fcc",
+  "kernel_native_source_sha256": "76013b85229667b7ffd2df94f7a676fdc0d97126b2e66ce81e6bd73ae6d47870",
+  "not_implemented": [
+    "OnePlus gauge coefficients",
+    "charge state/control",
+    "battery_rm alias"
+  ],
+  "permissions": "0444 (same scheme as prior native compatibility readings)",
+  "property": "BATT_CHG_FULL",
+  "real_device_confirmed": false,
+  "same_product_full_image_this_change": false,
+  "units": "native uAh -> integral mAh; no capacity-control writes"
+}
