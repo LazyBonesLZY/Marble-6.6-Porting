@@ -179,3 +179,35 @@ early 归档不是 vendor_boot 镜像；目标底包的加载表、SELinux 路�
 `python3 verification/test-coloros-oplus-ufs.py <内核树>` 可复验生产回调的
 主机统计、CSV、注册失败回收和窗口换代。
 [模块与内建功能覆盖表](OPLUS-COLOROS-COVERAGE.zh.md) 区分原厂实现和目前适配状态。
+
+
+## ColorOS：原名电池只读状态
+
+Rootless 的 **CONFIG_OPLUS_BATTERY_TELEMETRY=y** 在已有的
+**qti_battery_charger_main.ko** 中接入 **/sys/class/oplus_chg/battery/**。
+只增加下列三个只读属性，不加载独立的 OPlus 充电控制驱动：
+
+| 原名 | Marble 的真实来源 | 返回 |
+| --- | --- | --- |
+| battery_soh | QTI BATT_SOH，原生 state_of_health 使用同一项 | 1–100 的健康百分比 |
+| battery_cc | QTI BATT_CYCLE_COUNT，原生 power_supply 的循环数 | 非负生命周期循环次数，含真实的 0 |
+| design_capacity | QTI BATT_CHG_FULL_DESIGN，原生 CHARGE_FULL_DESIGN | 将 Linux 的微安时换算为整数毫安时 |
+
+[OnePlus SM8850 原版的节点实现](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/oplus_configfs.c#L723-L781)、
+[相同 class 与 battery 目录](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/oplus_configfs.c#L4909-L4934)、
+[实际 Qualcomm 充电产品选项](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/bazel/defconfig/oplus_canoe_perf_config.bzl)
+和 [Linux power-supply 单位](https://docs.kernel.org/6.6/power/power_supply_class.html)
+是名称、语义和单位依据。Marble 用已存在、在 QTI 设备范围内的三个属性，
+不复制 OPlus 多电芯权重、SOH/FCC 系数，不从百分比或别的供应商计数反推。
+
+读数沿用 QTI 的串行 PMIC GLINK 读事务，必须收到同属性的正常响应才显示，
+链路不可用、命令被原驱动阻止、无有效响应或不可信数值会返回错误，不填
+100% 或缺省容量。已有原生接口的断连缓存行为不变；新入口不在 probe
+时额外查询硬件。兼容目录注册失败不阻止原生充电，卸载时先撤掉并等待
+读者再拆原生 provider。未改限流、充电协议、充电认证、温控、快速充电
+或固件。未代替 oplus_charger_present 启动字符串，没有增加
+battery_fcc、battery_rm 或可写控制节点。保留 Nova 原配置。
+
+主机用实际本批代码核对事务返回、数据单位和注册清理；ARM64 编译结果
+见 [验证记录](../verification/coloros-oplus-battery-telemetry-build.json)。
+目标底包的 SELinux 路径、Health HAL 读取及物理电池数值未上机验收。

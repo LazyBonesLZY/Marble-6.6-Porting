@@ -95,6 +95,7 @@ def build(stage):
         required.update({"CONFIG_OPLUS_SYNC_FENCE=y", "CONFIG_DMA_FENCE_SW_TIMELINE=y",
                          "CONFIG_OPLUS_JANK_FREQ_DURATION=y", "CONFIG_OPLUS_JANK_CPU_LOAD=y",
                          "CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS=m",
+                         "CONFIG_OPLUS_BATTERY_TELEMETRY=y", "CONFIG_QTI_BATTERY_CHARGER=m",
                          "CONFIG_SCSI_UFSHCD=y", "CONFIG_ANDROID_VENDOR_HOOKS=y",
                          "# CONFIG_SW_SYNC is not set"})
     if required - actual:

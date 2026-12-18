@@ -14,7 +14,7 @@
 | 内存和压缩 | ShmemSwapped、真实 zstdn 已接入 rootless；默认 lz4 未变。另有保持原默认的 Marble 内存优化。 | 不把 zstdn_o、整个 mm_osvelte 或 hybridswap 作为完成；沿实际原厂依赖逐项查证。 |
 | UFS | 原名 oplus_bsp_storage_io_metrics.ko 接入十个 UFS 读入口；未移植 block/F2FS 和调试控制。 | 需比对 6.6 请求切片完成、重试和计时所有权，不能写覆盖原生块层 io_start_time_ns。 |
 | 其他存储/工作队列 | 独立 storage_log、oplus_wq_dynamic_priority 尚未移植。 | storage_log 源码创建 /proc/storage/buf_log，和 UFS 统计不同，不能假定可复用其开放的原版访问。工作队列需先证明原生可用的类型化入口、真实影响和无宿主冲突。 |
-| 充电、电池、USB | 保留 Xiaomi/QTI 驱动、PMIC/GLINK、温度和限流；未替换充电栈。 | 原名 oplus_charger_present 是启动/模块字符串，不等于 USB ONLINE。真正充电 v2 环节逐项确认硬件和提供者后再接准确的非控制读取路径。 |
+| 充电、电池、USB | 原名 battery_soh、battery_cc、design_capacity 接入已有 QTI 读事务；保留 Xiaomi/QTI、温度和限流，未替换充电栈。 | 原名 oplus_charger_present 是启动/模块字符串，不等于 USB ONLINE。真正充电 v2 环节逐项确认硬件和提供者后再接准确的非控制读取路径。 |
 
 ## 调度层次
 
