@@ -126,6 +126,18 @@ pushable 任务的源，即使加锁后候选对目标不合格也会放弃。
 已通过。主机事件是模拟，不是真机后台卡顿数据；不是完整 mm_osvelte，
 不新增同名空节点，也不默认开启 WBT 或要求 ROM 改用 cgroup v2。
 
+## 网络：原生 FQ 冷流记录回收
+
+参考 [OnePlus SM8850 Common FQ](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/net/sched/sch_fq.c)
+和 [其对应的上游改动](https://github.com/torvalds/linux/commit/8f6c4ff9e0522da9313fbff5295ae208af679fed)。
+Marble 只在应用原 FQ 队列且查找冷流第一次未命中时，沿当前桶复用原来的过期、
+已脱离记录回收，至多八个。成功删除会重新确定树的插入位置。保留原来的高阈值
+回收、已命中以及急迫控制包路径，不碰速率、优先级、包、权限、路由、软硬件配置或
+默认队列，也不改变 CUBIC/BBR。这不补齐 oplus_network_tuning 私有接口，无法证明
+指定 ColorOS ROM 当前启用该队列，更无真机网络提速结论。
+
+[源码级复验和 ARM64 证据](../verification/marble-oplus-fq-cold-bucket-gc.json)。
+
 ## 存储和电源
 
 ### OPlus 电池只读：battery_fcc

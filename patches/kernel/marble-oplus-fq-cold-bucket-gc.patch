@@ -1,0 +1,68 @@
+diff --git a/net/sched/sch_fq.c b/net/sched/sch_fq.c
+--- a/net/sched/sch_fq.c
++++ b/net/sched/sch_fq.c
+@@ -222,7 +222,7 @@
+ 	       time_after(jiffies, f->age + FQ_GC_AGE);
+ }
+ 
+-static void fq_gc(struct fq_sched_data *q,
++static bool fq_gc(struct fq_sched_data *q,
+ 		  struct rb_root *root,
+ 		  struct sock *sk)
+ {
+@@ -253,7 +253,7 @@
+ 	}
+ 
+ 	if (!fcnt)
+-		return;
++		return false;
+ 
+ 	for (i = fcnt; i > 0; ) {
+ 		f = tofree[--i];
+@@ -264,6 +264,7 @@
+ 	q->stat_gc_flows += fcnt;
+ 
+ 	kmem_cache_free_bulk(fq_flow_cachep, fcnt, tofree);
++	return true;
+ }
+ 
+ static struct fq_flow *fq_classify(struct sk_buff *skb, struct fq_sched_data *q)
+@@ -272,6 +273,7 @@
+ 	struct sock *sk = skb->sk;
+ 	struct rb_root *root;
+ 	struct fq_flow *f;
++	bool gc_done;
+ 
+ 	/* warning: no starvation prevention... */
+ 	if (unlikely((skb->priority & TC_PRIO_MAX) == TC_PRIO_CONTROL))
+@@ -309,10 +311,12 @@
+ 
+ 	root = &q->fq_root[hash_ptr(sk, q->fq_trees_log)];
+ 
+-	if (q->flows >= (2U << q->fq_trees_log) &&
+-	    q->inactive_flows > q->flows/2)
++	gc_done = q->flows >= (2U << q->fq_trees_log) &&
++		  q->inactive_flows > q->flows / 2;
++	if (gc_done)
+ 		fq_gc(q, root, sk);
+ 
++lookup:
+ 	p = &root->rb_node;
+ 	parent = NULL;
+ 	while (*p) {
+@@ -344,6 +348,15 @@
+ 			p = &parent->rb_left;
+ 	}
+ 
++	/* Below the normal GC threshold, reclaim old detached flows only
++	 * on a miss. An erase invalidates the insertion slot, so find it
++	 * again before linking the new flow. Keep ordinary hits single-pass.
++	 */
++	if (!gc_done && q->inactive_flows && fq_gc(q, root, sk)) {
++		gc_done = true;
++		goto lookup;
++	}
++
+ 	f = kmem_cache_zalloc(fq_flow_cachep, GFP_ATOMIC | __GFP_NOWARN);
+ 	if (unlikely(!f)) {
+ 		q->stat_allocation_errors++;
