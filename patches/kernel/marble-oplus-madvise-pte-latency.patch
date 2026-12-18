@@ -1,0 +1,61 @@
+diff --git a/mm/madvise.c b/mm/madvise.c
+index a7fc6490b8501e1825c1da581ef020e488e6f357..48fc73dedf7a9b5a656110bc11c6c13ed35c6b0a 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -362,6 +362,7 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
+ 	struct folio *folio = NULL;
+ 	LIST_HEAD(folio_list);
+ 	bool pageout_anon_only_filter;
++	unsigned int batch_count = 0;
+ 	bool abort_madvise = false;
+ 	int nr;
+ 	swp_entry_t entry;
+@@ -451,13 +452,26 @@ huge_unlock:
+ regular_folio:
+ #endif
+ 	tlb_change_page_size(tlb, PAGE_SIZE);
++restart_pte:
+ 	start_pte = pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
+ 	if (!start_pte)
+-		return 0;
++		goto out_reclaim;
+ 	flush_tlb_batched_pending(mm);
+ 	arch_enter_lazy_mmu_mode();
+ 	for (; addr < end; pte += nr, addr += nr * PAGE_SIZE) {
+ 		bool need_skip = false;
++
++		/* Let other users run without holding this PTE lock. */
++		if (++batch_count == SWAP_CLUSTER_MAX) {
++			batch_count = 0;
++			if (need_resched()) {
++				arch_leave_lazy_mmu_mode();
++				pte_unmap_unlock(start_pte, ptl);
++				cond_resched();
++				goto restart_pte;
++			}
++		}
++
+ 		nr = 1;
+ 		ptent = ptep_get(pte);
+ 
+@@ -466,7 +480,10 @@ regular_folio:
+ 
+ 		if (!pte_present(ptent)) {
+ 			entry = pte_to_swp_entry(ptent);
+-			if (!non_swap_entry(entry))
++			/* Counting a swap entry can take the swap cluster lock. */
++			if (!non_swap_entry(entry) &&
++			    (IS_ENABLED(CONFIG_LOCKDEP) ||
++			     trace_android_vh_madvise_pageout_swap_entry_enabled()))
+ 				trace_android_vh_madvise_pageout_swap_entry(entry,
+ 					swp_swapcount(entry), NULL);
+ 			continue;
+@@ -573,6 +590,8 @@ regular_folio:
+ 		arch_leave_lazy_mmu_mode();
+ 		pte_unmap_unlock(start_pte, ptl);
+ 	}
++out_reclaim:
++	/* A failed remap must still drain any already-isolated folios. */
+ 	if (pageout)
+ 		__reclaim_pages(&folio_list, true, private->private);
+ 	cond_resched();

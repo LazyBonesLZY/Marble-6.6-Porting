@@ -112,6 +112,20 @@ pushable 任务的源，即使加锁后候选对目标不合格也会放弃。
 [ARM64 与 31,432 个主机场景](../verification/marble-walt-newidle-rt-source-retry.json)
 是源码级验证，不是 iOS、完整音频驱动、整内核或实机效果。
 
+#### 内存：后台 cold/pageout 扫描在有调度需求时让出
+
+[OnePlus SM8850 Common 的 MADV_COLD / MADV_PAGEOUT 页表遍历](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/mm/madvise.c#L441-L467)
+按现有 `SWAP_CLUSTER_MAX` 阈值检查该不该让出。Marble 复用自己的锁、
+页表和回收路径：有待调度工作才退出 lazy MMU、放开 PTE 锁，调度后
+从原地址重新映射并读取。重映射失败也用原收尾处理此前已隔离的 folio；
+没有扩展回收范围或改写页的权限、所有权、LMKD、memcg、swap 策略。
+已换出的条目仍向原有观察者传回相同计数；只有无监听且非 LOCKDEP
+调试路径时才跳过为此计数而取得的 swap 锁。
+
+[23,520 个主机扫描场景及真实 ARM64 madvise 对象检查](../verification/marble-oplus-madvise-pte-latency.json)
+已通过。主机事件是模拟，不是真机后台卡顿数据；不是完整 mm_osvelte，
+不新增同名空节点，也不默认开启 WBT 或要求 ROM 改用 cgroup v2。
+
 ## 存储和电源
 
 - [原始 block metrics](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/common/io_metrics/block_metrics.c#L175-L279)

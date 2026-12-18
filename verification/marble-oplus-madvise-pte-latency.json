@@ -1,0 +1,53 @@
+{
+  "arm64": {
+    "linked_aarch64_sha256": "a6b127dff486743ecdfbd2d6e32e04000ea1fe69a4dac939960a136666b925fc",
+    "native_config_sha256": "6db991d5a5a6816af142a411a9dc146f566121816c22350992adc44ea3b2494d",
+    "native_identity": {
+      "android_common_branch": "android15-6.6",
+      "arm64_page_size": 4096,
+      "kbuild_localversion_file": "-android15-8-g40e0bb992c5e-4k",
+      "kernel_release": "6.6.165-android15-8-g40e0bb992c5e-4k",
+      "kernel_version_after_stable_overlay": "6.6.165",
+      "kmi_generation": 8,
+      "official_android_build_number": null,
+      "prepared_component_sources": {},
+      "prepared_source": {
+        "base": "828187e31c110a2b29df6927cf7e07aaaf287242",
+        "commit": "40e0bb992c5ec1adff51946f9a62e88a336fe2d9",
+        "tree": "cae7d8b30251a5567d04f775d45e09ed1757cce6"
+      },
+      "stable_overlay_commit": "0ad7a9343d6d5b101c34035514f78da107e48a81",
+      "stable_overlay_tree": "817611fab6bd61e2e38767e95662e347322a13a8"
+    },
+    "native_madvise_obj_sha256": "58f5c3459f43e92e5e7067a426729a7a99af31f25b739fb2f0d9a19254959555",
+    "native_source_sha256": "ddb712fdf538e76059ff4812c9691f95adb3b3437f18abc5b8352899c8fe8822",
+    "no_full_image_or_device_test": true,
+    "scope": "exact Kbuild native madvise object and ARM64 relocatable link; all genksyms export metadata unchanged"
+  },
+  "changes": [
+    "conditionally reschedule every existing SWAP_CLUSTER_MAX walk steps without the PTE lock",
+    "re-read at the same address; preserve native cleanup on a failed remap",
+    "skip expensive swap observer argument only when unobserved and LOCKDEP is off"
+  ],
+  "host": {
+    "UBSan": true,
+    "exact_subscriber_payloads": 274344,
+    "limitations": "mock base-page scanning and lock/lazy state, not actual page tables or performance",
+    "mock_scan_cases": 23520,
+    "mock_yields": 19280,
+    "nonempty_isolated_remap_failures_drained": 1540
+  },
+  "preserved": [
+    "cold/pageout permission and class checks",
+    "native folio/reclaim policy",
+    "same subscriber payload",
+    "swap/LMKD/writeback defaults",
+    "no public kernel ABI"
+  ],
+  "source": {
+    "isolated_review_diff_sha256": "e25d11c735eba84f8774c86ba7a36517881518e76007b491aafe078ad38fdfe5",
+    "marble_preimage_git_blob_prefix": "a7fc649",
+    "oneplus_common": "4f5102fdbc811bcc0fd952daaa584db66d40c725",
+    "path": "mm/madvise.c#L441-L467"
+  }
+}
