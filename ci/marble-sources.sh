@@ -110,7 +110,9 @@ nova)
     git -C src apply "$repo/$(nova_lock susfs patch)"
     test -f src/fs/susfs.c
     ;;
-rootless) ;;
+rootless)
+    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-sync-fence.patch"
+    ;;
 *) exit 2 ;;
 esac
 cp "$repo/config/kernels/abi_symbollist.raw" src/
@@ -120,6 +122,9 @@ if [ "$VARIANT" = nova ]; then
     fragments+=("$repo/config/kernels/nova-full.fragment")
 fi
 fragments+=("$repo/config/kernels/marble-cos.fragment")
+if [ "$VARIANT" = rootless ]; then
+    fragments+=("$repo/config/kernels/marble-coloros-sync.fragment")
+fi
 # Keep merge_config from inheriting an unrelated output config or prefix.
 KCONFIG_CONFIG="$root/out/.config" CONFIG_=CONFIG_ \
     bash -f src/scripts/kconfig/merge_config.sh -m -O out "${fragments[@]}"

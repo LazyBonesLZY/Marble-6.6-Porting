@@ -1,0 +1,269 @@
+diff --git a/drivers/dma-buf/Kconfig b/drivers/dma-buf/Kconfig
+index e4dc53a364282457e6a85fbc9a09f27ad561c401..f161543b615eedfdd17bd7f5740980cc5f62fdc4 100644
+--- a/drivers/dma-buf/Kconfig
++++ b/drivers/dma-buf/Kconfig
+@@ -17,11 +17,15 @@ config SYNC_FILE
+ 	  Files fds, to the DRM driver for example. More details at
+ 	  Documentation/driver-api/sync_file.rst.
+ 
++config DMA_FENCE_SW_TIMELINE
++	bool
++
+ config SW_SYNC
+ 	bool "Sync File Validation Framework"
+ 	default n
+ 	depends on SYNC_FILE
+ 	depends on DEBUG_FS
++	select DMA_FENCE_SW_TIMELINE
+ 	help
+ 	  A sync object driver that uses a 32bit counter to coordinate
+ 	  synchronization.  Useful when there is no hardware primitive backing
+@@ -30,6 +34,20 @@ config SW_SYNC
+ 	  WARNING: improper use of this can result in deadlocking kernel
+ 	  drivers from userspace. Intended for test and debug only.
+ 
++config OPLUS_SYNC_FENCE
++	bool "OPlus display software fence interface"
++	depends on ARM64 && SYNC_FILE
++	select DMA_FENCE_SW_TIMELINE
++	help
++	  Expose the software fence timeline ABI at /dev/oplus_sync for
++	  compatible display userspace. Each open creates an independent
++	  timeline; userspace can create sync_file fences on its own
++	  timeline and advance its counter. This uses the existing dma_fence
++	  core and does not require a particular display controller.
++
++	  This does not enable the SW_SYNC debugfs endpoint or change
++	  ordinary device access policy.
++
+ config UDMABUF
+ 	bool "userspace dmabuf misc driver"
+ 	default n
+diff --git a/drivers/dma-buf/Makefile b/drivers/dma-buf/Makefile
+index 70ec901edf2c59f427e9b09e159426eb65405377..40378352d4f2f86666f9cca98c0d087084940160 100644
+--- a/drivers/dma-buf/Makefile
++++ b/drivers/dma-buf/Makefile
+@@ -4,7 +4,9 @@ obj-y := dma-buf.o dma-fence.o dma-fence-array.o dma-fence-chain.o \
+ obj-$(CONFIG_DMABUF_HEAPS)	+= dma-heap.o
+ obj-$(CONFIG_DMABUF_HEAPS)	+= heaps/
+ obj-$(CONFIG_SYNC_FILE)		+= sync_file.o
+-obj-$(CONFIG_SW_SYNC)		+= sw_sync.o sync_debug.o
++obj-$(CONFIG_DMA_FENCE_SW_TIMELINE) += sw_sync.o
++obj-$(CONFIG_SW_SYNC)		+= sync_debug.o
++obj-$(CONFIG_OPLUS_SYNC_FENCE)	+= oplus_sync_fence.o
+ obj-$(CONFIG_UDMABUF)		+= udmabuf.o
+ obj-$(CONFIG_DMABUF_SYSFS_STATS) += dma-buf-sysfs-stats.o
+ 
+diff --git a/drivers/dma-buf/oplus_sync_fence.c b/drivers/dma-buf/oplus_sync_fence.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..574c70336bcee641c364181f270d4d2263bccde0
+--- /dev/null
++++ b/drivers/dma-buf/oplus_sync_fence.c
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * OPlus software fence character-device ABI.
++ * Timeline and sync_file operations are shared with the native core.
++ */
++#include <linux/cdev.h>
++#include <linux/device.h>
++#include <linux/init.h>
++#include <linux/module.h>
++
++#include "sync_debug.h"
++
++#define OPLUS_SYNC_NAME "oplus_sync"
++
++static struct cdev oplus_sync_cdev;
++static struct class *oplus_sync_class;
++static dev_t oplus_sync_devt;
++
++static int __init oplus_sync_fence_init(void)
++{
++	struct device *device;
++	int ret;
++
++	ret = alloc_chrdev_region(&oplus_sync_devt, 0, 1, OPLUS_SYNC_NAME);
++	if (ret)
++		return ret;
++
++	cdev_init(&oplus_sync_cdev, &oplus_sync_fops);
++	oplus_sync_cdev.owner = THIS_MODULE;
++	ret = cdev_add(&oplus_sync_cdev, oplus_sync_devt, 1);
++	if (ret)
++		goto free_region;
++
++	oplus_sync_class = class_create(OPLUS_SYNC_NAME);
++	if (IS_ERR(oplus_sync_class)) {
++		ret = PTR_ERR(oplus_sync_class);
++		goto delete_cdev;
++	}
++
++	device = device_create(oplus_sync_class, NULL, oplus_sync_devt, NULL,
++			       "%s", OPLUS_SYNC_NAME);
++	if (IS_ERR(device)) {
++		ret = PTR_ERR(device);
++		goto destroy_class;
++	}
++
++	return 0;
++
++destroy_class:
++	class_destroy(oplus_sync_class);
++delete_cdev:
++	cdev_del(&oplus_sync_cdev);
++free_region:
++	unregister_chrdev_region(oplus_sync_devt, 1);
++	return ret;
++}
++late_initcall(oplus_sync_fence_init);
+diff --git a/drivers/dma-buf/sw_sync.c b/drivers/dma-buf/sw_sync.c
+index f0a35277fd844c2b12621e37315d1f14153e766d..f104a5c0da867bfea21485149168f56d20f14234 100644
+--- a/drivers/dma-buf/sw_sync.c
++++ b/drivers/dma-buf/sw_sync.c
+@@ -71,11 +71,13 @@ static inline struct sync_pt *dma_fence_to_sync_pt(struct dma_fence *fence)
+ /**
+  * sync_timeline_create() - creates a sync object
+  * @name:	sync_timeline name
++ * @oplus:	timeline for the OPlus character device, not debugfs
+  *
+  * Creates a new sync_timeline. Returns the sync_timeline object or NULL in
+  * case of error.
+  */
+-static struct sync_timeline *sync_timeline_create(const char *name)
++static struct sync_timeline *sync_timeline_create(const char *name,
++						   bool oplus)
+ {
+ 	struct sync_timeline *obj;
+ 
+@@ -86,12 +88,14 @@ static struct sync_timeline *sync_timeline_create(const char *name)
+ 	kref_init(&obj->kref);
+ 	obj->context = dma_fence_context_alloc(1);
+ 	strscpy(obj->name, name, sizeof(obj->name));
++	obj->oplus = oplus;
+ 
+ 	obj->pt_tree = RB_ROOT;
+ 	INIT_LIST_HEAD(&obj->pt_list);
+ 	spin_lock_init(&obj->lock);
+ 
+-	sync_timeline_debug_add(obj);
++	if (IS_ENABLED(CONFIG_SW_SYNC) && !obj->oplus)
++		sync_timeline_debug_add(obj);
+ 
+ 	return obj;
+ }
+@@ -101,7 +105,8 @@ static void sync_timeline_free(struct kref *kref)
+ 	struct sync_timeline *obj =
+ 		container_of(kref, struct sync_timeline, kref);
+ 
+-	sync_timeline_debug_remove(obj);
++	if (IS_ENABLED(CONFIG_SW_SYNC) && !obj->oplus)
++		sync_timeline_debug_remove(obj);
+ 
+ 	kfree(obj);
+ }
+@@ -118,7 +123,7 @@ static void sync_timeline_put(struct sync_timeline *obj)
+ 
+ static const char *timeline_fence_get_driver_name(struct dma_fence *fence)
+ {
+-	return "sw_sync";
++	return dma_fence_parent(fence)->oplus ? "oplus_sync" : "sw_sync";
+ }
+ 
+ static const char *timeline_fence_get_timeline_name(struct dma_fence *fence)
+@@ -289,15 +294,15 @@ unlock:
+  * improper use of this can result in deadlocking kernel drivers from userspace.
+  */
+ 
+-/* opening sw_sync create a new sync obj */
+-static int sw_sync_debugfs_open(struct inode *inode, struct file *file)
++/* Each open owns its own timeline. */
++static int sw_sync_open(struct file *file, bool oplus)
+ {
+ 	struct sync_timeline *obj;
+ 	char task_comm[TASK_COMM_LEN];
+ 
+ 	get_task_comm(task_comm, current);
+ 
+-	obj = sync_timeline_create(task_comm);
++	obj = sync_timeline_create(task_comm, oplus);
+ 	if (!obj)
+ 		return -ENOMEM;
+ 
+@@ -306,7 +311,7 @@ static int sw_sync_debugfs_open(struct inode *inode, struct file *file)
+ 	return 0;
+ }
+ 
+-static int sw_sync_debugfs_release(struct inode *inode, struct file *file)
++static int sw_sync_release(struct inode *inode, struct file *file)
+ {
+ 	struct sync_timeline *obj = file->private_data;
+ 	struct sync_pt *pt, *next;
+@@ -404,9 +409,38 @@ static long sw_sync_ioctl(struct file *file, unsigned int cmd,
+ 	}
+ }
+ 
++#ifdef CONFIG_SW_SYNC
++static int sw_sync_debugfs_open(struct inode *inode, struct file *file)
++{
++	return sw_sync_open(file, false);
++}
++
+ const struct file_operations sw_sync_debugfs_fops = {
+ 	.open           = sw_sync_debugfs_open,
+-	.release        = sw_sync_debugfs_release,
++	.release        = sw_sync_release,
+ 	.unlocked_ioctl = sw_sync_ioctl,
+ 	.compat_ioctl	= compat_ptr_ioctl,
+ };
++#endif
++
++#ifdef CONFIG_OPLUS_SYNC_FENCE
++/* Fixed-width layout shared by the native and compat ioctl callers. */
++static_assert(sizeof(struct sw_sync_create_fence_data) == 40);
++static_assert(offsetof(struct sw_sync_create_fence_data, fence) == 36);
++static_assert(SW_SYNC_IOC_CREATE_FENCE == 0xc0285700);
++static_assert(SW_SYNC_IOC_INC == 0x40045701);
++
++static int oplus_sync_open(struct inode *inode, struct file *file)
++{
++	return sw_sync_open(file, true);
++}
++
++const struct file_operations oplus_sync_fops = {
++	.owner		= THIS_MODULE,
++	.open		= oplus_sync_open,
++	.release	= sw_sync_release,
++	.unlocked_ioctl	= sw_sync_ioctl,
++	.compat_ioctl	= compat_ptr_ioctl,
++	.llseek		= no_llseek,
++};
++#endif
+diff --git a/drivers/dma-buf/sync_debug.h b/drivers/dma-buf/sync_debug.h
+index 6176e52ba2d748e1de3ded8a23f8d188f74deb01..51ada485dc71a523cfacb9bd1668f853781f8ed3 100644
+--- a/drivers/dma-buf/sync_debug.h
++++ b/drivers/dma-buf/sync_debug.h
+@@ -25,6 +25,7 @@
+  * struct sync_timeline - sync object
+  * @kref:		reference count on fence.
+  * @name:		name of the sync_timeline. Useful for debugging
++ * @oplus:		this timeline was opened through the OPlus character device
+  * @lock:		lock protecting @pt_list and @value
+  * @pt_tree:		rbtree of active (unsignaled/errored) sync_pts
+  * @pt_list:		list of active (unsignaled/errored) sync_pts
+@@ -33,6 +34,7 @@
+ struct sync_timeline {
+ 	struct kref		kref;
+ 	char			name[32];
++	bool			oplus;
+ 
+ 	/* protected by lock */
+ 	u64			context;
+@@ -63,6 +65,7 @@ struct sync_pt {
+ };
+ 
+ extern const struct file_operations sw_sync_debugfs_fops;
++extern const struct file_operations oplus_sync_fops;
+ 
+ void sync_timeline_debug_add(struct sync_timeline *obj);
+ void sync_timeline_debug_remove(struct sync_timeline *obj);

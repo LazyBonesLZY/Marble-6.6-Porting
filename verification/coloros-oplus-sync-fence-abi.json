@@ -1,0 +1,20 @@
+{
+  "scope": "Marble 6.6.165 rootless 4K in-tree DMA-BUF only",
+  "source": {
+    "oneplus_modules_commit": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "driver_blob": "bc4375fb10d4d8be5133388a49992c5e38120f66",
+    "bazel_module_table_blob": "93b4c87a31747a3a091a9dc5b1ea32d6e97a2317"
+  },
+  "kernel_patch_sha256": "14bcabb05c51745e826021a76e174fbc2efd9e47636f656c88a3ba744467f68e",
+  "arm64": {
+    "toolchain": "Android Clang r510928",
+    "thinlto_cfi": true,
+    "configuration_sha256": "a752a8be619fa017ce19aa178b6758a5b3f47d8429bd12261b33643f93dfad5f",
+    "config_delta": ["DMA_FENCE_SW_TIMELINE y", "OPLUS_SYNC_FENCE y"],
+    "target": "drivers/dma-buf/built-in.a",
+    "partially_linked_objects": ["oplus_sync_fence.o", "sw_sync.o", "sync_file.o", "dma-fence.o"],
+    "partial_elf_sha256": "a2c662b98634b163417e87d9e00c93a9fc1afbf5c921097e10d1be393ca392d7"
+  },
+  "host_check": "ABI, independent ioctl routing, exact class/node, 4 registration failure unwinds passed",
+  "limits": ["no new complete Image build", "no device run", "no particular ColorOS userspace permission or loading verdict"]
+}

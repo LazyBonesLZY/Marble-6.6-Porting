@@ -38,3 +38,22 @@ CC=clang-21 ./userspace/build.sh rpc-heap "$OUT" \
 三份源码均用 Clang 21、LLD 与本地配套 ROM 输入重编为 AArch64 Android 共享库。产物 SHA‑256 全部与历史 r31 的对应项一致。[历史校验值](../config/vendor-binary-inputs.json)
 
 触控与 FastRPC 的主机行为测试通过。ELF 检查通过，包括导出符号、SONAME、链接依赖和背光的 NODELETE。本次源码发布未重新上机验证。
+
+## ColorOS：OPlus 软件 fence
+
+Rootless 构建选中 **CONFIG_OPLUS_SYNC_FENCE=y**，在内核注册原名字符设备
+**/dev/oplus_sync** 和 class **oplus_sync**。每次 open 分配独立软件 timeline：
+
+- ioctl 0xc0285700 使用 40 字节结构（32 位阈值、32 字节名称、偏移 36 的 32 位 fd），返回真正的 Linux sync_file fd。
+- ioctl 0x40045701 使用 32 位增量，只推进当前 open 的 timeline；fence 的 driver_name 为 **oplus_sync**。
+
+[OnePlus SM8850 原驱动](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/graphics/oplus_sync_fence.c)
+和[对应产品 Bazel 模块表](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/graphics/oplus_local_modules.bzl)
+共同给出内核 ABI 和构建接入依据。OnePlus 构建独立模块；Marble 6.6
+复用本机 dma_fence/sync_file timeline，内建而不增加模块清单项。它不替换
+Xiaomi 显示驱动，不启用 SW_SYNC debugfs，也不重建原驱动无实际用途的
+sysfs 属性或更改设备权限。原有 Nova 构建配置不变。
+
+已验证 ARM64 ThinLTO/CFI 相关对象编译和局部链接、主机 ABI 和多阶段初始化
+错误回收。没有特定 ColorOS 底包的 compositor、ueventd 和 SELinux 日志，
+尚未确认实际设备上的节点访问与显示流程，也不把此接口视作整个产品适配完成。
