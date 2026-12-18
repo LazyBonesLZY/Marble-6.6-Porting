@@ -115,3 +115,25 @@ SwapFree 字段、原生回收流程、proc 权限与 Nova 配置不变。
 符号查找、遍历进程或载入厂商模块。此处只提供 ShmemSwapped，不生成
 未接入真实来源的 Ion、GPU 或 UX 内存字段，也不声称安装了完整的
 oplus_bsp_mm_osvelte 模块。尚无目标 ColorOS 读取进程或真机运行的验证。
+
+## ColorOS：ZRAM 的 OPlus zstdn
+
+Rootless 的 **CONFIG_CRYPTO_OPLUS_ZSTDN=y** 内建原名 **zstdn** 压缩器，可通过
+ZRAM 已有的 **comp_algorithm** 接口选择。它确实以 Zstd level 1 压缩，
+并通过原生 Zstd 解压；既有 Zstd level 3 和 Marble 默认 **lz4** 都不变。
+不改变已有的设备权限、初始化后不可切换主算法的行为、交换配置或重压缩策略。
+
+[OnePlus SM8850 的 zstdn 实现](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/hybridswap_zram/zstd/crypto_zstd.c)
+和[产品构建清单](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/oplus_local_modules.bzl#L251-L269)
+给出算法名和级别；[该 SoC 的 ZRAM 后端表和分配路径](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/blob/d56830f69fa7cdda22716d65c8a7c89848938cf2/drivers/block/zram/zcomp.c#L16-L70)
+实际列出 zstdn，并用 Crypto API 创建压缩实例。OnePlus 模块自带 Zstd 1.4.10，Marble 用当前内核的
+Zstd 1.5.2，因此提供相同的算法选择和标准 frame，不承诺不同版本产生
+逐字节相同的压缩结果。Marble 以原生内建方式注册，无需新增模块导出；
+没有将带不同 DSLAB 优化的 [zstdn_o](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/zstd_o/compress/zstd_fast.c)
+伪装成未移植的同一算法。不更改生产 Crypto Manager 测试或 FIPS 设置。
+尚未验证用户所用 ColorOS 底包是否会主动选择 zstdn。
+
+已验证 ARM64 ThinLTO/CFI 开关两种构型，开启时连接真实 Zstd 的 24 个内核对象。
+`python3 verification/test-coloros-oplus-zstdn.py <内核树>` 可复查生产回调的
+压缩回读、原有测试帧、注册失败与列表格式，需要主机 C 编译器和 libzstd 开发库。
+本批未整编镜像或上机。

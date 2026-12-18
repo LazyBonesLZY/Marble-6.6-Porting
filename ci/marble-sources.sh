@@ -115,6 +115,7 @@ rootless)
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-jank-freq-duration.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-cpu-load.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-shmem-swapped.patch"
+    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-zstdn.patch"
     ;;
 *) exit 2 ;;
 esac

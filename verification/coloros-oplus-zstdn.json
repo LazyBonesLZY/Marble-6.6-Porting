@@ -1,0 +1,57 @@
+{
+  "scope": "Marble 6.6.165 rootless ColorOS zstdn compression provider and ZRAM selector",
+  "source": {
+    "oneplus_modules_commit": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "oneplus_provider": "vendor/oplus/kernel/mm/hybridswap_zram/zstd/crypto_zstd.c",
+    "oneplus_provider_blob": "855d60090ea39ec80d2be000e50568ece852ae44",
+    "oneplus_module_distribution": "vendor/oplus/kernel/mm/oplus_local_modules.bzl:251-269",
+    "oneplus_module_distribution_blob": "6bf67754567e04637bd356a267861fad18f24644",
+    "oneplus_soc_commit": "d56830f69fa7cdda22716d65c8a7c89848938cf2",
+    "oneplus_soc_consumer": "drivers/block/zram/zcomp.c:16-34,47-70",
+    "oneplus_version": "1.4.10",
+    "marble_native_version": "1.5.2",
+    "excluded_variant": "zstdn_o, not equivalent: DSLAB source blob 9090f24eeb4ba19f4010a6d48363116e1c3f36a5"
+  },
+  "kernel_patch_sha256": "24eb0b52bac3b66e684bbc7ea11245cb36f7ad04986dbfc4c34aacbe1aede3e4",
+  "arm64": {
+    "toolchain": "Android Clang r510928 and LLD, ThinLTO and CFI",
+    "enabled_cfg_sha256": "a8671eac31542552235819186d14a5dfc44531173ce373d1ff1570c99741b94b",
+    "disabled_cfg_sha256": "4f30c6e29ac1d52cd7af352f2156bd2023b7a51b087cd6140ccfd229be9f6b1f",
+    "only_production_cfg_change": "CONFIG_CRYPTO_OPLUS_ZSTDN",
+    "enabled_crypto_and_zram_elf_sha256": "426f7f3e42849614f42e94a7ac3d55cac3080e3dbcd8b3a963c0f38c8f07c663",
+    "disabled_crypto_and_zram_elf_sha256": "a3677f99d78177ff1b2a9e41716716560761fcd9622cd7638a004c901ced3c4d",
+    "scope_link_with_native_lib_count": 24,
+    "scope_link_with_native_lib_elf_sha256": "33d1e06bc834eb21938ff1b278106d58c4d04aff08d288a7ffae5c3142820108",
+    "crypto_testmgr_enabled_separately_elf_sha256": "574c2a089660a178cfe159c4947e7f990d07b633b375864779c94ddfb86c315e",
+    "make_exits": 0,
+    "real_symbols": [
+      "zstdn built-in initcall",
+      "zstdn-generic",
+      "zstdn-scomp",
+      "zstd_compress_cctx",
+      "zstd_decompress_dctx",
+      "ZSTD_compress2",
+      "ZSTD_decompressDCtx"
+    ],
+    "unchanged": "default lz4, legacy zstd at level 3, production Crypto Manager and FIPS settings"
+  },
+  "host": {
+    "production_provider_native_wrappers_and_zram_show": true,
+    "test_codec": "system libzstd 1.5.7",
+    "frame_round_trips": 192,
+    "short_output_checks": 192,
+    "existing_kernel_test_vector_decodes": 4,
+    "additional": [
+      "failed registration preserves standard provider",
+      "three allocation failure points release bookkeeping",
+      "original names and ZRAM selector"
+    ]
+  },
+  "not_verified": [
+    "full boot Image for this commit",
+    "target ROM selecting zstdn by default",
+    "real device",
+    "byte-identical donor frames",
+    "zstdn_o"
+  ]
+}
