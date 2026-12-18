@@ -128,6 +128,14 @@ static struct proc_dir_entry *proc_create_single(const char *name, int mode,
     return fail_stage == 3 ? NULL : &entries[2];
 }
 static void proc_remove(struct proc_dir_entry *p) { assert(p == &entries[0]); ++proc_removed; }
+static int load_init_status, load_init_calls, warn_calls;
+static int oplus_jank_load_proc_init(struct proc_dir_entry *jank)
+{
+    assert(jank == &entries[1]);
+    ++load_init_calls;
+    return load_init_status;
+}
+#define pr_warn(...) (++warn_calls)
 """
 
 tests = r"""
@@ -180,6 +188,10 @@ int main(void)
         assert(oplus_jank_freq_init() == (fail_stage ? -ENOMEM : 0));
         assert(proc_removed == (fail_stage > 1));
     }
+    assert(load_init_calls == 1 && !warn_calls);
+    load_init_status = -ENOMEM;
+    fail_stage = proc_removed = 0;
+    assert(!oplus_jank_freq_init() && !proc_removed && warn_calls == 1 && load_init_calls == 2);
     policies[1] = policies[2] = &p1;
     policies[4] = policies[7] = &p2;
     active_mask = 0x96;

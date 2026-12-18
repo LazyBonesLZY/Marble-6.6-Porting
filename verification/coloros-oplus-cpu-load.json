@@ -1,0 +1,22 @@
+{
+  "scope": "Marble 6.6.165 rootless 4K ordinary read-only OPlus cpu_load",
+  "source": {
+    "oneplus_modules_commit": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "cpu_load_implementation_blob": "7c897c92dc01f5597c3920859f620b955575aa21",
+    "window_source": "vendor/oplus/kernel/cpu/sched/sched_info/osi_base.h:86-99",
+    "native_marble_tick_accounting": "kernel/sched/cputime.c",
+    "window_nanoseconds": 134217728,
+    "proc_mode_octal": "0444"
+  },
+  "kernel_patch_sha256": "c853b34ef607d7e46927fff33dfca8b4d23be7459b01687ba05caa215b359ebf",
+  "arm64": {
+    "toolchain": "Android Clang r510928",
+    "thinlto_cfi": true,
+    "configuration_sha256": "974950009e42d95202d594f449ae100bf4e0f92607ceafda2aa386eb5b03125a",
+    "from_previous_coloros_config": ["OPLUS_JANK_CPU_LOAD y"],
+    "partially_linked_objects": ["oplus_jank_load.o", "build_policy.o", "cpufreq_stats.o"],
+    "partial_elf_sha256": "a744f0e8988b0d3883626ab89dc642a3693fea001bff0f470b42c4114314ccaa"
+  },
+  "host_checks": {"rolling_windows": 8720, "others": ["idle gap", "hotplug and possible CPU denominator", "guest accounting", "proc name and 0444 mode", "registration rollback"]},
+  "limits": ["unscaled aggregate only; no cpu_load32 or schedinfo C ABI claim", "tick-granularity approximation", "no new complete Image build", "no device or target userspace run"]
+}

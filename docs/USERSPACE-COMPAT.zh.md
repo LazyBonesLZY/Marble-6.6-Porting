@@ -78,3 +78,24 @@ WALT、Xiaomi 调频、热控制，且不改原 CPUFreq 统计或设备权限。
 MIDAS 标记者的读后清零，也不生成其他未实现的 schedinfo 节点。
 实际 ARM64 CPUFreq 核心与 stats 编译、局部链接和主机语义验证已通过；
 没有完整镜像、真机或读取进程验证。
+
+## ColorOS：OPlus Jank 短窗 CPU 忙时
+
+Rootless 的 **CONFIG_OPLUS_JANK_CPU_LOAD=y** 在同一 Jank 目录提供原名
+只读节点 **/proc/jank_info/cpu_jank_info/cpu_load**（0444）。它返回一行
+0–100 的整数，统计最近 **134,217,728 纳秒**内全体 possible CPU 的忙时
+占比。使用 Marble 原生 tick CPU 记账，不拿 loadavg、WALT util 或频率冒充。
+空闲/I/O 等待不算忙，guest 时间在 Linux 已计入 user 或 nice，不重复加。
+CPU 离线期间不积累忙时，已经实际记录的忙时会随窗口自然老化。
+
+[原版读入口](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_info/osi_cpuload.c#L681-L695)
+和[有效窗常量](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_info/osi_base.h#L86-L99)
+确定接口。Marble 以实际 cpustat 样本插值普通 tick，并在无 tick 的空闲区间
+按末端采到的增量处理，精度受内核 tick 记账限制。启动尚未积满一个窗口时
+返回 EAGAIN，而非伪造读数。不启动额外定时器，不改变调度权限、选核、
+频率策略、Xiaomi 驱动或 Nova。这个只读入口不包括 cpu_load32、
+cpu_load32_scale、MIDAS 或完整 schedinfo。
+
+已编译 ARM64 记账、CPUFreq 和该入口三个对象并局部链接，主机验证包括
+8,720 次滚动窗口取样、空闲、CPU 热插拔、路径权限和注册失败回收。
+没有新版整镜像或设备上的 ColorOS 消费者验证。

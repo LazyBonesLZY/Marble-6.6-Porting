@@ -1,0 +1,386 @@
+diff --git a/drivers/cpufreq/Kconfig b/drivers/cpufreq/Kconfig
+index 62c6474a27f19a87c6c55bef56171f61973b5e2c..9590fb24899109c0b53281ef0b15e0143a807394 100644
+--- a/drivers/cpufreq/Kconfig
++++ b/drivers/cpufreq/Kconfig
+@@ -45,6 +45,16 @@ config OPLUS_JANK_FREQ_DURATION
+ 	  not the accumulated duration in the standard stats sysfs table.
+ 	  No read resets time-in-state data.
+ 
++config OPLUS_JANK_CPU_LOAD
++	bool "OPlus short-window aggregate CPU load report"
++	depends on OPLUS_JANK_FREQ_DURATION && TICK_CPU_ACCOUNTING && SMP
++	depends on HOTPLUG_CPU && !NO_HZ_FULL
++	help
++	  Provide the read-only cpu_load entry in OPlus' jank_info subtree.
++	  Report the fraction of CPU time busy in one 2^27-ns window using
++	  native tick CPU accounting. This does not start a new timer,
++	  change the scheduler, or expose per-task or frequency controls.
++
+ config CPU_FREQ_TIMES
+        bool "CPU frequency time-in-state statistics"
+        help
+diff --git a/drivers/cpufreq/cpufreq_stats.c b/drivers/cpufreq/cpufreq_stats.c
+index 5c658906c145610558c528c860df9a4027a6ddd3..86e0251b782ccdbdde4f85c8eb98895caff7ff2a 100644
+--- a/drivers/cpufreq/cpufreq_stats.c
++++ b/drivers/cpufreq/cpufreq_stats.c
+@@ -16,6 +16,7 @@
+ #include <linux/init.h>
+ #include <linux/ktime.h>
+ #include <linux/math64.h>
++#include <linux/oplus_jank_load.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/spinlock.h>
+@@ -445,12 +446,15 @@ static int __init oplus_jank_freq_init(void)
+ 		return -ENOMEM;
+ 
+ 	jank = proc_mkdir("cpu_jank_info", root);
+-	if (jank && proc_create_single("long_freq_duration", 0444, jank,
+-				       oplus_long_freq_show))
+-		return 0;
++	if (!jank || !proc_create_single("long_freq_duration", 0444, jank,
++					oplus_long_freq_show)) {
++		proc_remove(root);
++		return -ENOMEM;
++	}
+ 
+-	proc_remove(root);
+-	return -ENOMEM;
++	if (oplus_jank_load_proc_init(jank))
++		pr_warn("OPlus Jank aggregate CPU load is unavailable\n");
++	return 0;
+ }
+ late_initcall(oplus_jank_freq_init);
+ #endif
+diff --git a/include/linux/oplus_jank_load.h b/include/linux/oplus_jank_load.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..28d295ab102552a7862a356a6a6b5c0a0c2e3eb8
+--- /dev/null
++++ b/include/linux/oplus_jank_load.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_OPLUS_JANK_LOAD_H
++#define _LINUX_OPLUS_JANK_LOAD_H
++
++struct proc_dir_entry;
++
++#ifdef CONFIG_OPLUS_JANK_CPU_LOAD
++void oplus_jank_load_account(void);
++int oplus_jank_load_proc_init(struct proc_dir_entry *parent);
++#else
++static inline void oplus_jank_load_account(void) { }
++static inline int oplus_jank_load_proc_init(struct proc_dir_entry *parent)
++{
++	return 0;
++}
++#endif
++#endif
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+index 61ca22d60aac46c1115e2596f02a2ac7babf3159..a07833097437b29ddf1eadcad4fec22e0e6ebcfa 100644
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -32,5 +32,6 @@ obj-y += core.o
+ obj-y += fair.o
+ obj-y += build_policy.o
+ obj-y += build_utility.o
++obj-$(CONFIG_OPLUS_JANK_CPU_LOAD) += oplus_jank_load.o
+ obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
+ obj-$(CONFIG_SCHED_WALT) += walt/
+diff --git a/kernel/sched/cputime.c b/kernel/sched/cputime.c
+index 618d3cdde9c8d31b6ca3ad06221ea0ce764e7d6b..9f8973eb9addaf522151fc52c62ace6cfcc6a0c9 100644
+--- a/kernel/sched/cputime.c
++++ b/kernel/sched/cputime.c
+@@ -3,6 +3,7 @@
+  * Simple CPU accounting cgroup controller
+  */
+ #include <linux/cpufreq_times.h>
++#include <linux/oplus_jank_load.h>
+ #include <trace/hooks/sched.h>
+ 
+ #ifdef CONFIG_VIRT_CPU_ACCOUNTING_NATIVE
+@@ -502,14 +503,14 @@ void account_process_tick(struct task_struct *p, int user_tick)
+ 
+ 	if (sched_clock_irqtime) {
+ 		irqtime_account_process_tick(p, user_tick, ticks);
+-		return;
++		goto sample_load;
+ 	}
+ 
+ 	cputime = TICK_NSEC * ticks;
+ 	steal = steal_account_process_time(ULONG_MAX);
+ 
+ 	if (steal >= cputime)
+-		return;
++		goto sample_load;
+ 
+ 	cputime -= steal;
+ 
+@@ -519,6 +520,9 @@ void account_process_tick(struct task_struct *p, int user_tick)
+ 		account_system_time(p, HARDIRQ_OFFSET, cputime);
+ 	else
+ 		account_idle_time(cputime);
++
++sample_load:
++	oplus_jank_load_account();
+ }
+ 
+ /*
+@@ -531,17 +535,20 @@ void account_idle_ticks(unsigned long ticks)
+ 
+ 	if (sched_clock_irqtime) {
+ 		irqtime_account_idle_ticks(ticks);
+-		return;
++		goto sample_load;
+ 	}
+ 
+ 	cputime = ticks * TICK_NSEC;
+ 	steal = steal_account_process_time(ULONG_MAX);
+ 
+ 	if (steal >= cputime)
+-		return;
++		goto sample_load;
+ 
+ 	cputime -= steal;
+ 	account_idle_time(cputime);
++
++sample_load:
++	oplus_jank_load_account();
+ }
+ 
+ /*
+diff --git a/kernel/sched/oplus_jank_load.c b/kernel/sched/oplus_jank_load.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..138ce59f63ee4ce8cab16e757ef4a93382254eab
+--- /dev/null
++++ b/kernel/sched/oplus_jank_load.c
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * OPlus aggregate cpu_load proc ABI on the native tick CPU accounting path.
++ * The ABI uses one 2^27-ns window and normalizes by all possible CPUs.
++ */
++#include <linux/cpu.h>
++#include <linux/cpuhotplug.h>
++#include <linux/jiffies.h>
++#include <linux/kernel_stat.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/oplus_jank_load.h>
++#include <linux/percpu.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/spinlock.h>
++
++#define OPLUS_JANK_WINDOW_NS	(1ULL << 27)
++#define OPLUS_JANK_SAMPLE_NS	(OPLUS_JANK_WINDOW_NS >> 6)
++#define OPLUS_JANK_HISTORY	128
++
++struct oplus_jank_load_sample {
++	u64 ns;
++	u64 busy;
++};
++
++struct oplus_jank_load_cpu {
++	raw_spinlock_t lock;
++	u64 last_sample_ns;
++	u64 last_raw;
++	unsigned int head;
++	unsigned int count;
++	bool online;
++	struct oplus_jank_load_sample history[OPLUS_JANK_HISTORY];
++};
++
++static DEFINE_PER_CPU(struct oplus_jank_load_cpu, oplus_jank_load_cpus);
++static u64 oplus_jank_load_epoch;
++
++static u64 oplus_jank_load_busy(const struct kernel_cpustat *s)
++{
++	/* Guest and guest-nice are already charged to user and nice. */
++	return READ_ONCE(s->cpustat[CPUTIME_USER]) +
++	       READ_ONCE(s->cpustat[CPUTIME_NICE]) +
++	       READ_ONCE(s->cpustat[CPUTIME_SYSTEM]) +
++	       READ_ONCE(s->cpustat[CPUTIME_IRQ]) +
++	       READ_ONCE(s->cpustat[CPUTIME_SOFTIRQ]) +
++	       READ_ONCE(s->cpustat[CPUTIME_STEAL]);
++}
++
++static u64 oplus_jank_load_delta(u64 elapsed, u64 prev, u64 cur)
++{
++	return cur >= prev ? min(elapsed, cur - prev) : 0;
++}
++
++/* Caller holds the per-CPU lock; a rejoin never charges offline accounting. */
++static void oplus_jank_load_push(struct oplus_jank_load_cpu *s, u64 now,
++				u64 raw, bool charge)
++{
++	struct oplus_jank_load_sample *p = &s->history[s->head];
++	u64 busy = 0;
++
++	if (s->count) {
++		if (now <= p->ns)
++			return;
++		busy = p->busy;
++		if (charge)
++			busy += oplus_jank_load_delta(now - p->ns, s->last_raw, raw);
++		s->head = (s->head + 1) & (OPLUS_JANK_HISTORY - 1);
++	}
++	p = &s->history[s->head];
++	p->ns = now;
++	p->busy = busy;
++	s->count = min(s->count + 1, (unsigned int)OPLUS_JANK_HISTORY);
++	s->last_raw = raw;
++	WRITE_ONCE(s->last_sample_ns, now);
++}
++
++/* Interpolate tick samples; account a burst after a tickless gap at its end. */
++static u64 oplus_jank_load_cut(const struct oplus_jank_load_sample *lo,
++			      const struct oplus_jank_load_sample *hi,
++			      u64 at)
++{
++	u64 span = hi->ns - lo->ns;
++	u64 busy = hi->busy - lo->busy;
++
++	if (span <= 2 * TICK_NSEC)
++		return span ? lo->busy + div64_u64(busy * (at - lo->ns), span) :
++			      lo->busy;
++	return hi->busy - min(busy, hi->ns - at);
++}
++
++static int oplus_jank_load_window(const struct oplus_jank_load_cpu *s,
++				 u64 now, u64 raw, u64 *busy)
++{
++	struct oplus_jank_load_sample lo, hi;
++	u64 cutoff, end;
++	unsigned int i;
++
++	*busy = 0;
++	if (!s->count)
++		return 0;
++	if (now < OPLUS_JANK_WINDOW_NS)
++		return -EAGAIN;
++
++	lo = s->history[s->head];
++	hi.ns = now;
++	hi.busy = lo.busy;
++	if (s->online && now > lo.ns)
++		hi.busy += oplus_jank_load_delta(now - lo.ns, s->last_raw, raw);
++	end = hi.busy;
++	cutoff = now - OPLUS_JANK_WINDOW_NS;
++	for (i = 0; i < s->count; i++) {
++		lo = s->history[(s->head - i) & (OPLUS_JANK_HISTORY - 1)];
++		if (lo.ns <= cutoff) {
++			*busy = min(OPLUS_JANK_WINDOW_NS,
++				    end - oplus_jank_load_cut(&lo, &hi, cutoff));
++			return 0;
++		}
++		hi = lo;
++	}
++
++	if (s->count == OPLUS_JANK_HISTORY)
++		return -EAGAIN;
++	/* A CPU with a recent first online event was offline before then. */
++	*busy = min(OPLUS_JANK_WINDOW_NS, end - hi.busy);
++	return 0;
++}
++
++/* Called only from local tick accounting, after updating native cpustat. */
++void oplus_jank_load_account(void)
++{
++	struct oplus_jank_load_cpu *s;
++	unsigned long flags;
++	u64 now;
++
++	if (!READ_ONCE(oplus_jank_load_epoch))
++		return;
++
++	s = this_cpu_ptr(&oplus_jank_load_cpus);
++	now = ktime_get_ns();
++	if (now - READ_ONCE(s->last_sample_ns) < OPLUS_JANK_SAMPLE_NS)
++		return;
++
++	raw_spin_lock_irqsave(&s->lock, flags);
++	if (s->online)
++		oplus_jank_load_push(s, now,
++				    oplus_jank_load_busy(kcpustat_this_cpu), true);
++	raw_spin_unlock_irqrestore(&s->lock, flags);
++}
++
++static int oplus_jank_load_online(unsigned int cpu)
++{
++	struct oplus_jank_load_cpu *s = &per_cpu(oplus_jank_load_cpus, cpu);
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&s->lock, flags);
++	oplus_jank_load_push(s, ktime_get_ns(), oplus_jank_load_busy(&kcpustat_cpu(cpu)),
++			    false);
++	s->online = true;
++	raw_spin_unlock_irqrestore(&s->lock, flags);
++	return 0;
++}
++
++static int oplus_jank_load_offline(unsigned int cpu)
++{
++	struct oplus_jank_load_cpu *s = &per_cpu(oplus_jank_load_cpus, cpu);
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&s->lock, flags);
++	oplus_jank_load_push(s, ktime_get_ns(), oplus_jank_load_busy(&kcpustat_cpu(cpu)),
++			    s->online);
++	s->online = false;
++	raw_spin_unlock_irqrestore(&s->lock, flags);
++	return 0;
++}
++
++static unsigned int oplus_jank_load_percent(u64 total, unsigned int cpus)
++{
++	return cpus ? div64_u64(total * 100, OPLUS_JANK_WINDOW_NS * cpus) : 0;
++}
++
++static int oplus_jank_load_show(struct seq_file *m, void *v)
++{
++	u64 epoch = READ_ONCE(oplus_jank_load_epoch);
++	u64 total = 0;
++	unsigned int cpu;
++
++	if (!epoch || ktime_get_ns() - epoch < OPLUS_JANK_WINDOW_NS)
++		return -EAGAIN;
++
++	for_each_possible_cpu(cpu) {
++		struct oplus_jank_load_cpu *s = &per_cpu(oplus_jank_load_cpus, cpu);
++		unsigned long flags;
++		u64 busy, now, raw;
++		int ret;
++
++		raw_spin_lock_irqsave(&s->lock, flags);
++		now = ktime_get_ns();
++		raw = s->online ? oplus_jank_load_busy(&kcpustat_cpu(cpu)) : s->last_raw;
++		ret = oplus_jank_load_window(s, now, raw, &busy);
++		raw_spin_unlock_irqrestore(&s->lock, flags);
++		if (ret)
++			return ret;
++
++		total += busy;
++	}
++	seq_printf(m, "%u\n", oplus_jank_load_percent(total, num_possible_cpus()));
++	return 0;
++}
++
++int __init oplus_jank_load_proc_init(struct proc_dir_entry *parent)
++{
++	unsigned int cpu;
++	int state;
++
++	for_each_possible_cpu(cpu)
++		raw_spin_lock_init(&per_cpu(oplus_jank_load_cpus, cpu).lock);
++	state = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "sched/oplus_jank:online",
++				  oplus_jank_load_online, oplus_jank_load_offline);
++	if (state < 0)
++		return state;
++
++	if (!proc_create_single("cpu_load", 0444, parent, oplus_jank_load_show)) {
++		cpuhp_remove_state(state);
++		return -ENOMEM;
++	}
++	WRITE_ONCE(oplus_jank_load_epoch, ktime_get_ns());
++	return 0;
++}
