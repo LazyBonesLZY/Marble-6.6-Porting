@@ -1,0 +1,59 @@
+{
+  "arm64": {
+    "exact_config_sha256": "6db991d5a5a6816af142a411a9dc146f566121816c22350992adc44ea3b2494d",
+    "native_identity": {
+      "android_common_branch": "android15-6.6",
+      "arm64_page_size": 4096,
+      "kbuild_localversion_file": "-android15-8-ga293b0e32764-4k",
+      "kernel_release": "6.6.165-android15-8-ga293b0e32764-4k",
+      "kernel_version_after_stable_overlay": "6.6.165",
+      "kmi_generation": 8,
+      "official_android_build_number": null,
+      "prepared_component_sources": {},
+      "prepared_source": {
+        "base": "828187e31c110a2b29df6927cf7e07aaaf287242",
+        "commit": "a293b0e327645c1c207d11cd0ddf79472835b2db",
+        "tree": "a31271153692318e99ee86266765ac43ae9742cd"
+      },
+      "stable_overlay_commit": "0ad7a9343d6d5b101c34035514f78da107e48a81",
+      "stable_overlay_tree": "817611fab6bd61e2e38767e95662e347322a13a8"
+    },
+    "scope": "real composite WALT object, strict trimmed modpost against previous exact KMI; no new Image or device",
+    "source_sha256": "ac9fa50b87f164311767dc94edcdbf31182fa15f066d9f0020ba0dba1162ce30",
+    "verified_kmi": {
+      "imports": 298,
+      "unchanged_allowed_exports": 12
+    },
+    "walt_object_sha256": "097c4e92afc873b30b486fd9eae01b8457e2f391641871df1b848111f16019eb"
+  },
+  "donor": {
+    "behavior": "source retry after a failed candidate only; no audio ownership or priority transplant",
+    "commit": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "path": "vendor/oplus/kernel/cpu/sched/sched_assist/sa_audio.c#L538-L593"
+  },
+  "host": {
+    "cases": 31432,
+    "kind": "actual revised pure selection and native time predicate, mock ordered runqueues and locks (UBSan)"
+  },
+  "target": {
+    "checks": [
+      "target same root domain and idle after lock reacquisition",
+      "active not halted",
+      "not reserved or high IRQ",
+      "no local RT",
+      "source active same root domain",
+      "native migration-disabled state rejected"
+    ],
+    "kernel_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+    "path": "kernel/sched/walt/walt_lb.c",
+    "preserved": [
+      "original legal source order",
+      "native pushable picker and effective affinity",
+      "threshold predicate now>wake && now-wake<250000",
+      "double-lock caller owns repin",
+      "existing RT priority and class",
+      "cpuidle/affinity/thermal policy"
+    ],
+    "valid_migrations_per_run_max": 1
+  }
+}

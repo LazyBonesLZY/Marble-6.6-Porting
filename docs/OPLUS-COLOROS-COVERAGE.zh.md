@@ -96,6 +96,22 @@ RTG/RT/DL、CPU 亲和、授权及默认门槛不变。不新增 KMI 入口或�
 没有实现多级继承、原厂用户态场景、异步事务专用策略或 HMBird/SCX。
 [本批验证](../verification/oplus-walt-sync-binder-ux.json)。
 
+#### sched_assist / loadbalance：首个 RT 源不合格时继续
+
+[OnePlus sched_assist 的音频空闲平衡](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_audio.c#L538-L593)
+会继续尝试其他源。本批只复用这个选择规则；没有导入音频标签、状态写口、
+厂商用户线程标记或新调度节点。原生 Marble WALT 只尝试第一个有
+pushable 任务的源，即使加锁后候选对目标不合格也会放弃。
+
+保持原源检查顺序及原 `250 us` 边界。首源仍合格时结果不变；候选消失、
+不满足有效亲和、禁止迁移或离开目标根调度域时，才看下一个源。只迁一个
+原生 picker 已选中且可迁移的 RT 任务；不改优先级、调度类或任何亲和掩码。
+双锁可能暂放目标 rq 锁，重新拿到时复查目标是否仍闲、活动、未暂停、
+未保留、无高 IRQ 或本地 RT；目标不合格则停止 RT 拉取。普通 fair 路径
+继续用既有准入，不用 RT 后备替代之。
+[ARM64 与 31,432 个主机场景](../verification/marble-walt-newidle-rt-source-retry.json)
+是源码级验证，不是 iOS、完整音频驱动、整内核或实机效果。
+
 ## 存储和电源
 
 - [原始 block metrics](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/common/io_metrics/block_metrics.c#L175-L279)
