@@ -1,0 +1,72 @@
+{
+  "arm64": {
+    "build": "exit=0 UTC=2026-12-18T12:54:23Z kernel.release=6.6.165-4k-marble-cos",
+    "compiler": "Android Clang r510928, ThinLTO / CFI",
+    "config_sha256": "8f6029c2ec9e358d91f6cb9f41ce4f8db35da32521f9c3c674dc3cf46a3f9263",
+    "layout_changes": 0,
+    "linked_AArch64_REL": {
+      "sched-walt.o": "a0cd3d63f358f3a18030fde92dbe078f77b7d9514d4ebe6d1e62746a88afc7de",
+      "walt_cfs.o": "8245ba1d43211b7dcbd5d0238d94e8bbc37a8911658753966d5f33221c79be0d",
+      "walt_lb.o": "9aff9c625c859c70159c580895771ea674efa95f5c86c6b1d468b537859d3393"
+    },
+    "strict_modpost_warnings_or_errors": 0,
+    "trimmed_exports_byte_equal_sorted": 12,
+    "trusted_native_Module_symvers_sha256": "5ce0699b9b65fc38f81771d1a42bd37a258f32921cc75c45648034c6f5538f7f",
+    "validated_import_CRCs": 298
+  },
+  "donor_evidence": "vendor/oplus/kernel/cpu/sched/sched_assist/sa_balance.c:3377–3475 prioritizes already queued legal UX candidates in newly idle load balance; no donor scheduler, threshold, group, numeric cap or interface copied",
+  "donor_product_config": {
+    "CONFIG_OPLUS_FEATURE_LOADBALANCE": "y",
+    "CONFIG_OPLUS_FEATURE_SCHED_ASSIST": "m"
+  },
+  "donor_sa_balance_blob": "98006bdbda6482fcbff83b3b94a6ee85dbed26d0",
+  "draft": {
+    "donor_product_config": {
+      "CONFIG_OPLUS_FEATURE_LOADBALANCE": "y",
+      "CONFIG_OPLUS_FEATURE_SCHED_ASSIST": "m"
+    },
+    "donor_sa_balance_blob": "98006bdbda6482fcbff83b3b94a6ee85dbed26d0",
+    "new_blobs": {
+      "walt.h": "59869224b83b0f784735d846366519207cc15f64",
+      "walt_cfs.c": "a18d30126771be6c61b504d57fb7ed65b915606a",
+      "walt_lb.c": "f3480779d2e4ae09ce77d24b832300d07afbf56e"
+    },
+    "old_blobs": {
+      "walt.h": "eb5b4ebcd331926c50748cde811186700ebd01e1",
+      "walt_cfs.c": "9f40036463bb1712a424082b8f3e7923b8e7aa36",
+      "walt_lb.c": "9076c3b1b9cc4baead5a3574dfc88b6f8667ac3c"
+    },
+    "oneplus_canoe_perf_pin": "d56830f69fa7cdda22716d65c8a7c89848938cf2",
+    "patch_sha256": "21d36f8a208c7534f43e87bce3ed6be643ff65a924c438e847d7cd6b96092527"
+  },
+  "fixed_original_recipe_baseline": "b0daf106b4e30d755f5c87d5c0b271c0bd1e759d",
+  "host": {
+    "bounded_tie_choices": 315,
+    "comparison_count": 72405,
+    "fixture_correction": "Previous 9302872 already failed to compile the old synchronous Binder host fixture; independently verified the corrected fixture passes on unchanged previous Binder production sources before running it on the candidate",
+    "regressions": [
+      "oplus-walt-newidle-mvp-tiebreak: PASS fair idle pull: 72405 comparisons, 315 bounded UX ties; 175 single eligibility gates",
+      "oplus-walt-mvp-runnable-budget: PASS: 2340 WALT class/migration/sleep/runtime cases and fresh zero runtime",
+      "native-walt-mvp-cooldown: PASS: 384 native WALT tick/wake decisions and WALT-disabled control",
+      "oplus-walt-sync-binder-ux: PASS: 288 real WALT sync Binder UX cases plus unchanged FIFO route",
+      "oplus-walt-binder-idle-legacy-ux: PASS 24576 restore cases, 24000 unchanged, 576 legacy idle releases; 12288 unchanged admission cases",
+      "marble-walt-cgroup-destinations: batch_checks=87376 active_destination_checks=185688 unchanged_checks=252888 old_wrong_top_app_admits=8752 old_wrong_top_app_excludes=8752",
+      "oplus-walt-pipeline-candidates: 37748736 cases; 530432 invalid old selections filtered; 16246784 valid old results preserved",
+      "oplus-walt-bulk-wakeup: 2949120 cases; 276480 unusable fast returns rejected; 46080 waker candidates restored; 1105920 unchanged eligible cases",
+      "oplus-walt-rt-class-order: 1179648 cases; 12564 cross-class ties corrected (4492 previous-CPU ties); 40800 depth fallbacks kept",
+      "four-CPU cluster case: skipped suitable lower-load CPU is now chosen",
+      "oplus-walt-rt-cluster-packing: 196608 wake/push snapshots; 56080 changed choices; 24576 old cross-cluster and 33280 no-cpupri fast returns rejected; 44896 packing misses use fallback; 10480 kept old pack choices, 2304 legal packed choices outside the lowest priority class",
+      "oplus-walt-rt-packing-idle-budget: 98304 actual wake/push snapshots: 96512 unchanged without a deep pack; 496 in-budget pack replacements, 72 in-budget ordinary targets, 1224 original deep pack fallbacks; RCU, halt during scan and preselected checks passed"
+    ],
+    "single_gates": 175
+  },
+  "known_limits": "enqueue timestamps are local to this queue; not total wait, frame presentation, Android runtime or device benchmark; no new full kernel Image or whole-module validation after this source change",
+  "marble_native_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+  "native_gate": "strict native same-cluster fair idle pull; equal util and nice, same CPU cgroup, known older local enqueue, active queued MVP with remaining native budget and an ordinary incumbent; honor cooldown, reserved/busy/IRQ/thermal/partial halt, capacity, affinity, and original attempt bound; CFS bandwidth/rotation/storage boost omit the new tie-break",
+  "oneplus_canoe_perf_pin": "d56830f69fa7cdda22716d65c8a7c89848938cf2",
+  "oneplus_mdt_pin": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+  "previous_delivered_recipe": "930287257255dbe8cf8acf29e30d4caae5916d1e",
+  "previous_delivered_tree": "b7105df8337e8a3854698d2182044a32227ae6f3",
+  "unchanged": "ordinary util comparison, cross-cluster, forced fallback, existing scheduler class/eligibility and runtime budget, RT/DL, CPU topology and ownership",
+  "variant": "Rootless only"
+}

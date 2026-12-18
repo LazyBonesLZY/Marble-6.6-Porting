@@ -9,7 +9,7 @@
 | 范围 | Marble 当前状态 | 下一步的证据门槛 |
 | --- | --- | --- |
 | 显示和同步 | 原名 /dev/oplus_sync 接入原生 fence；原名 power_status、dump_info 接到原生 DSI 只读状态。未移植整个 OPlus 显示栈。 | 需要目标 composer 与设备上的真实读取、休眠恢复、节点权限验证。 |
-| 调度与 UI | WALT/MI DCVS 仍是原有控制者；已有原名 Jank CPU 聚合忙时、最长 OPP 驻留。 sched_assist 的运行预算原则已接到原生 WALT MVP；未移植原厂调度模块。 | 原厂 sched_assist、frame_boost、CFBT 尚未完整移植。先对照真实帧事件、运行队列语义、锁生命周期和 WALT/thermal 请求仲裁，而不是加载第二套控制。 |
+| 调度与 UI | WALT/MI DCVS 仍是原有控制者；已有原名 Jank CPU 聚合忙时、最长 OPP 驻留。 sched_assist 的预算与同簇空闲拉取平局已接到原生 WALT MVP；未移植原厂调度模块。 | 原厂 sched_assist、frame_boost、CFBT 尚未完整移植。先对照真实帧事件、运行队列语义、锁生命周期和 WALT/thermal 请求仲裁，而不是加载第二套控制。 |
 | 调度类、HMBird 和调频 | 只做证据核对，未移植或启用。 | Common 的 SCHED_CLASS_EXT、Qualcomm OPlus 开关、HMBird DDK 和 hmbird governor 是不同层次；先建立 6.6 的可信接口和实际 CPUFreq 所有权。 |
 | 内存和压缩 | ShmemSwapped、真实 zstdn 已接入 rootless；默认 lz4 未变。另有保持原默认的 Marble 内存优化。 Rootless 也接入了普通直接回收达到目标后不跑最后一组可选 slab 的窄策略，未装原厂异步 worker。 | 不把 zstdn_o、整个 mm_osvelte 或 hybridswap 作为完成；沿实际原厂依赖逐项查证。 |
 | UFS | 原名 oplus_bsp_storage_io_metrics.ko 接入十个 UFS 读入口；未移植 block/F2FS 和调试控制。 | 需比对 6.6 请求切片完成、重试和计时所有权，不能写覆盖原生块层 io_start_time_ns。 |
@@ -138,3 +138,23 @@ Rootless 现在只在这个空闲边界退休普通 fair 工作者的旧 Binder 
 ID、调度准入、已有优先级、RT/DL、线程亲和性、权限、one-way 排序、
 进程或 Binder 节点选择均保持原样。没有接入厂商私有的 async 标记或
 提权机制，也没有真机验证。
+
+#### sched_assist / loadbalance：同簇空闲拉取只处理现有平局
+
+[锁定产品选项](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/blob/d56830f69fa7cdda22716d65c8a7c89848938cf2/configs/canoe_perf.bzl#L447-L454)
+选择 sched_assist 与 loadbalance；[原厂的普通 UX 拉取](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_balance.c#L3377-L3475)
+在空闲平衡候选中识别已入队的 UX，并保留候选 CPU 准入。本批取其思路，
+不复制原厂 runqueue、任务标记、阈值和迁移控制。
+
+仅 Rootless 的普通公平类空闲拉取严格扫描生效。两个候选必须都通过原生
+亲和、运行状态及迁移检查，并同簇、同 CPU cgroup、同 nice、同利用率。
+只有已在原生 MVP 队列、原类型预算未耗尽、且在这个源核本次入队更早的
+候选才可赢过普通候选。入队时间在重排或迁移后会更新，不代表任务全程
+等待时长。已有 MVP 候选不被此规则推开。任一核冷却、暂停、部分暂停，
+目标核忙或已经保留、有高 IRQ、线程容量不合，或者系统正用原存储加速、
+轮转平衡或 CFS bandwidth 时，不走新增分支。
+
+普通利用率排序、六个合格项的原扫描上限、强制兜底、跨簇、RT/DL、
+亲和与频率均未改；无新接口、权限、队列或运行预算。见
+[功能与 ARM64 符号验证](../verification/oplus-walt-newidle-mvp-tiebreak.json)。
+主机比较和 ARM64 WALT 局部链接不等于已测真机流畅度或改善幅度。

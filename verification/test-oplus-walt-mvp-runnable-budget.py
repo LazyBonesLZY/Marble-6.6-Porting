@@ -145,7 +145,7 @@ int main(void)
          "#define MVP_THROTTLE_TIME_NS 100000000ULL"]
         + [c_function(cfs, name) for name in (
             "walt_cfs_mvp_prio_limit", "walt_cfs_mvp_task_limit",
-            "walt_cfs_mvp_update_exec", "walt_cfs_mvp_admit",
+            "walt_cfs_mvp_total_exec", "walt_cfs_mvp_update_exec", "walt_cfs_mvp_admit",
             "walt_cfs_account_mvp_runtime",
         )]
         + ["static void reset_at_dequeue(struct walt_task_struct *wts, int flags) {\n"

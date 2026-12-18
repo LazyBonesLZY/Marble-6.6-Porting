@@ -1,0 +1,142 @@
+diff --git a/kernel/sched/walt/walt.h b/kernel/sched/walt/walt.h
+index eb5b4ebcd331926c50748cde811186700ebd01e1..59869224b83b0f784735d846366519207cc15f64 100644
+--- a/kernel/sched/walt/walt.h
++++ b/kernel/sched/walt/walt.h
+@@ -1258,6 +1258,7 @@
+ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p);
+ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p);
+ void walt_cfs_tick(struct rq *rq);
++bool walt_cfs_mvp_has_pull_budget(struct rq *rq, struct task_struct *p);
+ void walt_lb_tick(struct rq *rq);
+ 
+ extern __read_mostly unsigned int walt_scale_demand_divisor;
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index 9f40036463bb1712a424082b8f3e7923b8e7aa36..a18d30126771be6c61b504d57fb7ed65b915606a 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -1326,12 +1326,32 @@
+ 	return walt_cfs_mvp_prio_limit(wts->mvp_prio);
+ }
+ 
++static u64 walt_cfs_mvp_total_exec(const struct walt_task_struct *wts, u64 runtime)
++{
++	u64 start = wts->sum_exec_snapshot_for_total;
++
++	if (start != U64_MAX && runtime > start)
++		return max(wts->total_exec, runtime - start);
++
++	return wts->total_exec;
++}
++
+ static void walt_cfs_mvp_update_exec(struct walt_task_struct *wts, u64 runtime)
+ {
+-	u64 start = wts->sum_exec_snapshot_for_total;
+-
+-	if (start != U64_MAX && runtime > start)
+-		wts->total_exec = max(wts->total_exec, runtime - start);
++	wts->total_exec = walt_cfs_mvp_total_exec(wts, runtime);
++}
++
++bool walt_cfs_mvp_has_pull_budget(struct rq *rq, struct task_struct *p)
++{
++	const struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
++
++	lockdep_assert_held(&rq->__lock);
++	if (!is_mvp(wts) || !wts->mvp_list.next || list_empty(&wts->mvp_list) ||
++	    wts->sum_exec_snapshot_for_total == U64_MAX)
++		return false;
++
++	return walt_cfs_mvp_total_exec(wts, p->se.sum_exec_runtime) <
++	       walt_cfs_mvp_prio_limit(wts->mvp_prio);
+ }
+ 
+ /*
+diff --git a/kernel/sched/walt/walt_lb.c b/kernel/sched/walt/walt_lb.c
+index 9076c3b1b9cc4baead5a3574dfc88b6f8667ac3c..f3480779d2e4ae09ce77d24b832300d07afbf56e 100644
+--- a/kernel/sched/walt/walt_lb.c
++++ b/kernel/sched/walt/walt_lb.c
+@@ -294,6 +294,65 @@
+ 	return true;
+ }
+ 
++/*
++ * OPlus new-idle balance prefers queued UX work. Keep Marble's single
++ * balancing path: an admitted MVP can break a utilization tie only when
++ * it was enqueued before the ordinary peer on this same runqueue.
++ */
++static bool walt_lb_mvp_idle_tiebreak(struct rq *src_rq, struct rq *dst_rq,
++				     struct task_struct *p, struct task_struct *best)
++{
++	int src_cpu = cpu_of(src_rq), dst_cpu = cpu_of(dst_rq);
++	const struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
++	const struct walt_task_struct *best_wts =
++			(struct walt_task_struct *)best->android_vendor_data1;
++
++	/* Do not introduce a new choice with CFS bandwidth or another balance owner. */
++	if (IS_ENABLED(CONFIG_CFS_BANDWIDTH) || READ_ONCE(walt_rotation_enabled) ||
++	    is_storage_boost())
++		return false;
++	if (!is_mvp(wts) || is_mvp(best_wts) ||
++	    !wts->last_enqueued_ts || !best_wts->last_enqueued_ts ||
++	    wts->last_enqueued_ts >= best_wts->last_enqueued_ts)
++		return false;
++	if (!walt_fair_task(p) || !walt_fair_task(best) ||
++	    !task_on_rq_queued(p) || !task_on_rq_queued(best) ||
++	    p->policy != SCHED_NORMAL || best->policy != SCHED_NORMAL ||
++	    p->prio != best->prio || task_group(p) != task_group(best))
++		return false;
++	if (cpu_cluster(src_cpu) != cpu_cluster(dst_cpu) ||
++	    !cpu_active(src_cpu) || !cpu_active(dst_cpu) ||
++	    cpu_halted(src_cpu) || cpu_halted(dst_cpu) ||
++	    cpu_partial_halted(src_cpu) || cpu_partial_halted(dst_cpu) ||
++	    is_reserved(dst_cpu) || sched_cpu_high_irqload(dst_cpu) ||
++	    READ_ONCE(dst_rq->nr_running) || !task_fits_max(p, dst_cpu))
++		return false;
++	if (READ_ONCE(per_cpu(walt_rq, src_cpu).skip_mvp) ||
++	    READ_ONCE(per_cpu(walt_rq, dst_cpu).skip_mvp))
++		return false;
++
++	return walt_cfs_mvp_has_pull_budget(src_rq, p);
++}
++
++static bool walt_lb_prefer_pull_task(struct rq *src_rq, struct rq *dst_rq,
++				    struct task_struct *p, struct task_struct *best,
++				    bool to_lower, bool to_higher)
++{
++	unsigned long util, best_util;
++
++	if (!best)
++		return true;
++
++	util = task_util(p);
++	best_util = task_util(best);
++	if (to_lower)
++		return util < best_util;
++	if (util != best_util)
++		return util > best_util;
++
++	return !to_higher && walt_lb_mvp_idle_tiebreak(src_rq, dst_rq, p, best);
++}
++
+ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pulled_task_struct)
+ {
+ 	struct rq *dst_rq = cpu_rq(dst_cpu);
+@@ -326,16 +385,9 @@
+ 					false))
+ 			continue;
+ 
+-		if (pull_me == NULL) {
++		if (walt_lb_prefer_pull_task(src_rq, dst_rq, p, pull_me,
++					     to_lower, to_higher))
+ 			pull_me = p;
+-		} else {
+-			if (to_lower) {
+-				if (task_util(p) < task_util(pull_me))
+-					pull_me = p;
+-			} else if (task_util(p) > task_util(pull_me)) {
+-				pull_me = p;
+-			}
+-		}
+ 
+ 		task_visited++;
+ 		if (task_visited > 5)

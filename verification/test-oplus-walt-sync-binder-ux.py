@@ -32,6 +32,7 @@ def main(root: Path) -> None:
 #include <stdint.h>
 #include <stdio.h>
 typedef uint32_t u32;
+typedef uint8_t u8;
 #define SCHED_NORMAL 0
 #define SCHED_FIFO 1
 #define SCHED_BATCH 3
@@ -46,6 +47,8 @@ typedef uint32_t u32;
 #define WALT_LOW_LATENCY_BIT_MASK 12
 #define unlikely(x) (x)
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define xchg(p, v) __atomic_exchange_n((p), (v), __ATOMIC_ACQ_REL)
 static u32 swap_if_equal(u32 *p, u32 expected, u32 next)
 {
 	u32 old = *p;
@@ -58,7 +61,8 @@ struct list_head { struct list_head *next; };
 struct walt_task_struct {
 	u32 binder_sync_ux_id;
 	int boost, mvp_prio;
-	unsigned char low_latency;
+	u8 low_latency;
+	bool binder_legacy_ux;
 	struct list_head mvp_list;
 };
 struct task_struct {
@@ -156,7 +160,8 @@ int main(void)
 			      valid_id && !target_is_current;
 		bool legacy = tagged && !scoped && !target_is_current;
 		assert(s.to.binder_sync_ux_id == (scoped ? 14u : 0u));
-		assert(!!(s.to.low_latency & WALT_LOW_LATENCY_BINDER_BIT) == legacy);
+		assert(s.to.binder_legacy_ux == legacy);
+		assert(!(s.to.low_latency & WALT_LOW_LATENCY_BINDER_BIT));
 		assert(walt_binder_low_latency_task(&s.dst) == ((legacy || scoped) && !tight_util));
 		assert(walt_low_latency_task(&s.dst) == ((legacy || scoped) && !tight_util));
 		assert(s.to.boost == 0 && s.src.prio == 120 && s.dst.prio == 120);
@@ -173,15 +178,16 @@ int main(void)
 		assert(s.to.binder_sync_ux_id == 14);
 		assert(!walt_binder_sync_ux_end(&s.to, 19));
 		if (legacy)
-			s.to.low_latency |= WALT_LOW_LATENCY_BINDER_BIT;
+			s.to.binder_legacy_ux = true;
 		if (own_thread)
 			current = &s.dst;
 		runqueue.cfs.h_nr_running = multiple ? 2 : 1;
 		binder_restore_priority_hook(NULL, idle ? NULL : matched ? &s.outer : &s.nested, &s.dst);
 		bool release = own_thread && (idle || matched);
 		assert(s.to.binder_sync_ux_id == (release ? 0u : 14u));
-		assert(runqueue.calls == (release && !legacy));
-		assert(runqueue.resched == (release && !legacy && multiple));
+		assert(s.to.binder_legacy_ux == (legacy && !(own_thread && idle)));
+		assert(runqueue.calls == (release && (idle || !legacy)));
+		assert(runqueue.resched == (release && (idle || !legacy) && multiple));
 		assert(!runqueue.locked);
 		checks++;
 	}
@@ -203,7 +209,7 @@ int main(void)
     ))
     functions += "\n" + "\n".join(c_function(source, name) for name in (
         "walt_binder_sync_ux_begin", "walt_binder_sync_ux_end",
-        "binder_set_priority_hook", "binder_restore_priority_hook",
+        "binder_set_priority_hook", "walt_binder_end_legacy_ux", "binder_restore_priority_hook",
     ))
     with tempfile.TemporaryDirectory(prefix="marble-binder-ux-") as tmp:
         c = Path(tmp) / "probe.c"
