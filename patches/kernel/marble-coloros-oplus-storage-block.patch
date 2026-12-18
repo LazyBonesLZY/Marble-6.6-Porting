@@ -1,0 +1,267 @@
+diff --git a/drivers/ufs/core/Kconfig b/drivers/ufs/core/Kconfig
+index f4d480eb0853e5a4b389ecd3a9d6009e39b924cb..4df159ba26f5457cbbda7c003301acd631b27a1b 100644
+--- a/drivers/ufs/core/Kconfig
++++ b/drivers/ufs/core/Kconfig
+@@ -52,10 +52,10 @@ config SCSI_UFS_HWMON
+ 	  If unsure, say N.
+ 
+ config OPLUS_FEATURE_STORAGE_IO_METRICS
+-	tristate "OPlus read-only UFS I/O metrics"
++	tristate "OPlus read-only UFS and block I/O metrics"
+ 	depends on SCSI_UFSHCD && ANDROID_VENDOR_HOOKS && PROC_FS
+ 	help
+-	  Provide the UFS read-only subset of the OPlus storage statistics
+-	  interface, using native UFS command completions and timings. This
+-	  option does not alter UFS operation or provide block, filesystem,
++	  Provide read-only OPlus storage statistics from native UFS command
++	  completions and block request completion counts and sizes. This does
++	  not change I/O policy, overwrite timestamps or expose filesystem,
+ 	  debugging, writable controls or dump functionality.
+diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
+index bfbf19bf7e1641d7d0e7558f180b8beddc54c666..98c847cf2f2e6500feebe2455919c6ed0eddf9ab 100644
+--- a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
++++ b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
+@@ -1,23 +1,27 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * The read-only UFS subset of the OPlus storage metrics ABI.
++ * Read-only UFS and block subsets of the OPlus storage metrics ABI.
+  *
+  * Observe the native UFS completion hook. Count the expected transfer size
+  * of each completed READ/WRITE command, not successful bytes, filesystem
+  * bytes or /proc/diskstats I/O. Do not involve the host controller's policy.
+  */
+ #include <linux/atomic.h>
++#include <linux/blk-mq.h>
+ #include <linux/cache.h>
+ #include <linux/errno.h>
+ #include <linux/ktime.h>
+ #include <linux/math64.h>
+ #include <linux/module.h>
++#include <linux/percpu.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#include <linux/sizes.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+ #include <scsi/scsi_cmnd.h>
+ #include <ufs/ufshcd.h>
++#include <trace/events/block.h>
+ #include <trace/hooks/ufshcd.h>
+ 
+ #define OPLUS_UFS_SLOT_NS	(100ULL * NSEC_PER_MSEC)
+@@ -257,48 +261,205 @@ static int oplus_ufs_add_files(struct proc_dir_entry *dir,
+ 	return 0;
+ }
+ 
++/*
++ * Match the OPlus bio_* completion count/size ABI. Despite their names,
++ * these reports observe requests, not individual bio objects. A successful
++ * partial completion samples the request length before blk-mq advances it.
++ */
++enum oplus_block_dir {
++	OPLUS_BLOCK_READ,
++	OPLUS_BLOCK_WRITE,
++	OPLUS_BLOCK_DIRS,
++};
++
++#define OPLUS_BLOCK_BINS		5
++
++struct oplus_block_bin {
++	u64 count;
++	u64 bytes;
++};
++
++struct oplus_block_cpu {
++	raw_spinlock_t lock;
++	struct oplus_block_bin io[OPLUS_BLOCK_DIRS][OPLUS_BLOCK_BINS];
++} ____cacheline_aligned;
++
++static DEFINE_PER_CPU(struct oplus_block_cpu, block_samples);
++
++static unsigned int oplus_block_bin_index(u32 bytes)
++{
++	if (bytes >= SZ_512K)
++		return 4;
++	if (bytes > SZ_128K)
++		return 3;
++	if (bytes > SZ_32K)
++		return 2;
++	if (bytes > SZ_4K)
++		return 1;
++	return 0;
++}
++
++static void oplus_block_complete(void *unused, struct request *rq,
++				 blk_status_t status, unsigned int nr_bytes)
++{
++	struct oplus_block_cpu *sample;
++	struct oplus_block_bin *bin;
++	enum oplus_block_dir dir;
++	unsigned long flags;
++	u32 size;
++
++	if (status != BLK_STS_OK || !nr_bytes)
++		return;
++
++	switch (req_op(rq)) {
++	case REQ_OP_READ:
++		dir = OPLUS_BLOCK_READ;
++		break;
++	case REQ_OP_WRITE:
++		dir = OPLUS_BLOCK_WRITE;
++		break;
++	default:
++		return;
++	}
++
++	size = blk_rq_bytes(rq);
++	sample = get_cpu_ptr(&block_samples);
++	bin = &sample->io[dir][oplus_block_bin_index(size)];
++	raw_spin_lock_irqsave(&sample->lock, flags);
++	bin->count++;
++	bin->bytes += size;
++	raw_spin_unlock_irqrestore(&sample->lock, flags);
++	put_cpu_ptr(&block_samples);
++}
++
++enum oplus_block_report {
++	OPLUS_BLOCK_COUNT,
++	OPLUS_BLOCK_AVG_SIZE,
++	OPLUS_BLOCK_SIZE_DIST,
++};
++
++struct oplus_block_file {
++	const char *name;
++	enum oplus_block_dir dir;
++	enum oplus_block_report report;
++};
++
++static const struct oplus_block_file block_files[] = {
++	{ "bio_read_cnt", OPLUS_BLOCK_READ, OPLUS_BLOCK_COUNT },
++	{ "bio_read_avg_size", OPLUS_BLOCK_READ, OPLUS_BLOCK_AVG_SIZE },
++	{ "bio_read_size_dist", OPLUS_BLOCK_READ, OPLUS_BLOCK_SIZE_DIST },
++	{ "bio_write_cnt", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_COUNT },
++	{ "bio_write_avg_size", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_AVG_SIZE },
++	{ "bio_write_size_dist", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_SIZE_DIST },
++};
++
++static void oplus_block_snapshot(enum oplus_block_dir dir,
++				 struct oplus_block_bin sum[OPLUS_BLOCK_BINS])
++{
++	unsigned long flags;
++	int cpu;
++	unsigned int i;
++
++	/* A CPU that went offline still contributes its earlier completions. */
++	for_each_possible_cpu(cpu) {
++		struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
++
++		raw_spin_lock_irqsave(&sample->lock, flags);
++		for (i = 0; i < OPLUS_BLOCK_BINS; i++) {
++			sum[i].count += sample->io[dir][i].count;
++			sum[i].bytes += sample->io[dir][i].bytes;
++		}
++		raw_spin_unlock_irqrestore(&sample->lock, flags);
++	}
++}
++
++static int oplus_block_show(struct seq_file *seq, void *unused)
++{
++	const struct oplus_block_file *file = seq->private;
++	struct oplus_block_bin sum[OPLUS_BLOCK_BINS] = {};
++	u64 count = 0, bytes = 0;
++	unsigned int i;
++
++	oplus_block_snapshot(file->dir, sum);
++	if (file->report == OPLUS_BLOCK_SIZE_DIST) {
++		for (i = 0; i < OPLUS_BLOCK_BINS; i++)
++			seq_printf(seq, "%llu,", sum[i].count);
++		seq_putc(seq, '\n');
++		return 0;
++	}
++
++	for (i = 0; i < OPLUS_BLOCK_BINS; i++) {
++		count += sum[i].count;
++		bytes += sum[i].bytes;
++	}
++	seq_printf(seq, "%llu\n", file->report == OPLUS_BLOCK_COUNT ? count :
++		   (count ? div64_u64(bytes, count) : 0));
++	return 0;
++}
++
++static int oplus_block_add_files(struct proc_dir_entry *dir)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(block_files); i++)
++		if (!proc_create_single_data(block_files[i].name, 0444, dir,
++					     oplus_block_show, (void *)&block_files[i]))
++			return -ENOMEM;
++	return 0;
++}
++
+ static int __init oplus_ufs_init(void)
+ {
+ 	struct proc_dir_entry *metrics, *forever;
+ 	unsigned int i;
+-	int ret;
++	int cpu, ret;
+ 
+ 	for (i = 0; i < OPLUS_UFS_SLOTS; i++)
+ 		raw_spin_lock_init(&slots[i].lock);
++	for_each_possible_cpu(cpu)
++		raw_spin_lock_init(&per_cpu_ptr(&block_samples, cpu)->lock);
+ 
+ 	ret = register_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
+ 	if (ret)
+ 		return ret;
++	ret = register_trace_block_rq_complete(oplus_block_complete, NULL);
++	if (ret)
++		goto err_ufs;
+ 
+ 	storage_dir = proc_mkdir("oplus_storage", NULL);
++	ret = -ENOMEM;
+ 	if (!storage_dir)
+-		goto err;
++		goto err_proc;
+ 	metrics = proc_mkdir("io_metrics", storage_dir);
+ 	if (!metrics)
+-		goto err;
++		goto err_proc;
+ 	forever = proc_mkdir("forever", metrics);
+ 	if (!forever)
+-		goto err;
++		goto err_proc;
+ 	if (oplus_ufs_add_files(forever, forever_files, ARRAY_SIZE(forever_files)) ||
+-	    oplus_ufs_add_files(metrics, window_files, ARRAY_SIZE(window_files)))
+-		goto err;
++	    oplus_ufs_add_files(metrics, window_files, ARRAY_SIZE(window_files)) ||
++	    oplus_block_add_files(forever))
++		goto err_proc;
+ 	return 0;
+ 
+-err:
++err_proc:
+ 	proc_remove(storage_dir);
++	unregister_trace_block_rq_complete(oplus_block_complete, NULL);
++err_ufs:
+ 	unregister_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
+ 	tracepoint_synchronize_unregister();
+-	return -ENOMEM;
++	return ret;
+ }
+ 
+ static void __exit oplus_ufs_exit(void)
+ {
+ 	proc_remove(storage_dir);
++	unregister_trace_block_rq_complete(oplus_block_complete, NULL);
+ 	unregister_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
+ 	tracepoint_synchronize_unregister();
+ }
+ 
+ module_init(oplus_ufs_init);
+ module_exit(oplus_ufs_exit);
+-MODULE_DESCRIPTION("OPlus read-only UFS I/O metrics ABI for Marble");
++MODULE_DESCRIPTION("OPlus read-only UFS and block I/O metrics ABI for Marble");
+ MODULE_LICENSE("GPL");

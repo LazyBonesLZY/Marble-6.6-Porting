@@ -12,7 +12,7 @@
 | 调度与 UI | WALT/MI DCVS 仍是原有控制者；已有原名 Jank CPU 聚合忙时、最长 OPP 驻留。 sched_assist 的预算与同簇空闲拉取平局已接到原生 WALT MVP；未移植原厂调度模块。 | 原厂 sched_assist、frame_boost、CFBT 尚未完整移植。先对照真实帧事件、运行队列语义、锁生命周期和 WALT/thermal 请求仲裁，而不是加载第二套控制。 |
 | 调度类、HMBird 和调频 | 只做证据核对，未移植或启用。 | Common 的 SCHED_CLASS_EXT、Qualcomm OPlus 开关、HMBird DDK 和 hmbird governor 是不同层次；先建立 6.6 的可信接口和实际 CPUFreq 所有权。 |
 | 内存和压缩 | ShmemSwapped、真实 zstdn 已接入 rootless；默认 lz4 未变。另有保持原默认的 Marble 内存优化。 Rootless 也接入了普通直接回收达到目标后不跑最后一组可选 slab 的窄策略，未装原厂异步 worker。 | 不把 zstdn_o、整个 mm_osvelte 或 hybridswap 作为完成；沿实际原厂依赖逐项查证。 |
-| UFS | 原名 oplus_bsp_storage_io_metrics.ko 接入十个 UFS 读入口；未移植 block/F2FS 和调试控制。 | 需比对 6.6 请求切片完成、重试和计时所有权，不能写覆盖原生块层 io_start_time_ns。 |
+| 存储统计 | 原名 oplus_bsp_storage_io_metrics.ko 接入十个 UFS 读入口与六个 block 完成次数/大小入口。 | 原厂 block 分层延迟未移植；不写覆盖 io_start_time_ns。F2FS 统计是原厂低于 6.6 的旧分支，未在 SM8850 6.12 产品启用。 |
 | 其他存储/工作队列 | 独立 storage_log、oplus_wq_dynamic_priority 尚未移植。 | storage_log 源码创建 /proc/storage/buf_log，和 UFS 统计不同，不能假定可复用其开放的原版访问。工作队列需先证明原生可用的类型化入口、真实影响和无宿主冲突。 |
 | 充电、电池、USB | 原名 battery_soh、battery_cc、design_capacity 接入已有 QTI 读事务；保留 Xiaomi/QTI、温度和限流，未替换充电栈。 | 原名 oplus_charger_present 是启动/模块字符串，不等于 USB ONLINE。真正充电 v2 环节逐项确认硬件和提供者后再接准确的非控制读取路径。 |
 
@@ -100,8 +100,28 @@ RTG/RT/DL、CPU 亲和、授权及默认门槛不变。不新增 KMI 入口或�
 
 - [原始 block metrics](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/common/io_metrics/block_metrics.c#L175-L279)
   和 [另一个 storage_log 模块](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/storage_feature_in_module/common/storage_log/storage_log.c#L192-L226)
-  与这批 UFS 读口分别核对。原版的 block 层分段完成和延迟单位不能拿
-  UFS 汇总或 diskstats 替代；没有新增全局可写或报告文件转储入口。
+  与 UFS 读口分别核对。不能用 UFS 汇总或 diskstats 代替 block 层分段完成；
+  没有新增全局可写或报告文件转储入口。
+
+#### 原名 block 完成次数和大小
+
+[固定 SM8850 Qualcomm DDK](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/oplus_storage_modules.bzl#L49-L81) 和
+[产品模块表](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/kernel_platform/oplus/config/modules.vendor_boot.list.oplus#L8-L15)
+都包含 `oplus_bsp_storage_io_metrics.ko`。
+[原厂节点](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/common/io_metrics/procfs.c#L539-L579)
+的 block 子集在 6.12 有效；相邻 F2FS 表项则只注册于低于 6.6。Rootless 复用
+现有 `oplus_bsp_storage_io_metrics.ko` 和同一 `forever` 目录，
+新增 `/proc/oplus_storage/io_metrics/forever/bio_{read,write}_{cnt,avg_size,size_dist}`
+共六个 0444 节点，十个 UFS 读入口保留。
+
+用 Marble 已定义的 `block_rq_complete` 统计成功且有数据的读写完成事件。
+名字里的 `bio` 不代表逐 BIO 或一次累计整条请求：原 ABI 对成功分段完成也计数，
+尺寸用回调当时尚未推进的请求长度，avg_size 以字节计，size_dist 保留五个
+区间和尾逗号。每 CPU 单独记账，读取汇总可能 CPU；不读任务/文件身份，
+不写原生请求时间戳、不新增 issue 探针、不改变调度、完成顺序或权限。
+没有假冒原版延迟统计、F2FS 节点、debug 或 reset_stat。
+[主机和 ARM64 限定模块验证](../verification/oplus-storage-block.json) 已通过；
+新源尚未整编 Image 或在目标 ROM/真机运行。这是统计兼容，不是 I/O 提速。
 - [charger_present 提供者](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/boot/cmdline_parser/oplus_charger_present.c)
   实为 root 读写的启动/模块字符串，无 PMIC、USB 热插拔或硬件控制。
   Marble 活跃的 QTI USB ONLINE 可以被供电上报策略遮蔽，不是同样的数据。

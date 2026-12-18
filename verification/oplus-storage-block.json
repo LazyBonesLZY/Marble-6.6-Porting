@@ -1,0 +1,91 @@
+{
+  "arm64": {
+    "cfg_sha256": "6db991d5a5a6816af142a411a9dc146f566121816c22350992adc44ea3b2494d",
+    "kmi_validation": {
+      "count": 20,
+      "crc_delta_for_previous_imports": 0,
+      "new_retained_import": {
+        "__tracepoint_block_rq_complete": "0x4a923656"
+      }
+    },
+    "module_sha256": "ce47e53c1089747df677a46b626f538c6c7aa650bdf616edfc5cca8c32e6d782",
+    "native_patch_sha256": "c36a07c448295983977305c02cdd34a5cf737c9baa7c1f7fd43bcd620a5ea7c7",
+    "prepared_identity": {
+      "android_common_branch": "android15-6.6",
+      "arm64_page_size": 4096,
+      "kbuild_localversion_file": "-android15-8-ga524dc5003c4-4k",
+      "kernel_release": "6.6.165-android15-8-ga524dc5003c4-4k",
+      "kernel_version_after_stable_overlay": "6.6.165",
+      "kmi_generation": 8,
+      "official_android_build_number": null,
+      "prepared_component_sources": {},
+      "prepared_source": {
+        "base": "828187e31c110a2b29df6927cf7e07aaaf287242",
+        "commit": "a524dc5003c440071d5fa15dd6ce5bc5af7cfb62",
+        "tree": "e386ef6ca9de8206a3bfb0d90d91510dfdbe25ad"
+      },
+      "stable_overlay_commit": "0ad7a9343d6d5b101c34035514f78da107e48a81",
+      "stable_overlay_tree": "817611fab6bd61e2e38767e95662e347322a13a8"
+    },
+    "prior_full_module_symvers_sha256": "5ce0699b9b65fc38f81771d1a42bd37a258f32921cc75c45648034c6f5538f7f",
+    "provider_genksyms_from_fresh_arm64_blk_core": "#SYMVER __tracepoint_block_rq_complete 0x4a923656",
+    "runtime_or_device_verified": false,
+    "scope": "native blk-core compiled and real AArch64 .ko linked using strict current existing provider/whitelist; not a new full Image or all modules",
+    "source_sha256": "28c0582d58d217797c8df0ea8f33df7bc7b1e19eb16a5bfac1501c1b06e688fa",
+    "whitelist_sha256": "f35f9a90a6c2f7979efefdab3d67e0b1b37ba76980807bcb7aec9f08fe55c2fa",
+    "whitelist_unchanged": true
+  },
+  "donor": {
+    "git": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "verified_blobs": {
+      "block_metrics.c": "fc52f9c4261d9a41e5e9ee5e1d708edc3b7d693d",
+      "block_metrics.h": "800f82d14b71fdbcc795fa7eb44fac8f90a07d28",
+      "io_metrics_entry.c": "f42cf8bf520ee966897a87d534b98adcfbb52776",
+      "modules.vendor_boot.list.oplus": "c0fd729f072e2b031026f1e77787eb526e6093c0",
+      "oplus_storage_modules.bzl": "650bb9a2e4b094ba6352cb59959a6d72a95c0786",
+      "procfs.c": "3638f2d68157fdc9e82dffa3cb1339869ce512b2"
+    }
+  },
+  "host": {
+    "completion_cases": 7680,
+    "concurrent_completions": 96000,
+    "concurrent_snapshots": 4000,
+    "kind": "exact functions from prepared code, mocked kernel context only",
+    "lifecycle_failure_paths": 21,
+    "outputs_verified_per_case": 6,
+    "request_fields_modified": false,
+    "sanitizers": [
+      "AddressSanitizer",
+      "UndefinedBehaviorSanitizer"
+    ]
+  },
+  "interface": {
+    "existing_ufs_nodes_preserved": 10,
+    "mode": "0444",
+    "module": "oplus_bsp_storage_io_metrics.ko",
+    "nodes": [
+      "bio_read_cnt",
+      "bio_read_avg_size",
+      "bio_read_size_dist",
+      "bio_write_cnt",
+      "bio_write_avg_size",
+      "bio_write_size_dist"
+    ],
+    "out_of_scope": [
+      "block issue/driver delay",
+      "old pre-6.6 F2FS entries",
+      "control/debug/dump",
+      "I/O speed claims"
+    ],
+    "path_prefix": "/proc/oplus_storage/io_metrics/forever/",
+    "record": "successful nonzero REQ_OP_READ/REQ_OP_WRITE completion event; bytes sampled as blk_rq_bytes before advancement",
+    "size_bins_bytes": [
+      "<=4096",
+      "4097..32768",
+      "32769..131072",
+      "131073..524287",
+      ">=524288"
+    ],
+    "stats_owner": "per-CPU module counters, not request fields or timestamps"
+  }
+}
