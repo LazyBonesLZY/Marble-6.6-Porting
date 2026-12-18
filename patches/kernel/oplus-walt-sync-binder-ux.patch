@@ -1,0 +1,165 @@
+diff --git a/include/linux/sched/walt.h b/include/linux/sched/walt.h
+index cbc3e912c5d52de79bc4b229b1dcb5cd021cb950..baf0a3acafa683ed1e16e7d1c198b6ee63502c62 100644
+--- a/include/linux/sched/walt.h
++++ b/include/linux/sched/walt.h
+@@ -168,6 +168,7 @@ struct walt_task_struct {
+ 	bool				lst;
+ 	int				pipeline_activity_cnt;
+ 	atomic_t			event_windows;
++	u32				binder_sync_ux_id;
+ };
+ 
+ #define wts_to_ts(wts) ({ \
+diff --git a/kernel/sched/walt/walt.c b/kernel/sched/walt/walt.c
+index 02e8d4f534248312e4ccec4a311afea450467d29..7fdae54c77a51661bb0c55d92609fdd8c796f12b 100644
+--- a/kernel/sched/walt/walt.c
++++ b/kernel/sched/walt/walt.c
+@@ -2890,6 +2890,7 @@ static void init_new_task_load(struct task_struct *p)
+ 	wts->sum_exec_snapshot_for_total = U64_MAX;
+ 	wts->total_exec = 0;
+ 	wts->mvp_prio = WALT_NOT_MVP;
++	wts->binder_sync_ux_id = 0;
+ 	wts->cidx = 0;
+ 	wts->mark_start_birth_ts = 0;
+ 	wts->high_util_history = 0;
+diff --git a/kernel/sched/walt/walt.h b/kernel/sched/walt/walt.h
+index 03d7de7fc8f4e47bac028fac6b108c1032f58dd7..10787613fa9f9b7c7dd02e0b330742f313073f01 100644
+--- a/kernel/sched/walt/walt.h
++++ b/kernel/sched/walt/walt.h
+@@ -637,12 +637,24 @@ static inline unsigned long cpu_util_cum(int cpu)
+ 	return READ_ONCE(cpu_rq(cpu)->cfs.avg.util_avg);
+ }
+ 
++static inline bool walt_binder_sync_ux_policy(struct task_struct *p)
++{
++	return READ_ONCE(p->policy) == SCHED_NORMAL &&
++	       READ_ONCE(p->prio) >= MAX_RT_PRIO;
++}
++
++static inline bool walt_binder_sync_ux_active(struct task_struct *p,
++					    struct walt_task_struct *wts)
++{
++	return READ_ONCE(wts->binder_sync_ux_id) && walt_binder_sync_ux_policy(p);
++}
++
+ /* applying the task threshold for all types of low latency tasks. */
+ static inline bool walt_low_latency_task(struct task_struct *p)
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+ 
+-	if (!wts->low_latency)
++	if (!wts->low_latency && !walt_binder_sync_ux_active(p, wts))
+ 		return false;
+ 
+ 	if (wts->low_latency & WALT_LOW_LATENCY_BIT_MASK)
+@@ -656,7 +668,8 @@ static inline bool walt_binder_low_latency_task(struct task_struct *p)
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+ 
+-	return (wts->low_latency & WALT_LOW_LATENCY_BINDER_BIT) &&
++	return ((wts->low_latency & WALT_LOW_LATENCY_BINDER_BIT) ||
++		walt_binder_sync_ux_active(p, wts)) &&
+ 		(task_util(p) < sysctl_walt_low_latency_task_threshold);
+ }
+ 
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index 959507c54aa7faf7b1589ac2f414c3635111a954..e840066ee99cd6a06dc9ca77f22533e27ee6ae54 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -1171,12 +1171,34 @@ walt_select_task_rq_fair(void *unused, struct task_struct *p, int prev_cpu,
+ 	*target_cpu = walt_find_energy_efficient_cpu(p, prev_cpu, sync, sibling_count_hint);
+ }
+ 
++static bool walt_binder_sync_ux_begin(struct walt_task_struct *wts,
++				     u32 id, bool synchronous, bool tagged,
++				     bool fair_receiver)
++{
++	if (!id || !synchronous || !tagged || !fair_receiver)
++		return false;
++
++	/*
++	 * Keep the outer scope if a nested synchronous call is delivered
++	 * to the same thread. Never replace its original transaction ID.
++	 */
++	cmpxchg(&wts->binder_sync_ux_id, 0, id);
++	return true;
++}
++
++static bool walt_binder_sync_ux_end(struct walt_task_struct *wts, u32 id)
++{
++	return id && cmpxchg(&wts->binder_sync_ux_id, id, 0) == id;
++}
++
+ static void binder_set_priority_hook(void *data,
+ 				struct binder_transaction *bndrtrans, struct task_struct *task)
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) task->android_vendor_data1;
+ 	struct walt_task_struct *current_wts =
+ 			(struct walt_task_struct *) current->android_vendor_data1;
++	bool tagged, scoped;
++	u32 id;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+@@ -1189,11 +1211,17 @@ static void binder_set_priority_hook(void *data,
+ 	if (current == task)
+ 		return;
+ 
+-	if (task && ((task_in_related_thread_group(current) &&
+-			task->group_leader->prio < MAX_RT_PRIO) ||
+-			(walt_get_mvp_task_prio(current) == WALT_LL_MVP) ||
+-			(current->group_leader->prio < MAX_RT_PRIO &&
+-			task_in_related_thread_group(task))))
++	tagged = walt_get_mvp_task_prio(current) == WALT_LL_MVP;
++	id = bndrtrans ? (u32)READ_ONCE(bndrtrans->debug_id) : 0;
++	scoped = walt_binder_sync_ux_begin(wts, id,
++			bndrtrans && bndrtrans->need_reply && !(bndrtrans->flags & TF_ONE_WAY),
++			tagged, walt_binder_sync_ux_policy(task));
++
++	if ((task_in_related_thread_group(current) &&
++	     task->group_leader->prio < MAX_RT_PRIO) ||
++	    (tagged && !scoped) ||
++	    (current->group_leader->prio < MAX_RT_PRIO &&
++	     task_in_related_thread_group(task)))
+ 		wts->low_latency |= WALT_LOW_LATENCY_BINDER_BIT;
+ 	else
+ 		/*
+@@ -1213,12 +1241,38 @@ static void binder_restore_priority_hook(void *data,
+ 				struct binder_transaction *bndrtrans, struct task_struct *task)
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) task->android_vendor_data1;
++	u32 id;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
+ 	if (bndrtrans && wts->boost == TASK_BOOST_STRICT_MAX)
+ 		wts->boost = bndrtrans->android_vendor_data1;
++
++	if (task != current)
++		return;
++
++	/*
++	 * A non-NULL restore ends precisely this synchronous request. The
++	 * native NULL restore is issued before waiting for fresh work with
++	 * no active transaction stack; retire only the scope observed here.
++	 * Keep this on the existing KMI restore hook.
++	 */
++	id = bndrtrans ? (u32)READ_ONCE(bndrtrans->debug_id) :
++			 READ_ONCE(wts->binder_sync_ux_id);
++	if (walt_binder_sync_ux_end(wts, id)) {
++		struct rq_flags rf;
++		struct rq *rq = task_rq_lock(task, &rf);
++
++		/* Do not remove concurrently active, non-scoped MVP hints. */
++		if (wts->mvp_prio == WALT_BINDER_MVP && wts->mvp_list.next &&
++		    !list_empty(&wts->mvp_list) && !walt_binder_low_latency_task(task)) {
++			walt_cfs_deactivate_mvp_task(rq, task);
++			if (rq->cfs.h_nr_running > 1)
++				resched_curr(rq);
++		}
++		task_rq_unlock(rq, task, &rf);
++	}
+ }
+ 
+ /*

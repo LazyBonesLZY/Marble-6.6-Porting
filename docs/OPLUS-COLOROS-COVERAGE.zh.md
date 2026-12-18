@@ -77,6 +77,25 @@ WALT 否决；进入、结束都保留原 500/100 ms 时限和条件，不增加
 DL、cgroup、CPU 归属或频率控制。只接入当前 Rootless，Nova 不变。
 [节流与原预算验证](../verification/marble-walt-mvp-cooldown.json)。
 
+#### sched_assist / Binder：同步调用借来的 UX 提示按事务归还
+
+[固定 IPC DDK](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/ipc/oplus_local_modules.bzl#L7-L18)
+把原厂 Binder 策略作为独立模块打包，它依赖 sched_assist。本批 Rootless
+只落其中普通同步请求的 UX 生命周期，不复制整模块或其控制面。原版
+[发放](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/ipc/binder_sched.c#L845-L875)
+与[匹配撤回](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/ipc/binder_sched.c#L1026-L1048)
+分别是给接收方继承 UX 状态、在对应事务完成时撤掉 Binder 借来的部分。
+
+已由现有 WALT 接口明确标记的线程发出普通同步请求时，可以让
+普通公平类 Binder 工作线程使用原来的短时间提示。事务 ID 来自原生 Binder
+内核对象，不是应用传入的标志。完成及失败使用既有恢复回调匹配 ID，错配
+不清除，等待新工作且没有旧同步调用时可兜底撤回。已借用的外层 ID
+不会被嵌套调用替换。真正撤回时移除仍残留的对应 Binder MVP 队列状态，
+保留独立的旧提示、已耗预算和调频策略。原有单向 Binder、
+RTG/RT/DL、CPU 亲和、授权及默认门槛不变。不新增 KMI 入口或可写节点。
+没有实现多级继承、原厂用户态场景、异步事务专用策略或 HMBird/SCX。
+[本批验证](../verification/oplus-walt-sync-binder-ux.json)。
+
 ## 存储和电源
 
 - [原始 block metrics](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/common/io_metrics/block_metrics.c#L175-L279)

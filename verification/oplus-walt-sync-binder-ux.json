@@ -1,0 +1,33 @@
+{
+  "arm64_build": "exit=0 UTC=2026-12-18T09:29:16Z kernel.release=6.6.165-4k-marble-cos",
+  "artifact": "sched-walt.o AArch64 ET_REL, verified against retained exact config and existing KMI",
+  "baseline_recipe": "5c66721ea2e11b16e20e4642d3edbe7801488419",
+  "baseline_recipe_tree": "9adb9416f064ddb84ba5ad5e4648ffe8ea54b69c",
+  "exclusions": "no fresh .ko, full Image, ROM assembly, scheduling benchmark or device test",
+  "feature": "A scoped ordinary fair Binder receiver UX hint adapted from the donor IPC sched_assist consumer; no async/RT policy or complete module",
+  "host_new": "PASS: 288 real WALT sync Binder UX cases plus unchanged FIFO route",
+  "host_previous_budget": "PASS: 2340 WALT class/migration/sleep/runtime cases and fresh zero runtime",
+  "host_previous_tick": "PASS: 384 native WALT tick/wake decisions and WALT-disabled control",
+  "kernel_config_sha256": "8f6029c2ec9e358d91f6cb9f41ce4f8db35da32521f9c3c674dc3cf46a3f9263",
+  "kernel_release": "6.6.165-4k-marble-cos",
+  "marble_kernel_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+  "object_sha256": {
+    "sched-walt.o": "29aba2bb80a34469c2f7043bb2f2a31e976950c2f06dc48dabf9998e52442ebf",
+    "walt.o": "a434ad5e657820895619cae7be9d1e3dfb1a02368f8edd124d1c910520e5f001",
+    "walt_cfs.o": "55e560e46e267a55ae52ea36394e36b5f464967abdb129b6f5faa3bfa4b912ec"
+  },
+  "oneplus_binder_strategy_ddk_blob": "dc78adc48cd4ce7f02ca7d2ddaf5a145e31033ba",
+  "oneplus_binder_strategy_src_blob": "7f6db10e4f41eddcedae1a539692a426ba22bb80",
+  "oneplus_modules_pin": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+  "source_patch_sha256": "f6ea7b3b23194d55ee94527345152871fa07798f9b5a1eed6ff7e3cdbba1c233",
+  "source_sha256": {
+    "include/linux/sched/walt.h": "1725b783dceeccb6e1841b4ece42c1a3bec7080fe5513feafbc5571f62f4a7ac",
+    "kernel/sched/walt/walt.c": "a80460db42f9401950debbdb137f8b8299991ce1d1eba9f6f6ea1dff5162fa7f",
+    "kernel/sched/walt/walt.h": "d14bc516e0ffa56a86e760d87aae489018b0d23e28e10d18c1fc09f7d39e2ea8",
+    "kernel/sched/walt/walt_cfs.c": "6d83f5bdeef342e6780f18b8c3dbfc5fee27dca8ed123b6e68663e94e0303f6e"
+  },
+  "strict_scoped_modpost": "PASS strict modpost: 12 unchanged trimmed WALT exports and 298 existing import CRCs",
+  "target": "Android Clang r510928, ARM64, ThinLTO, CFI, rootless",
+  "unchanged_abi_trim_list_sha256": "f35f9a90a6c2f7979efefdab3d67e0b1b37ba76980807bcb7aec9f08fe55c2fa",
+  "unchanged_reference_symvers_sha256": "5ce0699b9b65fc38f81771d1a42bd37a258f32921cc75c45648034c6f5538f7f"
+}
