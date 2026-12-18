@@ -107,3 +107,19 @@ RTG/RT/DL、CPU 亲和、授权及默认门槛不变。不新增 KMI 入口或�
   Marble 活跃的 QTI USB ONLINE 可以被供电上报策略遮蔽，不是同样的数据。
   [原厂充电产品配置](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/bazel/defconfig/oplus_canoe_perf_config.bzl)
   是另一层。先找具体用户态读取和原生数据，不套 VOOC/UFCS/PPS 参数。
+
+#### WALT group：同一批任务按各自目的组归类
+
+Rootless 原生 WALT 在 CPU cgroup attach 里只取第一条目的 CSS，然而
+[Marble 的 cgroup 迭代器](https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/include/linux/cgroup.h#L272-L292)
+约定 v2 批次允许不同目的组。`cgroup_update_dfl_csses()` 会一次处理各子组，
+不能把第一个组的 `colocate` 套给后面的任务。
+[一加对应 WALT](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/blob/d56830f69fa7cdda22716d65c8a7c89848938cf2/kernel/sched/walt/walt.c#L3745-L3772)
+也保留了这一假设；[sched_assist 的 group](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_group.c#L326-L339)
+则分别跟踪 foreground、background 和 top-app，不能把这些组混同。
+
+修复仅从每次迭代给出的目的 CSS 读取原有 WALT `colocate`。同目的组、
+传统层级、WALT 已关闭均保持原行为。不改变任何组的策略、权限、绑核、
+RT/DL、频率或 LMKD，也不新增原厂 DDL、Audio、Frame Boost 用户接口。
+它是适配 group 前的一项原生正确性修复，不代表完整移植了 sched_assist。
+测试覆盖这些条件，目前没有实机批量迁移或性能结论。

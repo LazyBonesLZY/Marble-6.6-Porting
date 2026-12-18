@@ -1,0 +1,41 @@
+diff --git a/kernel/sched/walt/walt.c b/kernel/sched/walt/walt.c
+index 7fdae54c77a51661bb0c55d92609fdd8c796f12b..4823d862b681c8965689653e014f19333b1b339f 100644
+--- a/kernel/sched/walt/walt.c
++++ b/kernel/sched/walt/walt.c
+@@ -3781,23 +3781,24 @@
+ {
+ 	struct task_struct *task;
+ 	struct cgroup_subsys_state *css;
+-	struct task_group *tg;
+-	struct walt_task_group *wtg;
+-	unsigned int grp_id;
+-	int ret;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
+-	cgroup_taskset_first(tset, &css);
+-	if (!css)
+-		return;
+-
+-	tg = container_of(css, struct task_group, css);
+-	wtg = (struct walt_task_group *) tg->android_vendor_data1;
+-
++	/*
++	 * On cgroup v2, one migration can target different CSSes. Apply
++	 * WALT's existing colocation policy to each task's own destination.
++	 */
+ 	cgroup_taskset_for_each(task, css, tset) {
+-		grp_id = wtg->colocate ? DEFAULT_CGROUP_COLOC_ID : 0;
++		struct walt_task_group *wtg;
++		unsigned int grp_id;
++		int ret;
++
++		if (!css)
++			continue;
++
++		wtg = (struct walt_task_group *)css_tg(css)->android_vendor_data1;
++		grp_id = READ_ONCE(wtg->colocate) ? DEFAULT_CGROUP_COLOC_ID : 0;
+ 		ret = __sched_set_group_id(task, grp_id);
+ 		trace_sched_cgroup_attach(task, grp_id, ret);
+ 	}

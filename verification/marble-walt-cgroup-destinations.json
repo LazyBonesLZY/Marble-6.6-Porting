@@ -1,0 +1,31 @@
+{
+  "abi_whitelist_sha256": "f35f9a90a6c2f7979efefdab3d67e0b1b37ba76980807bcb7aec9f08fe55c2fa",
+  "after_walt_git_blob": "4823d862b681c8965689653e014f19333b1b339f",
+  "after_walt_sha256": "1b28a68fc4dedd52f852596ca5362289b2f3999f81bccdc4de739ee47c26f916",
+  "artifact_type": "sched-walt.o is an AArch64 ELF ET_REL Kbuild compound object; no .ko produced by this scope",
+  "build_status": "exit=0 UTC=2026-12-18T10:15:44Z kernel.release=6.6.165-4k-marble-cos",
+  "config_sha256": "8f6029c2ec9e358d91f6cb9f41ce4f8db35da32521f9c3c674dc3cf46a3f9263",
+  "host_ubsan": "batch_checks=87376 active_destination_checks=185688 unchanged_checks=252888 old_wrong_top_app_admits=8752 old_wrong_top_app_excludes=8752",
+  "kernel_release": "6.6.165-4k-marble-cos",
+  "kmi_reference_sha256": "5ce0699b9b65fc38f81771d1a42bd37a258f32921cc75c45648034c6f5538f7f",
+  "limits": "ordinary development verification only; no full Image/modules, runtime cgroup migration, measured performance or commercial ColorOS group/DDL/audio ABI validation",
+  "marble_kernel_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+  "native_checkpatch": "total: 0 errors, 0 warnings, 36 lines checked",
+  "oneplus_modules_pin": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+  "oneplus_soc_pin": "d56830f69fa7cdda22716d65c8a7c89848938cf2",
+  "patch_sha256": "0d98c1a959deac97365a16964effb3ce8e73fd5998f09b8f6eb2aa3b0dea1dd8",
+  "path": "CPU cgroup v2 destination CSS per task; existing WALT RTG colocation only",
+  "previous_delivered_recipe": "b5134031afab184d7d378694b7b9f38cd6051526",
+  "previous_delivered_tree": "e74d4dbe345eaf9e0c2950679af8fb991bcc52d4",
+  "reached_source": "include/linux/cgroup.h:272–292 and kernel/cgroup/cgroup.c:3064–3117",
+  "source_before_git_blobs": {
+    "include/linux/cgroup.h": "dd77b8a4c45d2e5af68cc0c80f1b476d65ec8cc3",
+    "kernel/cgroup/cgroup.c": "900946381b5115bc5e5980a6a73debeda1e834c2",
+    "kernel/sched/core.c": "6128f3057e29e27d36e4a81de2857b74c6b29b87",
+    "kernel/sched/walt/walt.c": "7fdae54c77a51661bb0c55d92609fdd8c796f12b"
+  },
+  "strict_modpost": "12 identical ABI-whitelisted WALT export CRCs, 298 import CRCs matched to retained symbol table; warnings and section mismatches not suppressed",
+  "target": "native rootless ARM64 ThinLTO/CFI, Android Clang r510928",
+  "walt_compound_sha256": "481cec1b60e8ee5a0f795d4f894312fb6e0ff21652d71c046c05a36dcc03fcc1",
+  "walt_object_sha256": "f8d220673a7ddfcda0db8f857672971a2e75ba720a9fb0254346f4a9d19940d2"
+}
