@@ -1,0 +1,90 @@
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index a18d30126771be6c61b504d57fb7ed65b915606a..f1ac890957d3c35f200e6c7499f43ed99f230ab5 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include <linux/sched/task.h>
+ #include <linux/seq_file.h>
+ #include <trace/hooks/sched.h>
+ #include <trace/hooks/binder.h>
+@@ -1191,6 +1192,65 @@ static bool walt_binder_sync_ux_end(struct walt_task_struct *wts, u32 id)
+ 	return id && cmpxchg(&wts->binder_sync_ux_id, id, 0) == id;
+ }
+ 
++/*
++ * When no worker was chosen at submission, Binder first calls the priority
++ * hook on the receiving worker after dequeue, not on the original sender.
++ * Pin only the sender task while holding Binder's lock that protects ->from.
++ * The delayed receive path has dropped the process lock before this hook.
++ */
++static bool walt_binder_late_sender_tagged(struct binder_transaction *t,
++					 struct task_struct *receiver)
++{
++	struct task_struct *sender = NULL;
++	bool tagged;
++
++	spin_lock(&t->lock);
++	if (t->from && t->from->task != receiver) {
++		sender = t->from->task;
++		get_task_struct(sender);
++	}
++	spin_unlock(&t->lock);
++
++	if (!sender)
++		return false;
++	tagged = !(READ_ONCE(sender->flags) & PF_EXITING) &&
++		 walt_binder_sync_ux_policy(sender) &&
++		 walt_get_mvp_task_prio(sender) == WALT_LL_MVP;
++	put_task_struct(sender);
++	return tagged;
++}
++
++static void walt_binder_admit_late_sync_ux(struct binder_transaction *t,
++					 struct task_struct *task,
++					 struct walt_task_struct *wts)
++{
++	struct rq_flags rf;
++	struct rq *rq;
++	u32 id;
++
++	if (!t || !t->need_reply || (t->flags & TF_ONE_WAY) ||
++	    !walt_binder_sync_ux_policy(task) || READ_ONCE(wts->binder_sync_ux_id))
++		return;
++	id = (u32)READ_ONCE(t->debug_id);
++	if (!id || !walt_binder_late_sender_tagged(t, task))
++		return;
++
++	rq = task_rq_lock(task, &rf);
++	if (rq->curr == task && task_on_rq_queued(task) && walt_fair_task(task) &&
++	    walt_binder_sync_ux_policy(task) && !READ_ONCE(wts->binder_sync_ux_id) &&
++	    likely(!walt_disabled)) {
++		/*
++		 * The worker is already running. Reuse normal MVP admission
++		 * without replacing an existing class or resetting its budget.
++		 */
++		walt_binder_sync_ux_begin(wts, id, true, true, true);
++		if (wts->mvp_list.next && list_empty(&wts->mvp_list) &&
++		    walt_get_mvp_task_prio(task) == WALT_BINDER_MVP)
++			walt_cfs_enqueue_task(rq, task);
++	}
++	task_rq_unlock(rq, task, &rf);
++}
++
+ static void binder_set_priority_hook(void *data,
+ 				struct binder_transaction *bndrtrans, struct task_struct *task)
+ {
+@@ -1208,8 +1268,10 @@ static void binder_set_priority_hook(void *data,
+ 		wts->boost = TASK_BOOST_STRICT_MAX;
+ 	}
+ 
+-	if (current == task)
++	if (current == task) {
++		walt_binder_admit_late_sync_ux(bndrtrans, task, wts);
+ 		return;
++	}
+ 
+ 	tagged = walt_get_mvp_task_prio(current) == WALT_LL_MVP;
+ 	id = bndrtrans ? (u32)READ_ONCE(bndrtrans->debug_id) : 0;

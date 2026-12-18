@@ -81,6 +81,17 @@ struct task_struct {
  unsigned drop,resched;
 };
 struct binder_transaction { u32 debug_id,flags; bool need_reply; int android_vendor_data1; };
+/* These earlier fixtures have no original sender on receiver-side calls.
+ * The separately tested native late helper rejects that case without admission.
+ */
+static void __attribute__((unused))
+walt_binder_admit_late_sync_ux(struct binder_transaction *t, struct task_struct *p,
+                             struct walt_task_struct *w)
+{
+ (void)t;
+ (void)p;
+ (void)w;
+}
 struct rq { struct { int h_nr_running; } cfs; struct task_struct *task; };
 struct rq_flags { int d; };
 static struct task_struct *current;
@@ -178,6 +189,10 @@ with tempfile.TemporaryDirectory(prefix="marble-binder-idle-model-") as tmp:
         target = tmp / n
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((root / n).read_bytes())
+    # Remove the separately tested late-receive delta for the legacy preimage.
+    late_patch = patch.with_name("marble-walt-binder-late-sync-ux.patch")
+    if "static void walt_binder_admit_late_sync_ux(" in (tmp / paths[3]).read_text():
+        subprocess.run(["git", "apply", "--reverse", str(late_patch)], cwd=tmp, check=True)
     subprocess.run(["git", "apply", "--reverse", str(patch)], cwd=tmp, check=True)
     program = tmp / "test.c"
     program.write_text(STUB + extract(tmp, "old_") + extract(root, "new_") + MAIN)

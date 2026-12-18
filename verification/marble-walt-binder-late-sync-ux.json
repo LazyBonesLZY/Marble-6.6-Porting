@@ -1,0 +1,60 @@
+{
+  "arm64": {
+    "native_identity": {
+      "android_common_branch": "android15-6.6",
+      "arm64_page_size": 4096,
+      "kbuild_localversion_file": "-android15-8-g8809632601f8-4k",
+      "kernel_release": "6.6.165-android15-8-g8809632601f8-4k",
+      "kernel_version_after_stable_overlay": "6.6.165",
+      "kmi_generation": 8,
+      "official_android_build_number": null,
+      "prepared_component_sources": {},
+      "prepared_source": {
+        "base": "828187e31c110a2b29df6927cf7e07aaaf287242",
+        "commit": "8809632601f812856a81ae3bb056e0b5d9b75a63",
+        "tree": "cc763a42ca5c86ee8d8e36c9fa15ecd56e2654b8"
+      },
+      "stable_overlay_commit": "0ad7a9343d6d5b101c34035514f78da107e48a81",
+      "stable_overlay_tree": "817611fab6bd61e2e38767e95662e347322a13a8"
+    },
+    "no_device_test": true,
+    "original_exact_config_sha256": "6db991d5a5a6816af142a411a9dc146f566121816c22350992adc44ea3b2494d",
+    "scope": "composite WALT object with pinned LLVM, strict trimmed modpost against prior verified vmlinux/Module.symvers provenance; not new Image or all modules",
+    "source_sha256": "6d9dd8f0d67e4e2852bf00e60c388307a90f390d80702b8b9e48b7229628db87",
+    "verified_kmi": {
+      "imports": 298,
+      "unchanged_allowed_exports": 12
+    },
+    "walt_object_sha256": "d4beb69430e9ac381208d066c7bde69047f4e7d8036e0b16b88afe810baec779"
+  },
+  "donor": {
+    "commit": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "path": "vendor/oplus/kernel/ipc/binder_sched.c",
+    "production_behavior": "preserve recognized synchronous UX for process-list work without an assigned worker; no vendor work reordering imported"
+  },
+  "host": {
+    "executed_late_matrix": 1048576,
+    "existing_owner_race_checks": 1,
+    "fixture": "native admission and budget functions compiled under UBSan; no device or actual Binder operations",
+    "only_same_budget_no_initial_mvp": 30,
+    "successful_scope_admissions": 32
+  },
+  "native": {
+    "binder": {
+      "pickup": "binder_thread_read releases proc lock, picks work and calls binder_transaction_priority before BR_TRANSACTION",
+      "source_lifetime": "pin immutable task from Binder transaction's from pointer under its documented spinlock",
+      "submission": "binder_proc_transaction only calls the priority hook when a thread is known"
+    },
+    "locked_kernel": "828187e31c110a2b29df6927cf7e07aaaf287242",
+    "new_exports": 0,
+    "preserved": [
+      "legacy direct path",
+      "native per-transaction scope/restore",
+      "three-millisecond WALT Binder MVP budget",
+      "RT/DL",
+      "affinity",
+      "thermal/cpufreq",
+      "permissions"
+    ]
+  }
+}

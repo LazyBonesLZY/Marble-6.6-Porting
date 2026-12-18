@@ -77,6 +77,17 @@ struct binder_transaction {
 	int debug_id;
 	int android_vendor_data1;
 };
+/* These earlier fixtures have no original sender on receiver-side calls.
+ * The separately tested native late helper rejects that case without admission.
+ */
+static void __attribute__((unused))
+walt_binder_admit_late_sync_ux(struct binder_transaction *t, struct task_struct *p,
+                             struct walt_task_struct *w)
+{
+ (void)t;
+ (void)p;
+ (void)w;
+}
 struct rq { struct { int h_nr_running; } cfs; bool locked; int calls, resched; };
 struct rq_flags { int unused; };
 static struct task_struct *current;

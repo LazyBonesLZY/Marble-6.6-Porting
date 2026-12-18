@@ -159,6 +159,23 @@ ID、调度准入、已有优先级、RT/DL、线程亲和性、权限、one-way
 进程或 Binder 节点选择均保持原样。没有接入厂商私有的 async 标记或
 提权机制，也没有真机验证。
 
+#### sched_assist / Binder：共享队列迟到接单
+
+[OnePlus 对没有立即分到工作线程的普通同步请求](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/ipc/binder_sched.c#L1215-L1276)
+保留 UX 资格。Marble 原有的 WALT 在提交时只给已经选中的 Binder 工作线程
+发放短提示；共享队列等待后才领取的工作，会在接收者自身执行同一回调，
+旧代码把它当成无须处理。
+
+Rootless 使用 Binder 已有事务锁钉住原发送任务，只在已有可用的 WALT
+普通 fair 同步标签仍成立时补发相同事务 ID。释放事务锁和任务引用后，
+在接收者原生队列锁下重查普通 fair、仍可运行和无现存外层借用；
+只有当前还没入 MVP 队列且符合其规则，才复用原有 3 ms 上限接入，
+既有 class、已用预算、冷却及事务恢复路径都保留。发送者退出、缺失、
+异步、RT/DL 或不能明确归属时不补发。没有复制外部 Binder 共享工作
+队列重排、用户控制、厂商私有任务标记或 RT 策略。
+[主机与 ARM64 WALT 验证](../verification/marble-walt-binder-late-sync-ux.json)；
+尚未测目标 ROM 的 IPC 响应时间。
+
 #### sched_assist / loadbalance：同簇空闲拉取只处理现有平局
 
 [锁定产品选项](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/blob/d56830f69fa7cdda22716d65c8a7c89848938cf2/configs/canoe_perf.bzl#L447-L454)
