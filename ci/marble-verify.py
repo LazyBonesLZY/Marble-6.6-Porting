@@ -7,6 +7,7 @@ import shutil
 import subprocess
 
 import sys
+from marble_early import create_early_archive
 from marble_release import provenance, require_module_release
 from marble_sign import check_signer, sign_all
 
@@ -104,6 +105,7 @@ for mod, rel in modules:
 
 sign_all(out, dest, image.read_bytes(), modules)
 details = ["name\tsha256\tvermagic\tCMS"]
+signed_hashes = {}
 for mod, rel in modules:
     target = dest / rel
     value = subprocess.check_output(["modinfo", "-F", "vermagic", target], text=True).strip()
@@ -123,6 +125,7 @@ for mod, rel in modules:
         if wanted - actual:
             raise ValueError(f"Missing from {rel}: {sorted(wanted - actual)}")
     digest = sha256(target.read_bytes()).hexdigest()
+    signed_hashes[mod.name] = digest
     rows.append(f"{digest}  {rel}")
     details.append(f"{mod.name}\t{digest}\t{value}\tverified")
 (dest / "verified-modules.tsv").write_text("\n".join(details) + "\n")
@@ -134,15 +137,13 @@ if len(set(early)) != 86 or len(early) != 86:
     raise ValueError("Invalid historical early module manifest")
 if variant == "rootless":
     early.append(f"lib/modules/{ufs_module}")
-for path in early:
-    target = root / "early" / path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    os.link(by_name[target.name], target)
 wifi = by_name["qca_cld3_qca6490.ko"]
 print("Signed Wi-Fi bytes:", wifi.stat().st_size)
 if not 10_000_000 < wifi.stat().st_size < 20_000_000:
     raise ValueError("Check Wi-Fi debug stripping")
-subprocess.run(["tar", "-I", "zstd -T2 -3", "-cf", dest / "early.tar.zst", "early"], cwd=root, check=True)
+verified = {name: (by_name[name], digest) for name, digest in signed_hashes.items()}
+early_count = create_early_archive(root, dest / "early.tar.zst", early, verified)
+print(f"Verified early archive: {early_count} modules")
 dtbo = Path(os.environ["RUNNER_TEMP"]) / "verified-dtbo.img"
 shutil.copyfile(dtbo, dest / "dtbo.img")
 if sha256((dest / "dtbo.img").read_bytes()).hexdigest() != "534314b025c7c039e57fc90307218a09e53a32d36bbcb47f964f6c06c8cdfca8":

@@ -1,0 +1,23 @@
+{
+  "did_not_run": [
+    "production signing",
+    "flash or final device ROM packaging",
+    "device load/boot"
+  ],
+  "fixed": "A new early staging tree per archive; source module names, contents and published archive are constrained to the currently verified set.",
+  "manifest_sha256": "d9a443fcb9a7e73f9ed7e29b888bc83cccf65bf471d40532c3659648533b28bf",
+  "tested": "Real tar -I zstd and zstd streaming verification, using synthetic bytes and the actual configured 86 historical paths plus the 87th rootless storage metrics basename.",
+  "tests": [
+    "86 paths exactly",
+    "87 paths exactly",
+    "previous staging contents kept but never archived",
+    "current digest accepted, a changed digest refuses publication",
+    "missing and duplicate entries rejected",
+    "existing artifact not overwritten"
+  ],
+  "unchanged": [
+    "normal production signing and vendor module metadata validation",
+    "kernel sources/config and module names",
+    "device, bootloader and ROM installation"
+  ]
+}
