@@ -1,0 +1,173 @@
+diff --git a/kernel/sched/walt/walt.c b/kernel/sched/walt/walt.c
+index bf1cec87dd68741941197050f44f884757ee84e9..02e8d4f534248312e4ccec4a311afea450467d29 100644
+--- a/kernel/sched/walt/walt.c
++++ b/kernel/sched/walt/walt.c
+@@ -2887,7 +2887,7 @@ static void init_new_task_load(struct task_struct *p)
+ 
+ 	INIT_LIST_HEAD(&wts->mvp_list);
+ 	wts->sum_exec_snapshot_for_slice = 0;
+-	wts->sum_exec_snapshot_for_total = 0;
++	wts->sum_exec_snapshot_for_total = U64_MAX;
+ 	wts->total_exec = 0;
+ 	wts->mvp_prio = WALT_NOT_MVP;
+ 	wts->cidx = 0;
+@@ -4920,6 +4920,16 @@ static void android_rvh_dequeue_task(void *unused, struct rq *rq,
+ 		walt_cfs_dequeue_task(rq, p);
+ 	}
+ 
++	/*
++	 * Only a true sleep starts a new MVP budget. Reset even if the task
++	 * changed to a non-fair class between its last MVP slice and sleep.
++	 */
++	if ((flags & DEQUEUE_SLEEP) &&
++	    wts->sum_exec_snapshot_for_total != U64_MAX) {
++		wts->sum_exec_snapshot_for_total = U64_MAX;
++		wts->total_exec = 0;
++	}
++
+ 	if (!double_dequeue)
+ 		walt_dec_cumulative_runnable_avg(rq, p);
+ 
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index ecea5f494fed20cebbc1c73511a916986f630aa9..de065279a1173619b576be8beb7d43860166a0aa 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -1249,20 +1249,49 @@ int walt_get_mvp_task_prio(struct task_struct *p)
+ 	return WALT_NOT_MVP;
+ }
+ 
+-static inline unsigned int walt_cfs_mvp_task_limit(struct task_struct *p)
++static inline unsigned int walt_cfs_mvp_prio_limit(int prio)
+ {
+-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+-
+-	/* Binder MVP tasks are high prio but have only single slice */
+-	if (wts->mvp_prio == WALT_BINDER_MVP)
++	/* Binder MVP tasks have only a single runtime slice. */
++	if (prio == WALT_BINDER_MVP)
+ 		return WALT_MVP_SLICE;
+ 
+-	if (wts->mvp_prio == WALT_PIPELINE_MVP)
++	if (prio == WALT_PIPELINE_MVP)
+ 		return 2 * WALT_MVP_LIMIT;
+ 
+ 	return WALT_MVP_LIMIT;
+ }
+ 
++static inline unsigned int walt_cfs_mvp_task_limit(struct task_struct *p)
++{
++	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
++
++	return walt_cfs_mvp_prio_limit(wts->mvp_prio);
++}
++
++static void walt_cfs_mvp_update_exec(struct walt_task_struct *wts, u64 runtime)
++{
++	u64 start = wts->sum_exec_snapshot_for_total;
++
++	if (start != U64_MAX && runtime > start)
++		wts->total_exec = max(wts->total_exec, runtime - start);
++}
++
++/*
++ * A runnable move can account CFS runtime after the old CPU's WALT dequeue
++ * hook. Admit on the destination with the new class and updated runtime,
++ * keeping the original snapshots until a real sleep.
++ */
++static bool walt_cfs_mvp_admit(struct walt_task_struct *wts, int prio, u64 runtime)
++{
++	if (wts->sum_exec_snapshot_for_total == U64_MAX) {
++		wts->sum_exec_snapshot_for_total = runtime;
++		wts->sum_exec_snapshot_for_slice = runtime;
++	}
++	walt_cfs_mvp_update_exec(wts, runtime);
++
++	return wts->total_exec < walt_cfs_mvp_prio_limit(prio);
++}
++
+ static void walt_cfs_insert_mvp_task(struct walt_rq *wrq, struct walt_task_struct *wts,
+ 				     bool at_front)
+ {
+@@ -1340,10 +1369,13 @@ static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr
+ 	 * continue accounting even in skip_mvp state if a MVP task is selected
+ 	 * by scheduler core to run on CPU.
+ 	 */
+-	if (curr->se.sum_exec_runtime > wts->sum_exec_snapshot_for_total)
+-		wts->total_exec = curr->se.sum_exec_runtime - wts->sum_exec_snapshot_for_total;
+-	else
+-		wts->total_exec = 0;
++	walt_cfs_mvp_update_exec(wts, curr->se.sum_exec_runtime);
++	limit = walt_cfs_mvp_task_limit(curr);
++	if (wts->total_exec >= limit) {
++		walt_cfs_deactivate_mvp_task(rq, curr);
++		trace_walt_cfs_deactivate_mvp_task(curr, wts, limit);
++		return;
++	}
+ 
+ 	if (curr->se.sum_exec_runtime > wts->sum_exec_snapshot_for_slice)
+ 		slice = curr->se.sum_exec_runtime - wts->sum_exec_snapshot_for_slice;
+@@ -1355,19 +1387,7 @@ static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr
+ 		return;
+ 
+ 	wts->sum_exec_snapshot_for_slice = curr->se.sum_exec_runtime;
+-	/*
+-	 * slice is expired, check if we have to deactivate the
+-	 * MVP task, otherwise requeue the task in the list so
+-	 * that other MVP tasks gets a chance.
+-	 */
+-
+-	limit = walt_cfs_mvp_task_limit(curr);
+-	if (wts->total_exec > limit) {
+-		walt_cfs_deactivate_mvp_task(rq, curr);
+-		trace_walt_cfs_deactivate_mvp_task(curr, wts, limit);
+-		return;
+-	}
+-
++	/* Rotate only after checking the existing total-runtime budget. */
+ 	if (wrq->num_mvp_tasks == 1)
+ 		return;
+ 
+@@ -1386,26 +1406,11 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
+ 	if (mvp_prio == WALT_NOT_MVP)
+ 		return;
+ 
+-	/*
+-	 * This can happen during migration or enq/deq for prio/class change.
+-	 * it was once MVP but got demoted, it will not be MVP until
+-	 * it goes to sleep again.
+-	 */
+-	if (wts->total_exec > walt_cfs_mvp_task_limit(p))
++	if (!walt_cfs_mvp_admit(wts, mvp_prio, p->se.sum_exec_runtime))
+ 		return;
+ 
+ 	wts->mvp_prio = mvp_prio;
+ 	walt_cfs_insert_mvp_task(wrq, wts, task_on_cpu(rq, p));
+-
+-	/*
+-	 * We inserted the task at the appropriate position. Take the
+-	 * task runtime snapshot. From now onwards we use this point as a
+-	 * baseline to enforce the slice and demotion.
+-	 */
+-	if (!wts->total_exec) /* queue after sleep */ {
+-		wts->sum_exec_snapshot_for_total = p->se.sum_exec_runtime;
+-		wts->sum_exec_snapshot_for_slice = p->se.sum_exec_runtime;
+-	}
+ }
+ 
+ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
+@@ -1414,15 +1419,6 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
+ 
+ 	if (!list_empty(&wts->mvp_list) && wts->mvp_list.next)
+ 		walt_cfs_deactivate_mvp_task(rq, p);
+-
+-	/*
+-	 * Reset the exec time during sleep so that it starts
+-	 * from scratch upon next wakeup. total_exec should
+-	 * be preserved when task is enq/deq while it is on
+-	 * runqueue.
+-	 */
+-	if (READ_ONCE(p->__state) != TASK_RUNNING)
+-		wts->total_exec = 0;
+ }
+ 
+ void walt_cfs_tick(struct rq *rq)

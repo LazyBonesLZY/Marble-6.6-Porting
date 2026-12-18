@@ -114,6 +114,7 @@ nova)
     test -f src/fs/susfs.c
     ;;
 rootless)
+    git -C src apply "$repo/patches/kernel/oplus-walt-mvp-runnable-budget.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-sync-fence.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-jank-freq-duration.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-cpu-load.patch"

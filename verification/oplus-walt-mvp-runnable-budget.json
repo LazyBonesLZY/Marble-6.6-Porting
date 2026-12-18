@@ -1,0 +1,31 @@
+{
+  "artifact": "sched-walt.o (partially linked AArch64 ET_REL)",
+  "baseline_recipe": "b921ffadde15c3227c097c0342630cbdf54d252c",
+  "baseline_recipe_tree": "9f82b9532bb2a5a1e33e66cb382b73f4948bed1d",
+  "exact_release_build": "exit=0 UTC=2026-12-18T08:40:07Z kernel.release=6.6.165-4k-marble-cos",
+  "exclusions": "no new .ko modpost, full Image, ROM, hardware timing or device test",
+  "host_behavior": "PASS: 2340 WALT class/migration/sleep/runtime cases and fresh zero runtime",
+  "kernel_config_sha256": "8f6029c2ec9e358d91f6cb9f41ce4f8db35da32521f9c3c674dc3cf46a3f9263",
+  "kernel_release": "6.6.165-4k-marble-cos",
+  "marble_kernel_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+  "native_runtime_budgets_ns": {
+    "binder": 3000000,
+    "ordinary": 12000000,
+    "pipeline": 24000000
+  },
+  "object_sha256": {
+    "sched-walt.o": "4e019055a07d0465eb4fd1d1ea453e7cfabaaf76cb78430a092b780708ee12de",
+    "walt.o": "63eac2df2ea369d58fd2c4bc151dded4dacde382dacd75dbaa36b6490d9690bc",
+    "walt_cfs.o": "33a1200330c44d4f2f0e782f1f498c0af503799ae352cf193b64e3607469ea9b"
+  },
+  "oneplus_modules_pin": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+  "oneplus_sched_assist_priority_blob": "d11e647465b7f3d710fd32967f2c4fea3895c6a6",
+  "scope": "WALT scheduling object, with baseline recipe LOCALVERSION= check",
+  "source_build": "exit=0 UTC=2026-12-18T08:38:31Z",
+  "source_patch_sha256": "385c734b35f35392bf2a567f627b3c2bb8c1e054ff62be14bf63a0e2fff4712a",
+  "source_sha256": {
+    "walt.c": "0b674036a2ffd7137bf80ef670f15d544724a370a397da9d69499ea9957048b8",
+    "walt_cfs.c": "6a99dff790806ce1ea56da34b2f4d9dc09ef3eed865e912dd5d24614f5f8aadc"
+  },
+  "target": "Android Clang r510928, ARM64, ThinLTO, CFI, rootless"
+}

@@ -9,7 +9,7 @@
 | 范围 | Marble 当前状态 | 下一步的证据门槛 |
 | --- | --- | --- |
 | 显示和同步 | 原名 /dev/oplus_sync 接入原生 fence；原名 power_status、dump_info 接到原生 DSI 只读状态。未移植整个 OPlus 显示栈。 | 需要目标 composer 与设备上的真实读取、休眠恢复、节点权限验证。 |
-| 调度与 UI | WALT/MI DCVS 仍是原有控制者；已有原名 Jank CPU 聚合忙时、最长 OPP 驻留。 | 原厂 sched_assist、frame_boost、CFBT 尚未完整移植。先对照真实帧事件、运行队列语义、锁生命周期和 WALT/thermal 请求仲裁，而不是加载第二套控制。 |
+| 调度与 UI | WALT/MI DCVS 仍是原有控制者；已有原名 Jank CPU 聚合忙时、最长 OPP 驻留。 sched_assist 的运行预算原则已接到原生 WALT MVP；未移植原厂调度模块。 | 原厂 sched_assist、frame_boost、CFBT 尚未完整移植。先对照真实帧事件、运行队列语义、锁生命周期和 WALT/thermal 请求仲裁，而不是加载第二套控制。 |
 | 调度类、HMBird 和调频 | 只做证据核对，未移植或启用。 | Common 的 SCHED_CLASS_EXT、Qualcomm OPlus 开关、HMBird DDK 和 hmbird governor 是不同层次；先建立 6.6 的可信接口和实际 CPUFreq 所有权。 |
 | 内存和压缩 | ShmemSwapped、真实 zstdn 已接入 rootless；默认 lz4 未变。另有保持原默认的 Marble 内存优化。 | 不把 zstdn_o、整个 mm_osvelte 或 hybridswap 作为完成；沿实际原厂依赖逐项查证。 |
 | UFS | 原名 oplus_bsp_storage_io_metrics.ko 接入十个 UFS 读入口；未移植 block/F2FS 和调试控制。 | 需比对 6.6 请求切片完成、重试和计时所有权，不能写覆盖原生块层 io_start_time_ns。 |
@@ -36,6 +36,33 @@
   Marble 的 cpufreq_walt.c 注册 walt，MI DCVS 仍管理板子的频率请求。
 - [frame_boost 的产品选项和源码](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/frame_boost/oplus_frame_boost_local_modules.bzl#L26-L62)
   显式接入 sched_assist、WALT，并按配置加入 CFBT。依赖未匹配前不输出空壳。
+
+### sched_assist：按依赖移植，不宣布整包完成
+
+1. 原厂 [canoe perf 产品](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/blob/d56830f69fa7cdda22716d65c8a7c89848938cf2/configs/canoe_perf.bzl#L447-L454)
+   选择 sched_assist 模块与 group、audio、loadbalance、pipeline、DDL。
+   [固定 DDK](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/oplus_local_modules.bzl#L54-L105)
+   把任务、队列、状态、计时和桥接源分开，另外按配置拼接组件。
+2. Rootless 已把 [UX 按类型和实际运行时间预算的行为](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_priority.c#L629-L694)
+   落到 Marble 自己的 WALT MVP。Binder、普通及 pipeline 仍使用 Marble
+   原来的 3、12、24 ms CPU 执行预算，不搬 donor 数值。重入按新候选
+   类型判断；迁移、可运行重排保留已消费的 CPU 时间，即使它晚于源
+   核 WALT 出队回调记账。真正阻塞后才重置预算，不重置其他 WALT
+   状态，也不向 RT/DL 提供任何新抢占。该项不新增用户接口、组权限、
+   绑核、频率请求或第二条运行队列。
+3. 要实现完整组件，下一层是原版任务/线程分类及继承的生命周期，然后
+   对照真实系统消费者逐项接 group、frame/pipeline、audio 和 DDL，再
+   验证消费者、权限和依赖。既有 WALT Binder 位不是完整原厂继承，
+   也不表示 HMBird/SCX 可直接运行。原版用户指针标记、任意亲和性限制
+   或放宽可写权限不属于此基础层。
+4. 可选 sa_blockio 不计入此版本。原厂借旧 dm-bufio hook 传任务地址；
+   当前 Marble 该 hook 传实有缓冲区字节数，不能用地址阈值重解释。
+   原生 kblockd 已是高优先级，不再建 donor 的第二套 workqueue，也
+   不使用硬编码指令偏移；这些不是把已有 UFS 遥测当作 I/O 提速。
+
+源码路径的主机行为和限定 ARM64 WALT 编译见
+[运行预算验证](../verification/oplus-walt-mvp-runnable-budget.json)。
+没有目标底包的运行追踪、整内核重编或真机收益测量。
 
 ## 存储和电源
 
