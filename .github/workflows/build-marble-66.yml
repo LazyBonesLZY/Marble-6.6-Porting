@@ -162,6 +162,8 @@ jobs:
             ${{ runner.temp }}/marble/artifacts/.config
             ${{ runner.temp }}/marble/artifacts/System.map
             ${{ runner.temp }}/marble/artifacts/Module.symvers
+            ${{ runner.temp }}/marble/artifacts/kernel.release
+            ${{ runner.temp }}/marble/artifacts/kernel-build-identity.json
             ${{ runner.temp }}/marble/artifacts/modules.tar.zst
             ${{ runner.temp }}/marble/artifacts/modules.sha256
             ${{ runner.temp }}/marble/artifacts/certs/signing_key.x509
