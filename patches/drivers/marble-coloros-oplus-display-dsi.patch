@@ -1,0 +1,291 @@
+diff --git a/qcom/opensource/display-drivers/msm/Kbuild b/qcom/opensource/display-drivers/msm/Kbuild
+index e0e84724f9bdad93be92f69bf664d73c6a92a815..068e418d3d918c3a7501d3a1390d7b0bedb58e64 100644
+--- a/qcom/opensource/display-drivers/msm/Kbuild
++++ b/qcom/opensource/display-drivers/msm/Kbuild
+@@ -261,6 +261,7 @@ msm_drm-$(CONFIG_DRM_MSM_DSI) += dsi/dsi_phy.o \
+ 				 dsi/dsi_catalog.o \
+ 				 dsi/dsi_drm.o \
+ 				 dsi/dsi_display.o \
++				 dsi/dsi_display_oplus_compat.o \
+ 				 dsi/dsi_panel.o \
+ 				 dsi/dsi_panel_mi.o \
+ 				 dsi/dsi_display_mi.o \
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+index c48db177f367a130d9c18fba0067b0f47d61f64e..56efa75d85d1d49ba5b6e0a9c6f4aa9127210777 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+@@ -5839,6 +5839,7 @@ static int dsi_display_bind(struct device *dev,
+ 
+ 
+ 	msm_register_vm_event(master, dev, &vm_event_ops, (void *)display);
++	marble_oplus_display_bind(display);
+ 
+ 	goto error;
+ 
+@@ -5887,6 +5888,7 @@ static void dsi_display_unbind(struct device *dev,
+ 		return;
+ 	}
+ 
++	marble_oplus_display_unbind(display);
+ 	mutex_lock(&display->display_lock);
+ 
+ 	rc = dsi_display_mipi_host_deinit(display);
+@@ -6135,6 +6137,8 @@ int dsi_display_dev_remove(struct platform_device *pdev)
+ 		return -EINVAL;
+ 	}
+ 
++	marble_oplus_display_unbind(display);
++
+ 	/* decrement ref count */
+ 	of_node_put(display->panel_node);
+ 
+@@ -7362,13 +7366,18 @@ int dsi_display_get_modes(struct dsi_display *display,
+ 	if (rc)
+ 		goto error;
+ 
++	if (display_mode_count)
++		marble_oplus_display_mode(display, &display->modes[0].timing);
+ exit:
+ 	*out_modes = display->modes;
+ 	rc = 0;
+ 
+ error:
+-	if (rc)
++	if (rc) {
++		marble_oplus_display_mode(display, NULL);
+ 		kfree(display->modes);
++		display->modes = NULL;
++	}
+ 
+ 	mutex_unlock(&display->display_lock);
+ 	return rc;
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.h b/qcom/opensource/display-drivers/msm/dsi/dsi_display.h
+index 9bf3e45600599a85d3f38511317d881bf3677976..cb9ca84517c37f061f066f9a02108550fb8e04ff 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.h
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.h
+@@ -404,6 +404,11 @@ int dsi_display_get_mode_count(struct dsi_display *display, u32 *count);
+ int dsi_display_get_modes(struct dsi_display *display,
+ 			  struct dsi_display_mode **modes);
+ 
++void marble_oplus_display_bind(struct dsi_display *display);
++void marble_oplus_display_unbind(struct dsi_display *display);
++void marble_oplus_display_mode(struct dsi_display *display,
++			       const struct dsi_mode_info *mode);
++
+ /**
+  * dsi_display_put_mode() - free up mode created for the display
+  * @display:            Handle to display.
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_drm.c b/qcom/opensource/display-drivers/msm/dsi/dsi_drm.c
+index a64fb703759b804137fd6177b95fbcf0fe5b722b..2e7b8e5b8ee6f7da68a7957e59da49c2344e28ac 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_drm.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_drm.c
+@@ -1024,6 +1024,7 @@ void dsi_connector_put_modes(struct drm_connector *connector,
+ 		return;
+ 
+ 	dsi_display = display;
++	marble_oplus_display_mode(dsi_display, NULL);
+ 	count = dsi_display->panel->num_display_modes;
+ 	for (i = 0; i < count; i++) {
+ 		struct dsi_display_mode *dsi_mode = &dsi_display->modes[i];
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..07d54b653db35f4bece33e5a902d46bbaf4c4fef
+--- /dev/null
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Read-only ColorOS display metadata on the existing Marble DSI provider.
++ */
++#include <linux/kobject.h>
++#include <linux/mutex.h>
++#include <linux/spinlock.h>
++#include <linux/sysfs.h>
++
++#include "msm_drv.h"
++#include "dsi_display.h"
++#include "dsi_panel.h"
++
++struct marble_oplus_timing {
++	u32 h_active;
++	u32 v_active;
++	u32 rate;
++	u64 clock_hz;
++	bool valid;
++};
++
++/*
++ * Serialize the namespace lifecycle independently of reads. The state lock
++ * makes provider teardown wait for an in-flight, non-sleeping metadata read.
++ * It is never held over a sysfs call or while taking a native display lock.
++ */
++static DEFINE_MUTEX(oplus_display_lifecycle);
++static DEFINE_SPINLOCK(oplus_display_state_lock);
++static struct kobject *oplus_display_kobj;
++static struct dsi_display *oplus_primary;
++static struct dsi_display *oplus_secondary;
++static struct marble_oplus_timing oplus_primary_timing;
++
++static int marble_oplus_power_value(void)
++{
++	struct dsi_panel *main, *second, *selected;
++	unsigned long flags;
++	int mode = -ENODEV;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	main = oplus_primary ? READ_ONCE(oplus_primary->panel) : NULL;
++	second = oplus_secondary ? READ_ONCE(oplus_secondary->panel) : NULL;
++	if (!main) {
++		selected = second;
++	} else if (!second || READ_ONCE(main->panel_initialized)) {
++		selected = main;
++	} else if (READ_ONCE(second->panel_initialized)) {
++		selected = second;
++	} else {
++		/*
++		 * The donor retains its last current display with both panels
++		 * inactive. There is no such ownership state in Marble.
++		 */
++		selected = NULL;
++		mode = -ENODATA;
++	}
++	if (selected) {
++		mode = READ_ONCE(selected->power_mode);
++		if (mode < SDE_MODE_DPMS_ON || mode > SDE_MODE_DPMS_OFF)
++			mode = -ENODATA;
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	return mode;
++}
++
++static ssize_t power_status_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	int mode = marble_oplus_power_value();
++
++	if (mode < 0)
++		return mode;
++
++	return sysfs_emit(buf, "kernel power :%d\n", mode);
++}
++static struct kobj_attribute power_status_attr = __ATTR_RO(power_status);
++
++static ssize_t dump_info_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
++	struct marble_oplus_timing sample;
++	unsigned long flags;
++	bool bound;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	bound = oplus_primary != NULL;
++	sample = oplus_primary_timing;
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++
++	if (!bound)
++		return -ENODEV;
++	if (!sample.valid)
++		return -ENODATA;
++
++	/* The stock output labels h_active "height" and v_active "width". */
++	return sysfs_emit(buf,
++		"oplus_display_dump_info: height =%u,width=%u,frame_rate=%u,clk_rate=%llu\n",
++		sample.h_active, sample.v_active, sample.rate, sample.clock_hz);
++}
++static struct kobj_attribute dump_info_attr = __ATTR_RO(dump_info);
++
++static struct attribute *oplus_display_attrs[] = {
++	&power_status_attr.attr,
++	&dump_info_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group oplus_display_group = {
++	.attrs = oplus_display_attrs,
++};
++
++void marble_oplus_display_bind(struct dsi_display *display)
++{
++	unsigned long flags;
++	struct kobject *kobj;
++	bool primary;
++	int ret;
++
++	if (!display->panel_node || !display->panel || !display->display_type)
++		return;
++	primary = !strcmp(display->display_type, "primary");
++	if (!primary && strcmp(display->display_type, "secondary"))
++		return;
++
++	mutex_lock(&oplus_display_lifecycle);
++	if (!primary) {
++		spin_lock_irqsave(&oplus_display_state_lock, flags);
++		if (!oplus_secondary)
++			oplus_secondary = display;
++		spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++		goto done;
++	}
++	if (oplus_display_kobj)
++		goto done;
++
++	kobj = kobject_create_and_add("oplus_display", kernel_kobj);
++	if (!kobj)
++		goto done;
++
++	ret = sysfs_create_group(kobj, &oplus_display_group);
++	if (ret) {
++		kobject_put(kobj);
++		goto done;
++	}
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	oplus_primary_timing.valid = false;
++	oplus_primary = display;
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	oplus_display_kobj = kobj;
++done:
++	mutex_unlock(&oplus_display_lifecycle);
++}
++
++void marble_oplus_display_unbind(struct dsi_display *display)
++{
++	struct kobject *kobj = NULL;
++	unsigned long flags;
++
++	mutex_lock(&oplus_display_lifecycle);
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary == display) {
++		oplus_primary_timing.valid = false;
++		oplus_primary = NULL;
++		kobj = oplus_display_kobj;
++		oplus_display_kobj = NULL;
++	}
++	if (oplus_secondary == display)
++		oplus_secondary = NULL;
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++
++	if (kobj) {
++		sysfs_remove_group(kobj, &oplus_display_group);
++		kobject_put(kobj);
++	}
++	mutex_unlock(&oplus_display_lifecycle);
++}
++
++void marble_oplus_display_mode(struct dsi_display *display,
++			       const struct dsi_mode_info *mode)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary == display) {
++		oplus_primary_timing.valid = false;
++		if (mode && mode->h_active && mode->v_active && mode->refresh_rate) {
++			oplus_primary_timing.h_active = mode->h_active;
++			oplus_primary_timing.v_active = mode->v_active;
++			oplus_primary_timing.rate = mode->refresh_rate;
++			oplus_primary_timing.clock_hz = mode->clk_rate_hz;
++			oplus_primary_timing.valid = true;
++		}
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++}

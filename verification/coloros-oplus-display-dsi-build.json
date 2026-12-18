@@ -1,0 +1,158 @@
+{
+  "current_native_abi_from_recipe_commit": "3a14f3aa44a9a458d6992059f7c815dfec4ac9f5",
+  "display_driver": {
+    "bytes": 33380600,
+    "checked_import_crcs": 726,
+    "compat_object_sha256": "2c75a51c2cf0eac2b201bbb840b66a6d6c33fa1f77c41f0c6596471c2bd66ee4",
+    "compat_source_sha256": "765001261bd14ff661511b119cca40e22fd6fedba58a6990880f09937ce08a49",
+    "preserved_mi_display_symbols": 61,
+    "sha256": "19bd31f66c41f92656a39544020ce3522abe64fa003f5a3cf388a07a5737b8df",
+    "vermagic": "6.6.165-4k-marble-cos SMP preempt mod_unload modversions aarch64"
+  },
+  "external_checked_import_crcs": 1361,
+  "external_driver_groups": [
+    "mmrm-driver",
+    "securemsm-kernel",
+    "synx-kernel-v1",
+    "mm-drivers/sync_fence",
+    "mm-drivers/msm_ext_display",
+    "display-drivers"
+  ],
+  "external_modules": [
+    {
+      "checked_import_crcs": 726,
+      "dependencies": [
+        "altmode_glink",
+        "drm_display_helper",
+        "dwc3_msm",
+        "fsa4480_i2c",
+        "gh_irq_lend",
+        "gh_mem_notifier",
+        "gh_msgq",
+        "gh_rm_drv",
+        "hdcp_qseecom_dlkm",
+        "llcc_qcom",
+        "mem_buf_dev",
+        "msm_dma_iommu_mapping",
+        "msm_ext_display",
+        "msm_mmrm",
+        "panel_event_notifier",
+        "pinctrl_msm",
+        "qcom_iommu_util",
+        "qcom_ipc_logging",
+        "qcom_rpmh",
+        "qcom_scm",
+        "smem",
+        "spmi_pmic_arb"
+      ],
+      "module": "msm_drm.ko",
+      "sha256": "19bd31f66c41f92656a39544020ce3522abe64fa003f5a3cf388a07a5737b8df"
+    },
+    {
+      "checked_import_crcs": 20,
+      "dependencies": [],
+      "module": "msm_ext_display.ko",
+      "sha256": "920f8a2793f2ebe0e234325be42086636a091fe2036a8e6cdd8272026a2af56c"
+    },
+    {
+      "checked_import_crcs": 56,
+      "dependencies": [],
+      "module": "sync_fence.ko",
+      "sha256": "a2bbeabd86c6ffe6d1d4df8ba5b894d69d69e35d2ea8e24deaa4ee1d9e01e520"
+    },
+    {
+      "checked_import_crcs": 40,
+      "dependencies": [
+        "clk_qcom"
+      ],
+      "module": "msm-mmrm.ko",
+      "sha256": "5b84a5f1c538f77ede829ad3139a33033d28d08c063364139c9f9cb35fa20d2b"
+    },
+    {
+      "checked_import_crcs": 22,
+      "dependencies": [
+        "qcom_scm",
+        "smcinvoke_dlkm"
+      ],
+      "module": "hdcp_qseecom_dlkm.ko",
+      "sha256": "da58ee1eb23387173565b8a3f3412fcad9e86b2f610fbe43001b6a6c7298fb5f"
+    },
+    {
+      "checked_import_crcs": 73,
+      "dependencies": [
+        "sps_drv"
+      ],
+      "module": "qce50_dlkm.ko",
+      "sha256": "b5090033bede03baf6a0d2c57b3cd917ab72d97b98aef6b82857fabad24142b6"
+    },
+    {
+      "checked_import_crcs": 91,
+      "dependencies": [
+        "mem_buf_dev",
+        "qce50_dlkm"
+      ],
+      "module": "qcedev-mod_dlkm.ko",
+      "sha256": "255b619bb9319f48c7e36b95b3912db3764faaad6c3e8fab3f5ec58c34a25371"
+    },
+    {
+      "checked_import_crcs": 109,
+      "dependencies": [
+        "mem_buf_dev",
+        "qcom_scm"
+      ],
+      "module": "qseecom_dlkm.ko",
+      "sha256": "0fde6894eade755285d6fd0efadfe2945e18fb15bc6c1031c277ec8910e16bdd"
+    },
+    {
+      "checked_import_crcs": 105,
+      "dependencies": [
+        "mem_buf_dev",
+        "qcom_scm",
+        "qseecom_dlkm"
+      ],
+      "module": "smcinvoke_dlkm.ko",
+      "sha256": "070676f357c22d78aa286c2fb3a2f66097d0e6c179850e07b076b584eb47d88d"
+    },
+    {
+      "checked_import_crcs": 39,
+      "dependencies": [
+        "qcom_scm",
+        "tmecom_intf"
+      ],
+      "module": "tz_log_dlkm.ko",
+      "sha256": "d937b10e58e29f99c4cf4ed50c146126a521714107d620e5e70487a08987c900"
+    },
+    {
+      "checked_import_crcs": 8,
+      "dependencies": [],
+      "module": "qcom_ipc_lite.ko",
+      "sha256": "da79c46add80afd3206bbd7f52d3b72b78c282439c690493abdeb0c328cf3136"
+    },
+    {
+      "checked_import_crcs": 72,
+      "dependencies": [
+        "qcom_ipc_lite"
+      ],
+      "module": "synx-driver.ko",
+      "sha256": "ed36d12dce8e8c748077e895ed158ae2002b28495a946e2d76dc0a3b086445d8"
+    }
+  ],
+  "external_verified_modules": 12,
+  "host_test": "PASS: original strings, six DPMS codes, secondary selection, unavailable modes, registration failure and rebind",
+  "kernel_release": "6.6.165-4k-marble-cos",
+  "marble_native_dsi_blob": "b546f1619530aec34dbdf795b4cb2f60641bc886",
+  "native_config_sha256": "8f6029c2ec9e358d91f6cb9f41ce4f8db35da32521f9c3c674dc3cf46a3f9263",
+  "native_module_symvers_sha256": "5ce0699b9b65fc38f81771d1a42bd37a258f32921cc75c45648034c6f5538f7f",
+  "oneplus_sde_drm_header_blob": "01e05d7a64e35a9811a457ee06b488ca4e819daf",
+  "oneplus_sysfs_blob": "7115dd8f223811d53de1af887321c5068fb2e71e",
+  "pin_marble_modules": "65014260f19ab34922f2a3a2069a90fc0191bf95",
+  "pin_oneplus_modules": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+  "scope": "six actual ARM64 external display-chain groups against exact 3a14f3a rootless config and KMI; no fresh native Image, other external modules, signing, ROM assembly, panel hardware or target userspace validation",
+  "source_patch_sha256": "ab31cb21ec99cd263e837de810015c46d12a686e3101fc0d8ace10aadf186fd8",
+  "status": {
+    "display-display.status": "exit=0 UTC=2026-12-18T07:55:52Z",
+    "display-prereq.status": "exit=0 UTC=2026-12-18T07:54:03Z",
+    "donor-dpms-exact.status": "exit=0 UTC=2026-12-18T07:56:58Z",
+    "prepare-external.status": "exit=0 UTC=2026-12-18T07:53:26Z"
+  }
+}

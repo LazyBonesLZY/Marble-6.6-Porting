@@ -8,7 +8,7 @@
 
 | 范围 | Marble 当前状态 | 下一步的证据门槛 |
 | --- | --- | --- |
-| 显示和同步 | 原名 /dev/oplus_sync，原生 fence，已接入 rootless；未冒充整个显示栈。 | 需要目标 composer 与设备上的真实读取、休眠恢复、节点权限验证。 |
+| 显示和同步 | 原名 /dev/oplus_sync 接入原生 fence；原名 power_status、dump_info 接到原生 DSI 只读状态。未移植整个 OPlus 显示栈。 | 需要目标 composer 与设备上的真实读取、休眠恢复、节点权限验证。 |
 | 调度与 UI | WALT/MI DCVS 仍是原有控制者；已有原名 Jank CPU 聚合忙时、最长 OPP 驻留。 | 原厂 sched_assist、frame_boost、CFBT 尚未完整移植。先对照真实帧事件、运行队列语义、锁生命周期和 WALT/thermal 请求仲裁，而不是加载第二套控制。 |
 | 调度类、HMBird 和调频 | 只做证据核对，未移植或启用。 | Common 的 SCHED_CLASS_EXT、Qualcomm OPlus 开关、HMBird DDK 和 hmbird governor 是不同层次；先建立 6.6 的可信接口和实际 CPUFreq 所有权。 |
 | 内存和压缩 | ShmemSwapped、真实 zstdn 已接入 rootless；默认 lz4 未变。另有保持原默认的 Marble 内存优化。 | 不把 zstdn_o、整个 mm_osvelte 或 hybridswap 作为完成；沿实际原厂依赖逐项查证。 |

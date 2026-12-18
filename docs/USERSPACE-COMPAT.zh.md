@@ -211,3 +211,36 @@ battery_fcc、battery_rm 或可写控制节点。保留 Nova 原配置。
 主机用实际本批代码核对事务返回、数据单位和注册清理；ARM64 编译结果
 见 [验证记录](../verification/coloros-oplus-battery-telemetry-build.json)。
 目标底包的 SELinux 路径、Health HAL 读取及物理电池数值未上机验收。
+
+
+## ColorOS：DSI 显示的原名只读查询
+
+Rootless 的既有 **msm_drm.ko** 在原生主屏绑定后提供
+**/sys/kernel/oplus_display/power_status** 和 **/sys/kernel/oplus_display/dump_info**。
+它们只读，不新增模块，不注册第二套亮度、渲染、电源或触控驱动，不创建
+原版的写口或面板寄存器调试入口。
+
+- **power_status** 的一行格式是 **kernel power :N**。直接读取绑定面板的
+  DSI/DPMS 状态；OnePlus 和 Marble 头文件的 ON、LP1、LP2、STANDBY、
+  SUSPEND、OFF 数值一致。只有单个提供者时读取它，有主次屏且主屏已
+  初始化时主屏优先，否则可读已初始化的次屏。两个都没初始化且没有
+  可证明的当前目标时返回无数据，不伪造原厂保留的上次选择。
+- **dump_info** 使用主屏成功枚举的第一个 DSI 模式，不拿正在切换的
+  刷新档或 DRM 像素时钟代替。保留原行格式和旧标签：height 对应
+  h_active，width 对应 v_active，frame_rate 是模式的 Hz，clk_rate
+  是原生的 DSI clk_rate_hz（零表示此模式未给出该字段）。没拿到成功
+  数据时返回错误。模式缓存销毁前撤回快照，解绑或移除时撤回提供者；
+  sysfs 不持有原生模式缓存指针。
+
+[OnePlus 原版属性](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/qcom/opensource/display-drivers/oplus/SM8850/oplus_display_sysfs_attrs.c#L953-L995)、
+[原版显示选择](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/qcom/opensource/display-drivers/oplus/SM8850/oplus_display_utils.c#L316-L343)、
+[Qualcomm canoe 显示构建](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/qcom/opensource/display-drivers/targets/canoe.bzl#L5-L31)
+和 [Marble 锁定原生 DSI](https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-modules-6.6/blob/65014260f19ab34922f2a3a2069a90fc0191bf95/qcom/opensource/display-drivers/msm/dsi/dsi_display.c)
+给出接口与真实提供者。不把需要 DCS 实际读取的 panel_id、panel_dsc
+或序列号做成软值，也不把通用 max_brightness 当作原版正常亮度上限。
+
+使用原生 Linux 只读权限 0444。目标 ColorOS 底包的 sysfs 标签、访问
+权限、休眠/亮屏和消费者还没有实机核对。新显示源码仅属于普通 rootless
+外置驱动构建，Nova、内核 Image、原有签名政策和模块清单未变。
+[显示模块编译验证](../verification/coloros-oplus-display-dsi-build.json)、
+主机可复查脚本 **verification/test-coloros-oplus-display-dsi.py <外置模块树>**。

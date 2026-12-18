@@ -86,6 +86,9 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/0001-0002-group-e.mbox"
     git -C modules apply "$repo/patches/thinlto/drivers.patch"
     sha256sum --quiet -c "$repo/config/thinlto-sources.sha256"
+    if [ "$VARIANT" = rootless ]; then
+        git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-dsi.patch"
+    fi
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 cp "$repo/drivers/input/fingerprint/xiaomi_fingerprint.c" src/drivers/input/fingerprint/
