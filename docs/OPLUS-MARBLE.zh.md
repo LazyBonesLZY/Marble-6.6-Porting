@@ -11,6 +11,14 @@
 mmap 读缺页时的普通 read-around 窗口。不改显式顺序读、超大页、实时或 deadline 任务。
 [一加固定源码](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/dynamic_readahead/dynamic_readahead.c) 使用自家 UX 标记和钩子；这里没有假定那些接口已移植。
 
+## 缓冲读：限制交错访问中的额外异步预读
+
+[OnePlus 动态预读源码](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/dynamic_readahead/dynamic_readahead.c#L127-L138)另有独立的缓冲预读规则。这里不替换其对应厂商回调，只为 Marble 的常规文件缓冲读增加一个内部入口。`marble_pressure_buffered_readahead` 默认关闭，独立于 mmap 围读开关。
+
+开启后，只在空闲页低于原生保留页且读到交错流留下的异步标记时，缩小原生算法查完下一缺页后的额外窗口。保留原先的寻孔范围，窗口不缩到实际读请求页数以下。稳定顺序读、同步读、mmap、显式 WILLNEED、THP/大 folio、特殊分配上下文、RT/DL、负 nice 和实时 I/O 优先级保持原样；有现存的厂商最大预读回调时也不叠加策略。
+
+[验证记录](../verification/buffered-interleave-pressure.json)：原版、默认关闭和开启的实际 C 路径成对跑了 1,413,720 组主机输入，只有 116 组缩小额外窗口；`filemap.o`/`readahead.o` 在锁定配置下编译并局部链接为 AArch64。不是完整镜像重建或真机吞吐测试。
+
 ## MGLRU：取消映射后的冷文件页
 
 `marble_mglru_cool_unmap` 是内核布尔参数，默认关闭。[一加固定实现](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/mglru_opt/mglru_opt.c#L149-L155)在最后一个 PTE 映射移除后将未映射的文件页列为较早回收的候选。这里没有移植厂商的私有符号查找、额外钩子或引用计数实现。

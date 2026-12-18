@@ -1,0 +1,30 @@
+{
+  "target": "Marble rootless 6.6.165-4k-marble-cos, ARM64 4KiB",
+  "source_baseline": "680e23c9b93057657632d5cd618f8432afce68b9",
+  "source_patch": "patches/kernel/oplus-buffered-interleave-pressure.patch",
+  "source_patch_sha256": "b7af0aaa2fcebd876625ea73eef7df5815227179c878f14836f85d5fafa6c92d",
+  "donor": {
+    "repository": "OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850",
+    "commit": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "path": "vendor/oplus/kernel/mm/dynamic_readahead/dynamic_readahead.c",
+    "blob": "b966240de0cf1672eb3b1e6f860cf19e02d6fb6f",
+    "lines": "127-138 (buffered read-ahead only)"
+  },
+  "default": "disabled",
+  "host": {
+    "test": "verification/test-oplus-buffered-interleave-pressure.py",
+    "paired_native_off_on_inputs": 1413720,
+    "speculative_window_reductions_only": 116,
+    "ubsan": "passed",
+    "verified": "Unchanged disabled path, hole-search budget, all non-target branches, vendor transitions and requested extent floor"
+  },
+  "target_build": {
+    "toolchain": "Android Clang 18.0.0 r510928",
+    "config_sha256": "c0451ae1d72960f61d5e9dd64de2e15bbaa5e27c5db69462f8c58866172de39a",
+    "mode": "AArch64 rootless ThinLTO and CFI, relocation link",
+    "objects": ["mm/filemap.o", "mm/readahead.o"],
+    "partial_elf_sha256": "31b1a804b0a2e955016dd1a78ac460be48b77f5d650ebee8a4c279d6fc3ca976",
+    "verified": "The new mm-private call resolves and the existing exported page_cache_async_ra remains"
+  },
+  "bounds": "Old Image retained byte-for-byte. No new full Image/modules build, runtime latency measurement, deployment or device test."
+}

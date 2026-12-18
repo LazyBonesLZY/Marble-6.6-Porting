@@ -76,6 +76,7 @@ git -C src apply "$repo/patches/kernel/oplus-marble-reclaim-file-trylock.patch"
 git -C src apply "$repo/patches/kernel/oplus-walt-rt-cluster-packing.patch"
 git -C src apply "$repo/patches/kernel/oplus-walt-rt-packing-idle-budget.patch"
 git -C src apply "$repo/patches/kernel/oplus-marble-kvmalloc-probe-nowake.patch"
+git -C src apply "$repo/patches/kernel/oplus-buffered-interleave-pressure.patch"
 test ! -e src/drivers/mihw
 test ! -e src/include/linux/mihw_memlat.h
 cp -R "$repo/drivers/mihw" src/drivers/
