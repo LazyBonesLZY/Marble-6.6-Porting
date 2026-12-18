@@ -144,6 +144,24 @@ Rootless ARM64 ThinLTO/KCFI 配置下编译并重链接整个调度器 utility �
 见 [验证记录](../verification/marble-oplus-psi-state-mask.json)；不是新版
 全编/KMI、目标 ROM 或真机流畅度结论。
 
+
+### 内存换入：共享 swapcache 竞争时保留一个备用页
+
+固定 [OnePlus Common 换入路径](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/mm/swap_state.c#L436-L549)
+携带 [Zhaoyu Liu 的原始换入分配优化](https://github.com/torvalds/linux/commit/1d3440305e07c166c3752edb5e212bf324cf3252)。
+Marble 的 Rootless 配置启用 SWAP；普通映射以及 shmem 的换入预读仍会进入
+现有 swapcache 通道。遇到同一个条目已由别的进程保留而缓存尚不可见时，
+本次读只保留一个未发布、未加锁、未计费的 order-0 folio；缓存命中或终止时
+释放备用页，取得缓存归属后依旧按原流程加锁、memcg 计费、refault、入 LRU。
+保留 swapoff、厂商等待 hook 和等待条件，也不动单引用 ZRAM 同步快路径。
+
+实际源函数经 UBSan 对照 4,896 种路径；四次竞争后成功的样例从五次备用页
+分配减到一次。等待期间持有一个备用页，所以不能把分配次数直接解释为
+内存占用下降。原配置 ARM64 ThinLTO/KCFI 对象编译与局部链接通过，外部
+引用与导出原样；唯一不同的外部定义名是编译器生成的 initcall 源码行号。
+见 [验证记录](../verification/marble-oplus-swap-cache-reuse-folio.json)；
+不是新增 OPlus 节点，也不是整编、新 ROM 启动或实机提速结论。
+
 ## 网络：原生 FQ 冷流记录回收
 
 参考 [OnePlus SM8850 Common FQ](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/net/sched/sch_fq.c)

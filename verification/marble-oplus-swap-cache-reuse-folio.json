@@ -1,0 +1,58 @@
+{
+  "after": {
+    "aarch64_elf_sha256": "71e0b152682e2c4c63455381666c63cf9b75da34bf8e136ede4ca3e1c61ccd64",
+    "bitcode_sha256": "909e8cf3a691be2c257605e81f2e5d664ea34d35a30d6a0309565b9f0490bd34",
+    "compile_exit": 0,
+    "external_definitions": 24,
+    "external_references": 77,
+    "ld_lld_exit": 0,
+    "source_sha256": "065f37fdc2e013208bb6bfc03df53adb6783c15bcd8955384746f9433c23188d"
+  },
+  "before": {
+    "aarch64_elf_sha256": "263a736b4b69fa7da7ac4a005b20d5a15dacb96e380f0a697713e4c2151a0af3",
+    "bitcode_sha256": "2aa5fec365615947d53c588485fbfe3f119307d9746351fef06749d8444e44eb",
+    "compile_exit": 0,
+    "external_definitions": 24,
+    "external_references": 77,
+    "ld_lld_exit": 0,
+    "source_sha256": "2deffda2765af6138d396ba72f77f27d3bbacb54164ac3d516243938141982cc"
+  },
+  "before_prepared_kernel_scm": "4f7b580c4cddf8bbfe9a17756c28cb8bde481701",
+  "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+  "donor": {
+    "file_sha256": "eedc5524c7abc82d124008f96d1e44d00bd952671e7e26dc43988565b819b956",
+    "path": "mm/swap_state.c",
+    "pin": "4f5102fdbc811bcc0fd952daaa584db66d40c725",
+    "scope": "reuse the allocation through normal asynchronous swapcache retries only",
+    "upstream_change": "1d3440305e07c166c3752edb5e212bf324cf3252"
+  },
+  "external_references_and_exported_names_equal": true,
+  "frozen_config_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+  "host_fixture": {
+    "actual_old_and_new_function_bodies": true,
+    "allocations_eliminated_in_test_matrix": 9504,
+    "compared_scenarios": 4896,
+    "exit": 0,
+    "four_collisions_then_success": {
+      "after_attempts": 1,
+      "old_attempts": 5
+    },
+    "invariants": "swap device lifetime; cache hits; vendor skip/timeout parameters; slot validity/swapoff; memcg, XArray error cleanup; workingset refault/LRU/return contract; maximum one unpublished ref; exact release of unused refs",
+    "scenarios_with_less_allocation": 1134,
+    "ub_sanitizer": true,
+    "waiting_intervals_retaining_one_candidate": 4800
+  },
+  "input_patch_sha256": "5e4f3307d44c786c948545d1eba85789cd89097dec2f08a95b128f8f70f67b03",
+  "limits": [
+    "This applies to native swapcache reads (including shmem lookup); it does not modify single-reference synchronous ZRAM reads.",
+    "Each competing reader may hold one uncharged folio until its cache retry completes; this is a reduction in allocation calls, not a claim of reduced resident memory.",
+    "No change to controller selection, swap policy, discard, permissions or hardware; no runtime/benchmark or whole-image claim.",
+    "The BTF Image and 442-module product-config result still belong to the earlier frozen 47-commit input only."
+  ],
+  "only_external_definition_change": {
+    "after": "__initstub__kmod_swap_state__600_971_swap_init_sysfs4",
+    "initcall_line_number_marker_before": "__initstub__kmod_swap_state__600_969_swap_init_sysfs4"
+  },
+  "recipe_parent_48": "8b5babd85c77cbc4d6d4c7e836a52ad1c46fdc3a",
+  "scope": "isolated native mm/swap_state.o with the genuine configured ARM64 ThinLTO/KCFI compiler flags"
+}
