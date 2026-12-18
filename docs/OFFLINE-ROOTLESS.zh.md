@@ -1,6 +1,6 @@
 # 现行 6.6.165 Rootless 内核的离线准备
 
-历史 r31 文档中的单独 `rootless.config` 不是当前 ColorOS 17 的最终配置。在锁定源码上按旧流程得到的版本是 `6.6.164-4k-marble-r1`，而当前 Image 和模块预检要求 `6.6.165-4k-marble-cos`。旧流程也没有应用当前的 OPlus 补丁。
+历史 r31 文档中的单独 `rootless.config` 不是当前 ColorOS 17 的最终配置。在锁定源码上按旧流程得到的版本是 `6.6.164-4k-marble-r1`。旧流程也没有应用当前的 OPlus 补丁。现行入口从准备好的真实 Git 源、Android 分支/KMI 代和页大小生成版本。
 
 本地已有 [锁定的内核 Git 对象](../config/upstream-lock.json) 时，用以下方式创建新工作树。整个准备步骤不下载内容，也不使用本地已有的 `out/.config`。
 
@@ -15,7 +15,7 @@ git -C "$KERNEL_REPO" worktree add --detach "$WORK_ROOT/src" "$pin"
 bash "$AUDIT/ci/marble-sources.sh" --offline-rootless "$WORK_ROOT"
 ~~~
 
-入口要求 `src` 为锁定提交的干净工作树（包括没有忽略的旧构建文件），并拒绝任何已有的 `out`。路径不能含空白。脚本沿用生产流程中的 6.6.165 稳定补丁、Marble 基础修复、OPlus 补丁列表和配置片段，不另维护一份版本。它只准备 rootless 的 `src` 和 `out/.config`，不准备外置驱动、DTBO、工具链或镜像，也不需要签名私钥。
+入口要求 `src` 为锁定提交的干净工作树（包括没有忽略的旧构建文件），并拒绝任何已有的 `out`。路径不能含空白。脚本沿用生产流程中的 6.6.165 稳定补丁、Marble 基础修复、OPlus 补丁列表和配置片段，不另维护一份版本。它只准备 rootless 源码、内核配置和发布标识，不准备外置驱动、DTBO、工具链或镜像，也不需要签名私钥。
 
 ## DTS/DTBO 构建入口
 
@@ -42,9 +42,10 @@ kmake() {
 }
 
 kmake olddefconfig
+kmake prepare
 release=$(kmake -s kernelrelease)
-test "$release" = "$(jq -er '.kernel_release' "$AUDIT/config/upstream-lock.json")"
-printf '%s\n' "$release"   # 6.6.165-4k-marble-cos
+test "$release" = "$(python3 "$AUDIT/ci/marble_release.py" "$WORK_ROOT/src" "$WORK_ROOT/out" "$AUDIT/config/upstream-lock.json")"
+printf '%s\n' "$release"   # 6.6.165-android15-8-g<实际准备的 Git 提交短号>-4k
 kmake -j4 kernel/sched/walt/sched-walt.o mm/vmscan.o mm/util.o \
     drivers/mihw/dcvs_arbi/dcvs_main.o drivers/soc/qcom/dcvs/memlat.o \
     drivers/input/fingerprint/xiaomi_fingerprint.o \
@@ -52,3 +53,19 @@ kmake -j4 kernel/sched/walt/sched-walt.o mm/vmscan.o mm/util.o \
 ~~~
 
 [实际离线准备和对象检查记录](../verification/rootless-offline-prep.json)。这些对象检查不等于整内核、外置驱动、签名或实机验收。完整 Android 构建仍需 [CI 流程](../.github/workflows/build-marble-66.yml) 中一致的 28 组外置驱动、同 ROM 的设备树和配套输入；按 [vendor 清单](VENDOR-INPUTS.zh.md)核对，不能把此预置目录当作可刷包。
+
+
+## Kbuild 内核发布名称
+
+参照 [Android GKI 发布版本结构](https://source.android.com/docs/core/architecture/kernel/gki-versioning)。
+准备入口生成 `out/localversion.gki` 和 `out/kernel-build-identity.json`；
+`uname -r` 由真正的 Kbuild `KERNELRELEASE` 产生，不是运行时改名。
+`g…` 标记一个本次实际准备源码的可重建 Git 提交，包含锁定基线、稳定和
+Marble 改动；准备时保留在本地引用，不替换原检出分支。`6.6.165` 是
+合并稳定补丁后的版本，`android15-8` 来自源码的 Android 分支及 KMI 代，
+`4k` 来自实际配置。没有可核验的官方 GKI 构建编号，不加 `ab` 后缀，
+也不把本构建当作 Google 官方 GKI 二进制。
+
+旧内核名称下构建的模块不能与新 Image 混装。打包在签名和复制模块
+之前检查全部 `vermagic`，对外保留真实版本和源码身份记录。
+早启及厂商模块仍使用原清单布局；同名变体不能据此互换。

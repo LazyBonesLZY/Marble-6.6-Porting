@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 
+from marble_release import provenance
+
 repo = Path(__file__).resolve().parents[1]
 config = repo / "config"
 plan = json.loads((config / "platform-build-plan.json").read_text())["historical_build_order"]
@@ -16,7 +18,7 @@ def options(step, src, modules):
     opts = {}
     for arg in step["command"]:
         key, sep, value = arg.partition("=")
-        if not sep or key in {"O", "M", "KERNEL_SRC", "ARCH", "LLVM", "LLVM_IAS"}:
+        if not sep or key in {"O", "M", "KERNEL_SRC", "ARCH", "LLVM", "LLVM_IAS", "LOCALVERSION", "KERNELRELEASE"}:
             continue
         opts[key] = value.replace("<KERNEL_SRC>", str(src)).replace("<MODULES_SRC>", str(modules))
     opts.update(M=os.path.relpath(root, src), KERNEL_SRC=str(src))
@@ -71,16 +73,24 @@ def build(stage):
         base.extend([f"RELEASE_COMMITS={lock['release_commits']}",
                      f"KSU_RELEASE_VER={lock['release_version']}",
                      f"KSU_BUILD_REF={lock['branch']}"])
+    if stage != "--external":
+        subprocess.run(base + ["olddefconfig"], check=True)
+        subprocess.run(base + ["prepare"], check=True)
+    info = provenance(root / "src", out, config / "upstream-lock.json")
+    release = subprocess.check_output(base + ["-s", "kernelrelease"], text=True).strip()
+    if release != info["kernel_release"]:
+        raise ValueError(f"Unexpected Kbuild kernelrelease: {release!r}")
     if stage == "--external":
         if not (out / ".marble-signer").is_file():
             raise ValueError("Missing Image certificate precheck")
+        if f"Linux version {release} ".encode() not in (out / "arch/arm64/boot/Image").read_bytes():
+            raise ValueError("Refusing external modules against a different Image release")
         return external(root, base)
-    subprocess.run(base + ["olddefconfig"], check=True)
     actual = set((out / ".config").read_text().splitlines())
     required = {"CONFIG_LTO_CLANG_THIN=y", "CONFIG_LTO_CLANG=y", "CONFIG_CFI_CLANG=y",
                 "CONFIG_MI_DCVS_ARBI=y", "CONFIG_QCOM_MEMLAT=m",
                 "CONFIG_FINGERPRINT_XIAOMI_FP=y", "CONFIG_FINGERPRINT_GOODIX_TEE=m",
-                "CONFIG_FINGERPRINT_FPC_1540=m", 'CONFIG_LOCALVERSION="-4k-marble-cos"',
+                "CONFIG_FINGERPRINT_FPC_1540=m", 'CONFIG_LOCALVERSION=""',
                 "CONFIG_QCOM_DCVS=m", "CONFIG_QCOM_PMU_LIB=m",
                 "CONFIG_TOUCHSCREEN_XIAOMI_TOUCHFEATURE=m", "CONFIG_SCHED_WALT=m",
                 "# CONFIG_LTO_NONE is not set", "CONFIG_KSU=y" if nova else "# CONFIG_KSU is not set",

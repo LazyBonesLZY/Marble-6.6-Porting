@@ -1,0 +1,53 @@
+{
+  "actual_image_bytes": 46033408,
+  "build_status": {
+    "disk_min": "4502949888",
+    "elapsed": "460",
+    "end": "2026-12-18T15:08:32+00:00",
+    "exit": "0",
+    "guard": "none",
+    "memory_min": "6739390464"
+  },
+  "external_module_groups_compiled_under_new_release": 0,
+  "host_preflight": [
+    "PASS deterministic actual-source release, native and component overlays, and rejection of stale vermagic and conflicting inputs"
+  ],
+  "image_sha256": "1175be4ad64e58008621658f8bf933d10d083e56f04d1eae599480bba3d5e053",
+  "kernel_config_sha256": "6db991d5a5a6816af142a411a9dc146f566121816c22350992adc44ea3b2494d",
+  "kernel_symvers_sha256": "5ce0699b9b65fc38f81771d1a42bd37a258f32921cc75c45648034c6f5538f7f",
+  "modules_order_sha256": "8077e1d658bd12a271e699bc2c69e2dc8f91e07bd09bb68d83cb1af54e8f53f1",
+  "native_module_dependency_names_complete": true,
+  "native_module_import_crcs_verified": 18591,
+  "native_module_vermagic": "6.6.165-android15-8-g61a371d0ccb8-4k SMP preempt mod_unload modversions aarch64",
+  "not_performed": [
+    "real device boot",
+    "performance",
+    "production signing, module loading or device deployment"
+  ],
+  "previous_native_symbol_table_byte_equal": true,
+  "previous_real_module_rejected": {
+    "expected_new_release": "6.6.165-android15-8-g61a371d0ccb8-4k",
+    "name": "memlat.ko",
+    "old_module_vermagic": "6.6.165-4k-marble-cos SMP preempt mod_unload modversions aarch64",
+    "result": "memlat.ko: module release does not match Image release 6.6.165-android15-8-g61a371d0ccb8-4k: '6.6.165-4k-marble-cos SMP preempt mod_unload modversions aarch64'",
+    "sha256": "81347d15a1e0d9580d93a0924e8fbeaf6b594170130a71f74b2a10306129dabe"
+  },
+  "source_identity": {
+    "android_common_branch": "android15-6.6",
+    "arm64_page_size": 4096,
+    "kbuild_localversion_file": "-android15-8-g61a371d0ccb8-4k",
+    "kernel_release": "6.6.165-android15-8-g61a371d0ccb8-4k",
+    "kernel_version_after_stable_overlay": "6.6.165",
+    "kmi_generation": 8,
+    "official_android_build_number": null,
+    "prepared_component_sources": {},
+    "prepared_source": {
+      "base": "828187e31c110a2b29df6927cf7e07aaaf287242",
+      "commit": "61a371d0ccb8bc6014596380c6faf4ab0add1120",
+      "tree": "ffea2a0db051aa42363c8a57761f9b8bf67f1f97"
+    },
+    "stable_overlay_commit": "0ad7a9343d6d5b101c34035514f78da107e48a81",
+    "stable_overlay_tree": "817611fab6bd61e2e38767e95662e347322a13a8"
+  },
+  "verified_native_modules": 365
+}

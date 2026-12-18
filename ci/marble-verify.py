@@ -7,6 +7,7 @@ import shutil
 import subprocess
 
 import sys
+from marble_release import provenance, require_module_release
 from marble_sign import check_signer, sign_all
 
 repo = Path(__file__).resolve().parents[1]
@@ -14,7 +15,7 @@ root = Path(os.environ["RUNNER_TEMP"]) / "marble"
 out = root / "out"
 dest = root / "artifacts"
 release = (out / "include/config/kernel.release").read_text().strip()
-expected = json.loads((repo / "config/upstream-lock.json").read_text())["kernel_release"]
+expected = provenance(root / "src", out, repo / "config/upstream-lock.json")["kernel_release"]
 image = out / "arch/arm64/boot/Image"
 if release != expected or f"Linux version {release} ".encode() not in image.read_bytes():
     raise ValueError(f"Image banner / kernel.release mismatch: {release}, expected {expected}")
@@ -60,7 +61,8 @@ if sys.argv[1:] == ["--cert-only"]:
 if sys.argv[1:]:
     raise SystemExit("Unexpected arguments")
 dest.mkdir()
-for f in (image, out / ".config", out / "Module.symvers", out / "System.map"):
+for f in (image, out / ".config", out / "Module.symvers", out / "System.map",
+          out / "include/config/kernel.release", out / "kernel-build-identity.json"):
     if not f.stat().st_size:
         raise ValueError(f"Empty {f}")
     shutil.copyfile(f, dest / f.name)
@@ -94,6 +96,11 @@ for group, folder in [("kernel", out), ("external", root / "modules")]:
         modules.append((mod, Path("modules") / group / mod.relative_to(folder)))
 if required != names:
     raise ValueError(sorted(required ^ names))
+
+# Reject an older/stale module before signing or staging any module payload.
+for mod, rel in modules:
+    value = subprocess.check_output(["modinfo", "-F", "vermagic", mod], text=True).strip()
+    require_module_release(value, release, rel)
 
 sign_all(out, dest, image.read_bytes(), modules)
 details = ["name\tsha256\tvermagic\tCMS"]

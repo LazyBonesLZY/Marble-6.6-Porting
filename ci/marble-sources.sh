@@ -146,6 +146,7 @@ fi
 # Keep merge_config from inheriting an unrelated output config or prefix.
 KCONFIG_CONFIG="$root/out/.config" CONFIG_=CONFIG_ \
     bash -f src/scripts/kconfig/merge_config.sh -m -O out "${fragments[@]}"
+python3 "$repo/ci/marble_release.py" --prepare "$root/src" "$root/out" "$repo/config/upstream-lock.json"
 
 if (( offline_rootless )); then
     echo "Prepared rootless $root/src and $root/out/.config (kernel sources only; use the pinned Clang)."

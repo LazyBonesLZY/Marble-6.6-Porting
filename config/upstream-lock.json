@@ -1,5 +1,9 @@
 {
-  "kernel_release": "6.6.165-4k-marble-cos",
+  "kernel_release_policy": {
+    "android_common_branch": "android15-6.6",
+    "kmi_generation": 8,
+    "arm64_page_size": 4096
+  },
   "sources": {
     "kernel": {
       "url": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6.git",
