@@ -127,6 +127,7 @@ rootless)
     git -C src apply "$repo/patches/kernel/marble-walt-binder-late-sync-ux.patch"
     git -C src apply "$repo/patches/kernel/marble-erofs-zstd-read.patch"
     git -C src apply "$repo/patches/kernel/marble-oplus-f2fs-small-dic.patch"
+    git -C src apply "$repo/patches/kernel/marble-oplus-blkcg-ioprio-no-queue-data.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-sync-fence.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-jank-freq-duration.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-cpu-load.patch"

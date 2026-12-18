@@ -1,0 +1,85 @@
+{
+  "arm64": {
+    "common_blk_cgroup_core_public_symbols_unchanged_scope": true,
+    "config_disabled_sha256": "e983d3bb68805b9684471831163108a1d77aa6ee5b4503392796078a029fba2b",
+    "config_enabled_sha256": "6db991d5a5a6816af142a411a9dc146f566121816c22350992adc44ea3b2494d",
+    "controlled_disabled_config_difference": [
+      "CONFIG_BLK_CGROUP_IOPRIO"
+    ],
+    "disabled_objects": {
+      "blk-cgroup.o": "01aa20842c971c304705222632a532731a7d3069c2f10d696d75ab2ba886d8aa",
+      "blk-core.o": "461d6f2472e616d48d3fd336b58ac37ddab304d57087c892394c57fbb9175fe0"
+    },
+    "disabled_stub_no_external_call": true,
+    "enabled_linked_sha256": "e1a698d0a5e3279f9baa945f57f2100ffc96c5f985cc122b979d50b38fcb462a",
+    "enabled_objects": {
+      "blk-cgroup.o": "f7d7da60be40bc201b28d0d8b4dfeb7201341f581f5a5e4c26262bcd7c9dbae6",
+      "blk-core.o": "58b2395b135dd01ee8840aa024d86cf6f97580de5ed853aaea6f53bc392e35ea",
+      "blk-ioprio.o": "a5d89ee63334e5d21c66a9997998425ae367f8f885b19ce12465e63f16838fa9"
+    },
+    "full_image_current_change": false,
+    "identity": {
+      "android_common_branch": "android15-6.6",
+      "arm64_page_size": 4096,
+      "kbuild_localversion_file": "-android15-8-g6441197c8e00-4k",
+      "kernel_release": "6.6.165-android15-8-g6441197c8e00-4k",
+      "kernel_version_after_stable_overlay": "6.6.165",
+      "kmi_generation": 8,
+      "official_android_build_number": null,
+      "prepared_component_sources": {},
+      "prepared_source": {
+        "base": "828187e31c110a2b29df6927cf7e07aaaf287242",
+        "commit": "6441197c8e009d18005832b01179bdc02a0de7a9",
+        "tree": "07ca41383f312b0e2c02c81a63fd6a79c4e35701"
+      },
+      "stable_overlay_commit": "0ad7a9343d6d5b101c34035514f78da107e48a81",
+      "stable_overlay_tree": "817611fab6bd61e2e38767e95662e347322a13a8"
+    },
+    "kbuild": "pinned Clang ThinLTO/KCFI; enabled native relocatable link and disabled scoped objects"
+  },
+  "donor": {
+    "common_revision": "4f5102fdbc811bcc0fd952daaa584db66d40c725",
+    "selection": "arch/arm64/configs/gki_defconfig:115 enables CONFIG_BLK_CGROUP_IOPRIO",
+    "source": "block/blk-ioprio.c:134-174",
+    "upstream_commits": [
+      "d0e92795997c8dce7ec804791e359a93211f9719",
+      "79c6c60a6c1f5128b31ab80b7ac1c4d8255342ac"
+    ]
+  },
+  "host": {
+    "comparisons": {
+      "BIO association": 320,
+      "absent": 320,
+      "priority/disk": 320
+    },
+    "extracted_target_functions_UBSan": true,
+    "limitations": "mock BIO objects and registration calls; class math unchanged byte-for-byte, no real filesystems or devices",
+    "publication_successes": 1,
+    "registration_failures": 2,
+    "result": "320 policy/disk cases (144 unchanged), 320 association cases, 320 absent cases, two registration failures + successful publication"
+  },
+  "patch_sha256": "322b7eb051dd65c40fac6f1fbd1dcf8406369a0e9d232949a831635283ea8d3e",
+  "scope": {
+    "does_not_claim": [
+      "measured latency",
+      "boot",
+      "target ROM has any nondefault I/O priority"
+    ],
+    "guard": "registration success publication + associated BIO (fail closed with no priority change); actual AArch64 acquire instruction checked",
+    "new": "configured native I/O cgroup policy read directly from the live BIO association; removes state-free per-cgroup/queue records",
+    "preserved": [
+      "default and every named priority case",
+      "same BIO owner, not current thread",
+      "still honours existing legacy and unified io priority files and ACLs",
+      "original zoned-write native guard",
+      "native throttle, blkcg cleanup, SCSI binding wait and root setup",
+      "WBT default, BFQ, IOCOST, ingress, Xiaomi driver control"
+    ]
+  },
+  "source_files": {
+    "blk-cgroup.c": "c7867968f423d4bb01881ccbc8cc0a690c836d010ee48ec66324c83735664000",
+    "blk-core.c": "6dfb4b08e8337dc79b3fd4820932ac9797f434592aa2709b4328d73d78c4241d",
+    "blk-ioprio.c": "d54c864234bc5450f11d1d7bc261d3750c9b78484539f3756261f1585fa4ed09",
+    "blk-ioprio.h": "81da5db2ec965905475291c81cf7d4fc69412ccd1666134e54405c261b7e1d4a"
+  }
+}

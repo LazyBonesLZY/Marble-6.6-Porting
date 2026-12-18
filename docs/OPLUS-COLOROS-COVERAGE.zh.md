@@ -128,6 +128,19 @@ pushable 任务的源，即使加锁后候选对目标不合格也会放弃。
 
 ## 存储和电源
 
+### 普通 I/O 提交：减少 I/O cgroup 的空队列对象
+
+[OnePlus SM8850 Common 的 I/O priority 路径](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/block/blk-ioprio.c#L134-L174)
+直接取 BIO 关联的 cgroup 中真实保存的策略。Marble 保留此来源，而不是用
+当时提交线程替代；仅去除每个 cgroup/磁盘组合不携带策略的对象及其初始化。
+在原有内建策略成功注册、发布后仍应用原先所有 I/O 类别；未关联或未成功注册
+保持原优先级。SCSI 队列重绑等待、blk-throttle 失败回收、访问许可、两套
+prio.class 接口、原始 zoned-write 保护、Xiaomi、WBT / BFQ 均没有改。
+两端实际选择 CONFIG_BLK_CGROUP_IOPRIO。减少的是可避免的对象和间接查找，
+未验证具体 ROM 的策略值、UFS 延迟或吞吐，不是假造厂商节点。
+
+[真实 ARM64 开关对象及普通 BIO 主机模型](../verification/marble-oplus-blkcg-ioprio.json)。
+
 ### F2FS 压缩文件读取：四页簇减少两次指针表分配
 
 [OnePlus SM8850 Common 的 F2FS 上下文](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/fs/f2fs/f2fs.h#L1735-L1739)
