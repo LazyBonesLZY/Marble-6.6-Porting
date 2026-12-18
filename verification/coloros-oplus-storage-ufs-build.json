@@ -1,0 +1,91 @@
+{
+  "added_native_symbols": [
+    {
+      "crc": "0x52398e88",
+      "license": "EXPORT_SYMBOL_GPL",
+      "name": "tracepoint_srcu",
+      "owner": "vmlinux"
+    }
+  ],
+  "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+  "config_sha256": "d2792b8b83e2b6a7b20ddd5d987f460a9eef32e20eb44a6b8fa2f864161e79bc",
+  "expected_staging_counts_by_variant": {
+    "nova": {
+      "all": 441,
+      "early": 86
+    },
+    "rootless": {
+      "all": 442,
+      "early": 87
+    }
+  },
+  "host_test": "PASS: 23 boundaries, 10 exact proc payloads, 14 init failures, stale epochs and 12000 concurrent completions",
+  "image_bytes": 46033408,
+  "image_embedded_config_exact": true,
+  "image_sha256": "86ca24af2ca24e9c73aa5bcdf873a3a6c9d390a7aecff2328f0737c144fe6cb1",
+  "kbuild_exit": "exit=0 UTC=2026-12-18T06:58:15Z",
+  "kernel_release": "6.6.165-4k-marble-cos",
+  "module_symvers_sha256": "5ce0699b9b65fc38f81771d1a42bd37a258f32921cc75c45648034c6f5538f7f",
+  "native_module_count": 365,
+  "native_module_import_crc_checks": 18586,
+  "native_module_order_sha256": "8077e1d658bd12a271e699bc2c69e2dc8f91e07bd09bb68d83cb1af54e8f53f1",
+  "native_ufs_module": {
+    "abi_path_literals": [
+      "oplus_storage",
+      "io_metrics",
+      "forever",
+      "ioLatencyStat",
+      "io_dist_stats_500ms",
+      "io_dist_stats_2s",
+      "io_dist_stats_5s",
+      "ufs_total_read_size_mb",
+      "ufs_total_read_time_ms",
+      "ufs_total_write_size_mb",
+      "ufs_total_write_time_ms",
+      "ufs_read_lat_dist",
+      "ufs_write_lat_dist"
+    ],
+    "bytes": 256792,
+    "imports": {
+      "__tracepoint_android_vh_ufs_compl_command": "0xdb43ca05",
+      "_raw_spin_lock_irqsave": "0x34db050b",
+      "_raw_spin_unlock_irqrestore": "0xd35cce70",
+      "alt_cb_patch_nops": "0xa65c6def",
+      "ktime_get": "0xb43f9365",
+      "module_layout": "0xc4d1b4c8",
+      "proc_create_single_data": "0x378ef66f",
+      "proc_mkdir": "0x897c8e4d",
+      "proc_remove": "0x2bbc4bda",
+      "seq_printf": "0x4e38b18c",
+      "seq_putc": "0x42b12f2e",
+      "synchronize_rcu": "0x6091797f",
+      "synchronize_srcu": "0xcf1847c1",
+      "tracepoint_probe_register": "0x5b50af89",
+      "tracepoint_probe_unregister": "0xb980dc42",
+      "tracepoint_srcu": "0x52398e88"
+    },
+    "modinfo": {
+      "depends": "",
+      "description": "OPlus read-only UFS I/O metrics ABI for Marble",
+      "intree": "Y",
+      "license": "GPL",
+      "name": "oplus_bsp_storage_io_metrics",
+      "vermagic": "6.6.165-4k-marble-cos SMP preempt mod_unload modversions aarch64"
+    },
+    "native_depends": "",
+    "sha256": "588a97761b0d3f4805c15362564744ffaf621467fdb604b019561aa18e374f8b"
+  },
+  "old_symbol_crc_owner_export_preserved": 4880,
+  "oneplus_module_pin": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+  "provenance": {
+    "marble_kernel_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+    "procfs_blob": "3638f2d68157fdc9e82dffa3cb1339869ce512b2",
+    "storage_ddk_blob": "650bb9a2e4b094ba6352cb59959a6d72a95c0786",
+    "ufs_metrics_blob": "386885bf8ae0b8465273833a940794e9963c3025",
+    "vendor_boot_list_blob": "c0fd729f072e2b031026f1e77787eb526e6093c0"
+  },
+  "staging_selection_unit_test": "PASS six synthetic manifest-selection checks, no packaging/signing exercised",
+  "validation_scope": "native rootless ARM64 incremental Image + in-tree modules, no external modules in this run; no ROM assembly, signing, device or consumer verification",
+  "vmlinux_build_id": "bdcfa879e435801052ab6d7682132922b65f0943",
+  "vmlinux_sha256": "3eae460938abc3ce28cea6ed3ca99497b570d9d278850dc44d0f20639e20b59e"
+}

@@ -137,3 +137,45 @@ Zstd 1.5.2，因此提供相同的算法选择和标准 frame，不承诺不同�
 `python3 verification/test-coloros-oplus-zstdn.py <内核树>` 可复查生产回调的
 压缩回读、原有测试帧、注册失败与列表格式，需要主机 C 编译器和 libzstd 开发库。
 本批未整编镜像或上机。
+
+
+## ColorOS：原名 UFS 存储遥测模块
+
+Rootless 的 **CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS=m** 编出
+**oplus_bsp_storage_io_metrics.ko**。在模块成功加载后，新增 10 个只读入口：
+
+- **/proc/oplus_storage/io_metrics/forever/**：
+  **ufs_total_read_size_mb**、**ufs_total_read_time_ms**、
+  **ufs_total_write_size_mb**、**ufs_total_write_time_ms**、
+  **ufs_read_lat_dist**、**ufs_write_lat_dist**。读写总量是 UFS 完成事件的
+  UPIU 期望字节数，按二进制 MiB 向下取整，不是文件大小或实际成功字节。
+  总时间是命令发出到完成的时间累计（毫秒），不含块层排队时间。
+  延时分布是八栏计数，边界为 100/200/500 微秒与 2/20/100/500 毫秒，
+  边界归入左栏，保留末尾逗号和换行。
+- **/proc/oplus_storage/io_metrics/**：**ioLatencyStat** 输出最近 10 秒
+  按先读后写分组的 10 行 count, MiB；**io_dist_stats_500ms**、
+  **io_dist_stats_2s**、**io_dist_stats_5s** 各输出最近对应时间窗内的
+  五栏读完成计数和一栏读 MiB。窗口按 100 毫秒分格并包含当前格。
+  2/20/100/500 毫秒为五栏的边界；短窗 MiB 与原版一样，先各栏向下
+  取整再相加。完成和读取使用同一单调时钟，窗口格换代不会复用旧计数。
+
+[原厂 Qualcomm DDK 定义](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/oplus_storage_modules.bzl#L49-L103)、
+[原厂 vendor_boot 列表](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/kernel_platform/oplus/config/modules.vendor_boot.list.oplus#L8-L15)、
+[原版节点表](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/common/io_metrics/procfs.c#L589-L704)和
+[原版 UFS 完成回调与窗口](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/common/io_metrics/ufs_metrics.c)
+共同给出来源；Marble 原生 UFS core 在已填好完成时间、释放命令和
+UPIU 之前通知同名 vendor hook。采集 READ/WRITE 6、10、16，不记录
+UNMAP、管理命令、无有效时间戳的事件，不接管存储策略、错误返回或时序。
+
+CI 对 rootless 仅增加这一项精确的在树模块路径，并将它归入现有
+early 模块归档的 lib/modules 目录，遵循原有产物处理、签名与校验。
+原有 441 项模块和 86 项 early 历史参考全保留，Nova 不增加模块。
+early 归档不是 vendor_boot 镜像；目标底包的加载表、SELinux 路径访问
+和真正使用节点的进程未在设备上验过。不载入另一个同名供应商模块。
+
+只提供 UFS 只读子集。未实现 block/F2FS 指标、可写 enable/reset/debug、
+异常 I/O dump 或独立 storage_log.ko；不会把这些功能映射到零值文件。
+
+`python3 verification/test-coloros-oplus-ufs.py <内核树>` 可复验生产回调的
+主机统计、CSV、注册失败回收和窗口换代。
+[模块与内建功能覆盖表](OPLUS-COLOROS-COVERAGE.zh.md) 区分原厂实现和目前适配状态。

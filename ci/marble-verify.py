@@ -25,7 +25,8 @@ if not any(m.removeprefix("kernel/") == "drivers/input/fingerprint/xiaomi_finger
     raise ValueError("ColorOS fingerdown driver not built into Image")
 if b"xiaomi-fingerprint\0" not in image.read_bytes() or b"fingerdown\0" not in image.read_bytes():
     raise ValueError("Fingerprint OF match or attribute name missing from Image")
-if os.environ["VARIANT"] == "nova":
+variant = os.environ["VARIANT"]
+if variant == "nova":
     if b"v3.0.0-5a3ec414@builtin-new" not in image.read_bytes():
         raise ValueError("Nova version missing")
     marker = json.loads((repo / "config/nova-lock.json").read_text())["nova"]["version_marker"]
@@ -68,7 +69,15 @@ layout = json.loads((repo / "config/module-layout-reference.json").read_text())
 required = {Path(r["path"]).name for entries in layout.values() for r in entries
             if r["path"].endswith(".ko") and r.get("payload_sha256")}
 if len(required) != 441:
-    raise ValueError("Unexpected module manifest")
+    raise ValueError("Unexpected historical module manifest")
+# Rootless additions are built from source, not historical payload hashes.
+ufs_module = "oplus_bsp_storage_io_metrics.ko"
+if variant == "rootless":
+    if "CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS=m" not in (out / ".config").read_text().splitlines():
+        raise ValueError("Rootless ColorOS UFS metrics module not selected")
+    if ufs_module in required:
+        raise ValueError("Unexpected duplicate UFS metrics module")
+    required.add(ufs_module)
 names = set()
 modules = []
 rows = []
@@ -79,6 +88,8 @@ for group, folder in [("kernel", out), ("external", root / "modules")]:
             raise ValueError(mod)
         if mod.name in names:
             raise ValueError(f"Duplicated module name: {mod.name}")
+        if mod.name == ufs_module and mod != out / "drivers/ufs/core" / ufs_module:
+            raise ValueError(f"UFS metrics must be the in-tree module: {mod}")
         names.add(mod.name)
         modules.append((mod, Path("modules") / group / mod.relative_to(folder)))
 if required != names:
@@ -113,7 +124,9 @@ early = [r["path"] for r in layout["vendor_boot"]
          if r["path"].endswith(".ko") and r.get("payload_sha256")]
 by_name = {mod.name: dest / rel for mod, rel in modules}
 if len(set(early)) != 86 or len(early) != 86:
-    raise ValueError("Invalid early module manifest")
+    raise ValueError("Invalid historical early module manifest")
+if variant == "rootless":
+    early.append(f"lib/modules/{ufs_module}")
 for path in early:
     target = root / "early" / path
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -127,7 +140,8 @@ dtbo = Path(os.environ["RUNNER_TEMP"]) / "verified-dtbo.img"
 shutil.copyfile(dtbo, dest / "dtbo.img")
 if sha256((dest / "dtbo.img").read_bytes()).hexdigest() != "534314b025c7c039e57fc90307218a09e53a32d36bbcb47f964f6c06c8cdfca8":
     raise ValueError("DTBO changed after preflight")
-summary = f"{len(rows)} CMS signatures verified against Image, 441/441 expected names, vermagic: {magic}"
+summary = (f"{len(rows)} CMS signatures verified against Image, "
+           f"{len(required)}/{len(required)} expected names, vermagic: {magic}")
 print(summary)
 with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
     print(summary, file=f)

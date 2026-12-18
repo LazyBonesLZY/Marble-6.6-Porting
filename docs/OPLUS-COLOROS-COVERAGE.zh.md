@@ -1,0 +1,50 @@
+# Marble ColorOS：原厂接口覆盖和依赖
+
+把实际实现、原厂选择、候选和实机结果分开。对照固定的 OnePlus SM8850
+[模块树](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/tree/4c03af1d6d462b9573a7a9f85b983c6bae49497a)、
+[Qualcomm SoC overlay](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/tree/d56830f69fa7cdda22716d65c8a7c89848938cf2)
+和 [6.12 Common](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/tree/4f5102fdbc811bcc0fd952daaa584db66d40c725)。
+目标为 Marble 6.6 / SM7475，不直接移用 donor 的 CPU 集群、板级电源或 DT 参数。
+
+| 范围 | Marble 当前状态 | 下一步的证据门槛 |
+| --- | --- | --- |
+| 显示和同步 | 原名 /dev/oplus_sync，原生 fence，已接入 rootless；未冒充整个显示栈。 | 需要目标 composer 与设备上的真实读取、休眠恢复、节点权限验证。 |
+| 调度与 UI | WALT/MI DCVS 仍是原有控制者；已有原名 Jank CPU 聚合忙时、最长 OPP 驻留。 | 原厂 sched_assist、frame_boost、CFBT 尚未完整移植。先对照真实帧事件、运行队列语义、锁生命周期和 WALT/thermal 请求仲裁，而不是加载第二套控制。 |
+| 调度类、HMBird 和调频 | 只做证据核对，未移植或启用。 | Common 的 SCHED_CLASS_EXT、Qualcomm OPlus 开关、HMBird DDK 和 hmbird governor 是不同层次；先建立 6.6 的可信接口和实际 CPUFreq 所有权。 |
+| 内存和压缩 | ShmemSwapped、真实 zstdn 已接入 rootless；默认 lz4 未变。另有保持原默认的 Marble 内存优化。 | 不把 zstdn_o、整个 mm_osvelte 或 hybridswap 作为完成；沿实际原厂依赖逐项查证。 |
+| UFS | 原名 oplus_bsp_storage_io_metrics.ko 接入十个 UFS 读入口；未移植 block/F2FS 和调试控制。 | 需比对 6.6 请求切片完成、重试和计时所有权，不能写覆盖原生块层 io_start_time_ns。 |
+| 其他存储/工作队列 | 独立 storage_log、oplus_wq_dynamic_priority 尚未移植。 | storage_log 源码创建 /proc/storage/buf_log，和 UFS 统计不同，不能假定可复用其开放的原版访问。工作队列需先证明原生可用的类型化入口、真实影响和无宿主冲突。 |
+| 充电、电池、USB | 保留 Xiaomi/QTI 驱动、PMIC/GLINK、温度和限流；未替换充电栈。 | 原名 oplus_charger_present 是启动/模块字符串，不等于 USB ONLINE。真正充电 v2 环节逐项确认硬件和提供者后再接准确的非控制读取路径。 |
+
+## 调度层次
+
+- [Common GKI](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/arch/arm64/configs/gki_defconfig#L1-L20)
+  选 SCHED_CLASS_EXT，Common 也有实际的 kernel/sched/ext.c。Marble 6.6 当前
+  没有这个文件；不能通过搬一个 Kconfig 得到同一调度类。
+- [SM8850 仓库 canoe perf 产品选项](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/blob/d56830f69fa7cdda22716d65c8a7c89848938cf2/configs/canoe_perf.bzl#L441-L475)
+  实际列出 OPLUS_FEATURE_SCHED_EXT、SCHED_CFBT、LOADBALANCE、PIPELINE 等内建
+  开关，sched_assist、frame_boost 等是各自的模块配置。源码里的开关不等于
+  已知任一底包采用了对应路径。
+- [Qualcomm DDK](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/oplus_local_modules.bzl#L108-L178)
+  实际定义并打出 oplus_bsp_sched_ext，依赖 sched_assist、waker_identify、
+  locking_strategy 及 Qualcomm minidump。模块初始化还检查
+  /soc/oplus,hmbird/config_type 的配置，不能为了通过初始化硬塞 donor 节点。
+- [HMBird II governor](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched_ext/hmbird_II/hmbird_II_freqgov.c#L921-L941)
+  实际注册名是 hmbird，另一个
+  [game_opt SCX 头](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/game_opt/cpufreq_scx_main.h)
+  只有声明和对 WALT 的包含，不是另一个可独立工作的 cpufreq governor。
+  Marble 的 cpufreq_walt.c 注册 walt，MI DCVS 仍管理板子的频率请求。
+- [frame_boost 的产品选项和源码](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/frame_boost/oplus_frame_boost_local_modules.bzl#L26-L62)
+  显式接入 sched_assist、WALT，并按配置加入 CFBT。依赖未匹配前不输出空壳。
+
+## 存储和电源
+
+- [原始 block metrics](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/common/io_metrics/block_metrics.c#L175-L279)
+  和 [另一个 storage_log 模块](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/storage_feature_in_module/common/storage_log/storage_log.c#L192-L226)
+  与这批 UFS 读口分别核对。原版的 block 层分段完成和延迟单位不能拿
+  UFS 汇总或 diskstats 替代；没有新增全局可写或报告文件转储入口。
+- [charger_present 提供者](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/boot/cmdline_parser/oplus_charger_present.c)
+  实为 root 读写的启动/模块字符串，无 PMIC、USB 热插拔或硬件控制。
+  Marble 活跃的 QTI USB ONLINE 可以被供电上报策略遮蔽，不是同样的数据。
+  [原厂充电产品配置](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/bazel/defconfig/oplus_canoe_perf_config.bzl)
+  是另一层。先找具体用户态读取和原生数据，不套 VOOC/UFCS/PPS 参数。

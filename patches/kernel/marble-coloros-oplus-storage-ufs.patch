@@ -1,0 +1,337 @@
+diff --git a/drivers/ufs/core/Kconfig b/drivers/ufs/core/Kconfig
+index 817208ee64ecffd8997f727d079e45b803e9f095..f4d480eb0853e5a4b389ecd3a9d6009e39b924cb 100644
+--- a/drivers/ufs/core/Kconfig
++++ b/drivers/ufs/core/Kconfig
+@@ -50,3 +50,12 @@ config SCSI_UFS_HWMON
+ 	  a hardware monitoring device will be created for the UFS device.
+ 
+ 	  If unsure, say N.
++
++config OPLUS_FEATURE_STORAGE_IO_METRICS
++	tristate "OPlus read-only UFS I/O metrics"
++	depends on SCSI_UFSHCD && ANDROID_VENDOR_HOOKS && PROC_FS
++	help
++	  Provide the UFS read-only subset of the OPlus storage statistics
++	  interface, using native UFS command completions and timings. This
++	  option does not alter UFS operation or provide block, filesystem,
++	  debugging, writable controls or dump functionality.
+diff --git a/drivers/ufs/core/Makefile b/drivers/ufs/core/Makefile
+index cf820fa09a0483a57409d5ff7f43dfff96cdb538..10cf098c6200ddbe6d750fc520c8fc8f102d8cf5 100644
+--- a/drivers/ufs/core/Makefile
++++ b/drivers/ufs/core/Makefile
+@@ -7,3 +7,5 @@ ufshcd-core-$(CONFIG_SCSI_UFS_BSG)	+= ufs_bsg.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_CRYPTO)	+= ufshcd-crypto.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_FAULT_INJECTION) += ufs-fault-injection.o
+ ufshcd-core-$(CONFIG_SCSI_UFS_HWMON)	+= ufs-hwmon.o
++
++obj-$(CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS) += oplus_bsp_storage_io_metrics.o
+diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfbf19bf7e1641d7d0e7558f180b8beddc54c666
+--- /dev/null
++++ b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
+@@ -0,0 +1,304 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The read-only UFS subset of the OPlus storage metrics ABI.
++ *
++ * Observe the native UFS completion hook. Count the expected transfer size
++ * of each completed READ/WRITE command, not successful bytes, filesystem
++ * bytes or /proc/diskstats I/O. Do not involve the host controller's policy.
++ */
++#include <linux/atomic.h>
++#include <linux/cache.h>
++#include <linux/errno.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <scsi/scsi_cmnd.h>
++#include <ufs/ufshcd.h>
++#include <trace/hooks/ufshcd.h>
++
++#define OPLUS_UFS_SLOT_NS	(100ULL * NSEC_PER_MSEC)
++#define OPLUS_UFS_SLOTS		100
++#define OPLUS_UFS_BANDS		8
++#define OPLUS_UFS_WINDOW_BANDS	5
++
++enum oplus_ufs_rw {
++	OPLUS_UFS_READ,
++	OPLUS_UFS_WRITE,
++	OPLUS_UFS_DIRS,
++};
++
++struct oplus_ufs_total {
++	atomic64_t bytes;
++	atomic64_t ns;
++	atomic64_t count[OPLUS_UFS_BANDS];
++} ____cacheline_aligned;
++
++struct oplus_ufs_window {
++	u64 count[OPLUS_UFS_WINDOW_BANDS];
++	u64 bytes[OPLUS_UFS_WINDOW_BANDS];
++};
++
++struct oplus_ufs_slot {
++	raw_spinlock_t lock;
++	u64 unit;
++	struct oplus_ufs_window io[OPLUS_UFS_DIRS];
++};
++
++static struct oplus_ufs_total totals[OPLUS_UFS_DIRS];
++static struct oplus_ufs_slot slots[OPLUS_UFS_SLOTS];
++static struct proc_dir_entry *storage_dir;
++
++static unsigned int oplus_ufs_band(u64 ns)
++{
++	if (ns <= 100 * NSEC_PER_USEC)
++		return 0;
++	if (ns <= 200 * NSEC_PER_USEC)
++		return 1;
++	if (ns <= 500 * NSEC_PER_USEC)
++		return 2;
++	if (ns <= 2 * NSEC_PER_MSEC)
++		return 3;
++	if (ns <= 20 * NSEC_PER_MSEC)
++		return 4;
++	if (ns <= 100 * NSEC_PER_MSEC)
++		return 5;
++	if (ns <= 500 * NSEC_PER_MSEC)
++		return 6;
++	return 7;
++}
++
++static void oplus_ufs_record(enum oplus_ufs_rw dir, u32 bytes,
++			     u64 elapsed_ns, u64 complete_ns)
++{
++	u64 unit = div_u64(complete_ns, OPLUS_UFS_SLOT_NS);
++	struct oplus_ufs_slot *slot = &slots[unit % OPLUS_UFS_SLOTS];
++	struct oplus_ufs_total *total = &totals[dir];
++	unsigned int band = oplus_ufs_band(elapsed_ns);
++	unsigned int window_band = band > 3 ? band - 3 : 0;
++	unsigned long flags;
++
++	atomic64_add(bytes, &total->bytes);
++	atomic64_add(elapsed_ns, &total->ns);
++	atomic64_inc(&total->count[band]);
++
++	raw_spin_lock_irqsave(&slot->lock, flags);
++	/*
++	 * Do not let a delayed callback overwrite a newer generation in this
++	 * slot. Publish the generation and its counters under the same lock.
++	 */
++	if (unit >= slot->unit) {
++		if (unit != slot->unit) {
++			memset(slot->io, 0, sizeof(slot->io));
++			slot->unit = unit;
++		}
++		slot->io[dir].count[window_band]++;
++		slot->io[dir].bytes[window_band] += bytes;
++	}
++	raw_spin_unlock_irqrestore(&slot->lock, flags);
++}
++
++static void oplus_ufs_complete(void *unused, struct ufs_hba *hba,
++			       struct ufshcd_lrb *lrb)
++{
++	ktime_t start = lrb->issue_time_stamp;
++	ktime_t done = lrb->compl_time_stamp;
++	enum oplus_ufs_rw dir;
++	u32 bytes;
++
++	if (!lrb->cmd || !lrb->ucd_req_ptr || start <= 0 || done < start)
++		return;
++
++	switch (lrb->cmd->cmnd[0]) {
++	case READ_6:
++	case READ_10:
++	case READ_16:
++		dir = OPLUS_UFS_READ;
++		break;
++	case WRITE_6:
++	case WRITE_10:
++	case WRITE_16:
++		dir = OPLUS_UFS_WRITE;
++		break;
++	default:
++		return;
++	}
++	/* UFS core invokes the hook before releasing the command or UPIU. */
++	bytes = be32_to_cpu(lrb->ucd_req_ptr->sc.exp_data_transfer_len);
++	oplus_ufs_record(dir, bytes, ktime_to_ns(ktime_sub(done, start)),
++			 ktime_to_ns(done));
++}
++
++/*
++ * Match the original current-inclusive 100 ms slots, but use the same
++ * monotonic clock as the UFS completion writer (not MONOTONIC_RAW).
++ */
++static void oplus_ufs_snapshot(struct oplus_ufs_window *sum,
++			       unsigned int length, u64 now)
++{
++	u64 current_unit = div_u64(now, OPLUS_UFS_SLOT_NS);
++	unsigned int i, dir, band;
++	unsigned long flags;
++
++	for (i = 0; i < length && i <= current_unit; i++) {
++		u64 unit = current_unit - i;
++		struct oplus_ufs_slot *slot = &slots[unit % OPLUS_UFS_SLOTS];
++
++		raw_spin_lock_irqsave(&slot->lock, flags);
++		if (slot->unit == unit) {
++			for (dir = 0; dir < OPLUS_UFS_DIRS; dir++) {
++				for (band = 0; band < OPLUS_UFS_WINDOW_BANDS; band++) {
++					sum[dir].count[band] += slot->io[dir].count[band];
++					sum[dir].bytes[band] += slot->io[dir].bytes[band];
++				}
++			}
++		}
++		raw_spin_unlock_irqrestore(&slot->lock, flags);
++	}
++}
++
++enum oplus_ufs_report_kind {
++	OPLUS_UFS_TOTAL_MB,
++	OPLUS_UFS_TOTAL_MS,
++	OPLUS_UFS_HISTOGRAM,
++	OPLUS_UFS_WINDOW_READ,
++	OPLUS_UFS_WINDOW_RW,
++};
++
++struct oplus_ufs_file {
++	const char *name;
++	enum oplus_ufs_report_kind kind;
++	unsigned int arg;
++};
++
++static const struct oplus_ufs_file forever_files[] = {
++	{ "ufs_total_read_size_mb", OPLUS_UFS_TOTAL_MB, OPLUS_UFS_READ },
++	{ "ufs_total_read_time_ms", OPLUS_UFS_TOTAL_MS, OPLUS_UFS_READ },
++	{ "ufs_total_write_size_mb", OPLUS_UFS_TOTAL_MB, OPLUS_UFS_WRITE },
++	{ "ufs_total_write_time_ms", OPLUS_UFS_TOTAL_MS, OPLUS_UFS_WRITE },
++	{ "ufs_read_lat_dist", OPLUS_UFS_HISTOGRAM, OPLUS_UFS_READ },
++	{ "ufs_write_lat_dist", OPLUS_UFS_HISTOGRAM, OPLUS_UFS_WRITE },
++};
++
++static const struct oplus_ufs_file window_files[] = {
++	{ "ioLatencyStat", OPLUS_UFS_WINDOW_RW, OPLUS_UFS_SLOTS },
++	{ "io_dist_stats_500ms", OPLUS_UFS_WINDOW_READ, 5 },
++	{ "io_dist_stats_2s", OPLUS_UFS_WINDOW_READ, 20 },
++	{ "io_dist_stats_5s", OPLUS_UFS_WINDOW_READ, 50 },
++};
++
++static void oplus_ufs_show_window(struct seq_file *seq,
++				  const struct oplus_ufs_file *file)
++{
++	struct oplus_ufs_window sum[OPLUS_UFS_DIRS] = {};
++	unsigned int dir, band;
++	u64 mb = 0;
++
++	oplus_ufs_snapshot(sum, file->arg, ktime_get_ns());
++
++	if (file->kind == OPLUS_UFS_WINDOW_READ) {
++		for (band = 0; band < OPLUS_UFS_WINDOW_BANDS; band++) {
++			seq_printf(seq, "%llu,", sum[OPLUS_UFS_READ].count[band]);
++			/* The upstream ABI rounds each bin down before summing. */
++			mb += sum[OPLUS_UFS_READ].bytes[band] >> 20;
++		}
++		seq_printf(seq, "%llu\n", mb);
++		return;
++	}
++
++	for (dir = 0; dir < OPLUS_UFS_DIRS; dir++)
++		for (band = 0; band < OPLUS_UFS_WINDOW_BANDS; band++)
++			seq_printf(seq, "%llu, %llu\n", sum[dir].count[band],
++				   sum[dir].bytes[band] >> 20);
++}
++
++static int oplus_ufs_show(struct seq_file *seq, void *unused)
++{
++	const struct oplus_ufs_file *file = seq->private;
++	const struct oplus_ufs_total *total;
++	unsigned int band;
++
++	switch (file->kind) {
++	case OPLUS_UFS_TOTAL_MB:
++		total = &totals[file->arg];
++		seq_printf(seq, "%llu\n", (u64)atomic64_read(&total->bytes) >> 20);
++		break;
++	case OPLUS_UFS_TOTAL_MS:
++		total = &totals[file->arg];
++		seq_printf(seq, "%llu\n",
++			   div_u64((u64)atomic64_read(&total->ns), NSEC_PER_MSEC));
++		break;
++	case OPLUS_UFS_HISTOGRAM:
++		total = &totals[file->arg];
++		for (band = 0; band < OPLUS_UFS_BANDS; band++)
++			seq_printf(seq, "%llu,", (u64)atomic64_read(&total->count[band]));
++		seq_putc(seq, '\n');
++		break;
++	case OPLUS_UFS_WINDOW_READ:
++	case OPLUS_UFS_WINDOW_RW:
++		oplus_ufs_show_window(seq, file);
++		break;
++	}
++	return 0;
++}
++
++static int oplus_ufs_add_files(struct proc_dir_entry *dir,
++			      const struct oplus_ufs_file *files, unsigned int count)
++{
++	unsigned int i;
++
++	for (i = 0; i < count; i++)
++		if (!proc_create_single_data(files[i].name, 0444, dir, oplus_ufs_show,
++					     (void *)&files[i]))
++			return -ENOMEM;
++	return 0;
++}
++
++static int __init oplus_ufs_init(void)
++{
++	struct proc_dir_entry *metrics, *forever;
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < OPLUS_UFS_SLOTS; i++)
++		raw_spin_lock_init(&slots[i].lock);
++
++	ret = register_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
++	if (ret)
++		return ret;
++
++	storage_dir = proc_mkdir("oplus_storage", NULL);
++	if (!storage_dir)
++		goto err;
++	metrics = proc_mkdir("io_metrics", storage_dir);
++	if (!metrics)
++		goto err;
++	forever = proc_mkdir("forever", metrics);
++	if (!forever)
++		goto err;
++	if (oplus_ufs_add_files(forever, forever_files, ARRAY_SIZE(forever_files)) ||
++	    oplus_ufs_add_files(metrics, window_files, ARRAY_SIZE(window_files)))
++		goto err;
++	return 0;
++
++err:
++	proc_remove(storage_dir);
++	unregister_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
++	tracepoint_synchronize_unregister();
++	return -ENOMEM;
++}
++
++static void __exit oplus_ufs_exit(void)
++{
++	proc_remove(storage_dir);
++	unregister_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
++	tracepoint_synchronize_unregister();
++}
++
++module_init(oplus_ufs_init);
++module_exit(oplus_ufs_exit);
++MODULE_DESCRIPTION("OPlus read-only UFS I/O metrics ABI for Marble");
++MODULE_LICENSE("GPL");
