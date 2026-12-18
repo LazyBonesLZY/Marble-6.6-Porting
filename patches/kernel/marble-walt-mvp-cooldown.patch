@@ -1,0 +1,171 @@
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index de065279a1173619b576be8beb7d43860166a0aa..959507c54aa7faf7b1589ac2f414c3635111a954 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -1333,38 +1333,50 @@ void walt_cfs_deactivate_mvp_task(struct rq *rq, struct task_struct *p)
+  */
+ #define MAX_MVP_TIME_NS			500000000ULL
+ #define MVP_THROTTLE_TIME_NS		100000000ULL
+-static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr)
++/*
++ * The throttle belongs to the runqueue, not its current task. End it even
++ * when CFS is running only ordinary tasks during the cooldown. Start the
++ * same existing throttle only from a running MVP task.
++ */
++static bool walt_cfs_update_mvp_throttle(struct rq *rq, bool running_mvp)
+ {
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+-	struct walt_task_struct *wts = (struct walt_task_struct *) curr->android_vendor_data1;
+-	u64 slice;
+-	unsigned int limit;
+ 
+ 	walt_lockdep_assert_rq(rq, NULL);
++	if (!wrq->mvp_throttle_time && (!running_mvp || !wrq->mvp_arrival_time))
++		return false;
+ 
+-	/*
+-	 * RQ clock update happens in tick path in the scheduler.
+-	 * Since we drop the lock in the scheduler before calling
+-	 * into vendor hook, it is possible that update flags are
+-	 * reset by another rq lock and unlock. Do the update here
+-	 * if required.
+-	 */
++	/* A vendor tick hook may have acquired the rq again after clock update. */
+ 	if (!(rq->clock_update_flags & RQCF_UPDATED))
+ 		update_rq_clock(rq);
+ 
+ 	if (wrq->mvp_throttle_time) {
+-		if ((rq->clock - wrq->mvp_throttle_time) > MVP_THROTTLE_TIME_NS) {
++		if (rq->clock > wrq->mvp_throttle_time &&
++		    rq->clock - wrq->mvp_throttle_time > MVP_THROTTLE_TIME_NS) {
+ 			wrq->skip_mvp = false;
+ 			wrq->mvp_throttle_time = 0;
++			return true;
+ 		}
+-	} else if (wrq->mvp_arrival_time) {
+-		if ((rq->clock - wrq->mvp_arrival_time) > MAX_MVP_TIME_NS) {
+-			wrq->skip_mvp = true;
+-			wrq->mvp_arrival_time = 0;
+-			wrq->mvp_throttle_time = rq->clock;
+-		}
++	} else if (rq->clock > wrq->mvp_arrival_time &&
++		   rq->clock - wrq->mvp_arrival_time > MAX_MVP_TIME_NS) {
++		wrq->skip_mvp = true;
++		wrq->mvp_arrival_time = 0;
++		wrq->mvp_throttle_time = rq->clock;
++		return true;
+ 	}
+ 
++	return false;
++}
++
++static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr)
++{
++	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
++	struct walt_task_struct *wts = (struct walt_task_struct *) curr->android_vendor_data1;
++	u64 slice;
++	unsigned int limit;
++
++	walt_lockdep_assert_rq(rq, NULL);
++
+ 	/*
+ 	 * continue accounting even in skip_mvp state if a MVP task is selected
+ 	 * by scheduler core to run on CPU.
+@@ -1425,28 +1437,24 @@ void walt_cfs_tick(struct rq *rq)
+ {
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) rq->curr->android_vendor_data1;
+-	bool skip_mvp;
++	bool running_mvp, changed;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
+ 	raw_spin_lock(&rq->__lock);
+-
+-	if (list_empty(&wts->mvp_list) || (wts->mvp_list.next == NULL))
+-		goto out;
+-
+-	/* Reschedule if RQ's skip_mvp state changes */
+-	skip_mvp = wrq->skip_mvp;
+-	walt_cfs_account_mvp_runtime(rq, rq->curr);
+-	/*
+-	 * If the current is not MVP means, we have to re-schedule to
+-	 * see if we can run any other task including MVP tasks.
+-	 */
+-	if (((skip_mvp != wrq->skip_mvp) ||
+-		(wrq->mvp_tasks.next != &wts->mvp_list)) && rq->cfs.h_nr_running > 1)
++	running_mvp = !list_empty(&wts->mvp_list) && wts->mvp_list.next;
++	changed = walt_cfs_update_mvp_throttle(rq, running_mvp);
++	if (running_mvp)
++		walt_cfs_account_mvp_runtime(rq, rq->curr);
++
++	/* A throttle transition with no pending MVP work need not reschedule. */
++	if (rq->cfs.h_nr_running > 1 &&
++	    ((changed && (running_mvp || !list_empty(&wrq->mvp_tasks))) ||
++	     (running_mvp && !wrq->skip_mvp &&
++	      wrq->mvp_tasks.next != &wts->mvp_list)))
+ 		resched_curr(rq);
+ 
+-out:
+ 	raw_spin_unlock(&rq->__lock);
+ }
+ 
+@@ -1463,7 +1471,7 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
+ 	struct walt_task_struct *wts_p = (struct walt_task_struct *) p->android_vendor_data1;
+ 	struct task_struct *c = rq->curr;
+ 	struct walt_task_struct *wts_c = (struct walt_task_struct *) rq->curr->android_vendor_data1;
+-	bool resched = false, skip_mvp;
++	bool changed, resched;
+ 	bool p_is_mvp, curr_is_mvp;
+ 
+ 	if (unlikely(walt_disabled))
+@@ -1472,24 +1480,25 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
+ 	p_is_mvp = !list_empty(&wts_p->mvp_list) && wts_p->mvp_list.next;
+ 	curr_is_mvp = !list_empty(&wts_c->mvp_list) && wts_c->mvp_list.next;
+ 
+-	/*
+-	 * current is not MVP, so preemption decision
+-	 * is simple.
+-	 */
++	changed = walt_cfs_update_mvp_throttle(rq, curr_is_mvp);
++	if (curr_is_mvp)
++		walt_cfs_account_mvp_runtime(rq, c);
++
++	if (wrq->skip_mvp) {
++		/* Give CFS the wake decision throughout an existing cooldown. */
++		if (changed && curr_is_mvp)
++			goto preempt;
++		return;
++	}
++
+ 	if (!curr_is_mvp) {
+-		if (p_is_mvp && !wrq->skip_mvp)
++		if (p_is_mvp || (changed && !list_empty(&wrq->mvp_tasks)))
+ 			goto preempt;
+ 		return; /* CFS decides preemption */
+ 	}
+ 
+-	/*
+-	 * current is MVP. update its runtime before deciding the
+-	 * preemption.
+-	 */
+-	skip_mvp = wrq->skip_mvp;
+-	walt_cfs_account_mvp_runtime(rq, c);
+-	resched = (skip_mvp != wrq->skip_mvp) || (wrq->mvp_tasks.next != &wts_c->mvp_list) ||
+-			(wts_p->mvp_prio > wts_c->mvp_prio);
++	resched = changed || wrq->mvp_tasks.next != &wts_c->mvp_list ||
++		  wts_p->mvp_prio > wts_c->mvp_prio;
+ 
+ 	/*
+ 	 * current is no longer eligible to run. It must have been
+@@ -1541,7 +1550,8 @@ static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct
+ 			 (*p)->on_rq, task_thread_info(*p)->cpu,
+ 			 cpu_of(rq), ((*p)->flags & PF_KTHREAD));
+ 
+-	/* RQ is in MVP throttled state*/
++	/* A fair pick may be the first fair-class event after cooldown. */
++	walt_cfs_update_mvp_throttle(rq, false);
+ 	if (wrq->skip_mvp)
+ 		return;
+ 

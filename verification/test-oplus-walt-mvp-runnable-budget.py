@@ -68,7 +68,7 @@ struct rq {
 #define walt_lockdep_assert_rq(rq, ignored) ((void)(rq))
 #define list_del(ignored) ((void)(ignored))
 #define trace_walt_cfs_deactivate_mvp_task(t, wts, limit) ((void)(limit))
-static void update_rq_clock(struct rq *rq) { rq->clock_update_flags |= RQCF_UPDATED; }
+static inline void update_rq_clock(struct rq *rq) { rq->clock_update_flags |= RQCF_UPDATED; }
 static void walt_cfs_deactivate_mvp_task(struct rq *rq, struct task_struct *p)
 {
 	struct walt_task_struct *wts = p->android_vendor_data1;

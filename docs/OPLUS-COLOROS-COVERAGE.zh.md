@@ -64,6 +64,19 @@
 [运行预算验证](../verification/oplus-walt-mvp-runnable-budget.json)。
 没有目标底包的运行追踪、整内核重编或真机收益测量。
 
+#### Marble 原生 WALT 的节流恢复
+
+这不是另一个 OnePlus 模块。WALT 原先进队列优先模式太久会主动冷却，
+但退出冷却只在已标记线程自己运行时检查：如果当时全是普通 CFS 线程
+在运行，允许重新开始的时间可以被漏掉。继续冷却时，唤醒回调又可能
+否决普通 CFS 选择。
+
+把同一队列的冷却计时从线程预算记账中分开：普通 fair tick、唤醒和
+fair 选取也能发现冷却结束。冷却仍在进行时由普通 CFS 决定，无须
+WALT 否决；进入、结束都保留原 500/100 ms 时限和条件，不增加 RT/
+DL、cgroup、CPU 归属或频率控制。只接入当前 Rootless，Nova 不变。
+[节流与原预算验证](../verification/marble-walt-mvp-cooldown.json)。
+
 ## 存储和电源
 
 - [原始 block metrics](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/common/io_metrics/block_metrics.c#L175-L279)

@@ -1,0 +1,30 @@
+{
+  "arm64_build": "exit=0 UTC=2026-12-18T08:48:13Z kernel.release=6.6.165-4k-marble-cos",
+  "artifact": "sched-walt.o AArch64 ET_REL, no modpost/full Image on this batch",
+  "baseline_recipe": "61cd4e77aa16e95b9693a4b63438a4fa806bef65",
+  "baseline_recipe_tree": "f646e8bfe6475a618c4ac1d24b13a56c753dae5f",
+  "excluded_storage_candidate": "No qcom,enforce-high-irq-cpus in hash-verified Marble UFS node or verified Xiaomi/Cape/Waipio bases. No ESI activation inferred; storage fallback draft not included, UFS policy untouched.",
+  "exclusions": "not device latency, actual vendor ROM, or end-to-end validation",
+  "host_existing_budget": "PASS: 2340 WALT class/migration/sleep/runtime cases and fresh zero runtime",
+  "host_new_tick_wake": "PASS: 384 native WALT tick/wake decisions and WALT-disabled control",
+  "kernel_config_sha256": "8f6029c2ec9e358d91f6cb9f41ce4f8db35da32521f9c3c674dc3cf46a3f9263",
+  "kernel_release": "6.6.165-4k-marble-cos",
+  "marble_kernel_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+  "native_limits_ns": {
+    "cooldown": 100000000,
+    "mvp_arrival_window": 500000000
+  },
+  "object_sha256": {
+    "sched-walt.o": "bffbd2cb232a5d599943712ba123cf8819c3cf9add43ea2fe9fc7155c69cbfea",
+    "walt_cfs.o": "dd9ea07db62d4557e659f9a01d42c631e3b0c082e131105d5f8449cd15d6bb88"
+  },
+  "source_patch_sha256": "210f268228ba91ae4d7d542123f64d236fd0fe0cc1b88562f8a3443fdc8b44ac",
+  "source_replay": "two MVP patches applied in exact CI order against prepared Marble baseline, three WALT source files byte-compared",
+  "source_sha256": {
+    "walt.c": "0b674036a2ffd7137bf80ef670f15d544724a370a397da9d69499ea9957048b8",
+    "walt_cfs.c": "864803282c21cad4ed8d3ddef7efba5b1ddbde7b984feb63725e0bd1952b1a3b",
+    "walt_storage_lb.c": "9a19ee3d040de95dfb2befdaf4cabaa6612bb34ba9b405a83f694d64b35acae5"
+  },
+  "target": "Android Clang r510928, ARM64, ThinLTO, CFI, rootless",
+  "type": "rootless native Marble WALT fairness correction; not a new OPlus module"
+}
