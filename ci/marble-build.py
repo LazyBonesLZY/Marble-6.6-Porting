@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 
+from marble_btf import require_rootless_btf_config
 from marble_release import provenance
 
 repo = Path(__file__).resolve().parents[1]
@@ -102,6 +103,7 @@ def build(stage):
                 "CONFIG_MODULE_SIG=y", "CONFIG_MODULE_SIG_ALL=y", "CONFIG_MODULE_SIG_SHA256=y",
                 'CONFIG_MODULE_SIG_HASH="sha256"', 'CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"'}
     if not nova:
+        require_rootless_btf_config(actual)
         required.update({"CONFIG_OPLUS_SYNC_FENCE=y", "CONFIG_DMA_FENCE_SW_TIMELINE=y",
                          "CONFIG_OPLUS_JANK_FREQ_DURATION=y", "CONFIG_OPLUS_JANK_CPU_LOAD=y",
                          "CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS=m",

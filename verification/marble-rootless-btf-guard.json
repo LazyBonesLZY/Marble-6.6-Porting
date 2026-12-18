@@ -1,0 +1,11 @@
+{
+  "artifact_fixture": "ARM64 Image/Base .BTF bytes, split decode and strip checked; no missing or stale type data",
+  "check_sha256": "fc37bdcb724df4e776e18815987bb2010f0563d4f982c5fcd434f4bfed3f955c",
+  "config_fixture": "Real four-fragment Rootless BTF config accepted; actual BTF-less control rejected: Rootless BTF missing after olddefconfig; check pahole: CONFIG_DEBUG_INFO_BTF=y, CONFIG_DEBUG_INFO_BTF_MODULES=y",
+  "fixture_scope": "real small ARM64 ELF plus pahole 1.30 base and split encoding, then expected bad image/modules; no device, signature, or product kernel build",
+  "fixture_sha256": "f04daa01063d5f943d337731c325dd5b60b937331cd0265a94fc06c6d7662d6e",
+  "guarantee": "ELF, configured base and split, Image/vmlinux matching base bytes at canonical addresses, and split section integrity through the unmodified staging path",
+  "known_btf_config_comparison": "same four published Rootless fragments, pinned Clang; original mismatch setting not changed",
+  "not_claimed": "a matching split base is not established by inspecting .BTF alone; same Kbuild invocation still required",
+  "rootless_product_build_only": true
+}

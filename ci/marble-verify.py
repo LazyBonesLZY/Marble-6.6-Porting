@@ -7,6 +7,7 @@ import shutil
 import subprocess
 
 import sys
+from marble_btf import module_btf_sha256, require_image_btf, require_rootless_btf_config
 from marble_early import create_early_archive
 from marble_release import provenance, require_module_release
 from marble_sign import check_signer, sign_all
@@ -56,6 +57,10 @@ else:
         for line in symbols:
             if (fields := line.split()) and fields[-1].startswith(("ksu_", "kernelsu_", "susfs_", "sukisu_")):
                 raise ValueError(f"Unexpected root symbol: {fields[-1]}")
+if variant == "rootless":
+    require_rootless_btf_config((out / ".config").read_text().splitlines())
+    digest = require_image_btf(out / "vmlinux", image, out / "System.map")
+    print(f"Image BTF matches vmlinux: {digest}")
 if sys.argv[1:] == ["--cert-only"]:
     check_signer(out, image.read_bytes(), initial=True)
     sys.exit(0)
@@ -99,15 +104,20 @@ if required != names:
     raise ValueError(sorted(required ^ names))
 
 # Reject an older/stale module before signing or staging any module payload.
+btf_hashes = {}
 for mod, rel in modules:
     value = subprocess.check_output(["modinfo", "-F", "vermagic", mod], text=True).strip()
     require_module_release(value, release, rel)
+    if variant == "rootless":
+        btf_hashes[rel] = module_btf_sha256(mod)
 
 sign_all(out, dest, image.read_bytes(), modules)
 details = ["name\tsha256\tvermagic\tCMS"]
 signed_hashes = {}
 for mod, rel in modules:
     target = dest / rel
+    if variant == "rootless" and module_btf_sha256(target) != btf_hashes[rel]:
+        raise ValueError(f"Module BTF changed during staging: {rel}")
     value = subprocess.check_output(["modinfo", "-F", "vermagic", target], text=True).strip()
     if magic is None:
         magic = value
