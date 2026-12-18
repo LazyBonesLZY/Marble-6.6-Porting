@@ -1,0 +1,41 @@
+{
+  "abi": {
+    "format": "decimal and newline",
+    "mode": "0444",
+    "path": "/sys/kernel/oplus_display/esd_status",
+    "source": "existing generic primary panel flag or successful native Marble MI primary connector ESD IRQ registration"
+  },
+  "actual_c_fixture": {
+    "compat": [
+      "PASS: original strings, six DPMS codes, secondary selection, unavailable modes, registration failure, real ESD capability and rebind"
+    ],
+    "registration": [
+      "PASS: actual connector code gates the ESD ABI on a real successful provider registration (three mock attempts), side and stale owners preserve scope"
+    ]
+  },
+  "donor_source": "vendor/qcom/opensource/display-drivers/oplus/SM8850/oplus_display_sysfs_attrs.c",
+  "independent_arm64": {
+    "new_sha256": "ef3087fd0b16b70057a6d6e88742e6f87dedfcd219276ea29f83df6151b1880e",
+    "old_sha256": "a73a3b147a45f4ff76a770367866d4875c94028ba8e95b3376b2aac7edeaa030",
+    "scope": "two external source units, native ThinLTO/CFI with AArch64 relocatable link",
+    "undefined_symbols_same": 117
+  },
+  "locked_marble_dt": "5d1f51925eacddb7425daa2b87f2724ae6abb473",
+  "locked_marble_vendor": "65014260f19ab34922f2a3a2069a90fc0191bf95",
+  "locked_oneplus_vendor": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+  "marble_m16t_dts": [
+    "678ed6ee1e7878935c8557d83712e65a54ebfd29",
+    "4af1ed9e15aea146a0ec1654dfbed65522d1e096"
+  ],
+  "not_done": [
+    "full same-config native+external product build",
+    "target ColorOS access",
+    "panel runtime or recovery test"
+  ],
+  "patch_sha256": "7242437593d9a57c09fd06f1ba5cb2d4baecea3de856b843c4f00f008bfe6eb3",
+  "source_sha256": {
+    "qcom/opensource/display-drivers/msm/dsi/dsi_display.h": "5b496d0bbdc829d7ca5517ec49b180d76c2b73e689ee7559915e2a7a699d1549",
+    "qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c": "2a66d6955ccc72a402b073369fab1b812d21bfa29e165ec35e198678a0844256",
+    "qcom/opensource/display-drivers/msm/sde/sde_connector.c": "7a45bc659fac0b6a731ce34c6b0c14492fa55b7d49aadaeb4e5b32c606736d80"
+  }
+}

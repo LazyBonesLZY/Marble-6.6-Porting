@@ -1,0 +1,118 @@
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+@@ -29,6 +29,8 @@
+ static struct kobject *oplus_display_kobj;
+ static struct dsi_display *oplus_primary;
+ static struct dsi_display *oplus_secondary;
++/* Identity only: neither the read path nor teardown dereferences it. */
++static const struct drm_connector *oplus_primary_esd_connector;
+ static struct marble_oplus_timing oplus_primary_timing;
+ 
+ static int marble_oplus_power_value(void)
+@@ -99,9 +101,54 @@
+ }
+ static struct kobj_attribute dump_info_attr = __ATTR_RO(dump_info);
+ 
++static ssize_t esd_status_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	struct dsi_panel *panel;
++	unsigned long flags;
++	int enabled = -ENODEV;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary) {
++		panel = READ_ONCE(oplus_primary->panel);
++		if (panel)
++			enabled = READ_ONCE(panel->esd_config.esd_enabled) ||
++				  oplus_primary_esd_connector;
++		else
++			enabled = -EINVAL;
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++
++	if (enabled < 0)
++		return enabled;
++	/* Backend enabled/registered, not a current health check. */
++	return sysfs_emit(buf, "%d\n", enabled);
++}
++static struct kobj_attribute esd_status_attr = __ATTR_RO(esd_status);
++
++void marble_oplus_display_esd_irq(struct dsi_display *display,
++				  const struct drm_connector *connector,
++				  bool registered)
++{
++	unsigned long flags;
++
++	if (!display || !connector)
++		return;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary == display) {
++		if (registered)
++			oplus_primary_esd_connector = connector;
++		else if (oplus_primary_esd_connector == connector)
++			oplus_primary_esd_connector = NULL;
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++}
++
+ static struct attribute *oplus_display_attrs[] = {
+ 	&power_status_attr.attr,
+ 	&dump_info_attr.attr,
++	&esd_status_attr.attr,
+ 	NULL,
+ };
+ 
+@@ -145,6 +192,7 @@
+ 
+ 	spin_lock_irqsave(&oplus_display_state_lock, flags);
+ 	oplus_primary_timing.valid = false;
++	oplus_primary_esd_connector = NULL;
+ 	oplus_primary = display;
+ 	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
+ 	oplus_display_kobj = kobj;
+@@ -161,6 +209,7 @@
+ 	spin_lock_irqsave(&oplus_display_state_lock, flags);
+ 	if (oplus_primary == display) {
+ 		oplus_primary_timing.valid = false;
++		oplus_primary_esd_connector = NULL;
+ 		oplus_primary = NULL;
+ 		kobj = oplus_display_kobj;
+ 		oplus_display_kobj = NULL;
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.h b/qcom/opensource/display-drivers/msm/dsi/dsi_display.h
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.h
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.h
+@@ -406,6 +406,9 @@
+ 
+ void marble_oplus_display_bind(struct dsi_display *display);
+ void marble_oplus_display_unbind(struct dsi_display *display);
++void marble_oplus_display_esd_irq(struct dsi_display *display,
++				  const struct drm_connector *connector,
++				  bool registered);
+ void marble_oplus_display_mode(struct dsi_display *display,
+ 			       const struct dsi_mode_info *mode);
+ 
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_connector.c b/qcom/opensource/display-drivers/msm/sde/sde_connector.c
+--- a/qcom/opensource/display-drivers/msm/sde/sde_connector.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_connector.c
+@@ -1377,6 +1377,9 @@
+ 	}
+ 
+ 	c_conn = to_sde_connector(connector);
++
++	if (c_conn->connector_type == DRM_MODE_CONNECTOR_DSI)
++		marble_oplus_display_esd_irq(c_conn->display, connector, false);
+ 
+ 	mutex_lock(&doze_lock);
+ 	if (doze_conn == c_conn)
+@@ -3010,6 +3013,8 @@
+ 	if (rc) {
+ 		SDE_ERROR("failed to request esd irq, rc=%d\n", rc);
+ 		panel->mi.esd_irq = 0;
++	} else {
++		marble_oplus_display_esd_irq(display, &c_conn->base, true);
+ 	}
+ }
+ 

@@ -138,6 +138,18 @@ Marble 只在应用原 FQ 队列且查找冷流第一次未命中时，沿当前
 
 [源码级复验和 ARM64 证据](../verification/marble-oplus-fq-cold-bucket-gc.json)。
 
+## 显示：主屏只读 ESD 后端状态
+
+补上原名 `/sys/kernel/oplus_display/esd_status` (0444)，与固定
+[OnePlus SM8850 ABI](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/qcom/opensource/display-drivers/oplus/SM8850/oplus_display_sysfs_attrs.c)
+保持主屏且输出 `0\n` 或 `1\n`。Marble 两套 M16T 面板用小米 ESD IRQ；
+只有现有主 DSI 连接器实际完成 IRQ 注册才算后端存在，连接器撤销或主 DSI 解绑时清除。
+正常休眠的瞬时禁用不等于没有后端；从不改 IRQ、面板恢复、寄存器、功耗或权限，不是实时
+健康检测。保留真实通用 ESD 支持，未就绪不报假值。已独立 ARM64 编译链接两个真实对象；
+同版整套外置模块、目标 ROM SELinux 与真机显示行为仍须验证。
+
+[本轮范围证据](../verification/coloros-oplus-display-esd-status.json)。
+
 ## 存储和电源
 
 ### OPlus 电池只读：battery_fcc

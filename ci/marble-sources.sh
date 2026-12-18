@@ -88,6 +88,7 @@ if (( ! offline_rootless )); then
     sha256sum --quiet -c "$repo/config/thinlto-sources.sha256"
     if [ "$VARIANT" = rootless ]; then
         git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-dsi.patch"
+        git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-esd-status.patch"
     fi
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
