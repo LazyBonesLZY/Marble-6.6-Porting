@@ -1,0 +1,96 @@
+diff --git a/fs/proc/meminfo.c b/fs/proc/meminfo.c
+index 0371ee70afd58e65b88efa6e1e823bf5ad802f5f..867722a32ba17fa6c9fdc813ca710899d429616d 100644
+--- a/fs/proc/meminfo.c
++++ b/fs/proc/meminfo.c
+@@ -10,6 +10,7 @@
+ #include <linux/proc_fs.h>
+ #include <linux/percpu.h>
+ #include <linux/seq_file.h>
++#include <linux/shmem_fs.h>
+ #include <linux/swap.h>
+ #include <linux/vmstat.h>
+ #include <linux/atomic.h>
+@@ -160,6 +161,9 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
+ 	show_val_kb(m, "CmaTotal:       ", totalcma_pages);
+ 	show_val_kb(m, "CmaFree:        ",
+ 		    global_zone_page_state(NR_FREE_CMA_PAGES));
++#endif
++#ifdef CONFIG_OPLUS_SHMEM_SWAPPED_MEMINFO
++	show_val_kb(m, "ShmemSwapped:   ", shmem_swapped_pages());
+ #endif
+ 	trace_android_vh_meminfo_proc_show(m);
+ 	trace_android_rvh_meminfo_proc_show(m);
+diff --git a/include/linux/shmem_fs.h b/include/linux/shmem_fs.h
+index d4f5b1342ff858a52fb3dcd8a4892a90c3182153..e3c6baed806c349dcca1fd56d662afca392319f8 100644
+--- a/include/linux/shmem_fs.h
++++ b/include/linux/shmem_fs.h
+@@ -118,6 +118,9 @@ extern struct page *shmem_read_mapping_page_gfp(struct address_space *mapping,
+ 					pgoff_t index, gfp_t gfp_mask);
+ extern void shmem_truncate_range(struct inode *inode, loff_t start, loff_t end);
+ int shmem_unuse(unsigned int type);
++#ifdef CONFIG_OPLUS_SHMEM_SWAPPED_MEMINFO
++unsigned long shmem_swapped_pages(void);
++#endif
+ 
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ extern bool shmem_is_huge(struct inode *inode, pgoff_t index, bool shmem_huge_force,
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 7c19ce96168a14f0aec3277bffaf0e664b1c6b05..c9d236bf847e6454e47b104165fddb4d8198cb07 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -22,6 +22,15 @@ menuconfig SWAP
+ 	  used to provide more virtual memory than the actual RAM present
+ 	  in your computer.  If unsure say Y.
+ 
++config OPLUS_SHMEM_SWAPPED_MEMINFO
++	bool "OPlus ShmemSwapped field in /proc/meminfo"
++	depends on SHMEM && SWAP && PROC_FS
++	help
++	  Report the amount of shared memory currently assigned swap
++	  slots in the OPlus ShmemSwapped field, in kB. The count
++	  follows the native shmem ledger; it does not change swap or
++	  memory reclaim policy.
++
+ config ZSWAP
+ 	bool "Compressed cache for swap pages"
+ 	depends on SWAP
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 192ce55c1f2217d44b602cea773c359096fa3367..9b574f25711276628a1ac7705de890498aef3ae7 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -21,6 +21,7 @@
+  * This file is released under the GPL.
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/fs.h>
+ #include <linux/init.h>
+ #include <linux/vfs.h>
+@@ -286,6 +287,15 @@ bool vma_is_shmem(struct vm_area_struct *vma)
+ static LIST_HEAD(shmem_swaplist);
+ static DEFINE_MUTEX(shmem_swaplist_mutex);
+ 
++#ifdef CONFIG_OPLUS_SHMEM_SWAPPED_MEMINFO
++static atomic_long_t shmem_swapped __read_mostly = ATOMIC_LONG_INIT(0);
++
++unsigned long shmem_swapped_pages(void)
++{
++	return atomic_long_read(&shmem_swapped);
++}
++#endif
++
+ #ifdef CONFIG_TMPFS_QUOTA
+ 
+ static int shmem_enable_quotas(struct super_block *sb,
+@@ -433,6 +443,11 @@ static void shmem_recalc_inode(struct inode *inode, long alloced, long swapped)
+ 	spin_lock(&info->lock);
+ 	info->alloced += alloced;
+ 	info->swapped += swapped;
++#ifdef CONFIG_OPLUS_SHMEM_SWAPPED_MEMINFO
++	/* Mirror actual swap-slot changes, not normal shmem faults. */
++	if (swapped)
++		atomic_long_add(swapped, &shmem_swapped);
++#endif
+ 	freed = info->alloced - info->swapped -
+ 		READ_ONCE(inode->i_mapping->nrpages);
+ 	/*

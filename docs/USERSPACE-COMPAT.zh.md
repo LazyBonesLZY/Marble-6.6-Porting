@@ -99,3 +99,19 @@ cpu_load32_scale、MIDAS 或完整 schedinfo。
 已编译 ARM64 记账、CPUFreq 和该入口三个对象并局部链接，主机验证包括
 8,720 次滚动窗口取样、空闲、CPU 热插拔、路径权限和注册失败回收。
 没有新版整镜像或设备上的 ColorOS 消费者验证。
+
+## ColorOS：OPlus 共享内存换出读数
+
+Rootless 的 **CONFIG_OPLUS_SHMEM_SWAPPED_MEMINFO=y** 在原有只读
+**/proc/meminfo** 中提供 **ShmemSwapped:**（kB）。它统计当前仍分配到 swap
+槽的 shmem 基础页，不计匿名内存的换出、不用 SwapTotal 减 SwapFree 估算。
+换入、swapoff、截断、打洞或读失败后真正释放换出槽时会扣回，错误标记
+不再持有换出槽，删除标记不会重复扣除。现有 Shmem、SwapCached 和
+SwapFree 字段、原生回收流程、proc 权限与 Nova 配置不变。
+
+[OnePlus SM8850 的字段和记账入口](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/mm_osvelte/sys-memstat.c#L120-L141)及
+[该产品的内存模块清单](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/mm/oplus_local_modules.bzl#L251-L269)
+给出原名与语义。Marble 从引导开始记原生 shmem 账本，不依赖厂商私有
+符号查找、遍历进程或载入厂商模块。此处只提供 ShmemSwapped，不生成
+未接入真实来源的 Ion、GPU 或 UX 内存字段，也不声称安装了完整的
+oplus_bsp_mm_osvelte 模块。尚无目标 ColorOS 读取进程或真机运行的验证。

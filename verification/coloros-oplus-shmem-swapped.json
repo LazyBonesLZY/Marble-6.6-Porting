@@ -1,0 +1,54 @@
+{
+  "scope": "Marble 6.6.165 rootless ColorOS ABI: native shared-memory swap pages",
+  "source": {
+    "oneplus_modules_commit": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "oneplus_product_list": "vendor/oplus/kernel/mm/oplus_local_modules.bzl:251-269",
+    "oneplus_product_list_blob": "6bf67754567e04637bd356a267861fad18f24644",
+    "oneplus_mtrack": "vendor/oplus/kernel/mm/mm_osvelte/sys-memstat.c:120-141,216-219,241",
+    "oneplus_mtrack_blob": "18e92a74e154f5cfcf247c4badb13c00b8adfcb8",
+    "actual_field": "/proc/meminfo:ShmemSwapped:",
+    "field_units": "kB (base pages << (PAGE_SHIFT - 10))",
+    "native_producer": "mm/shmem.c:shmem_recalc_inode, using its signed swapped delta"
+  },
+  "kernel_patch_sha256": "e04e62df62f37cb4457ab2581268d3d7787372e64f39945802988070af8df8cc",
+  "arm64": {
+    "toolchain": "Android clang r510928/LLD, ThinLTO and CFI",
+    "completed_utc": "2026-12-18T04:28:32Z",
+    "scope": "mm/shmem.o, fs/proc/meminfo.o linked with ld.lld -r into ARM64 ET_REL",
+    "all_make_exits": 0,
+    "enabled_config_sha256": "22e2bb886cfa3323bec91438caf89e63dd57cc39c8e95da9e481e92563c70e4f",
+    "disabled_config_sha256": "92be82b65f8056536109409bbdde0071dc30438e4fba54bd26d6b926cf2dbc4c",
+    "enabled_elf_sha256": "9d13eb2c394e082128a027641ca3760aa4b17dd2211487304264b46915b5cf35",
+    "disabled_elf_sha256": "cd1a1747aa553fe5f6e64349530c17c7b711f1bb42da12c95fb95c54f0845af8",
+    "other_config_changes": 0,
+    "symbols_and_format": "defined and referenced on, absent off; no exported symbol"
+  },
+  "host": {
+    "extracted_native_functions": [
+      "shmem_recalc_inode",
+      "shmem_swapped_pages",
+      "show_val_kb"
+    ],
+    "page_sizes_kib": [
+      4,
+      16,
+      64
+    ],
+    "exact_output_readbacks": 30,
+    "independent_inode_concurrent_counter_updates": 393216,
+    "checked_lifecycles": [
+      "ordinary no-swap allocation",
+      "swapout",
+      "swapin or swapoff",
+      "truncate/hole",
+      "swapin error frees slot",
+      "error marker does not free twice"
+    ]
+  },
+  "not_verified": [
+    "whole Image for this commit",
+    "device runtime",
+    "target ColorOS consumer",
+    "full mm_osvelte module"
+  ]
+}
