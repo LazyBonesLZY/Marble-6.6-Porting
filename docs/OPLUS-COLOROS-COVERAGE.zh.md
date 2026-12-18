@@ -169,3 +169,19 @@ Rootless 接入[原厂流式读取解码器](https://github.com/OnePlusOSS/andro
 本项是格式支持，不代表目标 ColorOS 镜像已证实使用 Zstd 或有实测提速。
 见[主机读回与 ARM64 开关验证](../verification/marble-erofs-zstd.json)；
 未做整核构建、挂载或实机测试。
+
+#### sched_assist / pipeline：不占任务实际不能用的偏好槽
+
+[锁定的 OnePlus 原厂选择](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/blob/d56830f69fa7cdda22716d65c8a7c89848938cf2/configs/canoe_perf.bzl#L447-L454)
+启用 sched_assist；[原厂公平调度的 pipeline 前门](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c#L543-L558)
+先按任务亲和、活动状态和系统暂停掩码筛选 CPU。此前 Marble 只在唤醒
+真正选择 CPU 时做完整检查，原生 pipeline 的自动分配仍可能留住不合法的
+旧偏好，提前占掉另一个普通任务能用的槽。
+
+Rootless 自动 pipeline 在旧槽保留、新槽选择和低簇降级时检查本任务的
+实际候选；交换两项偏好前，分别确认两边都能用对方的目的核，单向升级也
+只接受可用目的核。保持正常的优先顺序、显式 special 选核、普通 manual
+初始分配、core_ctl 触发、WALT 唤醒复核、RT/DL 与原亲和设置；没有搬
+硬编码集群编号、调频、热限制或新增用户控制。无可用偏好时走原兜底。
+[见主机矩阵和 ARM64 WALT 验证](../verification/marble-walt-pipeline-admission.json)。
+这是现有 pipeline 的一部分，不是原厂 sched_assist 全量或真机性能结果。

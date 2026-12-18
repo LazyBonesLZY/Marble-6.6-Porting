@@ -1,0 +1,63 @@
+{
+  "arm64": {
+    "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+    "config_sha256": "ec4eec1fee972ab3d66101afc01a01e066e093c4b39daff6af2acca010c7c024",
+    "exact_old_native_kmi_sha256": "5ce0699b9b65fc38f81771d1a42bd37a258f32921cc75c45648034c6f5538f7f",
+    "pipeline_obj_sha256": "f955c3b73b8bfcaba9b76c9ab444e83222b157f9122bcde2f899d4a2a8294078",
+    "relocatable_sched_walt_sha256": "1abdd8587138c52b35d9da238d8c9bf5b1b3f981b7b652a803d0dac78ed88599",
+    "result": "exit=0 UTC=2026-12-18T14:49:02Z kernel.release=6.6.165-4k-marble-cos",
+    "strict_modpost_matching_import_crcs": 298,
+    "trimmed_exports_in_native_allowlist_unchanged": 12
+  },
+  "donor": {
+    "mdt_pin": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "path": "vendor/oplus/kernel/cpu/sched/sched_assist/sa_fair.c:543-558",
+    "proven_reference": "OnePlus filters fair placement CPUs with actual affinity, active and paused state before checking pipeline; only the eligibility principle is adapted into Marble's native producer.",
+    "soc_pin": "d56830f69fa7cdda22716d65c8a7c89848938cf2",
+    "source_blob": "ad93b14f2dcebc66f0dc6a435fed740c981a5720"
+  },
+  "host": {
+    "counts": {
+      "allocation_checks": 263640,
+      "demotions": 327680,
+      "existing_eligible_retained": 38040,
+      "ineligible_old_demotions_corrected": 225792,
+      "invalid_swaps_skipped": 311296,
+      "one_way_checks": 1280,
+      "pick_checks": 655360,
+      "swaps": 983040,
+      "unavailable_one_way_skips": 1024,
+      "unusable_allocations_corrected": 225600
+    },
+    "testing": "Exact baseline and candidate C function bodies with ordinary bounded CPU snapshots and UBSan",
+    "unchanged_consumer_and_sched_regressions": [
+      "37748736 cases; 530432 invalid old selections filtered; 16246784 valid old results preserved",
+      "PASS fair idle pull: 72405 comparisons, 315 bounded UX ties; 175 single eligibility gates",
+      "1179648 cases; 12564 cross-class ties corrected (4492 previous-CPU ties); 40800 depth fallbacks kept",
+      "four-CPU cluster case: skipped suitable lower-load CPU is now chosen"
+    ]
+  },
+  "not_verified": [
+    "new whole Image",
+    "resident boot",
+    "live races or scheduler performance",
+    "full OnePlus sched_assist compatibility"
+  ],
+  "patch_sha256": "f81b6f5cfbfe76e4258ffdd6a9d2fc252fd8d6965d30368cf6360c546b380016",
+  "preserved": [
+    "manual initial assignment",
+    "explicit special pin assignment",
+    "core_ctl unisolation conditions",
+    "scheduler class, RT/DL and task affinity setters",
+    "existing activation, demand sorting, ordinary fallback and thermal/halt ownership"
+  ],
+  "target": {
+    "after_blob": "8e47d63e3dbad655013e4e6186e4523c46b8c5a0",
+    "before_blob": "04aea110883f9e2f627b9694338356a4e472ec13",
+    "delivered_before": "ccc9ed3275f69e4b7a7d9735e0ee75be81593f53",
+    "native_commit": "828187e31c110a2b29df6927cf7e07aaaf287242",
+    "path": "kernel/sched/walt/pipeline.c",
+    "rootless_only": true,
+    "tree_before": "d4580d531df989f7430f439293d39eefb1bd7a91"
+  }
+}

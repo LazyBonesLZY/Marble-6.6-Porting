@@ -1,0 +1,107 @@
+diff --git a/kernel/sched/walt/pipeline.c b/kernel/sched/walt/pipeline.c
+index 04aea1108..8e47d63e3 100644
+--- a/kernel/sched/walt/pipeline.c
++++ b/kernel/sched/walt/pipeline.c
+@@ -535,6 +535,35 @@ bool find_heaviest_topapp(u64 window_start)
+ 	return true;
+ }
+ 
++/*
++ * A pipeline reservation is advisory. Apply the same basic CPU admission
++ * as the wake placement, which still rechecks when it consumes the hint.
++ */
++static bool pipeline_hint_cpu_eligible(struct walt_task_struct *wts, int cpu)
++{
++	struct task_struct *p = wts_to_ts(wts);
++
++	return cpu >= 0 && cpu < nr_cpu_ids &&
++	       cpumask_test_cpu(cpu, READ_ONCE(p->cpus_ptr)) &&
++	       cpu_active(cpu) && !cpu_halted(cpu);
++}
++
++static int pipeline_find_available_cpu(struct walt_task_struct *wts, bool highest)
++{
++	int cpu, chosen = nr_cpu_ids;
++
++	for_each_cpu(cpu, &last_available_big_cpus) {
++		if (!pipeline_hint_cpu_eligible(wts, cpu))
++			continue;
++
++		chosen = cpu;
++		if (!highest)
++			break;
++	}
++
++	return chosen;
++}
++
+ void assign_heaviest_topapp(bool found_topapp)
+ {
+ 	int i;
+@@ -574,10 +603,11 @@ void assign_heaviest_topapp(bool found_topapp)
+ 			continue;
+ 
+ 		if (wts->pipeline_cpu != -1) {
+-			if (cpumask_test_cpu(wts->pipeline_cpu, &last_available_big_cpus))
++			if (pipeline_hint_cpu_eligible(wts, wts->pipeline_cpu) &&
++			    cpumask_test_cpu(wts->pipeline_cpu, &last_available_big_cpus))
+ 				cpumask_clear_cpu(wts->pipeline_cpu, &last_available_big_cpus);
+ 			else
+-				/* avoid assigning two pipelines to same cpu */
++				/* Leave CPUs the task cannot use for other pipelines. */
+ 				wts->pipeline_cpu = -1;
+ 		}
+ 	}
+@@ -590,7 +620,7 @@ void assign_heaviest_topapp(bool found_topapp)
+ 			continue;
+ 
+ 		if (wts->pipeline_cpu == -1) {
+-			wts->pipeline_cpu = cpumask_last(&last_available_big_cpus);
++			wts->pipeline_cpu = pipeline_find_available_cpu(wts, true);
+ 			if (wts->pipeline_cpu >= nr_cpu_ids) {
+ 				/* drop from heavy if it can't be assigned */
+ 				heavy_wts[i]->low_latency &= ~WALT_LOW_LATENCY_HEAVY_BIT;
+@@ -622,19 +652,25 @@ static inline void swap_pipeline_with_prime_locked(struct walt_task_struct *prim
+ 						   struct walt_task_struct *other_wts)
+ {
+ 	if (prime_wts && other_wts) {
+-		if (pipeline_demand(prime_wts) < pipeline_demand(other_wts)) {
+-			int cpu;
+-
+-			cpu = other_wts->pipeline_cpu;
+-			other_wts->pipeline_cpu = prime_wts->pipeline_cpu;
+-			prime_wts->pipeline_cpu = cpu;
++		int prime_cpu = prime_wts->pipeline_cpu;
++		int other_cpu = other_wts->pipeline_cpu;
++
++		/* An unusable destination for either task vetoes the exchange. */
++		if (pipeline_demand(prime_wts) < pipeline_demand(other_wts) &&
++		    pipeline_hint_cpu_eligible(prime_wts, other_cpu) &&
++		    pipeline_hint_cpu_eligible(other_wts, prime_cpu)) {
++			other_wts->pipeline_cpu = prime_cpu;
++			prime_wts->pipeline_cpu = other_cpu;
+ 			trace_sched_pipeline_swapped(other_wts, prime_wts);
+ 		}
+ 	} else if (!prime_wts && other_wts) {
++		int cpu = cpumask_last(&sched_cluster[num_sched_clusters - 1]->cpus);
++
+ 		/* if prime preferred died promote gold to prime, assumes 1 prime */
+-		other_wts->pipeline_cpu =
+-			cpumask_last(&sched_cluster[num_sched_clusters - 1]->cpus);
+-		trace_sched_pipeline_swapped(other_wts, prime_wts);
++		if (pipeline_hint_cpu_eligible(other_wts, cpu)) {
++			other_wts->pipeline_cpu = cpu;
++			trace_sched_pipeline_swapped(other_wts, prime_wts);
++		}
+ 	}
+ }
+ 
+@@ -737,7 +773,7 @@ void rearrange_heavy(u64 window_start, bool force)
+ 			int assign_cpu;
+ 
+ 			/* demote prime_wts, it is not worthy */
+-			assign_cpu = cpumask_first(&last_available_big_cpus);
++			assign_cpu = pipeline_find_available_cpu(prime_wts, false);
+ 			if (assign_cpu < nr_cpu_ids) {
+ 				prime_wts->pipeline_cpu = assign_cpu;
+ 				cpumask_clear_cpu(assign_cpu, &last_available_big_cpus);
