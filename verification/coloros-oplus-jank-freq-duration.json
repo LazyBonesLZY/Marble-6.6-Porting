@@ -1,0 +1,22 @@
+{
+  "scope": "Marble 6.6.165 rootless 4K, OPlus ordinary read-only OPP duration view",
+  "source": {
+    "oneplus_platform_commit": "d56830f69fa7cdda22716d65c8a7c89848938cf2",
+    "oneplus_common_commit": "4f5102fdbc811bcc0fd952daaa584db66d40c725",
+    "oneplus_modules_commit": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "freq_implementation_blob": "731c37287564f41a2262c746f7db7c40387c5807",
+    "proc_path_implementation_blob": "59bb03586c9c2261dc00a2fdd74150185afa0563",
+    "qualcomm_product_table_blob": "d5b8c5e581e20d9ff60975aaebc895a2e852d255"
+  },
+  "kernel_patch_sha256": "9d47413e9088f19ef0897f5315b77b7a914eebbc3fd7f67d42b174b29e830156",
+  "arm64": {
+    "toolchain": "Android Clang r510928",
+    "thinlto_cfi": true,
+    "configuration_sha256": "4355aba9fd9b6d50220460c38a8b82e214b2e48ba0c5fe4919a3d311903a5a65",
+    "config_delta": ["OPLUS_JANK_FREQ_DURATION y"],
+    "partially_linked_objects": ["cpufreq.o", "cpufreq_stats.o"],
+    "partial_elf_sha256": "931ac0f95576d1771a527d0ff1938d3e54c099c4b5157cd42cb6df2df67385c2"
+  },
+  "host_check": "completed-vs-cumulative dwell, offline/rejoin, unknown rates, exact units/format, policy dedup and proc unwind passed",
+  "limits": ["ordinary reader only, no MIDAS read-clear integration", "no new complete Image build", "no device or target userspace run"]
+}

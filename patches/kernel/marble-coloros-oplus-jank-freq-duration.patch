@@ -1,0 +1,295 @@
+diff --git a/drivers/cpufreq/Kconfig b/drivers/cpufreq/Kconfig
+index a1b82168a942025c0fdca5c7aff4051ba7f6af98..62c6474a27f19a87c6c55bef56171f61973b5e2c 100644
+--- a/drivers/cpufreq/Kconfig
++++ b/drivers/cpufreq/Kconfig
+@@ -34,6 +34,17 @@ config CPU_FREQ_STAT
+ 
+ 	  If in doubt, say N.
+ 
++config OPLUS_JANK_FREQ_DURATION
++	bool "OPlus longest CPU frequency residency report"
++	depends on ARM64 && CPU_FREQ_STAT && PROC_FS
++	help
++	  Provide the read-only OPlus long_freq_duration proc ABI using
++	  real CPUFreq policies and completed frequency transitions. This
++	  does not change any governor, CPU limit or frequency request.
++	  Each row reports the longest finished residence at a frequency,
++	  not the accumulated duration in the standard stats sysfs table.
++	  No read resets time-in-state data.
++
+ config CPU_FREQ_TIMES
+        bool "CPU frequency time-in-state statistics"
+        help
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+index 4bcc6bcd7ec3fa46e18db25e22c1d17baf2ecb07..55a0453a2827d85f115a0b2dbdd07d4b0a23a351 100644
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -33,6 +33,8 @@
+ #include <trace/events/power.h>
+ #include <trace/hooks/cpufreq.h>
+ 
++#include "oplus_jank_freq.h"
++
+ static LIST_HEAD(cpufreq_policy_list);
+ 
+ /* Macros to iterate over CPU policies */
+@@ -1567,8 +1569,10 @@ static int cpufreq_policy_online(struct cpufreq_policy *policy,
+ 			cpufreq_driver->register_em(policy);
+ 	}
+ 
++	oplus_jank_freq_policy_online(policy, true);
+ 	ret = cpufreq_init_policy(policy);
+ 	if (ret) {
++		oplus_jank_freq_policy_online(policy, false);
+ 		pr_err("%s: Failed to initialize policy for cpu: %d (%d)\n",
+ 		       __func__, cpu, ret);
+ 		goto out_destroy_policy;
+@@ -1702,6 +1706,8 @@ static void __cpufreq_offline(unsigned int cpu, struct cpufreq_policy *policy)
+ 	if (has_target())
+ 		cpufreq_exit_governor(policy);
+ 
++	oplus_jank_freq_policy_online(policy, false);
++
+ 	/*
+ 	 * Perform the ->offline() during light-weight tear-down, as
+ 	 * that allows fast recovery when the CPU comes back.
+diff --git a/drivers/cpufreq/cpufreq_stats.c b/drivers/cpufreq/cpufreq_stats.c
+index d457848b3eabd2c2049549f9aea7635ddefb324a..5c658906c145610558c528c860df9a4027a6ddd3 100644
+--- a/drivers/cpufreq/cpufreq_stats.c
++++ b/drivers/cpufreq/cpufreq_stats.c
+@@ -12,6 +12,17 @@
+ #include <linux/sched/clock.h>
+ #include <linux/slab.h>
+ 
++#ifdef CONFIG_OPLUS_JANK_FREQ_DURATION
++#include <linux/init.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/spinlock.h>
++#endif
++
++#include "oplus_jank_freq.h"
++
+ struct cpufreq_stats {
+ 	unsigned int total_trans;
+ 	unsigned long long last_time;
+@@ -25,6 +36,16 @@ struct cpufreq_stats {
+ 	/* Deferred reset */
+ 	unsigned int reset_pending;
+ 	unsigned long long reset_time;
++
++#ifdef CONFIG_OPLUS_JANK_FREQ_DURATION
++	struct {
++		raw_spinlock_t lock;
++		u64 *max_ns;
++		u64 start_ns;
++		int index;
++		bool active;
++	} oplus;
++#endif
+ };
+ 
+ static void cpufreq_stats_update(struct cpufreq_stats *stats,
+@@ -206,6 +227,9 @@ void cpufreq_stats_free_table(struct cpufreq_policy *policy)
+ 	pr_debug("%s: Free stats table\n", __func__);
+ 
+ 	sysfs_remove_group(&policy->kobj, &stats_attr_group);
++#ifdef CONFIG_OPLUS_JANK_FREQ_DURATION
++	kfree(stats->oplus.max_ns);
++#endif
+ 	kfree(stats->time_in_state);
+ 	kfree(stats);
+ 	policy->stats = NULL;
+@@ -255,17 +279,75 @@ void cpufreq_stats_create_table(struct cpufreq_policy *policy)
+ 	stats->last_time = local_clock();
+ 	stats->last_index = freq_table_get_index(stats, policy->cur);
+ 
++#ifdef CONFIG_OPLUS_JANK_FREQ_DURATION
++	raw_spin_lock_init(&stats->oplus.lock);
++	if (stats->state_num)
++		stats->oplus.max_ns = kcalloc(stats->state_num, sizeof(u64), GFP_KERNEL);
++#endif
+ 	policy->stats = stats;
+ 	if (!sysfs_create_group(&policy->kobj, &stats_attr_group))
+ 		return;
+ 
+ 	/* We failed, release resources */
+ 	policy->stats = NULL;
++#ifdef CONFIG_OPLUS_JANK_FREQ_DURATION
++	kfree(stats->oplus.max_ns);
++#endif
+ 	kfree(stats->time_in_state);
+ free_stat:
+ 	kfree(stats);
+ }
+ 
++#ifdef CONFIG_OPLUS_JANK_FREQ_DURATION
++/* Observe completed residency only. An unlisted frequency ends the interval. */
++static void oplus_jank_freq_record(struct cpufreq_stats *stats, int index,
++				   u64 now)
++{
++	int prev = stats->oplus.index;
++
++	if (prev == index)
++		return;
++	if (prev >= 0 && (unsigned int)prev < stats->state_num &&
++	    now >= stats->oplus.start_ns)
++		stats->oplus.max_ns[prev] = max(stats->oplus.max_ns[prev],
++					      now - stats->oplus.start_ns);
++	stats->oplus.start_ns = now;
++	WRITE_ONCE(stats->oplus.index, index);
++}
++
++static void oplus_jank_freq_transition(struct cpufreq_stats *stats, int index)
++{
++	unsigned long flags;
++
++	if (!stats->oplus.max_ns || !READ_ONCE(stats->oplus.active) ||
++	    READ_ONCE(stats->oplus.index) == index)
++		return;
++
++	raw_spin_lock_irqsave(&stats->oplus.lock, flags);
++	if (stats->oplus.active && stats->oplus.index != index)
++		oplus_jank_freq_record(stats, index, ktime_get_ns());
++	raw_spin_unlock_irqrestore(&stats->oplus.lock, flags);
++}
++
++void oplus_jank_freq_policy_online(struct cpufreq_policy *policy, bool online)
++{
++	struct cpufreq_stats *stats = policy->stats;
++	unsigned long flags;
++
++	if (!stats || !stats->oplus.max_ns)
++		return;
++
++	raw_spin_lock_irqsave(&stats->oplus.lock, flags);
++	if (stats->oplus.active != online) {
++		WRITE_ONCE(stats->oplus.index, online ?
++			   freq_table_get_index(stats, policy->cur) : -1);
++		stats->oplus.start_ns = online ? ktime_get_ns() : 0;
++		WRITE_ONCE(stats->oplus.active, online);
++	}
++	raw_spin_unlock_irqrestore(&stats->oplus.lock, flags);
++}
++#endif
++
+ void cpufreq_stats_record_transition(struct cpufreq_policy *policy,
+ 				     unsigned int new_freq)
+ {
+@@ -280,6 +362,9 @@ void cpufreq_stats_record_transition(struct cpufreq_policy *policy,
+ 
+ 	old_index = stats->last_index;
+ 	new_index = freq_table_get_index(stats, new_freq);
++#ifdef CONFIG_OPLUS_JANK_FREQ_DURATION
++	oplus_jank_freq_transition(stats, new_index);
++#endif
+ 
+ 	/* We can't do stats->time_in_state[-1]= .. */
+ 	if (unlikely(old_index == -1 || new_index == -1 || old_index == new_index))
+@@ -291,3 +376,81 @@ void cpufreq_stats_record_transition(struct cpufreq_policy *policy,
+ 	stats->trans_table[old_index * stats->max_state + new_index]++;
+ 	stats->total_trans++;
+ }
++
++#ifdef CONFIG_OPLUS_JANK_FREQ_DURATION
++/* The OPlus report uses maximum completed residence in 1024-us units. */
++static u64 oplus_jank_freq_duration(u64 ns)
++{
++	return div_u64(ns, 1024 * NSEC_PER_USEC);
++}
++
++static int oplus_long_freq_show(struct seq_file *m, void *v)
++{
++	struct cpufreq_policy *policy;
++	struct cpufreq_stats *stats;
++	unsigned int cpu, i;
++	unsigned long flags;
++	u64 *snapshot;
++	int ret = -ENODATA;
++
++	cpus_read_lock();
++	for_each_online_cpu(cpu) {
++		policy = cpufreq_cpu_get(cpu);
++		if (!policy)
++			continue;
++
++		down_read(&policy->rwsem);
++		stats = policy->stats;
++		/* Read each live policy once, even with hotplugged siblings. */
++		if (cpu != cpumask_first(policy->cpus) || !stats ||
++		    !stats->oplus.max_ns)
++			goto put_policy;
++
++		snapshot = kmalloc_array(stats->state_num, sizeof(*snapshot),
++					 GFP_KERNEL);
++		if (!snapshot) {
++			ret = -ENOMEM;
++			goto put_policy;
++		}
++
++		raw_spin_lock_irqsave(&stats->oplus.lock, flags);
++		memcpy(snapshot, stats->oplus.max_ns,
++		       stats->state_num * sizeof(*snapshot));
++		raw_spin_unlock_irqrestore(&stats->oplus.lock, flags);
++
++		seq_printf(m, "cpu(%u), %7s, %10s\n",
++			   cpumask_first(policy->related_cpus), "opp", "duration");
++		for (i = 0; i < stats->state_num; i++)
++			seq_printf(m, "%6u, %7u, %10llu\n", i, stats->freq_table[i],
++				   oplus_jank_freq_duration(snapshot[i]));
++		seq_putc(m, '\n');
++		kfree(snapshot);
++		ret = 0;
++put_policy:
++		up_read(&policy->rwsem);
++		cpufreq_cpu_put(policy);
++		if (ret == -ENOMEM)
++			break;
++	}
++	cpus_read_unlock();
++	return ret;
++}
++
++static int __init oplus_jank_freq_init(void)
++{
++	struct proc_dir_entry *root, *jank;
++
++	root = proc_mkdir("jank_info", NULL);
++	if (!root)
++		return -ENOMEM;
++
++	jank = proc_mkdir("cpu_jank_info", root);
++	if (jank && proc_create_single("long_freq_duration", 0444, jank,
++				       oplus_long_freq_show))
++		return 0;
++
++	proc_remove(root);
++	return -ENOMEM;
++}
++late_initcall(oplus_jank_freq_init);
++#endif
+diff --git a/drivers/cpufreq/oplus_jank_freq.h b/drivers/cpufreq/oplus_jank_freq.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..dab6630257beb93a044b06e38aa687e446c03a67
+--- /dev/null
++++ b/drivers/cpufreq/oplus_jank_freq.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _CPUFREQ_OPLUS_JANK_FREQ_H
++#define _CPUFREQ_OPLUS_JANK_FREQ_H
++
++#include <linux/types.h>
++
++struct cpufreq_policy;
++
++#ifdef CONFIG_OPLUS_JANK_FREQ_DURATION
++void oplus_jank_freq_policy_online(struct cpufreq_policy *policy, bool online);
++#else
++static inline void oplus_jank_freq_policy_online(struct cpufreq_policy *policy,
++						bool online)
++{
++}
++#endif
++#endif

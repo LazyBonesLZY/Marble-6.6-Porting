@@ -57,3 +57,24 @@ sysfs 属性或更改设备权限。原有 Nova 构建配置不变。
 已验证 ARM64 ThinLTO/CFI 相关对象编译和局部链接、主机 ABI 和多阶段初始化
 错误回收。没有特定 ColorOS 底包的 compositor、ueventd 和 SELinux 日志，
 尚未确认实际设备上的节点访问与显示流程，也不把此接口视作整个产品适配完成。
+
+## ColorOS：OPlus Jank CPU 频点驻留读数
+
+**/proc/jank_info/cpu_jank_info/long_freq_duration** 是 OPlus schedinfo
+原名只读节点，Marble rootless 通过 **CONFIG_OPLUS_JANK_FREQ_DURATION=y**
+内建这个入口，不冒充完整的 **oplus_bsp_schedinfo** 模块。
+以 CPUFreq policy 的实际有效频表和代表核输出每个频点的最长**已完成**
+驻留，沿用原列格式及 1024 微秒单位，不把累计 time_in_state 或仍在进行
+的区间当最长值；暂无活动 policy 时不会返回伪造数据。
+
+[OnePlus 频点实现](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_info/osi_freq.c)、
+[父 proc 目录实现](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_info/oplus_sched_info.c#L78-L96)
+和 [Qualcomm 产品模块清单](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/oplus_local_modules.bzl#L149-L173)
+给出 ABI 与集成依据。Marble 用原生成功的 fast switch 和普通切换通知统计，
+按运行时 policy 选择 CPU，不硬编码 SM8850 集群或频率。该入口不接管
+WALT、Xiaomi 调频、热控制，且不改原 CPUFreq 统计或设备权限。
+
+没有目标底包的 MIDAS 进程注册和调用凭据，因此未实现 OnePlus 特定
+MIDAS 标记者的读后清零，也不生成其他未实现的 schedinfo 节点。
+实际 ARM64 CPUFreq 核心与 stats 编译、局部链接和主机语义验证已通过；
+没有完整镜像、真机或读取进程验证。

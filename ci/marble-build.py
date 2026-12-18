@@ -93,7 +93,7 @@ def build(stage):
                 'CONFIG_MODULE_SIG_HASH="sha256"', 'CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"'}
     if not nova:
         required.update({"CONFIG_OPLUS_SYNC_FENCE=y", "CONFIG_DMA_FENCE_SW_TIMELINE=y",
-                         "# CONFIG_SW_SYNC is not set"})
+                         "CONFIG_OPLUS_JANK_FREQ_DURATION=y", "# CONFIG_SW_SYNC is not set"})
     if required - actual:
         raise ValueError(sorted(required - actual))
     if nova:

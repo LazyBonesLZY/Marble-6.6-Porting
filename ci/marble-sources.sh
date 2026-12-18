@@ -112,6 +112,7 @@ nova)
     ;;
 rootless)
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-sync-fence.patch"
+    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-jank-freq-duration.patch"
     ;;
 *) exit 2 ;;
 esac
@@ -123,7 +124,7 @@ if [ "$VARIANT" = nova ]; then
 fi
 fragments+=("$repo/config/kernels/marble-cos.fragment")
 if [ "$VARIANT" = rootless ]; then
-    fragments+=("$repo/config/kernels/marble-coloros-sync.fragment")
+    fragments+=("$repo/config/kernels/marble-coloros-abi.fragment")
 fi
 # Keep merge_config from inheriting an unrelated output config or prefix.
 KCONFIG_CONFIG="$root/out/.config" CONFIG_=CONFIG_ \
