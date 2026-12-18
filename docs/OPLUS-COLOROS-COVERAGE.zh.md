@@ -123,3 +123,18 @@ Rootless 原生 WALT 在 CPU cgroup attach 里只取第一条目的 CSS，然而
 RT/DL、频率或 LMKD，也不新增原厂 DDL、Audio、Frame Boost 用户接口。
 它是适配 group 前的一项原生正确性修复，不代表完整移植了 sched_assist。
 测试覆盖这些条件，目前没有实机批量迁移或性能结论。
+
+#### sched_assist / Binder：闲置时归还旧路径的临时 UX
+
+[OnePlus 的 Binder 调度](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/ipc/binder_sched.c#L1024-L1034)
+会在 Binder 工作者重新等待进程工作时结束借来的 UX。Marble 已有对应
+的空闲通知：工作者没有待回复的事务栈，也没有自己的待处理工作，
+在加入进程等待名单前交还优先级。现有普通同步事务已按事务 ID 归还；
+更早的 WALT Binder 标记则要等另一笔事务改写，可能延续到无关工作。
+
+Rootless 现在只在这个空闲边界退休普通 fair 工作者的旧 Binder 标记。
+它使用 WALT 现有结构的对齐空隙，不跟 pipeline 或 procfs 共写标志位；
+原 trace 标志格式不变。没有借用标记时不做原子交换。普通同步事务的
+ID、调度准入、已有优先级、RT/DL、线程亲和性、权限、one-way 排序、
+进程或 Binder 节点选择均保持原样。没有接入厂商私有的 async 标记或
+提权机制，也没有真机验证。
