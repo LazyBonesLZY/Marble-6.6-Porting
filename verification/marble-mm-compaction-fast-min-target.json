@@ -1,0 +1,34 @@
+{
+  "base_recipe": "99ddf1377a03b9d82a4065b0b5738a28d40066c5",
+  "source_scope": "Only the direct-compaction speculative min_pfn fallback receives the same existing target suitability check as the normal scanner. Adapted from a real change present in the pinned OnePlus kernel, not a new driver, module, node or reclaim policy.",
+  "invariants": "The native compact_control_ext keeps pageblock effects for file-backed migrating pages, Android target veto, large free block gate, CMA movable rules, and existing ignore conditions. Chosen fast-list and highest-page paths stay native. The fallback free_pfn, cached pointer, scan accounting, watermarks, flags, sysctls, CMA policy, and slow scanner are unchanged.",
+  "producer": "Production rootless compiles COMPACTION, MIGRATION, CONTIG_ALLOC, THP and CMA. The direct allocator compaction call can reach isolate_freepages and speculative min fallback.",
+  "refs": {
+    "oneplus_common_compaction": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/mm/compaction.c",
+    "oneplus_generic_product_config": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/arch/arm64/configs/gki_defconfig#L124-L137",
+    "upstream_fix": "https://github.com/torvalds/linux/commit/d19b1a1797d8e73eebce7eced289e0c7c1b5de80",
+    "marble_original_fallback": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/mm/compaction.c#L1651-L1684",
+    "marble_native_predicate": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/mm/compaction.c#L1381-L1416",
+    "marble_slow_scan": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/mm/compaction.c#L1691-L1790"
+  },
+  "host": "12288 exact fallback cases; 148 unsuitable fast probes suppressed; 128 native hook checks; 192 checked null pageblocks; 192 zone-end clips; exact original/modified fallback tail plus exact unchanged native suitability function under UBSan. No device, allocator timing, concurrency or real allocation is simulated.",
+  "validation": {
+    "native_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+    "native_sha_before": "06309a5f5978c7c3608886980db76dcaeb3567b6ad2f18f78bbeb81ae728e8d5",
+    "native_sha_after": "6bef49a66605ee70ad83093e5a3a83992c56b06af333546f86ca69ecd5cd1172",
+    "native_patch_sha": "3aa3e8752f4003aef1f46870fa04bce436f126ccc72ebb1bb419621ff4146fc8",
+    "config_baseline": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+    "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+    "definition_count": 78,
+    "dependency_count": 120
+  },
+  "arm64_objects": {
+    "baseline": "2e5cfd566b2964cf8ca9f90302aea8da00b10bbdddc900f550aaf4162a4eb80d",
+    "candidate": "c49a74eb63619c2d42bcaea2d80b065eb066d4261e8b7b343dea218024c04ed8"
+  },
+  "not_validated": [
+    "full Image and all modules/BTF for this new source",
+    "ColorOS target boot or performance"
+  ],
+  "unchanged_gate": "A new isolated source milestone only. The exact prior #50 full artifact remains frozen."
+}
