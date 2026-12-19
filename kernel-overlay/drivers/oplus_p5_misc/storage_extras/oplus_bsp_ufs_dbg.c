@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/percpu.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
@@ -27,16 +28,20 @@ struct ufs_signal_rec {
 	u32 err_type;
 };
 
+struct ufs_dbg_pcpu {
+	u64 send_cnt;
+	u64 compl_cnt;
+	u64 sdev_cnt;
+	u64 scsi_cnt;
+	u64 devcmd_cnt;
+	u64 total_lat_ns;
+};
+
 static DEFINE_SPINLOCK(ufs_dbg_lock);
 static struct ufs_signal_rec ufs_sig_recs[UFS_SIG_REC_MAX];
 static unsigned int ufs_sig_head;
 static unsigned int ufs_sig_count;
-static atomic64_t ufs_send_cnt = ATOMIC64_INIT(0);
-static atomic64_t ufs_compl_cnt = ATOMIC64_INIT(0);
-static atomic64_t ufs_sdev_cnt = ATOMIC64_INIT(0);
-static atomic64_t ufs_scsi_cnt = ATOMIC64_INIT(0);
-static atomic64_t ufs_devcmd_cnt = ATOMIC64_INIT(0);
-static atomic64_t ufs_total_lat_ns = ATOMIC64_INIT(0);
+static DEFINE_PER_CPU(struct ufs_dbg_pcpu, ufs_dbg_stats);
 static atomic64_t ufs_max_lat_ns = ATOMIC64_INIT(0);
 static u64 ufs_start_ns;
 static u64 ufs_last_compl_ns;
@@ -70,16 +75,26 @@ void recordSignalerr(int type, int err_code)
 }
 EXPORT_SYMBOL_GPL(recordSignalerr);
 
+static u64 ufs_sum_total_lat_ns(void)
+{
+	u64 total = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		total += READ_ONCE(per_cpu_ptr(&ufs_dbg_stats, cpu)->total_lat_ns);
+	return total;
+}
+
 u64 ufs_active_time_get(void)
 {
-	return atomic64_read(&ufs_total_lat_ns);
+	return ufs_sum_total_lat_ns();
 }
 EXPORT_SYMBOL_GPL(ufs_active_time_get);
 
 u64 ufs_sleep_time_get(void)
 {
-	u64 elapsed = ktime_get_boottime_ns() - READ_ONCE(ufs_start_ns);
-	u64 active = atomic64_read(&ufs_total_lat_ns);
+	u64 elapsed = ktime_get_ns() - READ_ONCE(ufs_start_ns);
+	u64 active = ufs_sum_total_lat_ns();
 
 	return elapsed > active ? elapsed - active : 0;
 }
@@ -88,37 +103,38 @@ EXPORT_SYMBOL_GPL(ufs_sleep_time_get);
 static void ufs_dbg_send_cb(void *data, struct ufs_hba *hba,
 			    struct ufshcd_lrb *lrbp)
 {
-	atomic64_inc(&ufs_send_cnt);
+	this_cpu_inc(ufs_dbg_stats.send_cnt);
 }
 
 static void ufs_dbg_compl_cb(void *data, struct ufs_hba *hba,
 			     struct ufshcd_lrb *lrbp)
 {
-	u64 now, delta, prev_max;
+	ktime_t now;
+	u64 delta, prev_max;
 
-	atomic64_inc(&ufs_compl_cnt);
+	this_cpu_inc(ufs_dbg_stats.compl_cnt);
 	if (!lrbp)
 		return;
 	if (lrbp->cmd)
-		atomic64_inc(&ufs_scsi_cnt);
+		this_cpu_inc(ufs_dbg_stats.scsi_cnt);
 	else
-		atomic64_inc(&ufs_devcmd_cnt);
+		this_cpu_inc(ufs_dbg_stats.devcmd_cnt);
 
-	now = ktime_get();
-	if (ktime_after(now, lrbp->issue_time_stamp)) {
+	now = lrbp->compl_time_stamp > 0 ? lrbp->compl_time_stamp : ktime_get();
+	if (lrbp->issue_time_stamp > 0 && ktime_after(now, lrbp->issue_time_stamp)) {
 		delta = ktime_to_ns(ktime_sub(now, lrbp->issue_time_stamp));
-		atomic64_add(delta, &ufs_total_lat_ns);
-		prev_max = atomic64_read(&ufs_max_lat_ns);
+		this_cpu_add(ufs_dbg_stats.total_lat_ns, delta);
+		prev_max = (u64)atomic64_read(&ufs_max_lat_ns);
 		while (delta > prev_max &&
-		       !atomic64_try_cmpxchg(&ufs_max_lat_ns, &prev_max, delta))
+		       !atomic64_try_cmpxchg(&ufs_max_lat_ns, (s64 *)&prev_max, (s64)delta))
 			;
 	}
-	WRITE_ONCE(ufs_last_compl_ns, ktime_get_boottime_ns());
+	WRITE_ONCE(ufs_last_compl_ns, ktime_to_ns(now));
 }
 
 static void ufs_dbg_update_sdev_cb(void *data, struct scsi_device *sdev)
 {
-	atomic64_inc(&ufs_sdev_cnt);
+	this_cpu_inc(ufs_dbg_stats.sdev_cnt);
 }
 
 static int ufs_sig_record_show(struct seq_file *m, void *unused)
@@ -156,14 +172,23 @@ static const struct proc_ops ufs_sig_record_ops = {
 
 static int ufs_dbg_stat_show(struct seq_file *m, void *unused)
 {
+	u64 send = 0, compl = 0, scsi = 0, devcmd = 0, sdev = 0, total_lat = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct ufs_dbg_pcpu *p = per_cpu_ptr(&ufs_dbg_stats, cpu);
+
+		send += READ_ONCE(p->send_cnt);
+		compl += READ_ONCE(p->compl_cnt);
+		scsi += READ_ONCE(p->scsi_cnt);
+		devcmd += READ_ONCE(p->devcmd_cnt);
+		sdev += READ_ONCE(p->sdev_cnt);
+		total_lat += READ_ONCE(p->total_lat_ns);
+	}
+
 	seq_printf(m,
-		   "send=%lld compl=%lld scsi=%lld devcmd=%lld sdev_updates=%lld total_lat_ns=%lld max_lat_ns=%lld last_compl_ns=%llu\n",
-		   atomic64_read(&ufs_send_cnt),
-		   atomic64_read(&ufs_compl_cnt),
-		   atomic64_read(&ufs_scsi_cnt),
-		   atomic64_read(&ufs_devcmd_cnt),
-		   atomic64_read(&ufs_sdev_cnt),
-		   atomic64_read(&ufs_total_lat_ns),
+		   "send=%llu compl=%llu scsi=%llu devcmd=%llu sdev_updates=%llu total_lat_ns=%llu max_lat_ns=%lld last_compl_ns=%llu\n",
+		   send, compl, scsi, devcmd, sdev, total_lat,
 		   atomic64_read(&ufs_max_lat_ns),
 		   READ_ONCE(ufs_last_compl_ns));
 	return 0;
@@ -185,7 +210,7 @@ static int __init oplus_ufs_dbg_init(void)
 {
 	int ret;
 
-	ufs_start_ns = ktime_get_boottime_ns();
+	ufs_start_ns = ktime_get_ns();
 	ret = register_trace_android_vh_ufs_send_command(ufs_dbg_send_cb, NULL);
 	if (ret)
 		return ret;

@@ -125,10 +125,14 @@ static int og_apply_limit_locked(bool is_max, char *text)
 		}
 		req = is_max ? &s->max_req : &s->min_req;
 		type = is_max ? FREQ_QOS_MAX : FREQ_QOS_MIN;
-		if (freq_qos_request_active(req))
-			freq_qos_update_request(req, (s32)clamped);
-		else
-			freq_qos_add_request(&s->pol->constraints, req, type, (s32)clamped);
+		{
+			int qret = freq_qos_request_active(req) ?
+				freq_qos_update_request(req, (s32)clamped) :
+				freq_qos_add_request(&s->pol->constraints, req, type, (s32)clamped);
+
+			if (qret < 0)
+				return qret;
+		}
 	}
 	return 0;
 }

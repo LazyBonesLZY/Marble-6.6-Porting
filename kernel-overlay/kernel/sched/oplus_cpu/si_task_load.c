@@ -96,9 +96,15 @@ static int tl_show(struct seq_file *m, void *unused)
 	case TL_MAX_RT_RUNTIME:
 		seq_printf(m, "%llu\n", div_u64(mrt, 1000));
 		break;
-	case TL_NORM_REAL_TIME:
-		seq_printf(m, "%llu\n", div_u64(real_ns, NSEC_PER_MSEC));
+	case TL_NORM_REAL_TIME: {
+		u32 cap_sum = 0;
+		int cpu;
+
+		for_each_possible_cpu(cpu)
+			cap_sum += arch_scale_cpu_capacity(cpu);
+		seq_printf(m, "%llu\n", mul_u64_u32_shr(real_ns, cap_sum, 30));
 		break;
+	}
 	case TL_TARGET_PROCESS:
 		seq_printf(m, "%d\n", tgid);
 		break;

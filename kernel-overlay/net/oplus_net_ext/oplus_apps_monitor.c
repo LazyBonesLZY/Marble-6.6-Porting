@@ -261,6 +261,8 @@ static int apps_nl_send(int msg_type, const void *payload, int len)
 	}
 	genlmsg_end(skb, head);
 	ret = genlmsg_unicast(&init_net, skb, pid);
+	if (ret == -ECONNREFUSED)
+		cmpxchg(&s_apps_nl_pid, pid, 0);
 	return ret < 0 ? ret : 0;
 }
 
@@ -401,13 +403,13 @@ static void rtt_timer_cb(struct timer_list *t)
 {
 	int sec = clamp_t(int, READ_ONCE(s_rtt_report_sec), 1, 60);
 
-	if (READ_ONCE(s_unloading))
+	if (READ_ONCE(s_unloading) || !READ_ONCE(s_rtt_report_enable) ||
+	    !READ_ONCE(s_apps_nl_pid))
 		return;
-	if (READ_ONCE(s_rtt_report_enable) && READ_ONCE(s_apps_nl_pid)) {
-		report_apps_rtt(ALL_IF_INDEX);
-		report_dev_rtt();
-	}
-	if (!READ_ONCE(s_unloading))
+	report_apps_rtt(ALL_IF_INDEX);
+	report_dev_rtt();
+	if (!READ_ONCE(s_unloading) && READ_ONCE(s_rtt_report_enable) &&
+	    READ_ONCE(s_apps_nl_pid))
 		mod_timer(&s_rtt_timer, jiffies + sec * HZ);
 }
 
@@ -734,7 +736,10 @@ static unsigned int apps_nf_hook(struct sk_buff *skb, bool is_v6, bool is_out)
 	struct tcp_sock *tp;
 	int retrans = 0;
 
-	if (!skb || !extract_tcp_hdr(skb, is_v6, &th_buf, &th))
+	if (!skb || (!READ_ONCE(s_apps_nl_pid) &&
+		     !READ_ONCE(s_app_monitor_enable)))
+		return NF_ACCEPT;
+	if (!extract_tcp_hdr(skb, is_v6, &th_buf, &th))
 		return NF_ACCEPT;
 	sk = skb_to_full_sk(skb);
 	if (!sk || !sk_fullsock(sk) || sk->sk_type != SOCK_STREAM ||
@@ -830,6 +835,12 @@ static int apps_nl_handle(struct sk_buff *skb, struct genl_info *info)
 	switch (nla_type(nla)) {
 	case APPS_MONITOR_SET_ANDROID_PID:
 		WRITE_ONCE(s_apps_nl_pid, info->snd_portid);
+		if (!READ_ONCE(s_unloading) && READ_ONCE(s_rtt_report_enable)) {
+			int sec = clamp_t(int, READ_ONCE(s_rtt_report_sec),
+					  1, 60);
+
+			mod_timer(&s_rtt_timer, jiffies + sec * HZ);
+		}
 		return 0;
 	case APPS_MONITOR_SET_APPS_UID: {
 		const u32 *d;
@@ -1020,8 +1031,8 @@ int oplus_apps_monitor_init(void)
 	for (i = 0; i < APP_HASH_SIZE; i++)
 		INIT_LIST_HEAD(&s_power_hash[i]);
 	reset_apps_table_locked();
-	timer_setup(&s_rtt_timer, rtt_timer_cb, 0);
-	timer_setup(&s_power_timer, power_timer_cb, 0);
+	timer_setup(&s_rtt_timer, rtt_timer_cb, TIMER_DEFERRABLE);
+	timer_setup(&s_power_timer, power_timer_cb, TIMER_DEFERRABLE);
 
 	s_apps_sysctl_hdr = register_net_sysctl(&init_net,
 						"net/oplus_apps_monitor",
@@ -1046,8 +1057,6 @@ int oplus_apps_monitor_init(void)
 	if (ret)
 		goto err_nf;
 
-	if (READ_ONCE(s_rtt_report_enable))
-		mod_timer(&s_rtt_timer, jiffies + s_rtt_report_sec * HZ);
 	return 0;
 
 err_nf:

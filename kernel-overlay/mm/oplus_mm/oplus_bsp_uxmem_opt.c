@@ -11,6 +11,7 @@
 #include <linux/cpufreq.h>
 #include <linux/cred.h>
 #include <linux/delay.h>
+#include <linux/freezer.h>
 #include <linux/gfp.h>
 #include <linux/highmem.h>
 #include <linux/irq_work.h>
@@ -69,6 +70,7 @@ static struct ux_page_pool *pools[NUM_ORDERS];
 static struct task_struct *fill_tsk;
 static DECLARE_WAIT_QUEUE_HEAD(fill_wq);
 static atomic_t fill_flag = ATOMIC_INIT(0);
+static unsigned long fill_backoff_until;
 static atomic_long_t ux_alloc_hits = ATOMIC_LONG_INIT(0);
 static atomic_long_t ux_alloc_fails = ATOMIC_LONG_INIT(0);
 static bool ux_pool_enabled;
@@ -111,9 +113,17 @@ static bool current_is_key_task(void)
 	return is_top;
 }
 
+static bool fill_in_backoff(void)
+{
+	unsigned long until = READ_ONCE(fill_backoff_until);
+
+	return until && time_before(jiffies, until);
+}
+
 static void wakeup_fillthread(void)
 {
-	if (!READ_ONCE(ux_pool_enabled) || !READ_ONCE(fillthread_enabled))
+	if (!READ_ONCE(ux_pool_enabled) || !READ_ONCE(fillthread_enabled) ||
+	    fill_in_backoff())
 		return;
 	if (atomic_xchg(&fill_flag, 1) == 0)
 		wake_up_interruptible(&fill_wq);
@@ -127,14 +137,17 @@ static DECLARE_WORK(ux_wake_work, ux_wake_work_fn);
 
 static void ux_wake_irq_fn(struct irq_work *work)
 {
-	if (READ_ONCE(ux_pool_enabled) && READ_ONCE(fillthread_enabled))
-		schedule_work(&ux_wake_work);
+	if (READ_ONCE(ux_pool_enabled) && READ_ONCE(fillthread_enabled) &&
+	    !fill_in_backoff())
+		queue_work(system_power_efficient_wq, &ux_wake_work);
 }
 static DEFINE_IRQ_WORK(ux_wake_irq, ux_wake_irq_fn);
 
 static void wakeup_fillthread_deferred(void)
 {
 	if (!READ_ONCE(ux_pool_enabled) || !READ_ONCE(fillthread_enabled))
+		return;
+	if (marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF) || fill_in_backoff())
 		return;
 	if (atomic_read(&fill_flag) == 0)
 		irq_work_queue(&ux_wake_irq);
@@ -167,7 +180,8 @@ static struct page *pool_remove_page_ex(struct ux_page_pool *pool, int mt,
 		pool->count[mt]--;
 		list_del_init(&page->lru);
 	}
-	if (pool->count[mt] < pool->low[mt])
+	if (pool->count[mt] < pool->low[mt] &&
+	    (!page || (pool->count[mt] & 15) == 0))
 		need_wake = true;
 	spin_unlock_irqrestore(&pool->lock, flags);
 
@@ -202,42 +216,65 @@ static int pool_fill_one(struct ux_page_pool *pool, int mt)
 	return 0;
 }
 
-static void pin_fillthread_non_prime(void)
+static bool pin_fillthread_little_cores(void)
 {
 	struct cpumask mask;
-	unsigned int cpu, max_freq = 0;
-	int prime_cpu = -1;
+	unsigned int cpu, min_max_freq = UINT_MAX;
+	bool found_policy = false;
 
 	for_each_possible_cpu(cpu) {
 		struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
 
 		if (!pol)
 			continue;
-		if (pol->cpuinfo.max_freq > max_freq) {
-			max_freq = pol->cpuinfo.max_freq;
-			prime_cpu = (int)cpu;
-		}
+		found_policy = true;
+		if (pol->cpuinfo.max_freq && pol->cpuinfo.max_freq < min_max_freq)
+			min_max_freq = pol->cpuinfo.max_freq;
 		cpufreq_cpu_put(pol);
 	}
-	cpumask_copy(&mask, cpu_possible_mask);
-	if (prime_cpu >= 0)
-		cpumask_clear_cpu(prime_cpu, &mask);
+
+	cpumask_clear(&mask);
+	if (found_policy && min_max_freq != UINT_MAX) {
+		for_each_possible_cpu(cpu) {
+			struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+			if (!pol)
+				continue;
+			if (pol->cpuinfo.max_freq == min_max_freq)
+				cpumask_set_cpu(cpu, &mask);
+			cpufreq_cpu_put(pol);
+		}
+	}
+	if (cpumask_empty(&mask)) {
+		int i;
+
+		for (i = 0; i < min_t(int, 4, nr_cpu_ids); i++) {
+			if (cpu_possible(i))
+				cpumask_set_cpu(i, &mask);
+		}
+	}
 	if (!cpumask_empty(&mask))
 		set_cpus_allowed_ptr(current, &mask);
+	return found_policy;
 }
 
 static int ux_fillthread_fn(void *unused)
 {
+	bool pinned;
 	int i, j;
 
-	pin_fillthread_non_prime();
+	pinned = pin_fillthread_little_cores();
+	set_freezable();
 	while (!kthread_should_stop()) {
-		wait_event_interruptible(fill_wq,
-					 kthread_should_stop() || atomic_read(&fill_flag) != 0);
+		wait_event_freezable(fill_wq,
+				     kthread_should_stop() || atomic_read(&fill_flag) != 0);
 		if (kthread_should_stop())
 			break;
+		if (!pinned)
+			pinned = pin_fillthread_little_cores();
 		atomic_set(&fill_flag, 0);
-		if (!READ_ONCE(ux_pool_enabled) || !READ_ONCE(fillthread_enabled))
+		if (!READ_ONCE(ux_pool_enabled) || !READ_ONCE(fillthread_enabled) ||
+		    marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF))
 			continue;
 
 		for (i = 0; i < NUM_ORDERS && !kthread_should_stop(); i++) {
@@ -247,6 +284,8 @@ static int ux_fillthread_fn(void *unused)
 				while (READ_ONCE(pool->count[j]) < READ_ONCE(pool->high[j]) &&
 				       READ_ONCE(fillthread_enabled) && !kthread_should_stop()) {
 					if (pool_fill_one(pool, j) < 0) {
+						WRITE_ONCE(fill_backoff_until,
+							   jiffies + msecs_to_jiffies(250));
 						msleep_interruptible(20);
 						break;
 					}

@@ -1,0 +1,11 @@
+--- a/qcom/opensource/graphics-kernel/kgsl_util.c
++++ b/qcom/opensource/graphics-kernel/kgsl_util.c
+@@ -86,7 +86,7 @@
+ 		return -EOPNOTSUPP;
+ 
+ 	ret = qcom_scm_kgsl_init_regs(gpu_req);
+-	if (ret)
++	if (ret && ret != -EOPNOTSUPP)
+ 		dev_err(dev, "Scm call for requests:0x%x failed with ret:: %d\n",
+ 									gpu_req, ret);
+ 

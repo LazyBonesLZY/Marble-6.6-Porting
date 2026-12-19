@@ -26,6 +26,7 @@
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/thermal.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
@@ -38,6 +39,7 @@
 #define HORAE_PROC_NAME			"shell-temp"
 #define HORAE_BUF_LEN			128
 #define HORAE_SEED_POLL_MS		5000
+#define HORAE_SEED_IDLE_POLL_MS		30000
 #define SHELL_DEFAULT_TEMP_MC		25000
 #define SHELL_TEMP_MIN_MC		(-40000)
 #define SHELL_TEMP_MAX_MC		150000
@@ -98,6 +100,7 @@ static struct horae_shell_zone shell_zones[SHELL_MAX];
 static struct proc_dir_entry *shell_proc_entry;
 static struct delayed_work horae_seed_work;
 static atomic_t horae_exiting = ATOMIC_INIT(0);
+static atomic_t horae_suspended = ATOMIC_INIT(0);
 static const char *last_seed_source;
 
 static const struct thermal_zone_params shell_tzp = {
@@ -235,15 +238,46 @@ static void horae_seed_once(void)
 
 static void horae_seed_work_fn(struct work_struct *work)
 {
-	if (atomic_read(&horae_exiting))
+	unsigned int next_ms;
+
+	if (atomic_read(&horae_exiting) || atomic_read(&horae_suspended))
 		return;
 
 	horae_seed_once();
 
-	if (!atomic_read(&horae_exiting) && !horae_all_written())
-		schedule_delayed_work(&horae_seed_work,
-				      msecs_to_jiffies(HORAE_SEED_POLL_MS));
+	if (!atomic_read(&horae_exiting) && !atomic_read(&horae_suspended) &&
+	    !horae_all_written()) {
+		next_ms = READ_ONCE(last_seed_source) ?
+			  HORAE_SEED_IDLE_POLL_MS : HORAE_SEED_POLL_MS;
+		queue_delayed_work(system_power_efficient_wq, &horae_seed_work,
+				   msecs_to_jiffies(next_ms));
+	}
 }
+
+static int horae_pm_notify(struct notifier_block *nb, unsigned long mode,
+			   void *unused)
+{
+	switch (mode) {
+	case PM_SUSPEND_PREPARE:
+		atomic_set(&horae_suspended, 1);
+		cancel_delayed_work_sync(&horae_seed_work);
+		break;
+	case PM_POST_SUSPEND:
+		atomic_set(&horae_suspended, 0);
+		if (!atomic_read(&horae_exiting) && !horae_all_written())
+			queue_delayed_work(system_power_efficient_wq,
+					   &horae_seed_work,
+					   msecs_to_jiffies(HORAE_SEED_IDLE_POLL_MS));
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block horae_pm_nb = {
+	.notifier_call = horae_pm_notify,
+};
 
 static ssize_t proc_shell_write(struct file *filp, const char __user *buf,
 				size_t count, loff_t *pos)
@@ -369,6 +403,7 @@ static int __init horae_shell_init(void)
 	int i, ret;
 
 	atomic_set(&horae_exiting, 0);
+	atomic_set(&horae_suspended, 0);
 	INIT_DELAYED_WORK(&horae_seed_work, horae_seed_work_fn);
 
 	/* Seed from real Marble sensors before exposing virtual zones. */
@@ -408,12 +443,23 @@ static int __init horae_shell_init(void)
 		goto err_unreg_zones;
 	}
 
-	if (!horae_all_written())
-		schedule_delayed_work(&horae_seed_work,
-				      msecs_to_jiffies(HORAE_SEED_POLL_MS));
+	ret = register_pm_notifier(&horae_pm_nb);
+	if (ret) {
+		pr_err("failed to register pm notifier: %d\n", ret);
+		goto err_unreg_platdrv;
+	}
+
+	if (!horae_all_written()) {
+		unsigned int init_ms = READ_ONCE(last_seed_source) ?
+				       HORAE_SEED_IDLE_POLL_MS : HORAE_SEED_POLL_MS;
+		queue_delayed_work(system_power_efficient_wq, &horae_seed_work,
+				   msecs_to_jiffies(init_ms));
+	}
 
 	return 0;
 
+err_unreg_platdrv:
+	platform_driver_unregister(&horae_shell_platdrv);
 err_unreg_zones:
 	atomic_set(&horae_exiting, 1);
 	proc_remove(shell_proc_entry);
@@ -426,6 +472,7 @@ err_unreg_zones:
 static void __exit horae_shell_exit(void)
 {
 	atomic_set(&horae_exiting, 1);
+	unregister_pm_notifier(&horae_pm_nb);
 
 	if (shell_proc_entry) {
 		proc_remove(shell_proc_entry);

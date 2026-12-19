@@ -14,8 +14,10 @@
 
 #include <linux/atomic.h>
 #include <linux/cma.h>
+#include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/cred.h>
+#include <linux/freezer.h>
 #include <linux/gfp.h>
 #include <linux/highmem.h>
 #include <linux/kernel.h>
@@ -281,30 +283,72 @@ static void bp_wakeup_fill(struct bp_state *bp)
 	if (!atomic_read(&bp_active) || READ_ONCE(bp->force_stop) ||
 	    READ_ONCE(bp->prefill))
 		return;
+	if (marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF) &&
+	    !marble_osvelte_test_scene(MM_SCENE_CAMERA))
+		return;
 	atomic_set(&bp->wait_flag, 1);
 	wake_up_interruptible(&bp->waitq);
+}
+
+static bool bp_pin_little_cores(void)
+{
+	struct cpumask mask;
+	unsigned int cpu, min_max_freq = UINT_MAX;
+	bool found_policy = false;
+
+	for_each_possible_cpu(cpu) {
+		struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+		if (!pol)
+			continue;
+		found_policy = true;
+		if (pol->cpuinfo.max_freq && pol->cpuinfo.max_freq < min_max_freq)
+			min_max_freq = pol->cpuinfo.max_freq;
+		cpufreq_cpu_put(pol);
+	}
+
+	cpumask_clear(&mask);
+	if (found_policy && min_max_freq != UINT_MAX) {
+		for_each_possible_cpu(cpu) {
+			struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+			if (!pol)
+				continue;
+			if (pol->cpuinfo.max_freq == min_max_freq)
+				cpumask_set_cpu(cpu, &mask);
+			cpufreq_cpu_put(pol);
+		}
+	}
+	if (cpumask_empty(&mask)) {
+		int i;
+
+		for (i = 0; i < min_t(int, 4, nr_cpu_ids); i++) {
+			if (cpu_possible(i))
+				cpumask_set_cpu(i, &mask);
+		}
+	}
+	if (!cpumask_empty(&mask))
+		set_cpus_allowed_ptr(current, &mask);
+	return found_policy;
 }
 
 static int bp_fill_fn(void *data)
 {
 	struct bp_state *bp = data;
-	struct cpumask mask;
+	bool pinned;
 	int i;
 
-	cpumask_clear(&mask);
-	for (i = 0; i < min_t(int, 4, nr_cpu_ids); i++) {
-		if (cpu_possible(i))
-			cpumask_set_cpu(i, &mask);
-	}
-	if (!cpumask_empty(&mask))
-		set_cpus_allowed_ptr(current, &mask);
+	pinned = bp_pin_little_cores();
+	set_freezable();
 
 	while (!kthread_should_stop()) {
-		wait_event_interruptible(bp->waitq,
-					 kthread_should_stop() ||
-					 atomic_read(&bp->wait_flag) != 0);
+		wait_event_freezable(bp->waitq,
+				     kthread_should_stop() ||
+				     atomic_read(&bp->wait_flag) != 0);
 		if (kthread_should_stop())
 			break;
+		if (!pinned)
+			pinned = bp_pin_little_cores();
 		atomic_set(&bp->wait_flag, 0);
 
 		/* Refill orders 4 and 0 proactively; accept order 8 via recycle. */
@@ -325,25 +369,22 @@ static int bp_fill_fn(void *data)
 static int bp_prefill_fn(void *data)
 {
 	struct bp_state *bp = data;
-	struct cpumask mask;
+	bool pinned;
 	int i;
 
-	cpumask_clear(&mask);
-	for (i = 0; i < min_t(int, 4, nr_cpu_ids); i++) {
-		if (cpu_possible(i))
-			cpumask_set_cpu(i, &mask);
-	}
-	if (!cpumask_empty(&mask))
-		set_cpus_allowed_ptr(current, &mask);
+	pinned = bp_pin_little_cores();
+	set_freezable();
 
 	while (!kthread_should_stop()) {
 		u64 deadline;
 
-		wait_event_interruptible(bp->prefill_waitq,
-					 kthread_should_stop() ||
-					 atomic_read(&bp->prefill_wait_flag) != 0);
+		wait_event_freezable(bp->prefill_waitq,
+				     kthread_should_stop() ||
+				     atomic_read(&bp->prefill_wait_flag) != 0);
 		if (kthread_should_stop())
 			break;
+		if (!pinned)
+			pinned = bp_pin_little_cores();
 		atomic_set(&bp->prefill_wait_flag, 0);
 
 		mutex_lock(&bp->prefill_mutex);

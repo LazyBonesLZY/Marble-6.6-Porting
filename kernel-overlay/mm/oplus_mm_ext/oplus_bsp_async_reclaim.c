@@ -134,28 +134,46 @@ static atomic64_t pcp_drain_allowed = ATOMIC64_INIT(0);
 static struct proc_dir_entry *status_entry;
 static struct proc_dir_entry *ext_status_entry;
 
-static void pin_kthread_non_prime(void)
+static bool pin_kthread_little_cores(void)
 {
 	struct cpumask mask;
-	unsigned int cpu, max_freq = 0;
-	int prime_cpu = -1;
+	unsigned int cpu, min_max_freq = UINT_MAX;
+	bool found_policy = false;
 
 	for_each_possible_cpu(cpu) {
 		struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
 
 		if (!pol)
 			continue;
-		if (pol->cpuinfo.max_freq > max_freq) {
-			max_freq = pol->cpuinfo.max_freq;
-			prime_cpu = (int)cpu;
-		}
+		found_policy = true;
+		if (pol->cpuinfo.max_freq && pol->cpuinfo.max_freq < min_max_freq)
+			min_max_freq = pol->cpuinfo.max_freq;
 		cpufreq_cpu_put(pol);
 	}
-	cpumask_copy(&mask, cpu_possible_mask);
-	if (prime_cpu >= 0)
-		cpumask_clear_cpu(prime_cpu, &mask);
+
+	cpumask_clear(&mask);
+	if (found_policy && min_max_freq != UINT_MAX) {
+		for_each_possible_cpu(cpu) {
+			struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+			if (!pol)
+				continue;
+			if (pol->cpuinfo.max_freq == min_max_freq)
+				cpumask_set_cpu(cpu, &mask);
+			cpufreq_cpu_put(pol);
+		}
+	}
+	if (cpumask_empty(&mask)) {
+		int i;
+
+		for (i = 0; i < min_t(int, 4, nr_cpu_ids); i++) {
+			if (cpu_possible(i))
+				cpumask_set_cpu(i, &mask);
+		}
+	}
 	if (!cpumask_empty(&mask))
 		set_cpus_allowed_ptr(current, &mask);
+	return found_policy;
 }
 
 static bool is_lruvecd_task(const struct task_struct *tsk)
@@ -307,7 +325,9 @@ static void drain_lruvecd_queue(void)
 
 static int kshrink_lruvecd_fn(void *unused)
 {
-	pin_kthread_non_prime();
+	bool pinned;
+
+	pinned = pin_kthread_little_cores();
 	current->flags |= PF_MEMALLOC | PF_KSWAPD;
 	set_freezable();
 
@@ -317,6 +337,8 @@ static int kshrink_lruvecd_fn(void *unused)
 				     atomic_read(&lruvecd_runnable) != 0);
 		if (kthread_should_stop())
 			break;
+		if (!pinned)
+			pinned = pin_kthread_little_cores();
 		drain_lruvecd_queue();
 	}
 
@@ -394,8 +416,9 @@ static void release_slabd_req(struct mem_cgroup *memcg, bool has_css_ref)
 static int kshrink_slabd_fn(void *unused)
 {
 	struct reclaim_state rs = { .reclaimed = 0 };
+	bool pinned;
 
-	pin_kthread_non_prime();
+	pinned = pin_kthread_little_cores();
 	current->flags |= PF_MEMALLOC | PF_KSWAPD;
 	set_freezable();
 
@@ -411,6 +434,8 @@ static int kshrink_slabd_fn(void *unused)
 				     READ_ONCE(slabd_req.runnable) != 0);
 		if (kthread_should_stop())
 			break;
+		if (!pinned)
+			pinned = pin_kthread_little_cores();
 
 		mutex_lock(&slabd_mutex);
 		if (!slabd_req.runnable) {

@@ -115,6 +115,7 @@ static u32 s_speed_intvl_ms = DEFAULT_SPEED_CALC_INTVL_MS;
 static u32 s_speed_expire_ms = DEFAULT_SPEED_EXPIRE_MS;
 static u32 s_dpi_timeout_ms = DEFAULT_DPI_TIMEOUT_MS;
 static int s_match_all_uid;
+static bool s_dpi_unloading;
 
 static struct timer_list s_timeout_timer;
 static struct ctl_table_header *s_dpi_sysctl_hdr;
@@ -555,7 +556,11 @@ static void dpi_handle_match(struct sk_buff *skb, int dir)
 	u32 uid = 0;
 	u64 now;
 
-	if (!skb || !skb->dev || !get_skb_uid_safe(skb, &uid))
+	if (!skb || !skb->dev)
+		return;
+	if (!READ_ONCE(s_match_app_count) && !READ_ONCE(s_match_all_uid))
+		return;
+	if (!get_skb_uid_safe(skb, &uid))
 		return;
 	match_fn = find_match_fn(uid);
 	if (!match_fn && !READ_ONCE(s_match_all_uid))
@@ -595,6 +600,13 @@ static void dpi_handle_match(struct sk_buff *skb, int dir)
 		sn->data.state = DPI_MATCH_STATE_MATCHING;
 		hash_add(s_socket_map, &sn->list_node, tuple_hash(&tuple));
 		s_socket_count++;
+		if (s_socket_count == 1 && !READ_ONCE(s_dpi_unloading)) {
+			u32 delay_ms = max_t(u32, READ_ONCE(s_dpi_timeout_ms),
+					     1000U);
+
+			mod_timer(&s_timeout_timer,
+				  jiffies + msecs_to_jiffies(delay_ms));
+		}
 #ifdef CONFIG_ANDROID_VENDOR_OEM_DATA
 		{
 			u64 existing = READ_ONCE(sk->android_oem_data1);
@@ -660,8 +672,12 @@ static void dpi_timeout_cb(struct timer_list *t)
 {
 	u32 delay_ms = max_t(u32, READ_ONCE(s_dpi_timeout_ms), 1000U);
 
+	if (READ_ONCE(s_dpi_unloading))
+		return;
 	dpi_clear_expired(false);
-	mod_timer(&s_timeout_timer, jiffies + msecs_to_jiffies(delay_ms));
+	if (!READ_ONCE(s_dpi_unloading) && READ_ONCE(s_socket_count))
+		mod_timer(&s_timeout_timer,
+			  jiffies + msecs_to_jiffies(delay_ms));
 }
 
 static unsigned int dpi_output_hook(void *priv, struct sk_buff *skb,
@@ -952,6 +968,7 @@ int oplus_dpi_module_init(void)
 {
 	int ret;
 
+	WRITE_ONCE(s_dpi_unloading, false);
 	s_dpi_sysctl_hdr = register_net_sysctl(&init_net, "net/oplus_dpi",
 					       dpi_sysctl_table);
 	if (!s_dpi_sysctl_hdr)
@@ -979,9 +996,7 @@ int oplus_dpi_module_init(void)
 	if (ret)
 		goto err_r3;
 
-	timer_setup(&s_timeout_timer, dpi_timeout_cb, 0);
-	mod_timer(&s_timeout_timer,
-		  jiffies + msecs_to_jiffies(s_dpi_timeout_ms));
+	timer_setup(&s_timeout_timer, dpi_timeout_cb, TIMER_DEFERRABLE);
 	return 0;
 
 err_r3:
@@ -1005,13 +1020,14 @@ void oplus_dpi_module_fini(void)
 	struct dpi_app_cfg *apos;
 	struct hlist_node *next;
 
-	timer_delete_sync(&s_timeout_timer);
+	WRITE_ONCE(s_dpi_unloading, true);
 	comm_nl_unregister_request(COMM_NETLINK_EVENT_SET_DPI_MATCH_ALL_UID);
 	comm_nl_unregister_request(COMM_NETLINK_EVENT_GET_ALL_UID_DPI_SPEED);
 	comm_nl_unregister_request(COMM_NETLINK_EVENT_GET_DPI_STREAM_SPEED);
 	comm_nl_unregister_request(COMM_NETLINK_EVENT_SET_DPI_UID);
 	nf_unregister_net_hooks(&init_net, dpi_nf_ops, ARRAY_SIZE(dpi_nf_ops));
 	synchronize_net();
+	timer_delete_sync(&s_timeout_timer);
 	if (s_dpi_sysctl_hdr) {
 		unregister_net_sysctl_table(s_dpi_sysctl_hdr);
 		s_dpi_sysctl_hdr = NULL;

@@ -86,6 +86,14 @@ static void detect_game_stream_info(struct sk_buff *skb)
 	if (!skb || !target_uid)
 		return;
 
+	sk = skb_to_full_sk(skb);
+	if (!sk || !sk_fullsock(sk))
+		return;
+
+	uid = __kuid_val(sock_i_uid(sk));
+	if (uid != target_uid)
+		return;
+
 	dst = skb_dst(skb);
 	if (!dst || !dst->dev)
 		return;
@@ -95,14 +103,6 @@ static void detect_game_stream_info(struct sk_buff *skb)
 
 	ct = nf_ct_get(skb, &ctinfo);
 	if (!ct)
-		return;
-
-	sk = skb_to_full_sk(skb);
-	if (!sk || !sk_fullsock(sk))
-		return;
-
-	uid = __kuid_val(sock_i_uid(sk));
-	if (uid != target_uid)
 		return;
 
 	nh_off = skb_network_offset(skb);

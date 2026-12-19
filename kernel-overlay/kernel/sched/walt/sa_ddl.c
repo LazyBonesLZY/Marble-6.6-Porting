@@ -103,11 +103,14 @@ static int sa_ddl_set(pid_t nr, u64 ddl_ms, bool process)
 	if (!process) {
 		ret = sa_ddl_apply_task(p, ddl_ms);
 	} else {
-		/* for_each_thread() excludes the thread-group leader. */
 		rcu_read_lock();
-		WRITE_ONCE(marble_p1_ext(p)->ddl_ms, (u16)ddl_ms);
-		for_each_thread(p, t)
+		for_each_thread(p, t) {
+			if (!marble_sa_normal(t))
+				continue;
 			WRITE_ONCE(marble_p1_ext(t)->ddl_ms, (u16)ddl_ms);
+			if (!ddl_ms)
+				marble_walt_sa_refresh_deferred(t);
+		}
 		rcu_read_unlock();
 	}
 	put_task_struct(p);

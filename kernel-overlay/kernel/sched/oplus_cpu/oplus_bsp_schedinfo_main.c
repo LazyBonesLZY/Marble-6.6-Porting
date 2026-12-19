@@ -6,8 +6,10 @@
  * /proc/oplus_healthinfo, or power-dfr /proc/oplus_power/top_process.
  */
 #include <linux/cred.h>
+#include <linux/hash.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
+#include <linux/sched/clock.h>
 #include <linux/sched/cputime.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -17,7 +19,9 @@
 #include <trace/events/sched.h>
 #include "schedinfo_internal.h"
 
-#define SI_HOT_SLOTS	32U
+#define SI_HOT_BUCKETS	8U
+#define SI_HOT_WAYS	4U
+#define SI_HOT_SLOTS	(SI_HOT_BUCKETS * SI_HOT_WAYS)
 
 struct si_cpu_stat {
 	u64 switches;
@@ -34,9 +38,13 @@ struct si_hot_entry {
 	bool used;
 };
 
+struct si_hot_bucket {
+	spinlock_t lock;
+	struct si_hot_entry ways[SI_HOT_WAYS];
+};
+
 static DEFINE_PER_CPU(struct si_cpu_stat, si_cpu_stats);
-static DEFINE_SPINLOCK(si_hot_lock);
-static struct si_hot_entry si_hot[SI_HOT_SLOTS];
+static struct si_hot_bucket si_hot_buckets[SI_HOT_BUCKETS];
 static bool si_enabled = true;
 static bool si_hooked;
 static struct proc_dir_entry *si_dir;
@@ -67,7 +75,7 @@ static void si_on_sched_switch(void *unused, bool preempt,
 	if (!READ_ONCE(si_enabled))
 		return;
 	st = this_cpu_ptr(&si_cpu_stats);
-	now = ktime_get_ns();
+	now = local_clock();
 	st->switches++;
 	if (preempt)
 		st->preempts++;
@@ -83,6 +91,7 @@ static void si_on_stat_runtime(void *unused, struct task_struct *tsk,
 			       u64 runtime, u64 vruntime)
 {
 	struct si_cpu_stat *st;
+	struct si_hot_bucket *bkt;
 	unsigned long flags;
 	struct si_hot_entry *slot = NULL, *min_slot = NULL;
 	int i;
@@ -95,10 +104,11 @@ static void si_on_stat_runtime(void *unused, struct task_struct *tsk,
 	si_task_cpustats_on_runtime(tsk, runtime);
 	si_task_load_on_runtime(tsk, runtime);
 
-	/* Bounded hot-thread tracking using trylock to stay lock-contention free. */
-	if (spin_trylock_irqsave(&si_hot_lock, flags)) {
-		for (i = 0; i < SI_HOT_SLOTS; i++) {
-			struct si_hot_entry *e = &si_hot[i];
+	/* Bounded hashed hot-thread tracking using per-bucket trylock. */
+	bkt = &si_hot_buckets[hash_32((u32)tsk->pid, 3)];
+	if (spin_trylock_irqsave(&bkt->lock, flags)) {
+		for (i = 0; i < SI_HOT_WAYS; i++) {
+			struct si_hot_entry *e = &bkt->ways[i];
 
 			if (e->used && e->pid == tsk->pid) {
 				slot = e;
@@ -119,7 +129,7 @@ static void si_on_stat_runtime(void *unused, struct task_struct *tsk,
 			slot->runtime_ns = 0;
 		}
 		slot->runtime_ns += runtime;
-		spin_unlock_irqrestore(&si_hot_lock, flags);
+		spin_unlock_irqrestore(&bkt->lock, flags);
 	}
 }
 
@@ -159,12 +169,16 @@ static int si_show(struct seq_file *m, void *unused)
 		struct si_hot_entry *snap;
 		unsigned long flags;
 
-		snap = kmalloc(sizeof(si_hot), GFP_KERNEL);
+		snap = kmalloc_array(SI_HOT_SLOTS, sizeof(*snap), GFP_KERNEL);
 		if (!snap)
 			return -ENOMEM;
-		spin_lock_irqsave(&si_hot_lock, flags);
-		memcpy(snap, si_hot, sizeof(si_hot));
-		spin_unlock_irqrestore(&si_hot_lock, flags);
+		for (i = 0; i < SI_HOT_BUCKETS; i++) {
+			struct si_hot_bucket *bkt = &si_hot_buckets[i];
+
+			spin_lock_irqsave(&bkt->lock, flags);
+			memcpy(&snap[i * SI_HOT_WAYS], bkt->ways, sizeof(bkt->ways));
+			spin_unlock_irqrestore(&bkt->lock, flags);
+		}
 		for (i = 0; i < SI_HOT_SLOTS; i++) {
 			if (!snap[i].used)
 				continue;
@@ -247,6 +261,9 @@ static int __init schedinfo_init(void)
 	};
 	unsigned long i;
 	int ret;
+
+	for (i = 0; i < SI_HOT_BUCKETS; i++)
+		spin_lock_init(&si_hot_buckets[i].lock);
 
 	si_dir = proc_mkdir("oplus_sched_info", NULL);
 	if (!si_dir)

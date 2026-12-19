@@ -57,6 +57,7 @@ struct diag_task_stat {
 static struct diag_cpu_buf *cpu_bufs;
 static struct diag_task_stat *task_stats;
 static DEFINE_MUTEX(diag_stat_lock);
+static DEFINE_MUTEX(diag_toggle_lock);
 
 static struct timer_list diag_timer;
 static struct notifier_block diag_pm_nb;
@@ -204,10 +205,9 @@ static DECLARE_WORK(diag_work, diag_work_fn);
 
 static void diag_timer_cb(struct timer_list *t)
 {
-	if (READ_ONCE(diag_suspended))
+	if (READ_ONCE(diag_suspended) || !READ_ONCE(pm_qos_debug_flag))
 		return;
-	if (READ_ONCE(pm_qos_debug_flag))
-		schedule_work(&diag_work);
+	schedule_work(&diag_work);
 	mod_timer(&diag_timer, jiffies + READ_ONCE(diag_interval_s) * HZ);
 }
 
@@ -222,7 +222,8 @@ static int diag_pm_event(struct notifier_block *nb, unsigned long event, void *u
 		if (READ_ONCE(diag_unloading))
 			break;
 		WRITE_ONCE(diag_suspended, false);
-		mod_timer(&diag_timer, jiffies + READ_ONCE(diag_interval_s) * HZ);
+		if (READ_ONCE(pm_qos_debug_flag))
+			mod_timer(&diag_timer, jiffies + READ_ONCE(diag_interval_s) * HZ);
 		break;
 	default:
 		break;
@@ -265,12 +266,33 @@ static ssize_t pm_qos_flag_store(struct kobject *kobj,
 				 const char *buf, size_t count)
 {
 	unsigned int val;
+	int ret = 0;
 
 	if (kstrtouint(buf, 0, &val))
 		return -EINVAL;
 
+	mutex_lock(&diag_toggle_lock);
 	WRITE_ONCE(pm_qos_debug_flag, val);
-	return count;
+	if (val) {
+		if (!diag_tp_registered && tp_sched_stat) {
+			ret = tracepoint_probe_register(tp_sched_stat,
+							diag_sched_runtime_probe, NULL);
+			if (!ret)
+				diag_tp_registered = true;
+		}
+		if (!READ_ONCE(diag_suspended) && !READ_ONCE(diag_unloading))
+			mod_timer(&diag_timer, jiffies + READ_ONCE(diag_interval_s) * HZ);
+	} else {
+		timer_delete_sync(&diag_timer);
+		if (diag_tp_registered) {
+			tracepoint_probe_unregister(tp_sched_stat,
+						    diag_sched_runtime_probe, NULL);
+			tracepoint_synchronize_unregister();
+			diag_tp_registered = false;
+		}
+	}
+	mutex_unlock(&diag_toggle_lock);
+	return ret ? ret : (ssize_t)count;
 }
 
 static struct kobj_attribute pm_qos_flag_attr =
@@ -301,12 +323,8 @@ int pm_power_diag_init(void)
 	}
 
 	tp_sched_stat = oplus_find_tracepoint("sched_stat_runtime");
-	if (tp_sched_stat) {
-		ret = tracepoint_probe_register(tp_sched_stat,
-						diag_sched_runtime_probe, NULL);
-		if (!ret)
-			diag_tp_registered = true;
-	}
+
+	timer_setup(&diag_timer, diag_timer_cb, TIMER_DEFERRABLE);
 
 	diag_pm_nb.notifier_call = diag_pm_event;
 	ret = register_pm_notifier(&diag_pm_nb);
@@ -319,8 +337,6 @@ int pm_power_diag_init(void)
 		goto err_pm;
 	diag_sysfs_added = true;
 
-	timer_setup(&diag_timer, diag_timer_cb, 0);
-	mod_timer(&diag_timer, jiffies + READ_ONCE(diag_interval_s) * HZ);
 	return 0;
 
 err_pm:

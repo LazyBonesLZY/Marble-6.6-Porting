@@ -671,15 +671,27 @@ static atomic64_t zram_ra_order_bypassed = ATOMIC64_INIT(0);
 
 static bool free_swap_is_ok(void)
 {
+	static unsigned long last_jiffies;
+	static bool last_ok = true;
 	unsigned int min_pct = READ_ONCE(zram_min_free_pct);
+	unsigned long now = jiffies;
+	unsigned long prev;
 	struct sysinfo si;
+	bool ok;
 
 	if (!min_pct)
 		return true;
+	prev = READ_ONCE(last_jiffies);
+	if (prev && time_before(now, prev + HZ / 10))
+		return READ_ONCE(last_ok);
 	si_swapinfo(&si);
 	if (!si.totalswap)
-		return false;
-	return si.freeswap * 100ULL >= si.totalswap * (unsigned long long)min_pct;
+		ok = false;
+	else
+		ok = si.freeswap * 100ULL >= si.totalswap * (unsigned long long)min_pct;
+	WRITE_ONCE(last_ok, ok);
+	WRITE_ONCE(last_jiffies, now ? now : 1UL);
+	return ok;
 }
 
 static void vh_tune_swappiness(void *unused, int *swappiness)

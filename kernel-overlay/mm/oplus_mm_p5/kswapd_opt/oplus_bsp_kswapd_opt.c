@@ -11,11 +11,14 @@
 #define pr_fmt(fmt) "oplus_kswapd_opt: " fmt
 
 #include <linux/atomic.h>
+#include <linux/cpufreq.h>
+#include <linux/cpumask.h>
 #include <linux/cred.h>
 #include <linux/gfp.h>
 #include <linux/jump_label.h>
 #include <linux/kernel.h>
 #include <linux/marble_mm_osvelte.h>
+#include <linux/memory_hotplug.h>
 #include <linux/mmzone.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
@@ -24,6 +27,10 @@
 #include <trace/hooks/mm.h>
 
 #define ALLOC_MASK_KSWAPD_RECLAIM_ORDER	3U
+
+/* 0=all node CPUs, 1=LITTLE min-freq cluster, 2=non-prime CPUs (default). */
+static unsigned int kswapd_cpu_mode = 2;
+module_param(kswapd_cpu_mode, uint, 0644);
 
 static DEFINE_STATIC_KEY_FALSE(costly_alloc_mask_reclaim);
 static bool g_mask_reclaim_enabled;
@@ -174,6 +181,67 @@ static int slowpath_orders_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+static void apply_kswapd_affinity(bool restore_all)
+{
+	pg_data_t *pgdat = NODE_DATA(0);
+	struct cpumask mask;
+	unsigned int cpu, min_max_freq = UINT_MAX, max_freq = 0;
+	unsigned int mode = restore_all ? 0U : READ_ONCE(kswapd_cpu_mode);
+	int prime_cpu = -1;
+	bool found_policy = false;
+
+	if (!pgdat)
+		return;
+	cpumask_copy(&mask, cpumask_of_node(pgdat->node_id));
+	if (mode == 1U || mode == 2U) {
+		for_each_possible_cpu(cpu) {
+			struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+			if (!pol)
+				continue;
+			found_policy = true;
+			if (pol->cpuinfo.max_freq && pol->cpuinfo.max_freq < min_max_freq)
+				min_max_freq = pol->cpuinfo.max_freq;
+			if (pol->cpuinfo.max_freq > max_freq) {
+				max_freq = pol->cpuinfo.max_freq;
+				prime_cpu = (int)cpu;
+			}
+			cpufreq_cpu_put(pol);
+		}
+		if (mode == 1U) {
+			cpumask_clear(&mask);
+			if (found_policy && min_max_freq != UINT_MAX) {
+				for_each_possible_cpu(cpu) {
+					struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+					if (!pol)
+						continue;
+					if (pol->cpuinfo.max_freq == min_max_freq)
+						cpumask_set_cpu(cpu, &mask);
+					cpufreq_cpu_put(pol);
+				}
+			}
+			if (cpumask_empty(&mask)) {
+				int i;
+
+				for (i = 0; i < min_t(int, 4, nr_cpu_ids); i++) {
+					if (cpu_possible(i))
+						cpumask_set_cpu(i, &mask);
+				}
+			}
+		} else if (prime_cpu >= 0 && max_freq > min_max_freq) {
+			cpumask_clear_cpu(prime_cpu, &mask);
+		}
+	}
+	if (cpumask_empty(&mask))
+		return;
+
+	pgdat_kswapd_lock(pgdat);
+	if (pgdat->kswapd)
+		set_cpus_allowed_ptr(pgdat->kswapd, &mask);
+	pgdat_kswapd_unlock(pgdat);
+}
+
 static int __init oplus_kswapd_opt_init(void)
 {
 	int ret;
@@ -203,6 +271,7 @@ static int __init oplus_kswapd_opt_init(void)
 	}
 	proc_set_user(mask_reclaim_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	proc_set_user(mask_kswapd_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	apply_kswapd_affinity(false);
 	return 0;
 
 err_proc:
@@ -220,6 +289,7 @@ err_h1:
 
 static void __exit oplus_kswapd_opt_exit(void)
 {
+	apply_kswapd_affinity(true);
 	proc_remove(slowpath_entry);
 	proc_remove(mask_kswapd_entry);
 	proc_remove(mask_reclaim_entry);

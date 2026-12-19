@@ -112,7 +112,8 @@ static bool timer_started;
 static bool pwk_irq_flag;
 static bool boot_completed;
 static int systemserver_pid = -1;
-static u64 last_event_ms;
+static atomic64_t g_last_event_ms = ATOMIC64_INIT(0);
+static atomic64_t g_last_abs_jiffies = ATOMIC64_INIT(0);
 
 static atomic64_t g_pwk_press_cnt = ATOMIC64_INIT(0);
 static atomic64_t g_pwk_release_cnt = ATOMIC64_INIT(0);
@@ -187,11 +188,13 @@ static void theia_notify_waiters(int event_code)
 static void theia_emit_screen_event(bool is_black, struct theia_screen_state *st)
 {
 	u64 now = ktime_to_ms(ktime_get());
+	u64 prev = (u64)atomic64_read(&g_last_event_ms);
 	char *stages, *logmap;
 
-	if (last_event_ms && (now - last_event_ms) < RATE_LIMIT_MS)
+	if (prev && (now - prev) < RATE_LIMIT_MS)
 		return;
-	last_event_ms = now;
+	if (atomic64_cmpxchg(&g_last_event_ms, (s64)prev, (s64)now) != (s64)prev)
+		return;
 
 	stages = kzalloc(512, GFP_KERNEL);
 	logmap = kzalloc(512, GFP_KERNEL);
@@ -244,7 +247,7 @@ static void theia_screen_err_work(struct work_struct *work, bool is_black)
 		mod_timer(&g_recovery_timer, jiffies + msecs_to_jiffies(RECOVERY_TIMEOUT_MS));
 
 	theia_record_stage(is_black ? "BL_SCREEN_ERROR_HAPPEN" : "BR_SCREEN_ERROR_HAPPEN");
-	timer_started = false;
+	WRITE_ONCE(timer_started, false);
 }
 
 static void black_err_work_fn(struct work_struct *work)
@@ -300,7 +303,7 @@ int black_screen_timer_restart(void)
 		return g_black.blank;
 
 	mod_timer(&g_black.timer, jiffies + msecs_to_jiffies(g_black.timeout_ms));
-	timer_started = true;
+	WRITE_ONCE(timer_started, true);
 	theia_record_stage("POWERKEY_START_BL");
 	return 0;
 }
@@ -317,7 +320,7 @@ int bright_screen_timer_restart(void)
 		return g_bright.blank;
 
 	mod_timer(&g_bright.timer, jiffies + msecs_to_jiffies(g_bright.timeout_ms));
-	timer_started = true;
+	WRITE_ONCE(timer_started, true);
 	theia_record_stage("POWERKEY_START_BR");
 	return 0;
 }
@@ -337,9 +340,9 @@ static void cancel_screen_timer(struct theia_screen_state *st, const char *reaso
 		st->error_count = 0;
 		strscpy(st->error_id, "null", sizeof(st->error_id));
 	}
-	if (timer_started) {
+	if (READ_ONCE(timer_started)) {
 		theia_record_stage(reason);
-		timer_started = false;
+		WRITE_ONCE(timer_started, false);
 	}
 }
 
@@ -347,23 +350,34 @@ static void cancel_screen_timer(struct theia_screen_state *st, const char *reaso
 static void theia_input_event(struct input_handle *handle, unsigned int type,
 			      unsigned int code, int value)
 {
-	atomic64_inc(&g_input_event_cnt);
-	atomic64_set(&g_last_input_ms, theia_now_ms());
+	unsigned long now_j = jiffies;
+	unsigned long prev_j;
 
-	if (type == EV_KEY && code == KEY_POWER) {
-		if (value == 1) {
-			atomic64_inc(&g_pwk_press_cnt);
-			theia_record_stage("KEY_POWER_DOWN");
-			theia_notify_waiters(THEIA_EVENT_PWK_LIGHT_UP_MONITOR);
-		} else if (value == 0) {
-			atomic64_inc(&g_pwk_release_cnt);
-			theia_record_stage("KEY_POWER_UP");
-			if (READ_ONCE(g_black.blank) == DRM_PANEL_EVENT_BLANK)
-				black_screen_timer_restart();
-			else
-				bright_screen_timer_restart();
+	atomic64_inc(&g_input_event_cnt);
+	if (type == EV_KEY) {
+		atomic64_set(&g_last_input_ms, theia_now_ms());
+		if (code == KEY_POWER) {
+			if (value == 1) {
+				atomic64_inc(&g_pwk_press_cnt);
+				theia_record_stage("KEY_POWER_DOWN");
+				theia_notify_waiters(THEIA_EVENT_PWK_LIGHT_UP_MONITOR);
+			} else if (value == 0) {
+				atomic64_inc(&g_pwk_release_cnt);
+				theia_record_stage("KEY_POWER_UP");
+				if (READ_ONCE(g_black.blank) == DRM_PANEL_EVENT_BLANK)
+					black_screen_timer_restart();
+				else
+					bright_screen_timer_restart();
+			}
 		}
+		return;
 	}
+
+	/* Throttle boottime clock reads on high-rate EV_ABS touch streams. */
+	prev_j = (unsigned long)atomic64_read(&g_last_abs_jiffies);
+	if ((!prev_j || time_after(now_j, prev_j + HZ / 4)) &&
+	    atomic64_cmpxchg(&g_last_abs_jiffies, (s64)prev_j, (s64)now_j) == (s64)prev_j)
+		atomic64_set(&g_last_input_ms, theia_now_ms());
 }
 
 static int theia_input_connect(struct input_handler *handler,
@@ -504,8 +518,8 @@ static void panel_retry_work_fn(struct work_struct *work)
 	g_active_panel = theia_find_active_panel();
 	if (!g_active_panel) {
 		if (g_panel_retries-- > 0)
-			schedule_delayed_work(&g_panel_work,
-					      msecs_to_jiffies(PANEL_RETRY_DELAY_MS));
+			queue_delayed_work(system_power_efficient_wq, &g_panel_work,
+					   msecs_to_jiffies(PANEL_RETRY_DELAY_MS));
 		return;
 	}
 
@@ -951,7 +965,8 @@ static int __init oplus_theia_init(void)
 						    pwk_count_show));
 	}
 
-	schedule_delayed_work(&g_panel_work, msecs_to_jiffies(PANEL_RETRY_DELAY_MS));
+	queue_delayed_work(system_power_efficient_wq, &g_panel_work,
+			   msecs_to_jiffies(PANEL_RETRY_DELAY_MS));
 	pr_info("initialized (Marble 6.6 safe mode)\n");
 	return 0;
 

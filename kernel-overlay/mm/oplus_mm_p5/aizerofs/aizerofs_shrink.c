@@ -279,7 +279,7 @@ static void async_free_mark(struct fsnotify_mark *mark)
 	spin_lock(&marks_list_lock);
 	m->mark = mark;
 	list_add_tail(&m->node, &marks);
-	schedule_work(&deferred_remove_marks);
+	queue_work(system_power_efficient_wq, &deferred_remove_marks);
 	spin_unlock(&marks_list_lock);
 }
 
@@ -1118,7 +1118,7 @@ struct aizerofs_dma_buf_cache *find_or_create_dbuf_cache(unsigned long *len)
 		if (dbuf_cache->cred)
 			put_cred(dbuf_cache->cred);
 		dbuf_cache->cred = prepare_kernel_cred(current);
-		schedule_work(&dbuf_cache->io_worker);
+		queue_work(system_power_efficient_wq, &dbuf_cache->io_worker);
 	}
 
 out:
@@ -1426,7 +1426,8 @@ int dmabuf_cache_init(void)
 {
 	int ret;
 
-	timer_setup(&aizerofs_scene_timer, aizerofs_scene_timeout_callback, 0);
+	timer_setup(&aizerofs_scene_timer, aizerofs_scene_timeout_callback,
+		    TIMER_DEFERRABLE);
 	ret = register_shrinker(&g_dbuf_cache_shrinker, "dmabuf-cache-shrinker");
 	if (ret)
 		return ret;

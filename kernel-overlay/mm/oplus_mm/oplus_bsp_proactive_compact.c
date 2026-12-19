@@ -4,6 +4,8 @@
  * + live kcompactd watermark tuning via android_vh_proactive_compact_wmark_high.
  * Uses Linux 6.6 NR_PAGE_ORDERS (no redefined MAX_ORDER=11).
  */
+#include <linux/cpufreq.h>
+#include <linux/cpumask.h>
 #include <linux/cred.h>
 #include <linux/marble_mm_osvelte.h>
 #include <linux/math64.h>
@@ -17,10 +19,12 @@
 
 static unsigned int g_compaction_hpage_order = 4;
 static unsigned int g_compaction_proactiveness = 20;
+static bool kcompactd_little_pin = true;
 static struct proc_dir_entry *frag_entry;
 
 module_param_named(compaction_hpage_order, g_compaction_hpage_order, uint, 0644);
 module_param_named(compaction_proactiveness, g_compaction_proactiveness, uint, 0644);
+module_param(kcompactd_little_pin, bool, 0644);
 
 static unsigned int extfrag_for_order(struct zone *zone, unsigned int suitable_order)
 {
@@ -68,8 +72,13 @@ static unsigned int frag_wmark_high(void)
 
 static void vh_proactive_wmark_high(void *unused, int *wmark_high)
 {
-	if (wmark_high)
-		*wmark_high = (int)frag_wmark_high();
+	if (!wmark_high)
+		return;
+	if (marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF)) {
+		*wmark_high = 100;
+		return;
+	}
+	*wmark_high = (int)frag_wmark_high();
 }
 
 static int frag_show(struct seq_file *m, void *unused)
@@ -128,6 +137,53 @@ static const struct proc_ops frag_ops = {
 	.proc_release = single_release,
 };
 
+static void apply_kcompactd_affinity(bool restore_all)
+{
+	pg_data_t *pgdat = NODE_DATA(0);
+	struct cpumask mask;
+	unsigned int cpu, min_max_freq = UINT_MAX;
+	bool found_policy = false;
+
+	if (!pgdat || !pgdat->kcompactd)
+		return;
+	if (restore_all || !READ_ONCE(kcompactd_little_pin)) {
+		set_cpus_allowed_ptr(pgdat->kcompactd, cpumask_of_node(pgdat->node_id));
+		return;
+	}
+	for_each_possible_cpu(cpu) {
+		struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+		if (!pol)
+			continue;
+		found_policy = true;
+		if (pol->cpuinfo.max_freq && pol->cpuinfo.max_freq < min_max_freq)
+			min_max_freq = pol->cpuinfo.max_freq;
+		cpufreq_cpu_put(pol);
+	}
+	cpumask_clear(&mask);
+	if (found_policy && min_max_freq != UINT_MAX) {
+		for_each_possible_cpu(cpu) {
+			struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+			if (!pol)
+				continue;
+			if (pol->cpuinfo.max_freq == min_max_freq)
+				cpumask_set_cpu(cpu, &mask);
+			cpufreq_cpu_put(pol);
+		}
+	}
+	if (cpumask_empty(&mask)) {
+		int i;
+
+		for (i = 0; i < min_t(int, 4, nr_cpu_ids); i++) {
+			if (cpu_possible(i))
+				cpumask_set_cpu(i, &mask);
+		}
+	}
+	if (!cpumask_empty(&mask))
+		set_cpus_allowed_ptr(pgdat->kcompactd, &mask);
+}
+
 static int __init marble_proactive_init(void)
 {
 	int ret;
@@ -140,11 +196,13 @@ static int __init marble_proactive_init(void)
 		if (frag_entry)
 			proc_set_user(frag_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	}
+	apply_kcompactd_affinity(false);
 	return 0;
 }
 
 static void __exit marble_proactive_exit(void)
 {
+	apply_kcompactd_affinity(true);
 	proc_remove(frag_entry);
 	frag_entry = NULL;
 	unregister_trace_android_vh_proactive_compact_wmark_high(vh_proactive_wmark_high, NULL);

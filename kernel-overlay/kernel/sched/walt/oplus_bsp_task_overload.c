@@ -8,6 +8,7 @@
 #include <linux/marble_sa.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
+#include <linux/sched/clock.h>
 #include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
@@ -92,7 +93,7 @@ static void marble_test_overload(struct task_struct *p)
 		return;
 	}
 	w = this_cpu_ptr(&ov_watch);
-	now = ktime_get_ns();
+	now = local_clock();
 	exec = READ_ONCE(p->se.sum_exec_runtime);
 
 	if (w->pid != p->pid || now < w->win_start_ns ||

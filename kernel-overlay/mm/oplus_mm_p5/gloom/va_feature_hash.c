@@ -31,6 +31,7 @@
 
 static struct hlist_head *pid_va_feature_hash;
 static __cacheline_aligned_in_smp DEFINE_SPINLOCK(pidhash_lock);
+static atomic_t gloom_entry_count = ATOMIC_INIT(0);
 
 int pid_va_feature_hash_init(void)
 {
@@ -66,6 +67,7 @@ void pid_va_feature_hash_deinit(void)
 	}
 	spin_unlock_irqrestore(&pidhash_lock, flags);
 	rcu_barrier();
+	atomic_set(&gloom_entry_count, 0);
 	kfree(pid_va_feature_hash);
 	pid_va_feature_hash = NULL;
 	pr_info("gloom pid_va_feature_hash_deinit succeed!\n");
@@ -76,6 +78,7 @@ void oplus_gloom_va_feature_add_hash(pid_t pid, struct va_metadata *data)
 	spin_lock_irq(&pidhash_lock);
 	hlist_add_head_rcu(&data->pid_chain,
 		&pid_va_feature_hash[pid_va_feature_hashfn(pid, task_active_pid_ns(current))]);
+	atomic_inc(&gloom_entry_count);
 	spin_unlock_irq(&pidhash_lock);
 }
 
@@ -83,6 +86,8 @@ struct va_metadata *oplus_gloom_va_feature_search_hash(pid_t pid)
 {
 	struct va_metadata *data;
 
+	if (likely(!atomic_read(&gloom_entry_count)))
+		return NULL;
 	hlist_for_each_entry_rcu(data,
 			&pid_va_feature_hash[pid_va_feature_hashfn(pid, task_active_pid_ns(current))],
 			pid_chain)
@@ -97,6 +102,8 @@ void oplus_gloom_va_feature_delete_hash_and_trigger_event(pid_t pid, struct mm_s
 	struct va_metadata *data;
 	int flag = 0;
 
+	if (likely(!atomic_read(&gloom_entry_count)))
+		return;
 	spin_lock_irq(&pidhash_lock);
 	hlist_for_each_entry_rcu(data,
 			&pid_va_feature_hash[pid_va_feature_hashfn(pid, task_active_pid_ns(current))],
@@ -106,6 +113,7 @@ void oplus_gloom_va_feature_delete_hash_and_trigger_event(pid_t pid, struct mm_s
 
 		flag = 1;
 		hlist_del_rcu(&data->pid_chain);
+		atomic_dec_if_positive(&gloom_entry_count);
 		break;
 	}
 	spin_unlock_irq(&pidhash_lock);

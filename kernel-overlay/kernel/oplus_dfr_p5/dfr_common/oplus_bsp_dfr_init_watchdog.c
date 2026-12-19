@@ -113,6 +113,8 @@ static void wdg_timer_cb(struct timer_list *t)
 {
 	if (READ_ONCE(wdg_unloading))
 		return;
+	if (!READ_ONCE(wdg_debug) && READ_ONCE(wdg_state) == STATE_DISABLE)
+		return;
 	schedule_work(&wdg_work);
 	mod_timer(t, jiffies + INIT_WDG_INTERVAL_S * HZ);
 }
@@ -149,12 +151,18 @@ static ssize_t kick_write(struct file *filp, const char __user *buf,
 
 	mutex_lock(&wdg_lock);
 	if (!strncmp(strim(str), "kick", 4)) {
-		wdg_state = STATE_CHECKED;
+		WRITE_ONCE(wdg_state, STATE_CHECKED);
 		wdg_kicked = true;
+		if (!wdg_unloading)
+			mod_timer(&wdg_timer, jiffies + INIT_WDG_INTERVAL_S * HZ);
 	} else if (!strncmp(strim(str), "enable", 6)) {
-		wdg_state = STATE_ENABLE;
+		WRITE_ONCE(wdg_state, STATE_ENABLE);
+		if (!wdg_unloading)
+			mod_timer(&wdg_timer, jiffies + INIT_WDG_INTERVAL_S * HZ);
 	} else if (!strncmp(strim(str), "disable", 7)) {
-		wdg_state = STATE_DISABLE;
+		WRITE_ONCE(wdg_state, STATE_DISABLE);
+		if (!wdg_debug)
+			timer_delete(&wdg_timer);
 	} else {
 		mutex_unlock(&wdg_lock);
 		return -EINVAL;
@@ -201,7 +209,11 @@ static ssize_t debug_write(struct file *filp, const char __user *buf,
 		return ret;
 
 	mutex_lock(&wdg_lock);
-	wdg_debug = val;
+	WRITE_ONCE(wdg_debug, val);
+	if (val && !wdg_unloading)
+		mod_timer(&wdg_timer, jiffies + INIT_WDG_INTERVAL_S * HZ);
+	else if (!val && wdg_state == STATE_DISABLE)
+		timer_delete(&wdg_timer);
 	mutex_unlock(&wdg_lock);
 	return count;
 }
@@ -218,6 +230,9 @@ static int __init oplus_init_watchdog_init(void)
 {
 	struct proc_dir_entry *e;
 
+	INIT_WORK(&wdg_work, wdg_work_fn);
+	timer_setup(&wdg_timer, wdg_timer_cb, TIMER_DEFERRABLE);
+
 	wdg_dir = proc_mkdir("oplus_init_watchdog", NULL);
 	if (!wdg_dir)
 		return -ENOMEM;
@@ -232,9 +247,6 @@ static int __init oplus_init_watchdog_init(void)
 		goto err;
 	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
-	INIT_WORK(&wdg_work, wdg_work_fn);
-	timer_setup(&wdg_timer, wdg_timer_cb, TIMER_DEFERRABLE);
-	mod_timer(&wdg_timer, jiffies + INIT_WDG_INTERVAL_S * HZ);
 	return 0;
 
 err:
@@ -248,7 +260,7 @@ static void __exit oplus_init_watchdog_exit(void)
 	proc_remove(wdg_dir);
 	wdg_dir = NULL;
 	mutex_lock(&wdg_lock);
-	wdg_unloading = true;
+	WRITE_ONCE(wdg_unloading, true);
 	mutex_unlock(&wdg_lock);
 	timer_delete_sync(&wdg_timer);
 	cancel_work_sync(&wdg_work);

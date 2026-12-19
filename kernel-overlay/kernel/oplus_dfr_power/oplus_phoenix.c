@@ -276,13 +276,13 @@ static int bootprof_show(struct seq_file *m, void *v)
 
 	mutex_lock(&phx_lock);
 	for (i = 0; i < phx_log_count; i++) {
-		u64 ts = phx_log[i].timestamp;
-		u64 ms = div_u64(ts, 1000000ULL);
-		u64 us = do_div(ts, 1000000ULL);
+		u32 rem_ns = 0;
+		u64 sec = div_u64_rem(phx_log[i].timestamp, NSEC_PER_SEC, &rem_ns);
 
 		if (phx_log[i].comm_event)
-			seq_printf(m, "%10llu.%06llu : %s\n",
-				   ms, us, phx_log[i].comm_event);
+			seq_printf(m, "%10llu.%06u : %s\n",
+				   sec, rem_ns / (u32)NSEC_PER_USEC,
+				   phx_log[i].comm_event);
 	}
 	mutex_unlock(&phx_lock);
 	return 0;

@@ -635,7 +635,8 @@ static unsigned int oplus_sla_input_hook(void *priv, struct sk_buff *skb,
 	const __be32 *ptr;
 	int nh_off, l4_off;
 
-	if (!skb || !state || !state->net)
+	if (!skb || !state || !state->net ||
+	    !READ_ONCE(state->net->ipv4.sysctl_tcp_timestamps))
 		return NF_ACCEPT;
 	nh_off = skb_network_offset(skb);
 	if (nh_off < 0)

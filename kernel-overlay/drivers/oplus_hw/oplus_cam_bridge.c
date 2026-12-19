@@ -71,7 +71,9 @@ static int cam_map_devinfo_slot(const struct marble_cam_sensor_info *info)
 		    strnstr(info->sensor_name, "IMX355", MARBLE_CAM_NAME_LEN))
 			return CAM_DI_WIDE;
 		if (strnstr(info->sensor_name, "ov02b", MARBLE_CAM_NAME_LEN) ||
-		    strnstr(info->sensor_name, "OV02B", MARBLE_CAM_NAME_LEN))
+		    strnstr(info->sensor_name, "OV02B", MARBLE_CAM_NAME_LEN) ||
+		    strnstr(info->sensor_name, "gc02m1", MARBLE_CAM_NAME_LEN) ||
+		    strnstr(info->sensor_name, "GC02M1", MARBLE_CAM_NAME_LEN))
 			return CAM_DI_MACRO;
 		if (strnstr(info->sensor_name, "s5k3p9", MARBLE_CAM_NAME_LEN) ||
 		    strnstr(info->sensor_name, "S5K3P9", MARBLE_CAM_NAME_LEN))

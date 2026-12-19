@@ -121,7 +121,7 @@ static u32 aud_nt_get_portid(const char *name)
 	return portid;
 }
 
-static struct genl_family aud_nt_genl_family;
+static struct genl_family aud_nt_genl_family __ro_after_init;
 
 static int aud_nt_send_to_user(const char *mod_name, const char *data,
 			       size_t len)
@@ -208,7 +208,7 @@ static const struct genl_ops aud_nt_ops[] = {
 	},
 };
 
-static struct genl_family aud_nt_genl_family = {
+static struct genl_family aud_nt_genl_family __ro_after_init = {
 	.name = KNL_NT_FAMILY,
 	.version = KNL_NT_FAMILY_VERSION,
 	.maxattr = KNL_NT_CMD_ATTR_MAX,

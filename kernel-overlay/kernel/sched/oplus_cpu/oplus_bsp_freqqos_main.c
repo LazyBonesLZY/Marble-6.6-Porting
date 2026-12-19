@@ -233,7 +233,7 @@ static void mfqm_remove(void *unused, struct freq_qos_request *req)
 }
 
 static void mfqm_check(struct work_struct *work);
-static DECLARE_DELAYED_WORK(mfqm_watchdog, mfqm_check);
+static DECLARE_DEFERRABLE_WORK(mfqm_watchdog, mfqm_check);
 
 static void mfqm_check(struct work_struct *work)
 {
@@ -255,7 +255,7 @@ static void mfqm_check(struct work_struct *work)
 				    r->cpu, r->value, r->pid);
 	}
 	if (mfqm_enabled)
-		schedule_delayed_work(&mfqm_watchdog, 30 * HZ);
+		queue_delayed_work(system_power_efficient_wq, &mfqm_watchdog, 30 * HZ);
 	raw_spin_unlock_irqrestore(&mfqm_lock, flags);
 }
 
@@ -352,7 +352,7 @@ static void mfqm_switch(enum mfqm_file file, bool on)
 	raw_spin_unlock_irqrestore(&mfqm_lock, flags);
 	if (file == MFQM_ENABLE) {
 		if (on)
-			schedule_delayed_work(&mfqm_watchdog, 30 * HZ);
+			queue_delayed_work(system_power_efficient_wq, &mfqm_watchdog, 30 * HZ);
 		else
 			cancel_delayed_work_sync(&mfqm_watchdog);
 	}

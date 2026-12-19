@@ -136,11 +136,11 @@ static int reboot_speed_show(struct seq_file *m, void *v)
 
 	mutex_lock(&kr_lock);
 	for (i = 0; i < reboot_log_cnt; i++) {
-		u64 ts = reboot_log[i].ts_ns;
-		u64 ms = div_u64(ts, 1000000ULL);
-		u64 rem = do_div(ts, 1000000ULL);
+		u32 rem_ns = 0;
+		u64 sec = div_u64_rem(reboot_log[i].ts_ns, NSEC_PER_SEC, &rem_ns);
 
-		seq_printf(m, "%10llu.%06llu : %s\n", ms, rem, reboot_log[i].msg);
+		seq_printf(m, "%10llu.%06u : %s\n", sec,
+			   rem_ns / (u32)NSEC_PER_USEC, reboot_log[i].msg);
 	}
 	mutex_unlock(&kr_lock);
 	return 0;

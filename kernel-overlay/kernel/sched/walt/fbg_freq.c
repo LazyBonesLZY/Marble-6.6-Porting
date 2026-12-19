@@ -44,6 +44,7 @@ static const char * const stune_names[BOOST_MAX_TYPE] = {
 
 static DEFINE_RAW_SPINLOCK(fbg_rt_lock);
 static struct fbg_group_rt fbg_rt[MAX_NUM_FBG_ID];
+static u32 fbg_active_mask;
 static u64 fbg_last_kick_ns;
 static unsigned int fbg_cfbt_util_down = 1024;
 
@@ -105,7 +106,7 @@ static bool fbg_freq_policy_util(unsigned int policy_flags,
 	int cpu, i;
 	bool slide, input;
 
-	if (!fbg_sysctl_enabled() || !query_cpus || !util)
+	if (!fbg_sysctl_enabled() || !READ_ONCE(fbg_active_mask) || !query_cpus || !util)
 		return false;
 
 	for_each_cpu(cpu, query_cpus)
@@ -281,6 +282,10 @@ void fbg_freq_update_group(int id, bool active, bool rescue, bool obtain_view,
 	fbg_rt[id].prev_util = min_t(u64, SCHED_CAPACITY_SCALE,
 				     div64_u64(prev_scale << SCHED_CAPACITY_SHIFT, denom));
 	fbg_rt[id].cpu_mask = cpu_mask;
+	if (active && period)
+		WRITE_ONCE(fbg_active_mask, fbg_active_mask | BIT(id));
+	else
+		WRITE_ONCE(fbg_active_mask, fbg_active_mask & ~BIT(id));
 	raw_spin_unlock_irqrestore(&fbg_rt_lock, flags);
 }
 

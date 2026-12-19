@@ -7,6 +7,7 @@
 #include <linux/cpufreq.h>
 #include <linux/cred.h>
 #include <linux/energy_model.h>
+#include <linux/percpu.h>
 #include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
 #include <linux/seq_file.h>
@@ -29,7 +30,14 @@ struct tcs_entry {
 	bool used;
 };
 
+struct tcs_freq_cache {
+	struct em_perf_table *tbl;
+	unsigned int freq_khz;
+	unsigned long power;
+};
+
 static DEFINE_SPINLOCK(tcs_lock);
+static DEFINE_PER_CPU(struct tcs_freq_cache, tcs_fcache);
 static struct tcs_entry tcs_table[TCS_MAX_TASKS];
 static u64 tcs_cluster_ns[TCS_NR_CLUSTERS];
 static u64 tcs_cluster_energy[TCS_NR_CLUSTERS];
@@ -57,9 +65,11 @@ static unsigned int tcs_cpu_cluster(int cpu)
 
 static unsigned long tcs_cpu_power_uw(int cpu, unsigned int freq_khz)
 {
+	struct tcs_freq_cache *fc;
 	struct em_perf_domain *pd;
 	struct em_perf_table *tbl;
 	unsigned long power = 0;
+	bool use_cache = (cpu == raw_smp_processor_id());
 	int i;
 
 	if (!freq_khz)
@@ -70,10 +80,24 @@ static unsigned long tcs_cpu_power_uw(int cpu, unsigned int freq_khz)
 	rcu_read_lock();
 	tbl = rcu_dereference(pd->em_table);
 	if (tbl) {
+		if (use_cache) {
+			fc = this_cpu_ptr(&tcs_fcache);
+			if (fc->freq_khz == freq_khz && fc->tbl == tbl) {
+				power = fc->power;
+				rcu_read_unlock();
+				return power;
+			}
+		}
 		for (i = 0; i < pd->nr_perf_states; i++) {
 			power = tbl->state[i].power;
 			if (tbl->state[i].frequency >= freq_khz)
 				break;
+		}
+		if (use_cache) {
+			fc = this_cpu_ptr(&tcs_fcache);
+			fc->tbl = tbl;
+			fc->freq_khz = freq_khz;
+			fc->power = power;
 		}
 	}
 	rcu_read_unlock();

@@ -140,8 +140,8 @@ static void fdleak_scan_fn(struct work_struct *work)
 	}
 	rcu_read_unlock();
 
-	schedule_delayed_work(&fdleak_scan_work,
-			      msecs_to_jiffies(FDLEAK_SCAN_INTERVAL_MS));
+	queue_delayed_work(system_power_efficient_wq, &fdleak_scan_work,
+			   msecs_to_jiffies(FDLEAK_SCAN_INTERVAL_MS));
 	mutex_unlock(&fdleak_lock);
 }
 
@@ -199,8 +199,9 @@ static ssize_t fdleak_write(struct file *file, const char __user *buf,
 		mutex_lock(&fdleak_lock);
 		fdleak_enable = enable_val ? 1 : 0;
 		if (fdleak_enable)
-			schedule_delayed_work(&fdleak_scan_work,
-					      msecs_to_jiffies(FDLEAK_SCAN_INTERVAL_MS));
+			queue_delayed_work(system_power_efficient_wq,
+					   &fdleak_scan_work,
+					   msecs_to_jiffies(FDLEAK_SCAN_INTERVAL_MS));
 		else
 			cancel_delayed_work(&fdleak_scan_work);
 		mutex_unlock(&fdleak_lock);

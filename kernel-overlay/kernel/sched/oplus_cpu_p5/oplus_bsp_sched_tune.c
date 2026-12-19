@@ -4,6 +4,7 @@
  * walt_register_stune_ops() (zero android_rvh_* -EBUSY conflicts and zero
  * writes to task_struct::android_oem_data1).
  */
+#include <linux/atomic.h>
 #include <linux/cred.h>
 #include <linux/export.h>
 #include <linux/marble_sa.h>
@@ -33,6 +34,7 @@ struct stune_task_slot {
 static DEFINE_PER_CPU(struct stune_cpu_state, stune_cpu);
 static DEFINE_RAW_SPINLOCK(stune_map_lock);
 static struct stune_task_slot stune_task_map[STUNE_BUCKETS];
+static atomic_t stune_map_used = ATOMIC_INIT(0);
 static unsigned int stune_enable;
 static int stune_global_boost = STUNE_DEFAULT_BOOST;
 static bool stune_registered;
@@ -62,9 +64,13 @@ static void stune_on_enqueue(struct task_struct *p, int cpu)
 		struct stune_task_slot *slot = &stune_task_map[hash_32((u32)p->pid, 8)];
 
 		raw_spin_lock_irqsave(&stune_map_lock, flags);
-		slot->pid = p->pid;
-		slot->boost = (s8)clamp(boost, -100, 100);
-		slot->used = true;
+		if (READ_ONCE(stune_enable)) {
+			if (!slot->used)
+				atomic_inc(&stune_map_used);
+			slot->pid = p->pid;
+			slot->boost = (s8)clamp(boost, -100, 100);
+			slot->used = true;
+		}
 		raw_spin_unlock_irqrestore(&stune_map_lock, flags);
 	}
 }
@@ -78,13 +84,18 @@ static void stune_on_dequeue(struct task_struct *p, int cpu)
 
 	if (!p || cpu < 0 || cpu >= nr_cpu_ids)
 		return;
-	slot = &stune_task_map[hash_32((u32)p->pid, 8)];
-	raw_spin_lock_irqsave(&stune_map_lock, flags);
-	if (slot->used && slot->pid == p->pid) {
-		boost = slot->boost;
-		slot->used = false;
+	if (!READ_ONCE(stune_enable) && !atomic_read(&stune_map_used))
+		return;
+	if (atomic_read(&stune_map_used)) {
+		slot = &stune_task_map[hash_32((u32)p->pid, 8)];
+		raw_spin_lock_irqsave(&stune_map_lock, flags);
+		if (slot->used && slot->pid == p->pid) {
+			boost = slot->boost;
+			slot->used = false;
+			atomic_add_unless(&stune_map_used, -1, 0);
+		}
+		raw_spin_unlock_irqrestore(&stune_map_lock, flags);
 	}
-	raw_spin_unlock_irqrestore(&stune_map_lock, flags);
 	if (!READ_ONCE(stune_enable))
 		return;
 	st = &per_cpu(stune_cpu, cpu);
@@ -174,9 +185,17 @@ static ssize_t stune_write(struct file *f, const char __user *buf, size_t n, lof
 	if (kstrtoint(strim(text), 10, &val))
 		return -EINVAL;
 	if (node == ST_ENABLE) {
+		unsigned long flags;
+
 		if (val != 0 && val != 1)
 			return -EINVAL;
 		WRITE_ONCE(stune_enable, (unsigned int)val);
+		if (!val) {
+			raw_spin_lock_irqsave(&stune_map_lock, flags);
+			memset(stune_task_map, 0, sizeof(stune_task_map));
+			atomic_set(&stune_map_used, 0);
+			raw_spin_unlock_irqrestore(&stune_map_lock, flags);
+		}
 	} else {
 		if (val < -100 || val > 100)
 			return -EINVAL;
@@ -208,6 +227,8 @@ static void stune_cleanup(void)
 		walt_unregister_stune_ops(&marble_stune_hooks);
 		stune_registered = false;
 	}
+	memset(stune_task_map, 0, sizeof(stune_task_map));
+	atomic_set(&stune_map_used, 0);
 }
 
 static void __exit stune_exit(void)

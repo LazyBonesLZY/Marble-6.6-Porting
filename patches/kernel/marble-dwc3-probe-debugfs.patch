@@ -1,0 +1,59 @@
+--- a/drivers/usb/dwc3/dwc3-msm-core.c
++++ b/drivers/usb/dwc3/dwc3-msm-core.c
+@@ -5818,12 +5818,14 @@
+ 	if (!mdwc->dwc_dma_ipc_log_ctxt)
+ 		dev_err(mdwc->dev, "Error getting ipc_log_ctxt for ep_events\n");
+ 
+-	snprintf(ipc_log_ctx_name, sizeof(ipc_log_ctx_name),
+-				"%s.trace", dev_name(mdwc->dev));
+-	dwc_trace_ipc_log_ctxt = ipc_log_context_create(3 * NUM_LOG_PAGES,
+-					ipc_log_ctx_name, 0);
+-	if (!dwc_trace_ipc_log_ctxt)
+-		dev_err(mdwc->dev, "Error getting trace_ipc_log_ctxt for ep_events\n");
++	if (!dwc_trace_ipc_log_ctxt) {
++		snprintf(ipc_log_ctx_name, sizeof(ipc_log_ctx_name),
++					"%s.trace", dev_name(mdwc->dev));
++		dwc_trace_ipc_log_ctxt = ipc_log_context_create(3 * NUM_LOG_PAGES,
++						ipc_log_ctx_name, 0);
++		if (!dwc_trace_ipc_log_ctxt)
++			dev_err(mdwc->dev, "Error getting trace_ipc_log_ctxt for ep_events\n");
++	}
+ 
+ 	mdwc->dbg_dir = debugfs_create_dir(dev_name(mdwc->dev), NULL);
+ 	if (!mdwc->dbg_dir)
+@@ -6331,7 +6333,8 @@
+ 	mdwc->dwc3_wq = alloc_ordered_workqueue("dwc3_wq", 0);
+ 	if (!mdwc->dwc3_wq) {
+ 		pr_err("%s: Unable to create workqueue dwc3_wq\n", __func__);
+-		return -ENOMEM;
++		ret = -ENOMEM;
++		goto err;
+ 	}
+ 
+ 	/*
+@@ -6342,8 +6345,8 @@
+ 	 */
+ 	mdwc->sm_usb_wq = alloc_ordered_workqueue("k_sm_usb", WQ_FREEZABLE);
+ 	if (!mdwc->sm_usb_wq) {
+-		destroy_workqueue(mdwc->dwc3_wq);
+-		return -ENOMEM;
++		ret = -ENOMEM;
++		goto err;
+ 	}
+ 
+ 	/* redriver may not probe, check it at start here */
+@@ -6538,9 +6541,12 @@
+ 		icc_put(mdwc->icc_paths[i]);
+ 
+ err:
+-	destroy_workqueue(mdwc->sm_usb_wq);
+-	destroy_workqueue(mdwc->dwc3_wq);
++	if (mdwc->sm_usb_wq)
++		destroy_workqueue(mdwc->sm_usb_wq);
++	if (mdwc->dwc3_wq)
++		destroy_workqueue(mdwc->dwc3_wq);
+ 	usb_put_redriver(mdwc->redriver);
++	dwc3_msm_debug_exit(mdwc);
+ 	return ret;
+ }
+ 

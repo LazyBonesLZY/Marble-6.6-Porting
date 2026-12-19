@@ -7,6 +7,9 @@
 
 #include <linux/atomic.h>
 #include <linux/bio.h>
+#include <linux/cpufreq.h>
+#include <linux/cpumask.h>
+#include <linux/freezer.h>
 #include <linux/kfifo.h>
 #include <linux/kthread.h>
 #include <linux/marble_mm_osvelte.h>
@@ -95,18 +98,66 @@ static void kcomp_drain_fifo(struct kcomp_worker *w)
 	}
 }
 
+static bool kcomp_pin_little_cores(void)
+{
+	struct cpumask mask;
+	unsigned int cpu, min_max_freq = UINT_MAX;
+	bool found_policy = false;
+
+	for_each_possible_cpu(cpu) {
+		struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+		if (!pol)
+			continue;
+		found_policy = true;
+		if (pol->cpuinfo.max_freq && pol->cpuinfo.max_freq < min_max_freq)
+			min_max_freq = pol->cpuinfo.max_freq;
+		cpufreq_cpu_put(pol);
+	}
+
+	cpumask_clear(&mask);
+	if (found_policy && min_max_freq != UINT_MAX) {
+		for_each_possible_cpu(cpu) {
+			struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+			if (!pol)
+				continue;
+			if (pol->cpuinfo.max_freq == min_max_freq)
+				cpumask_set_cpu(cpu, &mask);
+			cpufreq_cpu_put(pol);
+		}
+	}
+	if (cpumask_empty(&mask)) {
+		int i;
+
+		for (i = 0; i < min_t(int, 4, nr_cpu_ids); i++) {
+			if (cpu_possible(i))
+				cpumask_set_cpu(i, &mask);
+		}
+	}
+	if (!cpumask_empty(&mask))
+		set_cpus_allowed_ptr(current, &mask);
+	return found_policy;
+}
+
 static int kcompressd_fn(void *data)
 {
 	struct kcomp_worker *w = data;
 	struct kcomp_work item;
 	unsigned long flags;
+	bool pinned;
+
+	pinned = kcomp_pin_little_cores();
+	set_freezable();
 
 	while (!kthread_should_stop()) {
-		wait_event_interruptible(w->wq,
-					 kthread_should_stop() ||
-					 atomic_read(&w->active) != 0);
+		wait_event_freezable(w->wq,
+				     kthread_should_stop() ||
+				     atomic_read(&w->active) != 0);
 		if (kthread_should_stop())
 			break;
+		if (!pinned)
+			pinned = kcomp_pin_little_cores();
 
 		for (;;) {
 			spin_lock_irqsave(&w->lock, flags);

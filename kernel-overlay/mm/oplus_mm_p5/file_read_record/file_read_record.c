@@ -8,6 +8,7 @@
 #define pr_fmt(fmt) "[FRR] " fmt
 #endif
 #include <linux/module.h>
+#include <linux/jump_label.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
@@ -612,11 +613,17 @@ static bool io_monitor_record_check(io_monitor *monitor, int target_tgid)
 		   (monitor->status == IO_MONITOR_STATUS_START);
 }
 
+static DEFINE_STATIC_KEY_FALSE(frr_recording_key);
+
 static void io_monitor_record(struct file *file, pgoff_t offset,
 	unsigned long req_size, io_monitor_type type)
 {
 	int target_tgid = -1;
-	io_monitor *monitor = get_io_monitor(type);
+	io_monitor *monitor;
+
+	if (!static_branch_unlikely(&frr_recording_key))
+		return;
+	monitor = get_io_monitor(type);
 
 	/* quick check */
 	if (file == NULL || monitor == NULL ||
@@ -756,6 +763,7 @@ static bool io_monitor_status_set(io_monitor_status status,
 
 	/* Run d_path() / fput() outside monitor->m_lock; frr_ctrl_mutex serializes control. */
 	if (do_reset) {
+		static_branch_disable(&frr_recording_key);
 		io_monitor_reset(monitor);
 		if (status == IO_MONITOR_STATUS_INIT) {
 			spin_lock(&monitor->m_lock);
@@ -764,7 +772,12 @@ static bool io_monitor_status_set(io_monitor_status status,
 			spin_unlock(&monitor->m_lock);
 		}
 	} else if (do_finish) {
+		static_branch_disable(&frr_recording_key);
 		io_monitor_finish_handle(monitor);
+	} else if (ret && status == IO_MONITOR_STATUS_START) {
+		static_branch_enable(&frr_recording_key);
+	} else if (ret && status == IO_MONITOR_STATUS_STOP) {
+		static_branch_disable(&frr_recording_key);
 	}
 	mutex_unlock(&frr_ctrl_mutex);
 	return ret;
@@ -1049,6 +1062,7 @@ static void __exit file_read_record_exit(void)
 	if (!frr_inited)
 		return;
 	frr_inited = false;
+	static_branch_disable(&frr_recording_key);
 	oplus_frr_proc_remove();
 	io_monitor_hook_unregister();
 	tracepoint_synchronize_unregister();

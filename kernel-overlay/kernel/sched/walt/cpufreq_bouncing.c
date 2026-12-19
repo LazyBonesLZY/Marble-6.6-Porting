@@ -181,8 +181,8 @@ static void marble_cb_ceiling_free(bool free)
 {
 	if (free)
 		atomic_inc(&cb_free_ceiling);
-	else if (atomic_read(&cb_free_ceiling) > 0)
-		atomic_dec(&cb_free_ceiling);
+	else
+		atomic_add_unless(&cb_free_ceiling, -1, 0);
 }
 
 static const struct marble_cb_ops marble_cb_walt_ops = {
@@ -194,14 +194,24 @@ static const struct marble_cb_ops marble_cb_walt_ops = {
 
 static int param_enable_set(const char *val, const struct kernel_param *kp)
 {
+	unsigned long flags;
 	bool on;
-	int ret = kstrtobool(val, &on);
+	int cid, ret = kstrtobool(val, &on);
 
 	if (ret)
 		return ret;
 	WRITE_ONCE(cb_global_enable, on);
-	WRITE_ONCE(cb_clusters[1].enable, on);
-	WRITE_ONCE(cb_clusters[2].enable, on);
+	for (cid = 1; cid < CB_MAX_CLUSTERS; cid++) {
+		struct cb_cluster *c = &cb_clusters[cid];
+
+		raw_spin_lock_irqsave(&c->lock, flags);
+		WRITE_ONCE(c->enable, on);
+		memset(c->resident_ns, 0, sizeof(c->resident_ns));
+		c->last_ts = 0;
+		c->limit_since = 0;
+		c->limit_idx = c->nr_freqs ? c->nr_freqs - 1 : 0;
+		raw_spin_unlock_irqrestore(&c->lock, flags);
+	}
 	return 0;
 }
 

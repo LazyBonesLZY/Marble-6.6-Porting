@@ -5,17 +5,18 @@
  * Energy Model (em_perf_table under RCU). Zero hardcoded SM8350/SM8450/SM8550/
  * SM8850 tables. Never raises ceilings above policy->max or thermal limits.
  */
+#include <linux/atomic.h>
 #include <linux/cpufreq.h>
 #include <linux/cred.h>
 #include <linux/energy_model.h>
 #include <linux/export.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/percpu.h>
 #include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/topology.h>
 #include <linux/seq_file.h>
-#include <linux/spinlock.h>
 #include <linux/tracepoint.h>
 #include <trace/hooks/cpufreq.h>
 
@@ -38,9 +39,8 @@ module_param_array(cluster1_effiency, int, NULL, 0664);
 static int cluster2_effiency[MAX_CLUSTER_PARAMETERS];
 module_param_array(cluster2_effiency, int, NULL, 0664);
 
-static DEFINE_RAW_SPINLOCK(eff_lock);
-static u64 eff_resolve_cnt;
-static u64 eff_adjust_cnt;
+static DEFINE_PER_CPU(atomic64_t, eff_resolve_cnt);
+static DEFINE_PER_CPU(atomic64_t, eff_adjust_cnt);
 static bool eff_hooked;
 static struct proc_dir_entry *eff_dir;
 static struct proc_dir_entry *eff_status_entry;
@@ -130,22 +130,17 @@ static void eff_on_resolve_freq(void *unused, struct cpufreq_policy *policy,
 				unsigned int old_target_freq)
 {
 	unsigned int adj;
-	unsigned long flags;
 
 	if (!policy || !target_freq)
 		return;
-	raw_spin_lock_irqsave(&eff_lock, flags);
-	eff_resolve_cnt++;
-	raw_spin_unlock_irqrestore(&eff_lock, flags);
+	atomic64_inc(raw_cpu_ptr(&eff_resolve_cnt));
 
 	if (!READ_ONCE(affect_mode))
 		return;
 	adj = oplus_cpufreq_effiency_adjust(policy, *target_freq);
 	if (adj != *target_freq) {
 		*target_freq = adj;
-		raw_spin_lock_irqsave(&eff_lock, flags);
-		eff_adjust_cnt++;
-		raw_spin_unlock_irqrestore(&eff_lock, flags);
+		atomic64_inc(raw_cpu_ptr(&eff_adjust_cnt));
 		if (READ_ONCE(debug_mode))
 			pr_info_ratelimited("cpufreq_effiency: cpu%u %u->%u kHz\n",
 					    policy->cpu, old_target_freq, adj);
@@ -155,18 +150,17 @@ static void eff_on_resolve_freq(void *unused, struct cpufreq_policy *policy,
 static int eff_status_show(struct seq_file *m, void *unused)
 {
 	cpumask_t seen;
-	unsigned long flags;
-	u64 rcnt, acnt;
+	u64 rcnt = 0, acnt = 0;
 	int cpu;
 
 	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
 	    !uid_eq(current_uid(), KUIDT_INIT(1000)))
 		return -EPERM;
 
-	raw_spin_lock_irqsave(&eff_lock, flags);
-	rcnt = eff_resolve_cnt;
-	acnt = eff_adjust_cnt;
-	raw_spin_unlock_irqrestore(&eff_lock, flags);
+	for_each_possible_cpu(cpu) {
+		rcnt += (u64)atomic64_read(&per_cpu(eff_resolve_cnt, cpu));
+		acnt += (u64)atomic64_read(&per_cpu(eff_adjust_cnt, cpu));
+	}
 
 	seq_printf(m, "affect_mode=%d debug_mode=%d resolves=%llu adjusts=%llu\n",
 		   READ_ONCE(affect_mode), READ_ONCE(debug_mode), rcnt, acnt);

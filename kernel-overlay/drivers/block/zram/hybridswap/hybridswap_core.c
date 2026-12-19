@@ -16,9 +16,12 @@
 
 #include <linux/atomic.h>
 #include <linux/blkdev.h>
+#include <linux/cpufreq.h>
+#include <linux/cpumask.h>
 #include <linux/cred.h>
 #include <linux/device.h>
 #include <linux/freezer.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
 #include <linux/list.h>
@@ -86,6 +89,7 @@ static bool hybs_initialized;
 static atomic_t hybs_enable = ATOMIC_INIT(0);
 static atomic_t hybs_core_enable = ATOMIC_INIT(0);
 static atomic_t hybs_swapd_pause = ATOMIC_INIT(0);
+static unsigned long hybs_backoff_until;
 static atomic_t hybs_fn_enable = ATOMIC_INIT(0);
 static atomic_t hybs_ui_ctrl = ATOMIC_INIT(0);
 static atomic_t hybs_life_protect = ATOMIC_INIT(1);
@@ -376,6 +380,9 @@ static void hybs_wake_swapd(int nid)
 
 	if (!atomic_read(&hybs_enable) || atomic_read(&hybs_swapd_pause))
 		return;
+	if (READ_ONCE(hybs_backoff_until) &&
+	    time_before(jiffies, READ_ONCE(hybs_backoff_until)))
+		return;
 	if (nid < 0 || nid >= MAX_NUMNODES)
 		nid = 0;
 	n = &hybs_nodes[nid];
@@ -433,21 +440,76 @@ static unsigned long hybs_reclaim_once(void)
 	return total;
 }
 
+static bool hybs_pin_little_cores(void)
+{
+	struct cpumask mask;
+	unsigned int cpu, min_max_freq = UINT_MAX;
+	bool found_policy = false;
+
+	for_each_possible_cpu(cpu) {
+		struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+		if (!pol)
+			continue;
+		found_policy = true;
+		if (pol->cpuinfo.max_freq && pol->cpuinfo.max_freq < min_max_freq)
+			min_max_freq = pol->cpuinfo.max_freq;
+		cpufreq_cpu_put(pol);
+	}
+
+	cpumask_clear(&mask);
+	if (found_policy && min_max_freq != UINT_MAX) {
+		for_each_possible_cpu(cpu) {
+			struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+			if (!pol)
+				continue;
+			if (pol->cpuinfo.max_freq == min_max_freq)
+				cpumask_set_cpu(cpu, &mask);
+			cpufreq_cpu_put(pol);
+		}
+	}
+	if (cpumask_empty(&mask)) {
+		int i;
+
+		for (i = 0; i < min_t(int, 4, nr_cpu_ids); i++) {
+			if (cpu_possible(i))
+				cpumask_set_cpu(i, &mask);
+		}
+	}
+	if (!cpumask_empty(&mask))
+		set_cpus_allowed_ptr(current, &mask);
+	return found_policy;
+}
+
 static int hybridswapd_fn(void *data)
 {
 	struct hybridswapd_node *n = data;
+	bool pinned;
 
+	pinned = hybs_pin_little_cores();
 	current->flags |= PF_MEMALLOC | PF_KSWAPD;
 	set_freezable();
 
 	while (!kthread_should_stop()) {
+		unsigned long reclaimed;
+
 		wait_event_freezable(n->wq,
 				     kthread_should_stop() ||
 				     atomic_read(&n->wake_flag) != 0);
 		if (kthread_should_stop())
 			break;
+		if (!pinned)
+			pinned = hybs_pin_little_cores();
 		atomic_set(&n->wake_flag, 0);
-		atomic64_add(hybs_reclaim_once(), &n->reclaimed);
+		reclaimed = hybs_reclaim_once();
+		if (reclaimed) {
+			WRITE_ONCE(hybs_backoff_until, 0);
+			atomic64_add(reclaimed, &n->reclaimed);
+		} else {
+			WRITE_ONCE(hybs_backoff_until,
+				   jiffies + msecs_to_jiffies(500));
+		}
 	}
 
 	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);

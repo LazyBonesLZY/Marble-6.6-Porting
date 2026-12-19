@@ -1,0 +1,42 @@
+--- a/drivers/thermal/mi_thermal_interface.c
++++ b/drivers/thermal/mi_thermal_interface.c
+@@ -890,12 +890,15 @@
+ 			prim_panel = NULL;
+ 		}
+ 	}
+-	if (PTR_ERR(prim_panel) == -EPROBE_DEFER) {
+-		pr_err("%s ERROR: Cannot fine prim_panel of node!", __func__);
++	if (IS_ERR(prim_panel)) {
++		if (PTR_ERR(prim_panel) == -EPROBE_DEFER)
++			pr_err("%s ERROR: Cannot find prim_panel of node!", __func__);
++		else
++			pr_err("%s: prim_panel lookup error: %ld\n",
++			       __func__, PTR_ERR(prim_panel));
++	} else if (!prim_panel) {
++		pr_err("%s: prim_panel not found\n", __func__);
+ 	}
+-	printk(KERN_ERR
+-	       "%s: count of panel in node PTR_ERR_prim_panel  is: %ld\n",
+-	       __func__, PTR_ERR(prim_panel));
+ #if IS_ENABLED(CONFIG_HAVE_MULTI_SCREEN)
+ find_sec_panel:
+ 	count = of_count_phandle_with_args(np, "panel1", NULL);
+@@ -915,12 +918,13 @@
+ 			break;
+ 		}
+ 	}
+-	if (PTR_ERR(sec_panel) == -EPROBE_DEFER) {
+-		pr_err("%s ERROR: Cannot fine sec_panel of node!", __func__);
++	if (IS_ERR(sec_panel)) {
++		if (PTR_ERR(sec_panel) == -EPROBE_DEFER)
++			pr_err("%s ERROR: Cannot find sec_panel of node!", __func__);
++		else
++			pr_err("%s: sec_panel lookup error: %ld\n",
++			       __func__, PTR_ERR(sec_panel));
+ 	}
+-	printk(KERN_ERR
+-	       "%s: count of panel1 in node PTR_ERR_sec_panel  is: %d\n",
+-	       __func__, PTR_ERR(sec_panel));
+ #endif
+ out:
+ 	return 0;

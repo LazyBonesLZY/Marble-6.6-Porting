@@ -352,7 +352,8 @@ static int dns_hook_process_output(struct sk_buff *skb,
 	char notify_url[MAX_URL_LEN + 1];
 	bool should_notify = false;
 
-	if (!READ_ONCE(s_dns_hook_enable) || (skb->mark & DNS_HOOK_MARK_MASK))
+	if (!READ_ONCE(s_dns_hook_enable) || !READ_ONCE(s_dns_hook_count) ||
+	    (skb->mark & DNS_HOOK_MARK_MASK))
 		return -1;
 	if (skb->len > MAX_DNS_PACKET_LEN)
 		return -1;

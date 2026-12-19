@@ -1185,6 +1185,27 @@ index 700134c..25e0539 100644
  	mutex_unlock(&cd->game.lock);
  	proc_remove(dir);
  }
+@@ -2483,17 +2853,17 @@ static int goodix_set_cur_value(void *private, enum touch_mode mode, int value)
+ 	case TOUCH_MODE_NONUI_MODE:
+ 		ts_core->nonui_enabled = value != 0;
+ 		break;
+ 	case TOUCH_MODE_REPORT_RATE:
+-		ts_core->hw_ops->switch_report_rate(ts_core, value);
+-		goto exit;
++		if (!ts_core->hw_ops || !ts_core->hw_ops->switch_report_rate)
++			return -EOPNOTSUPP;
++		return ts_core->hw_ops->switch_report_rate(ts_core, value);
+ 	default:
+ 		ts_err("handler got mode %d with value %d, not implemented",
+ 		       mode, value);
+ 		return -EINVAL;
+ 	}
+ 
+ 	queue_delayed_work(ts_core->gesture_wq, &ts_core->gesture_work,
+ 			   msecs_to_jiffies(GOODIX_NORMAL_GESTURE_DELAY_MS));
+ 
+-exit:
+ 	return 0;
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
 index 0f91168..f229eaa 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
