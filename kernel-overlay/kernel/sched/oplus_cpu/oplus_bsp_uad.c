@@ -71,6 +71,19 @@ static struct proc_dir_entry *uad_ctrl_entry;
 static struct proc_dir_entry *uad_status_entry;
 static struct proc_dir_entry *uad_touch_entry;
 static struct proc_dir_entry *uad_opp_entry;
+static struct proc_dir_entry *uag_dir;
+static struct proc_dir_entry *uag_cap_entry;
+static struct proc_dir_entry *uag_game_entry;
+static struct proc_dir_entry *uag_tl_entry;
+static u32 uag_game_scene;
+
+bool oplus_uad_is_game_scene(void);
+
+bool oplus_uad_is_game_scene(void)
+{
+	return READ_ONCE(uag_game_scene) != 0;
+}
+EXPORT_SYMBOL_GPL(oplus_uad_is_game_scene);
 
 static bool uad_set_privileged(void)
 {
@@ -371,12 +384,128 @@ static int uad_opp_show(struct seq_file *m, void *unused)
 	return 0;
 }
 
+static int uag_pd_cap_show(struct seq_file *m, void *unused)
+{
+	cpumask_t seen;
+	int cpu, clus = 0;
+
+	cpumask_clear(&seen);
+	for_each_online_cpu(cpu) {
+		struct cpufreq_policy *pol;
+		struct em_perf_domain *pd;
+		struct em_perf_table *tbl;
+		unsigned int first;
+		int i;
+
+		if (cpumask_test_cpu(cpu, &seen))
+			continue;
+		pol = cpufreq_cpu_get(cpu);
+		if (!pol)
+			continue;
+		cpumask_or(&seen, &seen, pol->related_cpus);
+		first = cpumask_first(pol->related_cpus);
+		pd = em_cpu_get(first);
+		seq_printf(m, "cluster=%d cpus=%*pbl cap_orig=%lu states=%d\n",
+			   clus++, cpumask_pr_args(pol->related_cpus),
+			   arch_scale_cpu_capacity(first),
+			   pd ? pd->nr_perf_states : 0);
+		if (pd) {
+			rcu_read_lock();
+			tbl = rcu_dereference(pd->em_table);
+			if (tbl) {
+				for (i = 0; i < pd->nr_perf_states; i++) {
+					const struct em_perf_state *ps = &tbl->state[i];
+
+					seq_printf(m, "  khz=%lu perf=%lu power=%lu cost=%lu\n",
+						   ps->frequency, ps->performance,
+						   ps->power, ps->cost);
+				}
+			}
+			rcu_read_unlock();
+		}
+		cpufreq_cpu_put(pol);
+	}
+	return 0;
+}
+
+static int uag_multi_tl_show(struct seq_file *m, void *unused)
+{
+	cpumask_t seen;
+	int cpu, clus = 0;
+
+	cpumask_clear(&seen);
+	for_each_online_cpu(cpu) {
+		struct cpufreq_policy *pol;
+		unsigned int first;
+
+		if (cpumask_test_cpu(cpu, &seen))
+			continue;
+		pol = cpufreq_cpu_get(cpu);
+		if (!pol)
+			continue;
+		cpumask_or(&seen, &seen, pol->related_cpus);
+		first = cpumask_first(pol->related_cpus);
+		seq_printf(m, "cluster=%d cpus=%*pbl cur=%u min=%u max=%u cap_orig=%lu therm_pressure=%lu\n",
+			   clus++, cpumask_pr_args(pol->related_cpus),
+			   pol->cur, pol->min, pol->max,
+			   arch_scale_cpu_capacity(first),
+			   arch_scale_thermal_pressure(first));
+		cpufreq_cpu_put(pol);
+	}
+	return 0;
+}
+
+static int uag_game_show(struct seq_file *m, void *unused)
+{
+	seq_printf(m, "%u\n", READ_ONCE(uag_game_scene));
+	return 0;
+}
+
+static int uag_game_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, uag_game_show, NULL);
+}
+
+static ssize_t uag_game_write(struct file *file, const char __user *buf,
+			      size_t count, loff_t *pos)
+{
+	char text[16];
+	u32 val;
+
+	if (!uad_set_privileged())
+		return -EPERM;
+	if (!count || count >= sizeof(text))
+		return -EINVAL;
+	if (copy_from_user(text, buf, count))
+		return -EFAULT;
+	if (memchr(text, '\0', count))
+		return -EINVAL;
+	text[count] = '\0';
+	if (kstrtou32(strim(text), 10, &val) || val > 1)
+		return -EINVAL;
+	WRITE_ONCE(uag_game_scene, val);
+	return count;
+}
+
+static const struct proc_ops uag_game_ops = {
+	.proc_open = uag_game_open,
+	.proc_read = seq_read,
+	.proc_write = uag_game_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
 static void uad_cleanup(void)
 {
 	if (uad_input_registered) {
 		input_unregister_handler(&uad_touch_handler);
 		uad_input_registered = false;
 	}
+	proc_remove(uag_tl_entry);
+	proc_remove(uag_game_entry);
+	proc_remove(uag_cap_entry);
+	proc_remove(uag_dir);
+	uag_tl_entry = uag_game_entry = uag_cap_entry = uag_dir = NULL;
 	proc_remove(uad_opp_entry);
 	proc_remove(uad_touch_entry);
 	proc_remove(uad_status_entry);
@@ -407,6 +536,21 @@ static int __init uad_init(void)
 	if (!uad_opp_entry)
 		goto fail;
 	proc_set_user(uad_opp_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+
+	uag_dir = proc_mkdir("uag", NULL);
+	if (!uag_dir)
+		goto fail;
+	uag_cap_entry = proc_create_single("pd_capacity_tbl", 0444, uag_dir, uag_pd_cap_show);
+	if (!uag_cap_entry)
+		goto fail;
+	uag_game_entry = proc_create("is_game_scene", 0660, uag_dir, &uag_game_ops);
+	if (!uag_game_entry)
+		goto fail;
+	proc_set_user(uag_game_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	uag_tl_entry = proc_create_single("multi_tl_stat", 0440, uag_dir, uag_multi_tl_show);
+	if (!uag_tl_entry)
+		goto fail;
+	proc_set_user(uag_tl_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
 	ret = input_register_handler(&uad_touch_handler);
 	if (!ret)

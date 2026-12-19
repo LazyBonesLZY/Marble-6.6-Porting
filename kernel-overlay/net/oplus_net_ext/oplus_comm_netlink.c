@@ -552,6 +552,72 @@ int comm_nl_pack_speed_rsp(const struct dpi_msg_header *hdr,
 	return COMM_NETLINK_SUCC;
 }
 
+static size_t pb_game_delay_item_size(const struct wzry_delay_item *it)
+{
+	size_t sz = pb_field_varint_size(1, it->timestamp) +
+		    pb_field_varint_size(2, it->rx_ip_delay) +
+		    pb_field_varint_size(3, it->rx_udp_delay) +
+		    pb_field_varint_size(4, it->rx_user_delay) +
+		    pb_field_varint_size(5, it->tx_udp_delay) +
+		    pb_field_varint_size(6, it->tx_ip_delay) +
+		    pb_field_varint_size(7, it->tx_sched_delay) +
+		    pb_field_varint_size(8, it->down_packets) +
+		    pb_field_varint_size(9, it->up_packets);
+	u32 j;
+
+	for (j = 0; j < WZRY_DOWN_MAX_COUNT; j++)
+		sz += pb_field_varint_size(10, it->down_delay_max[j]);
+	return sz;
+}
+
+int comm_nl_pack_game_delay_rsp(const struct dpi_msg_header *hdr,
+				const struct wzry_delay_item *items, u32 count,
+				u8 **out_buf, u32 *out_len)
+{
+	struct dpi_msg_header rh = *hdr;
+	size_t hlen, rsp_len = 0, total, n;
+	u32 i, j;
+	u8 *buf;
+
+	rh.ret_code = COMM_NETLINK_SUCC;
+	hlen = pb_header_size(&rh);
+	for (i = 0; i < count; i++) {
+		size_t ilen = pb_game_delay_item_size(&items[i]);
+
+		rsp_len += 1 + pb_varint_size(ilen) + ilen;
+	}
+	total = 1 + pb_varint_size(hlen) + hlen +
+		pb_varint_size((13ULL << 3) | 2) + pb_varint_size(rsp_len) +
+		rsp_len;
+	buf = kmalloc(total, GFP_ATOMIC);
+	if (!buf)
+		return COMM_NETLINK_ERR_MEMORY;
+	n = pb_write_header_field(buf, &rh);
+	n += pb_write_varint(buf + n, (13ULL << 3) | 2);
+	n += pb_write_varint(buf + n, rsp_len);
+	for (i = 0; i < count; i++) {
+		size_t ilen = pb_game_delay_item_size(&items[i]);
+
+		n += pb_write_varint(buf + n, (1ULL << 3) | 2);
+		n += pb_write_varint(buf + n, ilen);
+		n += pb_write_field_varint(buf + n, 1, items[i].timestamp);
+		n += pb_write_field_varint(buf + n, 2, items[i].rx_ip_delay);
+		n += pb_write_field_varint(buf + n, 3, items[i].rx_udp_delay);
+		n += pb_write_field_varint(buf + n, 4, items[i].rx_user_delay);
+		n += pb_write_field_varint(buf + n, 5, items[i].tx_udp_delay);
+		n += pb_write_field_varint(buf + n, 6, items[i].tx_ip_delay);
+		n += pb_write_field_varint(buf + n, 7, items[i].tx_sched_delay);
+		n += pb_write_field_varint(buf + n, 8, items[i].down_packets);
+		n += pb_write_field_varint(buf + n, 9, items[i].up_packets);
+		for (j = 0; j < WZRY_DOWN_MAX_COUNT; j++)
+			n += pb_write_field_varint(buf + n, 10,
+						   items[i].down_delay_max[j]);
+	}
+	*out_buf = buf;
+	*out_len = (u32)n;
+	return COMM_NETLINK_SUCC;
+}
+
 /* Request & notify registries */
 
 int comm_nl_register_request(u32 event_id, comm_nl_req_cb cb,

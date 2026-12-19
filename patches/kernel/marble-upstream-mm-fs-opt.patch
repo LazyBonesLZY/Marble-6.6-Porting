@@ -1,0 +1,54 @@
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index c7afbf5..29c1204 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2596,6 +2596,25 @@ static __always_inline void update_lru_sizes(struct lruvec *lruvec,
+  *
+  * returns how many pages were moved onto *@dst.
+  */
++#ifdef CONFIG_CMA
++/*
++ * Backport of Linux 6.12 skip_cma(): skip scanning/isolating CMA folios
++ * during non-movable direct reclaim where CMA pages cannot satisfy the
++ * allocation, reducing wasted reclaim effort and allocation stall latency.
++ */
++static bool skip_cma(struct folio *folio, struct scan_control *sc)
++{
++	return !current_is_kswapd() &&
++	       gfp_migratetype(sc->gfp_mask) != MIGRATE_MOVABLE &&
++	       get_pageblock_migratetype(&folio->page) == MIGRATE_CMA;
++}
++#else
++static bool skip_cma(struct folio *folio, struct scan_control *sc)
++{
++	return false;
++}
++#endif
++
+ static unsigned long isolate_lru_folios(unsigned long nr_to_scan,
+ 		struct lruvec *lruvec, struct list_head *dst,
+ 		unsigned long *nr_scanned, struct scan_control *sc,
+@@ -2627,7 +2646,8 @@ static unsigned long isolate_lru_folios(unsigned long nr_to_scan,
+ 		nr_pages = folio_nr_pages(folio);
+ 		total_scan += nr_pages;
+ 
+-		if (folio_zonenum(folio) > sc->reclaim_idx) {
++		if (folio_zonenum(folio) > sc->reclaim_idx ||
++		    skip_cma(folio, sc)) {
+ 			nr_skipped[folio_zonenum(folio)] += nr_pages;
+ 			move_to = &folios_skipped;
+ 			goto move;
+@@ -3285,10 +3305,10 @@ static void prepare_scan_count(pg_data_t *pgdat, struct scan_control *sc)
+ 	target_lruvec = mem_cgroup_lruvec(sc->target_mem_cgroup, pgdat);
+ 
+ 	/*
+-	 * Flush the memory cgroup stats, so that we read accurate per-memcg
+-	 * lruvec stats for heuristics.
++	 * Backport of Linux 6.12 rate-limited memcg stats flush to avoid
++	 * global rstat lock contention on contended reclaim paths.
+ 	 */
+-	mem_cgroup_flush_stats(sc->target_mem_cgroup);
++	mem_cgroup_flush_stats_ratelimited(sc->target_mem_cgroup);
+ 
+ 	/*
+ 	 * Determine the scan balance between anon and file LRUs.

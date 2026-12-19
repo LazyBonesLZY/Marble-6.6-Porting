@@ -7,7 +7,9 @@
  */
 #include <linux/cred.h>
 #include <linux/hash.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/cputime.h>
@@ -22,6 +24,9 @@
 #define SI_HOT_BUCKETS	8U
 #define SI_HOT_WAYS	4U
 #define SI_HOT_SLOTS	(SI_HOT_BUCKETS * SI_HOT_WAYS)
+#define SI_LAT_BUCKETS	64U
+#define SI_LAT_WAYS	4U
+#define SI_LAT_HIST_NR	8U
 
 struct si_cpu_stat {
 	u64 switches;
@@ -29,6 +34,23 @@ struct si_cpu_stat {
 	u64 runtime_ns;
 	u64 last_switch_ns;
 	u64 max_slice_ns;
+};
+
+struct si_lat_cpu_stat {
+	u64 samples;
+	u64 over_thresh;
+	u64 max_ns;
+	u64 hist[SI_LAT_HIST_NR];
+};
+
+struct si_wake_slot {
+	pid_t pid;
+	u64 wake_ns;
+};
+
+struct si_wake_bucket {
+	spinlock_t lock;
+	struct si_wake_slot ways[SI_LAT_WAYS];
 };
 
 struct si_hot_entry {
@@ -44,11 +66,17 @@ struct si_hot_bucket {
 };
 
 static DEFINE_PER_CPU(struct si_cpu_stat, si_cpu_stats);
+static DEFINE_PER_CPU(struct si_lat_cpu_stat, si_lat_stats);
 static struct si_hot_bucket si_hot_buckets[SI_HOT_BUCKETS];
+static struct si_wake_bucket si_wake_buckets[SI_LAT_BUCKETS];
+static DEFINE_MUTEX(si_lat_lock);
 static bool si_enabled = true;
+static bool si_lat_enabled;
+static bool si_lat_hooked;
+static unsigned int si_lat_thresh_ms = 10;
 static bool si_hooked;
 static struct proc_dir_entry *si_dir;
-static struct proc_dir_entry *si_entries[5];
+static struct proc_dir_entry *si_entries[8];
 
 enum si_node {
 	SI_VERSION = 0,
@@ -56,12 +84,152 @@ enum si_node {
 	SI_CPU_LOADING,
 	SI_SCHED_STAT,
 	SI_HOT_THREADS,
+	SI_SCHED_LATENCY,
+	SI_SCHED_LATENCY_THRESH,
+	SI_LATENCY_DIST,
 };
 
 bool si_privileged(void)
 {
 	return uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
 	       uid_eq(current_uid(), KUIDT_INIT(1000));
+}
+
+static void si_on_sched_waking(void *unused, struct task_struct *p)
+{
+	struct si_wake_bucket *bkt;
+	struct si_wake_slot *slot = NULL, *oldest = NULL;
+	unsigned long flags;
+	u64 now;
+	int i;
+
+	if (!READ_ONCE(si_lat_enabled) || !p || !p->pid)
+		return;
+	now = ktime_get_mono_fast_ns();
+	bkt = &si_wake_buckets[hash_32((u32)p->pid, 6)];
+	if (!spin_trylock_irqsave(&bkt->lock, flags))
+		return;
+	for (i = 0; i < SI_LAT_WAYS; i++) {
+		struct si_wake_slot *s = &bkt->ways[i];
+
+		if (s->pid == p->pid) {
+			slot = s;
+			break;
+		}
+		if (!slot && !s->pid)
+			slot = s;
+		if (!oldest || s->wake_ns < oldest->wake_ns)
+			oldest = s;
+	}
+	if (!slot)
+		slot = oldest;
+	slot->pid = p->pid;
+	slot->wake_ns = now;
+	spin_unlock_irqrestore(&bkt->lock, flags);
+}
+
+static void si_lat_record_switch(struct task_struct *next)
+{
+	struct si_wake_bucket *bkt;
+	struct si_lat_cpu_stat *ls;
+	unsigned long flags;
+	u64 now, wake_ns = 0, delta, thresh_ns;
+	unsigned int idx;
+	int i;
+
+	if (!next || !next->pid)
+		return;
+	bkt = &si_wake_buckets[hash_32((u32)next->pid, 6)];
+	if (!spin_trylock_irqsave(&bkt->lock, flags))
+		return;
+	for (i = 0; i < SI_LAT_WAYS; i++) {
+		if (bkt->ways[i].pid == next->pid) {
+			wake_ns = bkt->ways[i].wake_ns;
+			bkt->ways[i].pid = 0;
+			bkt->ways[i].wake_ns = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&bkt->lock, flags);
+	if (!wake_ns)
+		return;
+	now = ktime_get_mono_fast_ns();
+	if (now <= wake_ns)
+		return;
+	delta = now - wake_ns;
+	if (delta > 10ULL * NSEC_PER_SEC)
+		return;
+	ls = this_cpu_ptr(&si_lat_stats);
+	ls->samples++;
+	if (delta > ls->max_ns)
+		ls->max_ns = delta;
+	thresh_ns = (u64)READ_ONCE(si_lat_thresh_ms) * NSEC_PER_MSEC;
+	if (thresh_ns && delta >= thresh_ns)
+		ls->over_thresh++;
+	if (delta < NSEC_PER_MSEC)
+		idx = 0;
+	else if (delta < 2ULL * NSEC_PER_MSEC)
+		idx = 1;
+	else if (delta < 4ULL * NSEC_PER_MSEC)
+		idx = 2;
+	else if (delta < 8ULL * NSEC_PER_MSEC)
+		idx = 3;
+	else if (delta < 16ULL * NSEC_PER_MSEC)
+		idx = 4;
+	else if (delta < 32ULL * NSEC_PER_MSEC)
+		idx = 5;
+	else if (delta < 64ULL * NSEC_PER_MSEC)
+		idx = 6;
+	else
+		idx = 7;
+	ls->hist[idx]++;
+}
+
+static void si_lat_reset(void)
+{
+	unsigned long flags;
+	int i, cpu;
+
+	for (i = 0; i < SI_LAT_BUCKETS; i++) {
+		spin_lock_irqsave(&si_wake_buckets[i].lock, flags);
+		memset(si_wake_buckets[i].ways, 0, sizeof(si_wake_buckets[i].ways));
+		spin_unlock_irqrestore(&si_wake_buckets[i].lock, flags);
+	}
+	for_each_possible_cpu(cpu)
+		memset(&per_cpu(si_lat_stats, cpu), 0, sizeof(struct si_lat_cpu_stat));
+}
+
+static int si_lat_set_enabled(bool on)
+{
+	int ret = 0;
+
+	mutex_lock(&si_lat_lock);
+	if (on == si_lat_enabled) {
+		mutex_unlock(&si_lat_lock);
+		return 0;
+	}
+	if (on) {
+		si_lat_reset();
+		if (!si_lat_hooked) {
+			ret = register_trace_sched_waking(si_on_sched_waking, NULL);
+			if (ret) {
+				mutex_unlock(&si_lat_lock);
+				return ret;
+			}
+			si_lat_hooked = true;
+		}
+		WRITE_ONCE(si_lat_enabled, true);
+	} else {
+		WRITE_ONCE(si_lat_enabled, false);
+		if (si_lat_hooked) {
+			unregister_trace_sched_waking(si_on_sched_waking, NULL);
+			tracepoint_synchronize_unregister();
+			si_lat_hooked = false;
+		}
+		si_lat_reset();
+	}
+	mutex_unlock(&si_lat_lock);
+	return 0;
 }
 
 static void si_on_sched_switch(void *unused, bool preempt,
@@ -72,6 +240,8 @@ static void si_on_sched_switch(void *unused, bool preempt,
 	struct si_cpu_stat *st;
 	u64 now, delta;
 
+	if (unlikely(READ_ONCE(si_lat_enabled)))
+		si_lat_record_switch(next);
 	if (!READ_ONCE(si_enabled))
 		return;
 	st = this_cpu_ptr(&si_cpu_stats);
@@ -189,6 +359,41 @@ static int si_show(struct seq_file *m, void *unused)
 		kfree(snap);
 		break;
 	}
+	case SI_SCHED_LATENCY: {
+		u64 samples = 0, over = 0, max_ns = 0;
+
+		for_each_possible_cpu(cpu) {
+			const struct si_lat_cpu_stat *ls = &per_cpu(si_lat_stats, cpu);
+
+			samples += READ_ONCE(ls->samples);
+			over += READ_ONCE(ls->over_thresh);
+			max_ns = max(max_ns, READ_ONCE(ls->max_ns));
+		}
+		seq_printf(m, "enabled=%u thresh_ms=%u samples=%llu max_us=%llu over_thresh=%llu\n",
+			   READ_ONCE(si_lat_enabled), READ_ONCE(si_lat_thresh_ms),
+			   samples, div_u64(max_ns, 1000), over);
+		break;
+	}
+	case SI_SCHED_LATENCY_THRESH:
+		seq_printf(m, "%u\n", READ_ONCE(si_lat_thresh_ms));
+		break;
+	case SI_LATENCY_DIST: {
+		static const char * const labels[SI_LAT_HIST_NR] = {
+			"<1ms", "1-2ms", "2-4ms", "4-8ms",
+			"8-16ms", "16-32ms", "32-64ms", ">=64ms",
+		};
+		u64 sum[SI_LAT_HIST_NR] = {};
+
+		for_each_possible_cpu(cpu) {
+			const struct si_lat_cpu_stat *ls = &per_cpu(si_lat_stats, cpu);
+
+			for (i = 0; i < SI_LAT_HIST_NR; i++)
+				sum[i] += READ_ONCE(ls->hist[i]);
+		}
+		for (i = 0; i < SI_LAT_HIST_NR; i++)
+			seq_printf(m, "%-8s %llu\n", labels[i], sum[i]);
+		break;
+	}
 	}
 	return 0;
 }
@@ -204,7 +409,8 @@ static ssize_t si_write(struct file *f, const char __user *buf, size_t n, loff_t
 	char text[16];
 	unsigned int val;
 
-	if (!si_privileged() || node != SI_ENABLE)
+	if (!si_privileged() ||
+	    (node != SI_ENABLE && node != SI_SCHED_LATENCY && node != SI_SCHED_LATENCY_THRESH))
 		return -EPERM;
 	if (!n || n >= sizeof(text))
 		return -EINVAL;
@@ -213,8 +419,21 @@ static ssize_t si_write(struct file *f, const char __user *buf, size_t n, loff_t
 	if (memchr(text, 0, n))
 		return -EINVAL;
 	text[n] = '\0';
-	if (kstrtouint(strim(text), 10, &val) || val > 1)
+	if (kstrtouint(strim(text), 10, &val))
 		return -EINVAL;
+	if (node == SI_SCHED_LATENCY_THRESH) {
+		if (val < 1 || val > 5000)
+			return -EINVAL;
+		WRITE_ONCE(si_lat_thresh_ms, val);
+		return n;
+	}
+	if (val > 1)
+		return -EINVAL;
+	if (node == SI_SCHED_LATENCY) {
+		int ret = si_lat_set_enabled(val != 0);
+
+		return ret ? ret : n;
+	}
 	WRITE_ONCE(si_enabled, val != 0);
 	return n;
 }
@@ -242,6 +461,7 @@ static void schedinfo_cleanup(void)
 	proc_remove(si_dir);
 	si_dir = NULL;
 	WRITE_ONCE(si_enabled, false);
+	si_lat_set_enabled(false);
 	if (si_hooked) {
 		unregister_trace_sched_stat_runtime(si_on_stat_runtime, NULL);
 		unregister_trace_sched_switch(si_on_sched_switch, NULL);
@@ -252,25 +472,32 @@ static void schedinfo_cleanup(void)
 
 static int __init schedinfo_init(void)
 {
-	static const char * const names[5] = {
+	static const char * const names[8] = {
 		[SI_VERSION] = "version",
 		[SI_ENABLE] = "enable",
 		[SI_CPU_LOADING] = "cpu_loading",
 		[SI_SCHED_STAT] = "sched_stat",
 		[SI_HOT_THREADS] = "hot_threads",
+		[SI_SCHED_LATENCY] = "sched_latency",
+		[SI_SCHED_LATENCY_THRESH] = "sched_latency_thresh",
+		[SI_LATENCY_DIST] = "latency_dist",
 	};
 	unsigned long i;
 	int ret;
 
 	for (i = 0; i < SI_HOT_BUCKETS; i++)
 		spin_lock_init(&si_hot_buckets[i].lock);
+	for (i = 0; i < SI_LAT_BUCKETS; i++)
+		spin_lock_init(&si_wake_buckets[i].lock);
 
 	si_dir = proc_mkdir("oplus_sched_info", NULL);
 	if (!si_dir)
 		return -ENOMEM;
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
-		si_entries[i] = proc_create_data(names[i],
-						 i == SI_ENABLE ? 0660 : 0440,
+		umode_t mode = (i == SI_ENABLE || i == SI_SCHED_LATENCY ||
+				i == SI_SCHED_LATENCY_THRESH) ? 0660 : 0440;
+
+		si_entries[i] = proc_create_data(names[i], mode,
 						 si_dir, &si_ops, (void *)i);
 		if (!si_entries[i]) {
 			ret = -ENOMEM;

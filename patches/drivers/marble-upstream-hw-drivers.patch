@@ -1,0 +1,282 @@
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+@@ -523,8 +523,10 @@
+ 	int smooth_level;
+ 	int sensitive_level;
+ 	int charger_mode;
++	int palm_mode;
+ 	bool configured;
+ 	bool charger_configured;
++	bool palm_configured;
+ 	bool paused;
+ 	bool updating;
+ };
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -487,6 +487,33 @@
+ 	return 0;
+ }
+ 
++#define GOODIX_MARBLE_PALM_CMD 0x70
++
++/* Verified against Marble 5.10 goodix_9916r/goodix_brl_hw.c:brl_palm_on(). */
++static int goodix_palm_apply(struct goodix_ts_core *cd, int on)
++{
++	struct goodix_game_state *game = &cd->game;
++	struct goodix_ts_cmd cmd = {
++		.len = 5,
++		.cmd = GOODIX_MARBLE_PALM_CMD,
++		.data = { on ? 1 : 0 },
++	};
++	int ret;
++
++	if (!game->dir || cd->init_stage != CORE_INIT_STAGE2)
++		return -ENODEV;
++	if (game->paused || game->updating || atomic_read(&cd->suspended) ||
++	    !cd->power_on || !atomic_read(&cd->irq_enabled))
++		return -EBUSY;
++
++	ret = cd->hw_ops->send_cmd(cd, &cmd);
++	if (ret)
++		return ret;
++	game->palm_mode = on ? 1 : 0;
++	game->palm_configured = true;
++	return 0;
++}
++
+ static void goodix_game_restore(struct goodix_ts_core *cd)
+ {
+ 	struct goodix_game_state *game = &cd->game;
+@@ -504,6 +531,11 @@
+ 		if (ret)
+ 			ts_err("failed to restore charger mode: %d", ret);
+ 	}
++	if (game->palm_configured) {
++		ret = goodix_palm_apply(cd, game->palm_mode);
++		if (ret)
++			ts_err("failed to restore palm mode: %d", ret);
++	}
+ }
+ 
+ static ssize_t goodix_game_read(struct file *file, char __user *buf,
+@@ -1019,6 +1051,76 @@
+ 	.proc_lseek = default_llseek,
+ };
+ 
++static ssize_t goodix_palm_read(struct file *file, char __user *buf,
++				size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val;
++
++	mutex_lock(&cd->game.lock);
++	val = cd->game.palm_mode;
++	mutex_unlock(&cd->game.lock);
++	return goodix_param_read(file, buf, count, pos, val);
++}
++
++static ssize_t goodix_palm_write(struct file *file, const char __user *buf,
++				 size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val, ret;
++
++	ret = goodix_parse_proc_int(buf, count, &val);
++	if (ret || val < 0 || val > 1)
++		return ret ? ret : -EINVAL;
++	mutex_lock(&cd->game.lock);
++	ret = goodix_palm_apply(cd, val);
++	mutex_unlock(&cd->game.lock);
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct proc_ops goodix_palm_ops = {
++	.proc_read = goodix_palm_read,
++	.proc_write = goodix_palm_write,
++	.proc_lseek = default_llseek,
++};
++
++static ssize_t goodix_irq_depth_read(struct file *file, char __user *buf,
++				     size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++
++	return goodix_param_read(file, buf, count, pos,
++				 atomic_read(&cd->irq_enabled) ? 0 : 1);
++}
++
++static const struct proc_ops goodix_irq_depth_ops = {
++	.proc_read = goodix_irq_depth_read,
++	.proc_lseek = default_llseek,
++};
++
++static ssize_t goodix_tp_fw_version_read(struct file *file, char __user *buf,
++					 size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	struct goodix_fw_version fw;
++	char line[64];
++	int len;
++
++	mutex_lock(&cd->game.lock);
++	fw = cd->tp_version;
++	mutex_unlock(&cd->game.lock);
++	len = scnprintf(line, sizeof(line), "patch_pid:%.*s\npatch_vid:%02x%02x%02x%02x\nsensorid:%d\n",
++			(int)sizeof(fw.patch_pid), fw.patch_pid,
++			fw.patch_vid[0], fw.patch_vid[1],
++			fw.patch_vid[2], fw.patch_vid[3], fw.sensor_id);
++	return simple_read_from_buffer(buf, count, pos, line, len);
++}
++
++static const struct proc_ops goodix_tp_fw_version_ops = {
++	.proc_read = goodix_tp_fw_version_read,
++	.proc_lseek = default_llseek,
++};
++
+ static void goodix_game_init(struct goodix_ts_core *cd)
+ {
+ 	struct device_node *np = cd->bus->dev->of_node;
+@@ -1066,6 +1168,7 @@
+ 			bool sys_rw;
+ 		} entries[] = {
+ 			{ "game_switch_enable", 0660, &goodix_game_ops, true },
++			{ "game_mode", 0660, &goodix_game_ops, true },
+ 			{ "oplus_tp_direction", 0660, &goodix_direction_ops, true },
+ 			{ "double_tap_enable", 0660, &goodix_double_tap_ops, true },
+ 			{ "fp_enable", 0660, &goodix_fp_ops, true },
+@@ -1076,6 +1179,9 @@
+ 			{ "report_rate", 0660, &goodix_report_rate_ops, true },
+ 			{ "high_frame_rate", 0660, &goodix_hfr_ops, true },
+ 			{ "charger_mode", 0660, &goodix_charger_mode_ops, true },
++			{ "palm_sensor", 0660, &goodix_palm_ops, true },
++			{ "irq_depth", 0444, &goodix_irq_depth_ops, false },
++			{ "tp_fw_version", 0444, &goodix_tp_fw_version_ops, false },
+ 			{ "tp_fw_update", 0444, &goodix_tp_fw_update_ops, false },
+ 		};
+ 		size_t i;
+@@ -1108,6 +1214,7 @@
+ 	cd->game.dir = NULL;
+ 	cd->game.configured = false;
+ 	cd->game.charger_configured = false;
++	cd->game.palm_configured = false;
+ 	mutex_unlock(&cd->game.lock);
+ 	proc_remove(dir);
+ }
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+@@ -478,6 +478,101 @@
+ 	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
+ }
+ 
++static struct kobj_attribute osc_attr =
++	__ATTR(osc, 0444, dynamic_dsi_clock_show, NULL);
++
++static ssize_t dynamic_fps_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	struct dsi_panel *panel;
++	unsigned long flags;
++	u32 fps = 0;
++	bool bound;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	bound = oplus_primary != NULL;
++	if (bound) {
++		panel = READ_ONCE(oplus_primary->panel);
++		if (panel && panel->cur_mode)
++			fps = READ_ONCE(panel->cur_mode->timing.refresh_rate);
++		if (!fps && oplus_primary_timing.valid)
++			fps = oplus_primary_timing.rate;
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++
++	if (!bound)
++		return -ENODEV;
++	if (!fps)
++		return -ENODATA;
++	return sysfs_emit(buf, "%u\n", fps);
++}
++static struct kobj_attribute dynamic_fps_attr = __ATTR_RO(dynamic_fps);
++static struct kobj_attribute fps_attr =
++	__ATTR(fps, 0444, dynamic_fps_show, NULL);
++
++static ssize_t brightness_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	struct dsi_panel *panel;
++	unsigned long flags;
++	int val = -ENODEV;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary) {
++		panel = READ_ONCE(oplus_primary->panel);
++		if (panel)
++			val = (int)READ_ONCE(panel->bl_config.brightness);
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	return val < 0 ? val : sysfs_emit(buf, "%d\n", val);
++}
++static struct kobj_attribute brightness_attr = __ATTR_RO(brightness);
++
++static ssize_t max_brightness_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	struct dsi_panel *panel;
++	unsigned long flags;
++	int val = -ENODEV;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary) {
++		panel = READ_ONCE(oplus_primary->panel);
++		if (panel)
++			val = (int)READ_ONCE(panel->bl_config.bl_max_level);
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	return val < 0 ? val : sysfs_emit(buf, "%d\n", val);
++}
++static struct kobj_attribute max_brightness_attr = __ATTR_RO(max_brightness);
++
++static struct kobj_attribute dimlayer_bl_en_attr =
++	__ATTR(dimlayer_bl_en, 0660, dc_dimming_show, dc_dimming_store);
++
++static ssize_t flatmode_check_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	struct dsi_panel *panel;
++	bool enabled = false;
++	int rc = -ENODEV;
++
++	mutex_lock(&oplus_display_lifecycle);
++	if (oplus_primary && oplus_primary->panel) {
++		panel = oplus_primary->panel;
++		mutex_lock(&panel->panel_lock);
++		rc = dsi_panel_mi_flat_status(panel, &enabled);
++		mutex_unlock(&panel->panel_lock);
++	}
++	mutex_unlock(&oplus_display_lifecycle);
++
++	if (rc == -EOPNOTSUPP) {
++		enabled = false;
++		rc = 0;
++	}
++	return rc ? rc : sysfs_emit(buf, "%u\n", enabled);
++}
++static struct kobj_attribute flatmode_check_attr = __ATTR_RO(flatmode_check);
++
+ static struct attribute *oplus_display_attrs[] = {
+ 	&power_status_attr.attr,
+ 	&dump_info_attr.attr,
+@@ -491,6 +586,13 @@
+ 	&panel_serial_number_attr.attr,
+ 	&panel_id_attr.attr,
+ 	&dynamic_dsi_clock_attr.attr,
++	&osc_attr.attr,
++	&dynamic_fps_attr.attr,
++	&fps_attr.attr,
++	&brightness_attr.attr,
++	&max_brightness_attr.attr,
++	&dimlayer_bl_en_attr.attr,
++	&flatmode_check_attr.attr,
+ 	&mipi_hopping_attr.attr,
+ 	NULL,
+ };

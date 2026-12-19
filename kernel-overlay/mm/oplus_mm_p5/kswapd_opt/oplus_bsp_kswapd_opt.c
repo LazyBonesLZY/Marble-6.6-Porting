@@ -42,6 +42,7 @@ static atomic64_t masked_kswapd_cnt = ATOMIC64_INIT(0);
 static struct proc_dir_entry *mask_reclaim_entry;
 static struct proc_dir_entry *mask_kswapd_entry;
 static struct proc_dir_entry *slowpath_entry;
+static struct proc_dir_entry *cpu_mode_entry;
 
 static bool kopt_allowed(void)
 {
@@ -242,6 +243,49 @@ static void apply_kswapd_affinity(bool restore_all)
 	pgdat_kswapd_unlock(pgdat);
 }
 
+static int cpu_mode_show(struct seq_file *m, void *v)
+{
+	pg_data_t *pgdat = NODE_DATA(0);
+
+	seq_printf(m, "mode: %u\n", READ_ONCE(kswapd_cpu_mode));
+	if (pgdat) {
+		pgdat_kswapd_lock(pgdat);
+		if (pgdat->kswapd)
+			seq_printf(m, "cpus: %*pbl\n",
+				   cpumask_pr_args(pgdat->kswapd->cpus_ptr));
+		pgdat_kswapd_unlock(pgdat);
+	}
+	return 0;
+}
+
+static int cpu_mode_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, cpu_mode_show, NULL);
+}
+
+static ssize_t cpu_mode_write(struct file *file, const char __user *buf,
+			      size_t count, loff_t *ppos)
+{
+	int val, ret;
+
+	ret = parse_int_user(buf, count, &val);
+	if (ret)
+		return ret;
+	if (val < 0 || val > 2)
+		return -EINVAL;
+	WRITE_ONCE(kswapd_cpu_mode, (unsigned int)val);
+	apply_kswapd_affinity(false);
+	return count;
+}
+
+static const struct proc_ops cpu_mode_ops = {
+	.proc_open	= cpu_mode_open,
+	.proc_read	= seq_read,
+	.proc_write	= cpu_mode_write,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
 static int __init oplus_kswapd_opt_init(void)
 {
 	int ret;
@@ -265,16 +309,21 @@ static int __init oplus_kswapd_opt_init(void)
 	slowpath_entry = proc_create_single("kswapd_slowpath_orders", 0444,
 					    oplus_mem_proc_dir,
 					    slowpath_orders_show);
-	if (!mask_reclaim_entry || !mask_kswapd_entry || !slowpath_entry) {
+	cpu_mode_entry = proc_create("kswapd_cpu_mode", 0660,
+				     oplus_mem_proc_dir, &cpu_mode_ops);
+	if (!mask_reclaim_entry || !mask_kswapd_entry || !slowpath_entry ||
+	    !cpu_mode_entry) {
 		ret = -ENOMEM;
 		goto err_proc;
 	}
 	proc_set_user(mask_reclaim_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	proc_set_user(mask_kswapd_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	proc_set_user(cpu_mode_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	apply_kswapd_affinity(false);
 	return 0;
 
 err_proc:
+	proc_remove(cpu_mode_entry);
 	proc_remove(slowpath_entry);
 	proc_remove(mask_kswapd_entry);
 	proc_remove(mask_reclaim_entry);
@@ -290,6 +339,7 @@ err_h1:
 static void __exit oplus_kswapd_opt_exit(void)
 {
 	apply_kswapd_affinity(true);
+	proc_remove(cpu_mode_entry);
 	proc_remove(slowpath_entry);
 	proc_remove(mask_kswapd_entry);
 	proc_remove(mask_reclaim_entry);

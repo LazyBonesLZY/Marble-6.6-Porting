@@ -1,0 +1,143 @@
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -1860,6 +1860,68 @@
+ }
+ static DEVICE_ATTR_RO(batt_vol);
+ 
++static ssize_t batt_current_now_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
++				   BATT_CURR_NOW, &val);
++	if (rc < 0)
++		return rc;
++	return sysfs_emit(buf, "%d\n", (s32)val / 1000);
++}
++static DEVICE_ATTR_RO(batt_current_now);
++
++static ssize_t battery_health_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY],
++				   BATT_HEALTH, &val);
++	if (rc < 0)
++		return rc;
++	return sysfs_emit(buf, "%u\n", val);
++}
++static DEVICE_ATTR_RO(battery_health);
++
++/* Safe pass-through to Xiaomi's native smart/night charging no-charge gate.
++ * Never weakens PMIC OVP/OCP/JEITA/NTC or thermal limits. */
++static ssize_t night_charging_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++				   XM_PROP_NIGHT_CHARGING, &val);
++	if (rc < 0)
++		return rc;
++	return sysfs_emit(buf, "%u\n", !!val);
++}
++
++static ssize_t night_charging_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	bool en;
++	int rc;
++
++	if (kstrtobool(buf, &en))
++		return -EINVAL;
++	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++				XM_PROP_NIGHT_CHARGING, en ? 1 : 0);
++	return rc < 0 ? rc : (ssize_t)count;
++}
++static DEVICE_ATTR(night_charging, 0660, night_charging_show, night_charging_store);
++
+ /*
+  * Safe Xiaomi firmware navigation/bypass pause: votes FCC=0 in ADSP while
+  * keeping all PMIC OVP/OCP/JEITA/NTC safety loops intact. Charging resumes
+@@ -2246,6 +2308,9 @@
+ 	&dev_attr_ui_soc.attr,
+ 	&dev_attr_batt_temp.attr,
+ 	&dev_attr_batt_vol.attr,
++	&dev_attr_batt_current_now.attr,
++	&dev_attr_battery_health.attr,
++	&dev_attr_night_charging.attr,
+ 	&dev_attr_mmi_charging_enable.attr,
+ 	&dev_attr_stop_charging_enable.attr,
+ #ifndef CONFIG_MI_CHARGER_M81
+@@ -2478,6 +2543,51 @@
+ }
+ static DEVICE_ATTR_RO(real_type);
+ 
++static ssize_t usb_online_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
++				   USB_ONLINE, &val);
++	if (rc < 0)
++		return rc;
++	return sysfs_emit(buf, "%u\n", !!val);
++}
++static DEVICE_ATTR_RO(usb_online);
++
++static ssize_t usb_voltage_now_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
++				   USB_VOLT_NOW, &val);
++	if (rc < 0)
++		return rc;
++	return sysfs_emit(buf, "%d\n", (s32)val / 1000);
++}
++static DEVICE_ATTR_RO(usb_voltage_now);
++
++static ssize_t usb_current_now_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
++				   USB_CURR_NOW, &val);
++	if (rc < 0)
++		return rc;
++	return sysfs_emit(buf, "%d\n", (s32)val / 1000);
++}
++static DEVICE_ATTR_RO(usb_current_now);
++
+ static struct attribute *oplus_usb_attrs[] = {
+ 	&dev_attr_typec_cc_orientation.attr,
+ 	&dev_attr_usb_status.attr,
+@@ -2485,6 +2595,9 @@
+ 	&dev_attr_otg_switch.attr,
+ 	&dev_attr_power_role.attr,
+ 	&dev_attr_real_type.attr,
++	&dev_attr_usb_online.attr,
++	&dev_attr_usb_voltage_now.attr,
++	&dev_attr_usb_current_now.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(oplus_usb);

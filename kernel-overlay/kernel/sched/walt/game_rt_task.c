@@ -265,7 +265,14 @@ void game_rt_task_on_frame(u64 until_ns, bool rescue, bool boost)
 	kfree(snap);
 }
 
-enum grt_node { GRT_RT_NUM, GRT_HEAVY, GRT_MULTI_RT, GRT_MULTI_UTIL };
+enum grt_node {
+	GRT_RT_NUM,
+	GRT_HEAVY,
+	GRT_MULTI_RT,
+	GRT_MULTI_UTIL,
+	GRT_MULTI_UTIL_EN,
+	GRT_MULTI_HEAVY,
+};
 
 static int grt_show(struct seq_file *m, void *unused)
 {
@@ -280,6 +287,10 @@ static int grt_show(struct seq_file *m, void *unused)
 		seq_printf(m, "%u\n", READ_ONCE(rt_num_cfg));
 		return 0;
 	}
+	if (node == GRT_MULTI_UTIL_EN) {
+		seq_printf(m, "%u\n", READ_ONCE(multi_task_enabled));
+		return 0;
+	}
 	snap = kmalloc_array(MAX_TRACK_TIDS, sizeof(*snap), GFP_KERNEL);
 	if (!snap)
 		return -ENOMEM;
@@ -292,7 +303,7 @@ static int grt_show(struct seq_file *m, void *unused)
 		snap[n++] = stats[i];
 		if (node == GRT_HEAVY || node == GRT_MULTI_UTIL)
 			stats[i].exec_scale = 0;
-		else
+		else if (node == GRT_MULTI_RT)
 			stats[i].wake_count = 0;
 	}
 	raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
@@ -324,7 +335,7 @@ static ssize_t grt_write(struct file *file, const char __user *buf, size_t count
 	char text[32];
 	u32 val;
 
-	if (!game_opt_privileged() || node != GRT_RT_NUM)
+	if (!game_opt_privileged() || (node != GRT_RT_NUM && node != GRT_MULTI_UTIL_EN))
 		return -EPERM;
 	if (!count || count >= sizeof(text))
 		return -EINVAL;
@@ -333,6 +344,20 @@ static ssize_t grt_write(struct file *file, const char __user *buf, size_t count
 	if (memchr(text, '\0', count))
 		return -EINVAL;
 	text[count] = '\0';
+	if (node == GRT_MULTI_UTIL_EN) {
+		unsigned long flags;
+
+		if (kstrtou32(strim(text), 10, &val) || val > 1)
+			return -EINVAL;
+		raw_spin_lock_irqsave(&rt_stat_lock, flags);
+		WRITE_ONCE(multi_task_enabled, val);
+		if (!val) {
+			tracked_tgid_nr = 0;
+			memset(tracked_tgids, 0, sizeof(tracked_tgids));
+		}
+		raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
+		return count;
+	}
 	if (kstrtou32(strim(text), 10, &val) || val < 1 || val > 8)
 		return -EINVAL;
 	WRITE_ONCE(rt_num_cfg, val);
@@ -453,6 +478,24 @@ int game_rt_task_init(struct proc_dir_entry *root)
 	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
 	e = proc_create("task_ctrl", 0660, multi_dir, &grt_ctrl_ops);
+	if (!e)
+		goto err_multi;
+	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+
+	e = proc_create_data("multi_task_util_enable", 0660, multi_dir,
+			     &grt_ops, (void *)GRT_MULTI_UTIL_EN);
+	if (!e)
+		goto err_multi;
+	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+
+	e = proc_create_data("multi_rt_num", 0660, multi_dir,
+			     &grt_ops, (void *)GRT_RT_NUM);
+	if (!e)
+		goto err_multi;
+	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+
+	e = proc_create_data("multi_heavy_task_info", 0440, multi_dir,
+			     &grt_ops, (void *)GRT_MULTI_HEAVY);
 	if (!e)
 		goto err_multi;
 	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));

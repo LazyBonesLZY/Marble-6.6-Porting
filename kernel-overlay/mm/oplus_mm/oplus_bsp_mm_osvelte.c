@@ -890,12 +890,106 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr, cha
 }
 static struct kobj_attribute osv_stats_attr = __ATTR_RO(stats);
 
+static int osv_ashmem_procinfo_show(struct seq_file *m, void *unused)
+{
+	struct task_struct *p;
+	struct task_struct **tasks;
+	u32 n = 0, i;
+
+	tasks = kcalloc(PROC_MS_MAX_SIZE, sizeof(*tasks), GFP_KERNEL);
+	if (!tasks)
+		return -ENOMEM;
+
+	rcu_read_lock();
+	for_each_process(p) {
+		if (n >= PROC_MS_MAX_SIZE)
+			break;
+		if (p->flags & PF_KTHREAD)
+			continue;
+		get_task_struct(p);
+		tasks[n++] = p;
+	}
+	rcu_read_unlock();
+
+	seq_puts(m, "pid    comm             ashmem_kb\n");
+	for (i = 0; i < n; i++) {
+		struct osv_fd_ctx fctx = { .flags = PROC_MS_ASHMEM };
+		char comm[TASK_COMM_LEN];
+
+		task_lock(tasks[i]);
+		if (tasks[i]->files)
+			iterate_fd(tasks[i]->files, 0, osv_fd_cb, &fctx);
+		task_unlock(tasks[i]);
+		if (fctx.ashmem_bytes) {
+			get_task_comm(comm, tasks[i]);
+			seq_printf(m, "%-6d %-16s %llu\n",
+				   task_tgid_vnr(tasks[i]), comm, fctx.ashmem_bytes >> 10);
+		}
+		put_task_struct(tasks[i]);
+	}
+	kfree(tasks);
+	return 0;
+}
+
+static int osv_config_show(struct seq_file *m, void *unused)
+{
+	seq_printf(m,
+		   "[oplus_bsp_boost_pool]\n  enable: %d\n"
+		   "[oplus_bsp_uxmem_opt]\n  enable: %d\n"
+		   "[oplus_bsp_zram_opt]\n  enable: %d\n"
+		   "[oplus_bsp_kcompressd]\n  enable: %d\n"
+		   "[oplus_bsp_mglru_opt]\n  enable: %d\n"
+		   "[oplus_bsp_file_read_record]\n  enable: %d\n"
+		   "[oplus_bsp_async_reclaim]\n  enable: %d\n"
+		   "[oplus_bsp_proactive_compact]\n  enable: %d\n"
+		   "[oplus_bsp_gloom]\n  enable: %d\n"
+		   "[oplus_bsp_aizerofs]\n  enable: %d\n"
+		   "[oplus_bsp_kswapd_opt]\n  enable: %d\n"
+		   "[oplus_bsp_memleak_detect]\n  enable: %d\n"
+		   "[oplus_bsp_thp_zsmalloc]\n  enable: %d\n",
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_BOOST_POOL),
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_UXMEM_OPT),
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_MM_RECLAIM_EXT),
+		   IS_ENABLED(CONFIG_OPLUS_KCOMPRESSD),
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_MEMLOAD_OPT) && IS_ENABLED(CONFIG_LRU_GEN),
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_FILE_READ_RECORD),
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_ASYNC_RECLAIM),
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_PROACTIVE_COMPACT),
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_GLOOM),
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_AIZEROFS),
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_KSWAPD_OPT),
+		   IS_ENABLED(CONFIG_OPLUS_FEATURE_MEMLEAK_DETECT),
+		   IS_ENABLED(CONFIG_OPLUS_THP_ZSMALLOC));
+	return 0;
+}
+
+static DEFINE_RATELIMIT_STATE(osv_lowmem_log_rl, 10 * HZ, 1);
+
+static ssize_t dump_lowmem_dbg_show(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
+{
+	if (__ratelimit(&osv_lowmem_log_rl)) {
+		struct sysinfo si;
+
+		si_meminfo(&si);
+		si_swapinfo(&si);
+		pr_info("osvelte lowmem_dbg: MemTotal=%lukB MemFree=%lukB SwapTotal=%lukB SwapFree=%lukB GPU=%llukB\n",
+			si.totalram << (PAGE_SHIFT - 10),
+			si.freeram << (PAGE_SHIFT - 10),
+			si.totalswap << (PAGE_SHIFT - 10),
+			si.freeswap << (PAGE_SHIFT - 10),
+			marble_osvelte_gpu_pid_bytes(-1) >> 10);
+	}
+	return sysfs_emit(buf, "dump lowmem dbg info to kernel log\n");
+}
+static struct kobj_attribute dump_lowmem_dbg_attr = __ATTR_RO(dump_lowmem_dbg);
+
 static struct proc_dir_entry *osv_proc_root;
-static struct kobject *oplus_mm_kobj, *osv_kobj, *osv_common_kobj;
+static struct kobject *oplus_mm_kobj, *osv_kobj, *osv_common_kobj, *osv_lowmem_kobj;
 
 static int __init marble_osvelte_init(void)
 {
-	struct proc_dir_entry *dmabuf_dir, *gpu_dir, *e;
+	struct proc_dir_entry *dmabuf_dir, *gpu_dir, *ashmem_dir, *e;
 	int ret;
 
 	osv_log_buf = vmalloc(OSV_LOG_BUF_SIZE);
@@ -913,14 +1007,17 @@ static int __init marble_osvelte_init(void)
 	}
 	dmabuf_dir = proc_mkdir("dma_buf", osv_proc_root);
 	gpu_dir = proc_mkdir("gpu", osv_proc_root);
-	if (!dmabuf_dir || !gpu_dir) {
+	ashmem_dir = proc_mkdir("ashmem", osv_proc_root);
+	if (!dmabuf_dir || !gpu_dir || !ashmem_dir) {
 		ret = -ENOMEM;
 		goto err_proc;
 	}
 	if (!proc_create_single("info", 0444, osv_proc_root, osv_info_show) ||
+	    !proc_create_single("config", 0444, osv_proc_root, osv_config_show) ||
 	    !proc_create_single("lowmem_dbg", 0444, osv_proc_root, osv_lowmem_dbg_show) ||
 	    !proc_create_single("bufinfo", 0444, dmabuf_dir, osv_dmabuf_bufinfo_show) ||
 	    !proc_create_single("procinfo", 0444, dmabuf_dir, osv_dmabuf_procinfo_show) ||
+	    !proc_create_single("procinfo", 0444, ashmem_dir, osv_ashmem_procinfo_show) ||
 	    !proc_create_single("procinfo", 0444, gpu_dir, osv_gpu_procinfo_show)) {
 		ret = -ENOMEM;
 		goto err_proc;
@@ -942,7 +1039,9 @@ static int __init marble_osvelte_init(void)
 	oplus_mm_kobj = kobject_create_and_add("oplus_mm", kernel_kobj);
 	osv_kobj = oplus_mm_kobj ? kobject_create_and_add("osvelte", oplus_mm_kobj) : NULL;
 	osv_common_kobj = osv_kobj ? kobject_create_and_add("common", osv_kobj) : NULL;
-	if (!osv_common_kobj || sysfs_create_file(osv_common_kobj, &osv_stats_attr.attr)) {
+	osv_lowmem_kobj = osv_kobj ? kobject_create_and_add("lowmem_dbg", osv_kobj) : NULL;
+	if (!osv_common_kobj || sysfs_create_file(osv_common_kobj, &osv_stats_attr.attr) ||
+	    !osv_lowmem_kobj || sysfs_create_file(osv_lowmem_kobj, &dump_lowmem_dbg_attr.attr)) {
 		ret = -ENOMEM;
 		goto err_sysfs;
 	}
@@ -964,9 +1063,15 @@ err_dr:
 	unregister_trace_mm_vmscan_direct_reclaim_begin(osv_tp_direct_reclaim, NULL);
 	tracepoint_synchronize_unregister();
 err_sysfs:
+	if (osv_lowmem_kobj) {
+		sysfs_remove_file(osv_lowmem_kobj, &dump_lowmem_dbg_attr.attr);
+		kobject_put(osv_lowmem_kobj);
+		osv_lowmem_kobj = NULL;
+	}
 	if (osv_common_kobj) {
 		sysfs_remove_file(osv_common_kobj, &osv_stats_attr.attr);
 		kobject_put(osv_common_kobj);
+		osv_common_kobj = NULL;
 	}
 	kobject_put(osv_kobj);
 	kobject_put(oplus_mm_kobj);
@@ -985,6 +1090,8 @@ static void __exit marble_osvelte_exit(void)
 	unregister_trace_mm_vmscan_wakeup_kswapd(osv_tp_wakeup_kswapd, NULL);
 	unregister_trace_mm_vmscan_direct_reclaim_begin(osv_tp_direct_reclaim, NULL);
 	tracepoint_synchronize_unregister();
+	sysfs_remove_file(osv_lowmem_kobj, &dump_lowmem_dbg_attr.attr);
+	kobject_put(osv_lowmem_kobj);
 	sysfs_remove_file(osv_common_kobj, &osv_stats_attr.attr);
 	kobject_put(osv_common_kobj);
 	kobject_put(osv_kobj);

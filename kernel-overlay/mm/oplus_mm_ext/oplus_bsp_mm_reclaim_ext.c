@@ -668,6 +668,7 @@ static int sigkill_reason_show(struct seq_file *m, void *unused)
 static atomic64_t zram_swap_zeroed = ATOMIC64_INIT(0);
 static atomic64_t zram_throttle_bypassed = ATOMIC64_INIT(0);
 static atomic64_t zram_ra_order_bypassed = ATOMIC64_INIT(0);
+static atomic64_t mglru_abort_bypassed = ATOMIC64_INIT(0);
 
 static bool free_swap_is_ok(void)
 {
@@ -724,6 +725,21 @@ static void vh_throttle_direct_reclaim_bypass(void *unused, bool *bypass)
 	    marble_osvelte_test_scene(MM_SCENE_CAMERA)) {
 		*bypass = true;
 		atomic64_inc(&zram_throttle_bypassed);
+	}
+}
+
+static void vh_mglru_should_abort_scan_order(void *unused, unsigned int order,
+					     bool *bypass)
+{
+	/* Abort excess MGLRU scanning for foreground/UX order-0 direct reclaim
+	 * once eligible zones satisfy WMARK_HIGH + MIN_LRU_BATCH (vmscan.c).
+	 */
+	if (*bypass || order != 0 || current_is_kswapd())
+		return;
+	if (task_is_fg_ux(current) ||
+	    marble_osvelte_test_scene(MM_SCENE_CAMERA)) {
+		*bypass = true;
+		atomic64_inc(&mglru_abort_bypassed);
 	}
 }
 
@@ -786,6 +802,7 @@ static int zram_opt_stat_show(struct seq_file *m, void *unused)
 		   "extra_free_kbytes: %u\n"
 		   "swappiness_zeroed: %lld\n"
 		   "throttle_bypassed: %lld\n"
+		   "mglru_abort_bypassed: %lld\n"
 		   "ra_order_bypassed: %lld\n"
 		   "ra_tuned_readaround: %lld\n"
 		   "ra_tuned_readahead: %lld\n",
@@ -800,6 +817,7 @@ static int zram_opt_stat_show(struct seq_file *m, void *unused)
 		   READ_ONCE(extra_free_kbytes),
 		   atomic64_read(&zram_swap_zeroed),
 		   atomic64_read(&zram_throttle_bypassed),
+		   atomic64_read(&mglru_abort_bypassed),
 		   atomic64_read(&zram_ra_order_bypassed),
 		   atomic64_read(&ra_tuned_readaround),
 		   atomic64_read(&ra_tuned_readahead));
@@ -905,6 +923,10 @@ static int __init oplus_mm_reclaim_ext_init(void)
 		vh_init_adjust_zone_wmark, NULL);
 	if (ret)
 		goto err_h6;
+	ret = register_trace_android_vh_mglru_should_abort_scan_order(
+		vh_mglru_should_abort_scan_order, NULL);
+	if (ret)
+		goto err_h7_mglru;
 
 	if (oplus_mem_proc_dir) {
 		pr_entry = proc_create("process_reclaim", 0660,
@@ -934,6 +956,9 @@ static int __init oplus_mm_reclaim_ext_init(void)
 		wm, ra_enable, process_reclaim_enable, zram_min_free_pct);
 	return 0;
 
+err_h7_mglru:
+	unregister_trace_android_vh_init_adjust_zone_wmark(
+		vh_init_adjust_zone_wmark, NULL);
 err_h6:
 	unregister_trace_android_vh_page_cache_ra_order_bypass(
 		vh_page_cache_ra_order_bypass, NULL);
@@ -970,6 +995,8 @@ static void __exit oplus_mm_reclaim_ext_exit(void)
 	proc_remove(pr_entry);
 	pr_entry = NULL;
 
+	unregister_trace_android_vh_mglru_should_abort_scan_order(
+		vh_mglru_should_abort_scan_order, NULL);
 	unregister_trace_android_vh_init_adjust_zone_wmark(
 		vh_init_adjust_zone_wmark, NULL);
 	unregister_trace_android_vh_page_cache_ra_order_bypass(

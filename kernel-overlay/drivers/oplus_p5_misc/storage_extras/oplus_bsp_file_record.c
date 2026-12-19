@@ -9,10 +9,12 @@
 #include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/jump_label.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/mm_types.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pagemap.h>
 #include <linux/proc_fs.h>
 #include <linux/sched.h>
@@ -44,6 +46,8 @@ struct file_rec_event {
 };
 
 static DEFINE_SPINLOCK(rec_lock);
+static DEFINE_MUTEX(rec_ctl_lock);
+static DEFINE_STATIC_KEY_FALSE(rec_enabled_key);
 static struct file_rec_proc rec_procs[MAX_PROCESS_ENTRIES];
 static unsigned int rec_proc_count;
 static struct file_rec_event *rec_ring;
@@ -129,7 +133,7 @@ static void filemap_add_cb(void *data, struct folio *folio)
 	struct dentry *dentry;
 	unsigned long flags;
 
-	if (!READ_ONCE(rec_enabled) || !folio || !folio->mapping)
+	if (!static_branch_unlikely(&rec_enabled_key) || !folio || !folio->mapping)
 		return;
 	mapping = folio->mapping;
 	if (folio_test_anon(folio))
@@ -213,6 +217,7 @@ static ssize_t file_rec_write(struct file *file, const char __user *buf,
 {
 	char kbuf[40], *cmd;
 	unsigned long flags;
+	int toggle = -1;
 	int ret = 0;
 
 	if (!rec_is_privileged())
@@ -226,11 +231,14 @@ static ssize_t file_rec_write(struct file *file, const char __user *buf,
 	kbuf[count] = '\0';
 	cmd = strim(kbuf);
 
+	mutex_lock(&rec_ctl_lock);
 	spin_lock_irqsave(&rec_lock, flags);
 	if (!strcmp(cmd, "1") || !strcmp(cmd, "on")) {
 		rec_enabled = true;
+		toggle = 1;
 	} else if (!strcmp(cmd, "0") || !strcmp(cmd, "off")) {
 		rec_enabled = false;
+		toggle = 0;
 	} else if (!strncmp(cmd, "add:", 4)) {
 		ret = rec_add_locked(cmd + 4);
 	} else if (!strncmp(cmd, "del:", 4)) {
@@ -242,6 +250,12 @@ static ssize_t file_rec_write(struct file *file, const char __user *buf,
 		ret = -EINVAL;
 	}
 	spin_unlock_irqrestore(&rec_lock, flags);
+
+	if (toggle == 1)
+		static_branch_enable(&rec_enabled_key);
+	else if (toggle == 0)
+		static_branch_disable(&rec_enabled_key);
+	mutex_unlock(&rec_ctl_lock);
 
 	return ret ? ret : (ssize_t)count;
 }
@@ -311,13 +325,16 @@ module_init(oplus_file_record_init);
 
 static void __exit oplus_file_record_exit(void)
 {
-	WRITE_ONCE(rec_enabled, false);
 	proc_remove(rec_proc_enable);
 	proc_remove(rec_proc_storage);
 	proc_remove(rec_proc_legacy);
 	rec_proc_enable = NULL;
 	rec_proc_storage = NULL;
 	rec_proc_legacy = NULL;
+	mutex_lock(&rec_ctl_lock);
+	WRITE_ONCE(rec_enabled, false);
+	static_branch_disable(&rec_enabled_key);
+	mutex_unlock(&rec_ctl_lock);
 	if (rec_tp_registered) {
 		unregister_trace_mm_filemap_add_to_page_cache(filemap_add_cb,
 							      NULL);

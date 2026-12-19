@@ -70,6 +70,21 @@ enum comm_netlink_event_id_e {
 #define DPI_MAX_FILTER_ITEMS	32
 #define DPI_MAX_LOG_IPS		10
 #define DPI_MAX_HOSTNAME_LEN	128
+#define WZRY_DELAY_RING_SIZE	10
+#define WZRY_DOWN_MAX_COUNT	5
+
+struct wzry_delay_item {
+	u64 timestamp;
+	u64 rx_ip_delay;
+	u64 rx_udp_delay;
+	u64 rx_user_delay;
+	u64 tx_udp_delay;
+	u64 tx_ip_delay;
+	u64 tx_sched_delay;
+	u32 down_packets;
+	u32 up_packets;
+	u64 down_delay_max[WZRY_DOWN_MAX_COUNT];
+};
 
 struct dpi_msg_header {
 	u32 request_id;
@@ -171,6 +186,9 @@ int comm_nl_pack_wzry_ip_notify(u32 battle_ip, u8 **out_buf, u32 *out_len);
 int comm_nl_pack_speed_rsp(const struct dpi_msg_header *hdr,
 			   const struct dpi_speed_item *items, u32 count,
 			   u8 **out_buf, u32 *out_len);
+int comm_nl_pack_game_delay_rsp(const struct dpi_msg_header *hdr,
+				const struct wzry_delay_item *items, u32 count,
+				u8 **out_buf, u32 *out_len);
 
 /* oplus_dpi_core.c */
 int oplus_dpi_module_init(void);

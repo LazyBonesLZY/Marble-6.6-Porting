@@ -1,0 +1,66 @@
+--- a/kernel/sched/cpufreq_schedutil.c	2026-12-20 01:00:02.223829181 +0800
++++ b/kernel/sched/cpufreq_schedutil.c	2026-12-20 05:15:47.652897962 +0800
+@@ -106,9 +106,18 @@
+ 	if (!cpufreq_this_cpu_can_update(sg_policy->policy))
+ 		return false;
+ 
+-	if (unlikely(sg_policy->limits_changed)) {
+-		sg_policy->limits_changed = false;
++	if (unlikely(READ_ONCE(sg_policy->limits_changed))) {
++		WRITE_ONCE(sg_policy->limits_changed, false);
+ 		sg_policy->need_freq_update = true;
++
++		/*
++		 * Pair with sugov_limits() so the policy limit reads inside
++		 * cpufreq_driver_resolve_freq() cannot be reordered ahead of
++		 * clearing limits_changed and miss a thermal ceiling drop.
++		 * Backported from Linux 6.12 common/kernel/sched/cpufreq_schedutil.c.
++		 */
++		smp_mb();
++
+ 		return true;
+ 	}
+ 
+@@ -886,7 +895,9 @@
+ 		mutex_unlock(&sg_policy->work_lock);
+ 	}
+ 
+-	sg_policy->limits_changed = true;
++	/* Ensure updated policy min/max are visible before setting the flag. */
++	smp_wmb();
++	WRITE_ONCE(sg_policy->limits_changed, true);
+ }
+ 
+ struct cpufreq_governor schedutil_gov = {
+--- a/kernel/sched/walt/cpufreq_walt.c	2026-12-20 01:00:05.990361198 +0800
++++ b/kernel/sched/walt/cpufreq_walt.c	2026-12-20 05:15:47.653184564 +0800
+@@ -103,9 +103,16 @@
+ {
+ 	s64 delta_ns;
+ 
+-	if (unlikely(wg_policy->limits_changed)) {
+-		wg_policy->limits_changed = false;
++	if (unlikely(READ_ONCE(wg_policy->limits_changed))) {
++		WRITE_ONCE(wg_policy->limits_changed, false);
+ 		wg_policy->need_freq_update = true;
++
++		/*
++		 * Pair with waltgov_limits() so updated policy->min/max from
++		 * thermal/FreqQoS are never missed on weakly-ordered ARM64.
++		 */
++		smp_mb();
++
+ 		return true;
+ 	}
+ 
+@@ -1675,7 +1682,9 @@
+ 		raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
+ 	}
+ 
+-	wg_policy->limits_changed = true;
++	/* Ensure updated policy min/max are visible before setting the flag. */
++	smp_wmb();
++	WRITE_ONCE(wg_policy->limits_changed, true);
+ }
+ 
+ static struct cpufreq_governor walt_gov = {

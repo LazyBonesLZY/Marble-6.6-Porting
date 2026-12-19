@@ -43,13 +43,17 @@ struct ddl_hit_entry {
 static DEFINE_RAW_SPINLOCK(ddl_hit_lock);
 static struct ddl_hit_entry ddl_hits[NUM_DDL_HIT_ITEM];
 static unsigned int ddl_hit_cursor;
-static struct proc_dir_entry *ddl_task_entry, *ddl_sinfo_entry;
+static u32 sa_ddl_enabled = 1;
+static struct proc_dir_entry *ddl_task_entry, *ddl_sinfo_entry, *ddl_en_entry;
 
 static void sa_ddl_on_hit(struct task_struct *p)
 {
 	char comm[TASK_COMM_LEN];
 	unsigned long flags;
 	int i;
+
+	if (!READ_ONCE(sa_ddl_enabled))
+		return;
 
 	data_race(memcpy(comm, p->comm, sizeof(comm)));
 	comm[TASK_COMM_LEN - 1] = '\0';
@@ -95,6 +99,8 @@ static int sa_ddl_set(pid_t nr, u64 ddl_ms, bool process)
 		return -EPERM;
 	if (nr <= 0 || ddl_ms > MAX_DDL_LIMIT)
 		return -EINVAL;
+	if (ddl_ms && !READ_ONCE(sa_ddl_enabled))
+		return 0;
 	id = find_get_pid(nr);
 	p = id ? get_pid_task(id, PIDTYPE_PID) : NULL;
 	put_pid(id);
@@ -173,6 +179,59 @@ static int ddl_sinfo_show(struct seq_file *m, void *unused)
 	return 0;
 }
 
+static int ddl_en_show(struct seq_file *m, void *unused)
+{
+	if (!msa_privileged())
+		return -EPERM;
+	seq_printf(m, "%u\n", READ_ONCE(sa_ddl_enabled));
+	return 0;
+}
+
+static int ddl_en_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ddl_en_show, NULL);
+}
+
+static ssize_t ddl_en_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
+{
+	char text[16];
+	u32 val;
+
+	if (!msa_privileged())
+		return -EPERM;
+	if (!count || count >= sizeof(text))
+		return -EINVAL;
+	if (copy_from_user(text, buf, count))
+		return -EFAULT;
+	if (memchr(text, '\0', count))
+		return -EINVAL;
+	text[count] = '\0';
+	if (kstrtou32(strim(text), 10, &val) || val > 1)
+		return -EINVAL;
+	WRITE_ONCE(sa_ddl_enabled, val);
+	if (!val) {
+		struct task_struct *g, *p;
+
+		rcu_read_lock();
+		for_each_process_thread(g, p) {
+			if (READ_ONCE(marble_p1_ext(p)->ddl_ms)) {
+				WRITE_ONCE(marble_p1_ext(p)->ddl_ms, 0);
+				marble_walt_sa_refresh_deferred(p);
+			}
+		}
+		rcu_read_unlock();
+	}
+	return count;
+}
+
+static const struct proc_ops ddl_en_ops = {
+	.proc_open = ddl_en_open,
+	.proc_read = seq_read,
+	.proc_write = ddl_en_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
 static const struct proc_ops ddl_task_ops = {
 	.proc_write = ddl_task_write,
 	.proc_ioctl = ddl_ioctl,
@@ -200,8 +259,16 @@ int sa_ddl_init(struct proc_dir_entry *sa_dir)
 	if (!ddl_sinfo_entry)
 		goto err_task;
 	proc_set_user(ddl_sinfo_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+
+	ddl_en_entry = proc_create("sched_ddl_enabled", 0660, sa_dir, &ddl_en_ops);
+	if (!ddl_en_entry)
+		goto err_sinfo;
+	proc_set_user(ddl_en_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	return 0;
 
+err_sinfo:
+	proc_remove(ddl_sinfo_entry);
+	ddl_sinfo_entry = NULL;
 err_task:
 	proc_remove(ddl_task_entry);
 	ddl_task_entry = NULL;
@@ -214,9 +281,10 @@ void sa_ddl_exit(void)
 {
 	struct task_struct *g, *p;
 
+	proc_remove(ddl_en_entry);
 	proc_remove(ddl_sinfo_entry);
 	proc_remove(ddl_task_entry);
-	ddl_sinfo_entry = ddl_task_entry = NULL;
+	ddl_en_entry = ddl_sinfo_entry = ddl_task_entry = NULL;
 	walt_unregister_ddl_ops(&sa_ddl_ops);
 
 	rcu_read_lock();

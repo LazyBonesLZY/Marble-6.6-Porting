@@ -24,6 +24,7 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/marble_mm_osvelte.h>
 #include <linux/memcontrol.h>
@@ -104,6 +105,40 @@ static atomic64_t hybs_reclaim_in = ATOMIC64_INIT(0);
 static atomic64_t hybs_reclaim_out = ATOMIC64_INIT(0);
 static atomic64_t hybs_fault_in = ATOMIC64_INIT(0);
 static atomic64_t hybs_tracked_slots = ATOMIC64_INIT(0);
+
+#define HYB_ERR_RING_SIZE	8
+
+struct hybs_err_entry {
+	u32 point;
+	u32 index;
+	int ext_id;
+	ktime_t time;
+	char task_comm[TASK_COMM_LEN];
+};
+
+static DEFINE_SPINLOCK(hybs_err_lock);
+static struct hybs_err_entry hybs_err_ring[HYB_ERR_RING_SIZE];
+static unsigned int hybs_err_head;
+static unsigned int hybs_err_count;
+
+static void hybs_record_err(u32 point, u32 index, int ext_id)
+{
+	unsigned long flags;
+	struct hybs_err_entry *e;
+
+	spin_lock_irqsave(&hybs_err_lock, flags);
+	e = &hybs_err_ring[hybs_err_head];
+	e->point = point;
+	e->index = index;
+	e->ext_id = ext_id;
+	e->time = ktime_get();
+	strscpy(e->task_comm, current->comm, sizeof(e->task_comm));
+	hybs_err_head = (hybs_err_head + 1) % HYB_ERR_RING_SIZE;
+	if (hybs_err_count < HYB_ERR_RING_SIZE)
+		hybs_err_count++;
+	spin_unlock_irqrestore(&hybs_err_lock, flags);
+}
+
 static char hybs_loop_path[HYB_PATH_MAX];
 static DEFINE_MUTEX(hybs_loop_lock);
 
@@ -296,8 +331,10 @@ int hybridswap_meta_alloc(struct zram *zram, size_t num_pages)
 	u16 *ids;
 
 	ids = vzalloc(array_size(num_pages, sizeof(*ids)));
-	if (!ids)
+	if (!ids) {
+		hybs_record_err(1, 0, -ENOMEM);
 		return -ENOMEM;
+	}
 	mutex_lock(&hybs_zram_lock);
 	vfree(zram->slot_memcg);
 	zram->slot_memcg = ids;
@@ -329,8 +366,10 @@ void hybridswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg)
 	if (!id || id > U16_MAX)
 		return;
 	h = hybs_ensure(memcg, GFP_NOWAIT);
-	if (!h)
+	if (!h) {
+		hybs_record_err(2, index, (int)id);
 		return;
+	}
 	if (zram->slot_memcg[index])
 		hybridswap_untrack(zram, index);
 	zram->slot_memcg[index] = (u16)id;
@@ -710,6 +749,10 @@ ssize_t hybridswap_stat_snap_show(struct device *dev, struct device_attribute *a
 {
 	struct zram *zram = READ_ONCE(g_hybs_zram);
 	u64 bd_cnt = 0, bd_rd = 0, bd_wr = 0;
+	long long rin = atomic64_read(&hybs_reclaim_in);
+	long long rout = atomic64_read(&hybs_reclaim_out);
+	long long fin = atomic64_read(&hybs_fault_in);
+	long long q_used = atomic64_read(&hybs_quota_used);
 
 #ifdef CONFIG_ZRAM_WRITEBACK
 	if (zram) {
@@ -719,15 +762,27 @@ ssize_t hybridswap_stat_snap_show(struct device *dev, struct device_attribute *a
 	}
 #endif
 	return sysfs_emit(buf,
+			  "%-32s %12lld\n"
+			  "%-32s %12lld KB\n"
+			  "%-32s %12lld KB\n"
+			  "%-32s %12lld KB\n"
+			  "%-32s %12lld\n"
+			  "%-32s %12lld KB\n"
+			  "%-32s %12lld KB\n"
 			  "reclaim_in %lld\nreclaim_out %lld\nfault_in %lld\n"
 			  "bd_count %llu\nbd_reads %llu\nbd_writes %llu\n"
 			  "tracked_slots %lld\nquota_used %lld\n",
-			  atomic64_read(&hybs_reclaim_in),
-			  atomic64_read(&hybs_reclaim_out),
-			  atomic64_read(&hybs_fault_in),
+			  "reclaimin_cnt:", rin,
+			  "reclaimin_bytes:", rin << (PAGE_SHIFT - 10),
+			  "reclaimin_bytes_daily:", q_used >> 10,
+			  "reclaimin_pages:", rin << (PAGE_SHIFT - 10),
+			  "batchout_cnt:", rout,
+			  "batchout_bytes:", rout << (PAGE_SHIFT - 10),
+			  "batchout_pages:", rout << (PAGE_SHIFT - 10),
+			  rin, rout, fin,
 			  bd_cnt, bd_rd, bd_wr,
 			  atomic64_read(&hybs_tracked_slots),
-			  atomic64_read(&hybs_quota_used));
+			  q_used);
 }
 
 ssize_t hybridswap_report_stat_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -737,7 +792,29 @@ ssize_t hybridswap_report_stat_show(struct device *dev, struct device_attribute 
 
 ssize_t hybridswap_report_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	return hybridswap_stat_snap_show(dev, attr, buf);
+	struct hybs_err_entry snap[HYB_ERR_RING_SIZE];
+	unsigned long flags;
+	unsigned int cnt, start, i;
+	ssize_t len = 0;
+
+	spin_lock_irqsave(&hybs_err_lock, flags);
+	cnt = hybs_err_count;
+	start = (hybs_err_head + HYB_ERR_RING_SIZE - cnt) % HYB_ERR_RING_SIZE;
+	for (i = 0; i < cnt; i++)
+		snap[i] = hybs_err_ring[(start + i) % HYB_ERR_RING_SIZE];
+	spin_unlock_irqrestore(&hybs_err_lock, flags);
+
+	len += sysfs_emit_at(buf, len, "fail_record_num: %u\n", cnt);
+	for (i = 0; i < cnt; i++) {
+		len += sysfs_emit_at(buf, len,
+				     "point[%u]time[%lld]taskname[%s]index[%u]ext_id[%d]\n",
+				     snap[i].point,
+				     ktime_us_delta(ktime_get(), snap[i].time),
+				     snap[i].task_comm,
+				     snap[i].index,
+				     snap[i].ext_id);
+	}
+	return len;
 }
 
 ssize_t hybridswap_meminfo_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -745,8 +822,32 @@ ssize_t hybridswap_meminfo_show(struct device *dev, struct device_attribute *att
 	struct zram *zram = READ_ONCE(g_hybs_zram);
 	unsigned long used = hybs_zram_used_pages(zram);
 	unsigned long stored = zram ? (unsigned long)atomic64_read(&zram->stats.pages_stored) : 0;
+	unsigned long zram_total_kb = zram ? (unsigned long)(zram->disksize >> 10) : 0;
+	unsigned long zram_compr_kb = zram ?
+		(unsigned long)(atomic64_read(&zram->stats.compr_data_size) >> 10) : 0;
+	unsigned long eswap_total_kb = 0, eswap_used_kb = 0;
 
-	return sysfs_emit(buf, "zram_used_pages: %lu\npages_stored: %lu\ntracked_slots: %lld\n",
+#ifdef CONFIG_ZRAM_WRITEBACK
+	if (zram && zram->backing_dev) {
+		eswap_total_kb = zram->nr_pages << (PAGE_SHIFT - 10);
+		eswap_used_kb = (unsigned long)atomic64_read(&zram->stats.bd_count) <<
+				(PAGE_SHIFT - 10);
+	}
+#endif
+	return sysfs_emit(buf,
+			  "%-32s %12lu KB\n"
+			  "%-32s %12lu KB\n"
+			  "%-32s %12lu KB\n"
+			  "%-32s %12lu KB\n"
+			  "%-32s %12lu KB\n"
+			  "%-32s %12lu KB\n"
+			  "zram_used_pages: %lu\npages_stored: %lu\ntracked_slots: %lld\n",
+			  "EST:", eswap_total_kb,
+			  "ESU_C:", eswap_used_kb,
+			  "ESU_O:", eswap_used_kb,
+			  "ZST:", zram_total_kb,
+			  "ZSU_C:", zram_compr_kb,
+			  "ZSU_O:", stored << (PAGE_SHIFT - 10),
 			  used, stored, atomic64_read(&hybs_tracked_slots));
 }
 
