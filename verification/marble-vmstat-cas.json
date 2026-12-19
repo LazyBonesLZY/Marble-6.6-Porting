@@ -1,0 +1,109 @@
+{
+  "scope": "Rootless normal zone and node page-statistics retry",
+  "donor": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/mm/vmstat.c#L555-L665",
+  "donor_file_sha256": "187e4917ac8b74bbfe4e9ee84192dad9bd87969db691fd7488eb4fb5c65d3210",
+  "native_target": "mm/vmstat.c",
+  "native_preimage_sha256": "536e179973457406b6d3206a962447d1a9c385402f05354496f86ec19ead7179",
+  "native_postimage_sha256": "1aeab815f2894d2050b0fa31bb520c79db2cf93a56857ac6c57d3affe760a45e",
+  "native_patch_sha256": "4065053f251a20ae5147e76c791fd36988a1b814663828f6b15032fb2a613ee8",
+  "matching_donor_functions": [
+    "mod_zone_state",
+    "mod_node_state"
+  ],
+  "config_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+  "config_active": [
+    "CONFIG_SMP",
+    "CONFIG_HAVE_CMPXCHG_LOCAL",
+    "CONFIG_ARM64_LSE_ATOMICS",
+    "CONFIG_PREEMPT",
+    "CONFIG_LTO_CLANG_THIN",
+    "CONFIG_CFI_CLANG"
+  ],
+  "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+  "arm64": {
+    "before": {
+      "ELF": "20be3b0f29b82ca52d60c77702624eab3fe4a91aa01f70897a615b161950b6b8",
+      "bitcode": "9219ddce130f9d4c1077488c6f877b0fd2bbd865d9d62264dedadcc73b5f7eed",
+      "private_line_named_stub": "__initstub__kmod_vmstat__600_2284_extfrag_debug_init6",
+      "retry_loop": {
+        "mod_zone_state": {
+          "backedge_target": 72,
+          "backedge_branch": 304,
+          "casb": 1,
+          "ldarb": 2,
+          "tpidr_el1": 3
+        },
+        "mod_node_state": {
+          "backedge_target": 88,
+          "backedge_branch": 320,
+          "casb": 1,
+          "ldarb": 2,
+          "tpidr_el1": 3
+        }
+      }
+    },
+    "after": {
+      "ELF": "4f33ef12f9b6944e1d116fd7b5523048271b20fcf09269dcf3173fa85c8b4774",
+      "bitcode": "7d8d52aeffc3f36e5d06ae4fe9e7e2975a69f652bed7d5dbf2bcaaf8ddf6307f",
+      "private_line_named_stub": "__initstub__kmod_vmstat__600_2286_extfrag_debug_init6",
+      "retry_loop": {
+        "mod_zone_state": {
+          "backedge_target": 124,
+          "backedge_branch": 300,
+          "casb": 1,
+          "ldarb": 1,
+          "tpidr_el1": 2
+        },
+        "mod_node_state": {
+          "backedge_target": 140,
+          "backedge_branch": 316,
+          "casb": 1,
+          "ldarb": 1,
+          "tpidr_el1": 2
+        }
+      }
+    }
+  },
+  "arm64_unchanged_definitions": 43,
+  "arm64_unchanged_imports": 73,
+  "arm64_normalization": "The paired __initstub (defined/referenced in same translation unit) encodes its source line; no public symbol changes.",
+  "normal_accounting_invariants": [
+    "The signed-byte fallback invokes the same this_cpu_cmpxchg_1 / ARM64 cmpxchg_relaxed; failed comparison returns the observed signed byte and does not store.",
+    "ARM64 preemption protection continues to cover the per-CPU pointer and CAS operation. No IRQ policy change. Migration between operations retains the existing relaxed threshold contract.",
+    "Threshold refreshed on each attempt, 0..125. Accumulation and optional overstep precede atomic update. Only the successful attempt may update the global count.",
+    "No new data export, external dependency, reclaim or placement policy, and no changed bytes/pages conversion."
+  ],
+  "host_mock_tests": [
+    {
+      "page_size": 4096,
+      "comparisons": 566784,
+      "fixed_cpu": 428544,
+      "with_migration": 138240,
+      "patched_cases_with_retry": 240179,
+      "avoided_mock_operand_reads": 777824
+    },
+    {
+      "page_size": 16384,
+      "comparisons": 566784,
+      "fixed_cpu": 428544,
+      "with_migration": 138240,
+      "patched_cases_with_retry": 240179,
+      "avoided_mock_operand_reads": 777824
+    },
+    {
+      "page_size": 65536,
+      "comparisons": 566784,
+      "fixed_cpu": 428544,
+      "with_migration": 138240,
+      "patched_cases_with_retry": 240179,
+      "avoided_mock_operand_reads": 777824
+    }
+  ],
+  "host_mock_comparisons_total": 1700352,
+  "fixture_sha256": "dcd7a6a24756e300f5ef23e221c7fe1be52f719964578c2e053260056324628e",
+  "not_validated": [
+    "No integrated kernel Image or modules for this version.",
+    "No ColorOS runtime, phone, or performance verification.",
+    "The first CAS still needs the initial operand read."
+  ]
+}
