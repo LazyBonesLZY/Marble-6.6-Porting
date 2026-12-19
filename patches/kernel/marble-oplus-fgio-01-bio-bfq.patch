@@ -1,0 +1,248 @@
+diff --git a/block/Makefile b/block/Makefile
+index 46ada9dc8bbfe2ef6ab63e728635c30bdd25c725..33b1751c666adddf637f8551bca67e4e334b5419 100644
+--- a/block/Makefile
++++ b/block/Makefile
+@@ -14,7 +14,7 @@ obj-y		:= bdev.o fops.o bio.o elevator.o blk-core.o blk-sysfs.o \
+ obj-$(CONFIG_BOUNCE)		+= bounce.o
+ obj-$(CONFIG_BLK_DEV_BSG_COMMON) += bsg.o
+ obj-$(CONFIG_BLK_DEV_BSGLIB)	+= bsg-lib.o
+-obj-$(CONFIG_BLK_CGROUP)	+= blk-cgroup.o
++obj-$(CONFIG_BLK_CGROUP)	+= blk-cgroup.o oplus_wq_dynamic_priority.o
+ obj-$(CONFIG_BLK_CGROUP_RWSTAT)	+= blk-cgroup-rwstat.o
+ obj-$(CONFIG_BLK_CGROUP_FC_APPID) += blk-cgroup-fc-appid.o
+ obj-$(CONFIG_BLK_DEV_THROTTLING)	+= blk-throttle.o
+diff --git a/block/bfq-iosched.c b/block/bfq-iosched.c
+index bcaa55b52e9e9cc8719a45ce037ebfc56aacadfd..1c666ee6e0730508df171c9fefe61756e58c052c 100644
+--- a/block/bfq-iosched.c
++++ b/block/bfq-iosched.c
+@@ -4655,6 +4655,55 @@ static bool bfq_bfqq_must_idle(struct bfq_queue *bfqq)
+ 	return RB_EMPTY_ROOT(&bfqq->sort_list) && bfq_better_to_idle(bfqq);
+ }
+ 
++/*
++ * Called under bfqd->lock only after BFQ found a legal injection. Look
++ * at most four queues further on the same actuator. Never create a hole,
++ * extend inject_limit, change the service tree or displace an expired FIFO.
++ */
++static struct bfq_queue *bfq_fg_injection(struct bfq_data *bfqd,
++					  struct bfq_queue *first)
++{
++	struct request *base = first->next_rq;
++	struct bfq_queue *pos = first;
++	int left = 4;
++
++	if (bfqd->fg_inject_debt) {
++		bfqd->fg_inject_debt = false;
++		return first;
++	}
++	if (!bfqd->low_latency || bfqd->strict_guarantees ||
++	    !blk_queue_nonrot(bfqd->queue) || blk_queue_is_zoned(bfqd->queue) ||
++	    first->ioprio_class != IOPRIO_CLASS_BE || req_op(base) != REQ_OP_READ ||
++	    (base->cmd_flags & (REQ_PRIO | REQ_META | REQ_SWAP | REQ_POLLED)) ||
++	    !base->bio || bio_flagged(base->bio, BIO_MARBLE_FG) ||
++	    list_empty(&first->fifo) ||
++	    ktime_get_ns() >= rq_entry_fifo(first->fifo.next)->fifo_time)
++		return first;
++
++	list_for_each_entry_continue(pos, &bfqd->active_list[first->actuator_idx],
++				     bfqq_list) {
++		struct request *rq;
++
++		if (!left--)
++			break;
++		rq = pos->next_rq;
++		if (!rq || !rq->bio || !bio_flagged(rq->bio, BIO_MARBLE_FG) ||
++		    rq->bio != rq->biotail || req_op(rq) != REQ_OP_READ ||
++		    blk_rq_sectors(rq) >= BFQQ_SECT_THR_NONROT ||
++		    req_get_ioprio(rq) != req_get_ioprio(base) ||
++		    pos->ioprio_class != first->ioprio_class ||
++		    pos->ioprio != first->ioprio ||
++		    pos->wr_coeff != first->wr_coeff ||
++		    bfqq_group(pos) != bfqq_group(first) ||
++		    RB_EMPTY_ROOT(&pos->sort_list) || bfq_bfqq_budget_left(pos) <= 0 ||
++		    bfq_serv_to_charge(rq, pos) > bfq_bfqq_budget_left(pos))
++			continue;
++		bfqd->fg_inject_debt = true;
++		return pos;
++	}
++	return first;
++}
++
+ /*
+  * This function chooses the queue from which to pick the next extra
+  * I/O request to inject, if it finds a compatible queue. See the
+@@ -4745,7 +4794,7 @@ bfq_choose_bfqq_for_injection(struct bfq_data *bfqd)
+ 				continue;
+ 			else {
+ 				bfqd->rqs_injected = true;
+-				return bfqq;
++				return bfq_fg_injection(bfqd, bfqq);
+ 			}
+ 		}
+ 	}
+diff --git a/block/bfq-iosched.h b/block/bfq-iosched.h
+index 467e8cfc41a249660f5215095b7dfbcccddf563e..3277ad1cf3241150d0a470ee2a381e2ef47f197d 100644
+--- a/block/bfq-iosched.h
++++ b/block/bfq-iosched.h
+@@ -655,6 +655,8 @@ struct bfq_data {
+ 	 * True if some request has been injected during the last service hole.
+ 	 */
+ 	bool rqs_injected;
++	/* After a foreground tie-break, leave the next injection to BFQ. */
++	bool fg_inject_debt;
+ 
+ 	/* time of first rq dispatch in current observation interval (ns) */
+ 	u64 first_dispatch;
+diff --git a/block/bio.c b/block/bio.c
+index 2dfbeeb4af1bee0cebf06190f831378cb5f59dd2..db34983cdc63b0222474d3e5a2e000c5b707d7bb 100644
+--- a/block/bio.c
++++ b/block/bio.c
+@@ -817,6 +817,8 @@ EXPORT_SYMBOL(bio_put);
+ static int __bio_clone(struct bio *bio, struct bio *bio_src, gfp_t gfp)
+ {
+ 	bio_set_flag(bio, BIO_CLONED);
++	if (bio_flagged(bio_src, BIO_MARBLE_FG))
++		bio_set_flag(bio, BIO_MARBLE_FG);
+ 	bio->bi_ioprio = bio_src->bi_ioprio;
+ 	bio->bi_write_hint = bio_src->bi_write_hint;
+ 	bio->bi_iter = bio_src->bi_iter;
+diff --git a/block/blk-core.c b/block/blk-core.c
+index 4ad61822e3afcbdf217275f175007dbd1bcd5463..8c76f105729d2ab90b4286d7554f9ec7dd9ef24f 100644
+--- a/block/blk-core.c
++++ b/block/blk-core.c
+@@ -894,6 +894,8 @@ void submit_bio(struct bio *bio)
+ 	}
+ 
+ 	bio_set_ioprio(bio);
++	if (IS_ENABLED(CONFIG_BLK_CGROUP) && bio_op(bio) == REQ_OP_READ)
++		marble_fgio_mark(bio);
+ 	submit_bio_noacct(bio);
+ }
+ EXPORT_SYMBOL(submit_bio);
+diff --git a/block/blk-mq.c b/block/blk-mq.c
+index 98c0381ec13dda355f5a47ec8468d84499a36176..2d643af1db1cc2543db93b7cf29c2fcaa023e1c9 100644
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -3120,8 +3120,20 @@ void blk_mq_submit_bio(struct bio *bio)
+ 	hctx = rq->mq_hctx;
+ 	if ((rq->rq_flags & RQF_USE_SCHED) ||
+ 	    (hctx->dispatch_busy && (q->nr_hw_queues == 1 || !is_sync))) {
++		/*
++		 * As for an explicit unplug, let a local submitter run the
++		 * scheduler without a kblockd round trip. Insertion can merge
++		 * and free rq, so sample before publishing it. Never bypass
++		 * the elevator or change the owner/delay of shared run_work.
++		 */
++		bool run_local = bio_flagged(bio, BIO_MARBLE_FG) &&
++			(rq->rq_flags & RQF_USE_SCHED) && !hctx->dispatch_busy &&
++			!(hctx->flags & BLK_MQ_F_BLOCKING) && blk_queue_nonrot(q) &&
++			!blk_queue_is_zoned(q) && is_user_task(current) &&
++			in_task() && preemptible();
++
+ 		blk_mq_insert_request(rq, 0);
+-		blk_mq_run_hw_queue(hctx, true);
++		blk_mq_run_hw_queue(hctx, !run_local);
+ 	} else {
+ 		blk_mq_run_dispatch_ops(q, blk_mq_try_issue_directly(hctx, rq));
+ 	}
+diff --git a/block/blk.h b/block/blk.h
+index 967f2da58a48d503012c29d293af2e5c078227f6..34dbca42438220597c9af9d18c823ca43d0f58f4 100644
+--- a/block/blk.h
++++ b/block/blk.h
+@@ -46,6 +46,7 @@ void __blk_mq_unfreeze_queue(struct request_queue *q, bool force_atomic);
+ void blk_queue_start_drain(struct request_queue *q);
+ int __bio_queue_enter(struct request_queue *q, struct bio *bio);
+ void submit_bio_noacct_nocheck(struct bio *bio);
++void marble_fgio_mark(struct bio *bio);
+ 
+ static inline bool blk_try_enter_queue(struct request_queue *q, bool pm)
+ {
+diff --git a/block/oplus_wq_dynamic_priority.c b/block/oplus_wq_dynamic_priority.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d537a43f1bcac42dc2d2bd533b12d20dfef9c98d
+--- /dev/null
++++ b/block/oplus_wq_dynamic_priority.c
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Marble: carry foreground intent to dispatch and verification, not to workers. */
++#include <linux/blk-cgroup.h>
++#include <linux/blk-mq.h>
++#include <linux/cgroup.h>
++#include <linux/ioprio.h>
++#include <linux/module.h>
++#ifdef CONFIG_MARBLE_SA_CORE
++#include <linux/marble_sa.h>
++#endif
++#include "blk.h"
++
++/* Built-in policy; no new proc/sysfs control ABI. */
++static const bool enabled = true;
++
++#ifdef CONFIG_CGROUP_SCHED
++static bool marble_fg_group(struct cgroup *group, bool cpu)
++{
++	char name[16];
++	bool ux = false;
++	int len;
++
++	/* Never grant priority by a delegated descendant's basename. */
++	if (!group || group->level > 1)
++		return false;
++	if (!cpu && !group->level)
++		return true;
++	len = cgroup_name(group, name, sizeof(name));
++	if (len < 0 || len >= (int)sizeof(name))
++		return false;
++	if (!strcmp(name, "top-app"))
++		return true;
++	if (!cpu)
++		return !strcmp(name, "foreground");
++#ifdef CONFIG_MARBLE_SA_CORE
++	ux = marble_sa_task_ux(current);
++#endif
++	return ux && (!group->level || !strcmp(name, "foreground") ||
++		      !strcmp(name, "system") || !strcmp(name, "systemui"));
++}
++#endif
++
++void marble_fgio_mark(struct bio *bio)
++{
++#ifdef CONFIG_CGROUP_SCHED
++	struct cgroup_subsys_state *owner, *cpu;
++	struct css_set *cset;
++
++	/* submit_bio(), after the task and blkcg have set the real ioprio. */
++	bio_clear_flag(bio, BIO_MARBLE_FG);
++	if (!READ_ONCE(enabled) || !bio_sectors(bio) || bio_sectors(bio) > 64 ||
++	    (bio->bi_opf & (REQ_RAHEAD | REQ_BACKGROUND | REQ_SWAP | REQ_POLLED |
++			    REQ_PREFLUSH | REQ_FUA | REQ_META | REQ_PRIO)) ||
++	    IOPRIO_PRIO_CLASS(bio->bi_ioprio) != IOPRIO_CLASS_BE ||
++	    IOPRIO_PRIO_LEVEL(bio->bi_ioprio) > IOPRIO_NORM ||
++	    IOPRIO_PRIO_HINT(bio->bi_ioprio) || in_interrupt() ||
++	    !is_user_task(current) || (current->flags & (PF_MEMALLOC | PF_IO_WORKER)))
++		return;
++
++	/* A borrowed or stale blkcg must not inherit the submitter's UX. */
++	rcu_read_lock();
++	cset = task_css_set(current);
++	cpu = cset->subsys[cpu_cgrp_id];
++	owner = bio_blkcg_css(bio);
++	if (cpu && owner && owner == cset->subsys[io_cgrp_id] &&
++	    marble_fg_group(owner->cgroup, false) &&
++	    marble_fg_group(cpu->cgroup, true))
++		bio_set_flag(bio, BIO_MARBLE_FG);
++	rcu_read_unlock();
++#endif
++}
+diff --git a/include/linux/blk_types.h b/include/linux/blk_types.h
+index 6c4c4606c7dc273acb182b8e036ac8e986079a75..49ca2bd11032ff9e7acd8ca8f4a6b0515aa4286c 100644
+--- a/include/linux/blk_types.h
++++ b/include/linux/blk_types.h
+@@ -356,6 +356,7 @@ enum {
+ 	BIO_QOS_MERGED,		/* but went through rq_qos merge path */
+ 	BIO_REMAPPED,
+ 	BIO_ZONE_WRITE_LOCKED,	/* Owns a zoned device zone write lock */
++	BIO_MARBLE_FG,		/* Small foreground demand read, set at submission */
+ 	BIO_FLAG_LAST
+ };
+ 

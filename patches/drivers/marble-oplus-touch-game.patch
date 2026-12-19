@@ -1,0 +1,416 @@
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
+index d21704b0d16a57b3555c73f1b205c67feda7095c..18204ef4cf75fc116ce3414637ea82103d78319f 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
+@@ -461,7 +461,7 @@ static int brl_write(struct goodix_ts_core *cd, unsigned int addr,
+ #define CMD_ACK_OK               0x80
+ 
+ #define GOODIX_CMD_RETRY 6
+-static int brl_send_cmd(struct goodix_ts_core *cd,
++static int __brl_send_cmd(struct goodix_ts_core *cd,
+ 	struct goodix_ts_cmd *cmd)
+ {
+ 	int ret, retry, i;
+@@ -512,6 +512,17 @@ static int brl_send_cmd(struct goodix_ts_core *cd,
+ 	return -EINVAL;
+ }
+ 
++/* A command and its ACK share one mailbox with rate/gesture commands. */
++static int brl_send_cmd(struct goodix_ts_core *cd, struct goodix_ts_cmd *cmd)
++{
++	int ret;
++
++	mutex_lock(&cd->cmd_lock);
++	ret = __brl_send_cmd(cd, cmd);
++	mutex_unlock(&cd->cmd_lock);
++	return ret;
++}
++
+ #pragma  pack(1)
+ struct goodix_config_head {
+ 	union {
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+index 7ae131c64fbfd776db319dcc916cf5d9c2168dbd..6cc07693a0d2121326f84c53ec52a592180b702d 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -46,7 +46,7 @@ static void goodix_register_for_panel_events(struct device_node *dp,
+ 	cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
+ 			PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_TOUCH, active_panel,
+ 			&goodix_panel_notifier_callback, cd);
+-	if (!cookie) {
++	if (IS_ERR_OR_NULL(cookie)) {
+ 		pr_err("Failed to register for panel events\n");
+ 		return;
+ 	}
+@@ -360,6 +360,200 @@ static ssize_t chip_info_show(struct device  *dev,
+ 	return cnt;
+ }
+ 
++/* Marble's GT9916 uses the Xiaomi game packet, not OPlus GT9916 opcode 0xc2.
++ * Pzqqt 5.10 goodix_set_game_work(): threshold 3, tolerance 2, stability 2,
++ * aim 2 and edge filter 2. Normal mode forces the second data byte to 0x80.
++ * The OPlus direction numbers already match the two firmware bits (not the
++ * Xiaomi orientation enum, where 270 degrees is 3). Rate is independent.
++ */
++static int goodix_game_send(struct goodix_ts_core *cd, int level, int direction)
++{
++	struct goodix_ts_cmd cmd = {
++		.len = 6,
++		.cmd = level ? 0x17 : 0x18,
++		.data = { 3 | (2 << 3) | (direction << 6),
++			  level ? (2 | (2 << 3) | (2 << 6)) : 0x80 },
++	};
++
++	return cd->hw_ops->send_cmd(cd, &cmd);
++}
++
++/* Called under game.lock. Never issue game commands on a stock boot until
++ * userspace explicitly requests a setting. Reads report the last accepted
++ * request, not a register read. Retry even identical writes after a reset.
++ */
++static int goodix_game_apply(struct goodix_ts_core *cd, int level, int direction)
++{
++	struct goodix_game_state *game = &cd->game;
++	int ret;
++
++	if (!game->dir || cd->init_stage != CORE_INIT_STAGE2)
++		return -ENODEV;
++	if (game->paused || game->updating || atomic_read(&cd->suspended) ||
++	    !cd->power_on || !atomic_read(&cd->irq_enabled))
++		return -EBUSY;
++
++	ret = goodix_game_send(cd, level, direction);
++	if (ret)
++		return ret;
++	game->level = level;
++	game->direction = direction;
++	game->configured = true;
++	return 0;
++}
++
++static void goodix_game_restore(struct goodix_ts_core *cd)
++{
++	struct goodix_game_state *game = &cd->game;
++	int ret;
++
++	if (!game->configured || game->paused || game->updating)
++		return;
++	ret = goodix_game_apply(cd, game->level, game->direction);
++	if (ret)
++		ts_err("failed to restore game settings: %d", ret);
++}
++
++static ssize_t goodix_game_read(struct file *file, char __user *buf,
++			       size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	char line[80];
++	int len;
++
++	mutex_lock(&cd->game.lock);
++	len = scnprintf(line, sizeof(line),
++			"%d, high_frame_support:0, high_frame_value:0\n",
++			cd->game.level);
++	mutex_unlock(&cd->game.lock);
++	return simple_read_from_buffer(buf, count, pos, line, len);
++}
++
++static ssize_t goodix_direction_read(struct file *file, char __user *buf,
++				    size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	char line[8];
++	int len;
++
++	mutex_lock(&cd->game.lock);
++	len = scnprintf(line, sizeof(line), "%d\n", cd->game.direction);
++	mutex_unlock(&cd->game.lock);
++	return simple_read_from_buffer(buf, count, pos, line, len);
++}
++
++static ssize_t goodix_game_write_value(struct file *file, const char __user *buf,
++				       size_t count, bool direction)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	struct goodix_game_state *game = &cd->game;
++	char text[101];
++	int value, ret;
++
++	if (!count || count > (direction ? 2 : sizeof(text) - 1))
++		return -EINVAL;
++	if (copy_from_user(text, buf, count))
++		return -EFAULT;
++	if (memchr(text, '\0', count))
++		return -EINVAL;
++	text[count] = '\0';
++	if (!direction && !strncmp(text, "high_frame_rate", 15))
++		return -EOPNOTSUPP;
++	ret = kstrtoint(text, direction ? 10 : 16, &value);
++	if (ret)
++		return ret;
++	if (value < 0 || (direction && value > 2))
++		return -EINVAL;
++
++	mutex_lock(&game->lock);
++	if (direction)
++		ret = goodix_game_apply(cd, game->level, value);
++	else
++		ret = goodix_game_apply(cd, value, game->direction);
++	mutex_unlock(&game->lock);
++	if (ret)
++		return ret;
++	return count;
++}
++
++static ssize_t goodix_game_write(struct file *file, const char __user *buf,
++				size_t count, loff_t *pos)
++{
++	return goodix_game_write_value(file, buf, count, false);
++}
++
++static ssize_t goodix_direction_write(struct file *file, const char __user *buf,
++				     size_t count, loff_t *pos)
++{
++	return goodix_game_write_value(file, buf, count, true);
++}
++
++static const struct proc_ops goodix_game_ops = {
++	.proc_read = goodix_game_read,
++	.proc_write = goodix_game_write,
++	.proc_lseek = default_llseek,
++};
++
++static const struct proc_ops goodix_direction_ops = {
++	.proc_read = goodix_direction_read,
++	.proc_write = goodix_direction_write,
++	.proc_lseek = default_llseek,
++};
++
++static void goodix_game_init(struct goodix_ts_core *cd)
++{
++	struct device_node *np = cd->bus->dev->of_node;
++	const struct goodix_ts_board_data *b = &cd->board_data;
++	struct proc_dir_entry *dir;
++
++	/* Only the two M16T panel-ID selections on Marble's primary SPI bus.
++	 * Never operate on a trusted-touch, virtual or host-processing panel.
++	 */
++	if (IS_ENABLED(CONFIG_ARCH_QTI_VM) || IS_ENABLED(CONFIG_GOODIX_TRUSTED_TOUCH) ||
++	    cd->qts_en || b->support_thp_fw || cd->bus->bus_type != GOODIX_BUS_TYPE_SPI ||
++	    cd->bus->ic_type != IC_TYPE_BERLIN_D || !of_node_name_eq(np, "m16t-touch") ||
++	    !of_device_is_compatible(np, "goodix,gt9916S") ||
++	    goodix_get_touch_type(np) != PRIMARY_TOUCH_IDX ||
++	    !cd->hw_ops->send_cmd || !cd->ic_info.misc.cmd_addr ||
++	    !cd->ic_configs[CONFIG_TYPE_NORMAL])
++		return;
++#if defined(CONFIG_DRM)
++	if (IS_ERR_OR_NULL(cd->notifier_cookie))
++		return;
++#else
++	return;
++#endif
++	if ((strcmp(b->fw_name, "goodix_firmware_TM.bin") ||
++	     strcmp(b->cfg_bin_name, "goodix_cfg_group_TM.bin")) &&
++	    (strcmp(b->fw_name, "goodix_firmware_TM_Second.bin") ||
++	     strcmp(b->cfg_bin_name, "goodix_cfg_group_TM_Second.bin")))
++		return;
++
++	dir = proc_mkdir("touchpanel", NULL);
++	if (!dir)
++		return;
++	if (!proc_create_data("game_switch_enable", 0666, dir, &goodix_game_ops, cd) ||
++	    !proc_create_data("oplus_tp_direction", 0666, dir, &goodix_direction_ops, cd)) {
++		proc_remove(dir);
++		return;
++	}
++	mutex_lock(&cd->game.lock);
++	cd->game.dir = dir;
++	mutex_unlock(&cd->game.lock);
++}
++
++static void goodix_game_exit(struct goodix_ts_core *cd)
++{
++	struct proc_dir_entry *dir;
++
++	mutex_lock(&cd->game.lock);
++	dir = cd->game.dir;
++	cd->game.dir = NULL;
++	cd->game.configured = false;
++	mutex_unlock(&cd->game.lock);
++	proc_remove(dir);
++}
++
+ /* reset chip */
+ static ssize_t goodix_ts_reset_store(struct device *dev,
+ 				     struct device_attribute *attr,
+@@ -371,8 +565,12 @@ static ssize_t goodix_ts_reset_store(struct device *dev,
+ 
+ 	if (!buf || count <= 0)
+ 		return -EINVAL;
+-	if (buf[0] != '0')
+-		hw_ops->reset(core_data, GOODIX_NORMAL_RESET_DELAY_MS);
++	if (buf[0] != '0') {
++		mutex_lock(&core_data->game.lock);
++		if (!hw_ops->reset(core_data, GOODIX_NORMAL_RESET_DELAY_MS))
++			goodix_game_restore(core_data);
++		mutex_unlock(&core_data->game.lock);
++	}
+ 	return count;
+ }
+ 
+@@ -1321,6 +1519,7 @@ static int goodix_ts_request_handle(struct goodix_ts_core *cd,
+ 	struct goodix_ts_hw_ops *hw_ops = cd->hw_ops;
+ 	int ret = -1;
+ 
++	mutex_lock(&cd->game.lock);
+ 	if (ts_event->request_code == REQUEST_TYPE_CONFIG)
+ 		ret = goodix_send_ic_config(cd, CONFIG_TYPE_NORMAL);
+ 	else if (ts_event->request_code == REQUEST_TYPE_RESET)
+@@ -1328,6 +1527,9 @@ static int goodix_ts_request_handle(struct goodix_ts_core *cd,
+ 	else
+ 		ts_info("can not handle request type 0x%x",
+ 			ts_event->request_code);
++	if (!ret)
++		goodix_game_restore(cd);
++	mutex_unlock(&cd->game.lock);
+ 	if (ret)
+ 		ts_err("failed handle request 0x%x",
+ 			ts_event->request_code);
+@@ -1716,9 +1918,12 @@ static void goodix_ts_esd_work(struct work_struct *work)
+ 	ret = hw_ops->esd_check(cd);
+ 	if (ret) {
+ 		ts_err("esd check failed");
++		mutex_lock(&cd->game.lock);
+ 		goodix_ts_power_off(cd);
+ 		usleep_range(5000, 5100);
+-		goodix_ts_power_on(cd);
++		if (!goodix_ts_power_on(cd))
++			goodix_game_restore(cd);
++		mutex_unlock(&cd->game.lock);
+ 	}
+ 
+ exit:
+@@ -1857,7 +2062,10 @@ static int goodix_ts_suspend(struct goodix_ts_core *core_data)
+ 		return 0;
+ 
+ 	ts_info("Suspend start");
++	mutex_lock(&core_data->game.lock);
++	core_data->game.paused = true;
+ 	atomic_set(&core_data->suspended, 1);
++	mutex_unlock(&core_data->game.lock);
+ 	/* disable irq */
+ 	hw_ops->irq_enable(core_data, false);
+ 
+@@ -1998,6 +2206,11 @@ out:
+ 	if (core_data->high_report_rate) {
+ 		core_data->hw_ops->switch_report_rate(core_data, true);
+ 	}
++	/* Also reached from a gesture module's EVT_CANCEL_RESUME reset. */
++	mutex_lock(&core_data->game.lock);
++	core_data->game.paused = false;
++	goodix_game_restore(core_data);
++	mutex_unlock(&core_data->game.lock);
+ 	ts_info("Resume end");
+ 	return 0;
+ }
+@@ -2236,6 +2449,9 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
+ 	ts_info("notify event type 0x%x", (unsigned int)action);
+ 	switch (action) {
+ 	case NOTIFY_FWUPDATE_START:
++		mutex_lock(&cd->game.lock);
++		cd->game.updating = true;
++		mutex_unlock(&cd->game.lock);
+ 		hw_ops->irq_enable(cd, 0);
+ 		break;
+ 	case NOTIFY_FWUPDATE_SUCCESS:
+@@ -2243,6 +2459,11 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
+ 		if (hw_ops->read_version(cd, &cd->fw_version))
+ 			ts_info("failed read fw version info[ignore]");
+ 		hw_ops->irq_enable(cd, 1);
++		mutex_lock(&cd->game.lock);
++		cd->game.updating = false;
++		if (action == NOTIFY_FWUPDATE_SUCCESS)
++			goodix_game_restore(cd);
++		mutex_unlock(&cd->game.lock);
+ 		break;
+ 	default:
+ 		break;
+@@ -2454,7 +2675,9 @@ skip_to_stage2_init:
+ 		cd->hw_ops->set_coor_mode(cd);
+ 	}
+ 
++	goodix_game_init(cd);
+ 	mutex_unlock(&goodix_later_init_tmutex);
++	complete(&cd->init_done);
+ 	return 0;
+ 
+ uninit_fw:
+@@ -2467,6 +2690,7 @@ err_out:
+ 		cd->ic_configs[i] = NULL;
+ 	}
+ 	mutex_unlock(&goodix_later_init_tmutex);
++	complete(&cd->init_done);
+ 	return ret;
+ }
+ 
+@@ -2784,6 +3008,9 @@ static int goodix_ts_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	core_data->bus = bus_interface;
++	mutex_init(&core_data->game.lock);
++	mutex_init(&core_data->cmd_lock);
++	init_completion(&core_data->init_done);
+ 
+ 	if (IS_ENABLED(CONFIG_OF) && bus_interface->dev->of_node) {
+ 		/* parse devicetree property */
+@@ -2869,7 +3096,8 @@ skip_to_power_gpio_setup:
+ 	core_data->ready = true;
+ 
+ 	/* Try start a thread to get config-bin info */
+-	goodix_start_later_init(core_data);
++	if (goodix_start_later_init(core_data))
++		complete(&core_data->init_done);
+ 
+ 	xiaomi_touch_init(core_data);
+ 
+@@ -2893,6 +3121,9 @@ static int goodix_ts_remove(struct platform_device *pdev)
+ 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
+ 	struct goodix_ts_esd *ts_esd = &core_data->ts_esd;
+ 
++	/* Don't race the asynchronous stage-2 publication or an open writer. */
++	wait_for_completion(&core_data->init_done);
++	goodix_game_exit(core_data);
+ 	xiaomi_touch_deinit(core_data);
+ 	goodix_ts_unregister_notifier(&core_data->ts_notifier);
+ 	goodix_tools_exit();
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+index cdfe13de6ed159a738211f68c40efe4513c2a4a1..ca9be7551d1e86211114a110e99e84d0803042f7 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+@@ -511,6 +511,16 @@ struct goodix_ic_config {
+ 	u8 data[GOODIX_CFG_MAX_SIZE];
+ };
+ 
++struct goodix_game_state {
++	struct mutex lock;
++	struct proc_dir_entry *dir;
++	int level;
++	int direction;
++	bool configured;
++	bool paused;
++	bool updating;
++};
++
+ struct goodix_ts_core {
+ 	int init_stage;
+ 	struct platform_device *pdev;
+@@ -580,6 +590,9 @@ struct goodix_ts_core {
+ 	bool nonui_enabled;
+ 	bool high_report_rate;
+ 	bool irq_wake_enabled;
++	struct completion init_done;
++	struct mutex cmd_lock;
++	struct goodix_game_state game;
+ };
+ 
+ /*

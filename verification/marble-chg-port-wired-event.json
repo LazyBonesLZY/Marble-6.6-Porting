@@ -1,0 +1,34 @@
+{
+  "patch": "patches/kernel/marble-oplus-chg-wired-event.patch",
+  "scope": "QTI USB-status event to existing native battery power-supply uevent",
+  "native_driver": "drivers/power/supply/qti_battery_charger.c",
+  "config_guard": "CONFIG_OPLUS_BATTERY_TELEMETRY",
+  "source_evidence": {
+    "oplus_sm8850": "vendor/oplus/kernel/charger/v2/oplus_chg_gki.c subscribes to wired online/type and calls oplus_power_supply_changed_gp(battery)",
+    "marble_6_6": "BC_USB_STATUS_GET notification updates the native usb power_supply; QTI USB_ONLINE and USB_ADAP_TYPE are real PMIC GLINK properties",
+    "pzqqt_5_10": "native qti_battery_charger exposes the same USB status path and Type-C nodes"
+  },
+  "behavior": [
+    "On BC_USB_STATUS_GET, schedule the existing USB status work.",
+    "That work performs ordinary serialized USB_ONLINE and USB_ADAP_TYPE reads outside GLINK RX.",
+    "Compare validated online/type values with the prior event sample; only a real changed value emits a delayed battery power_supply event.",
+    "First sample and PMIC GLINK down/up reset are baselines, not synthetic events."
+  ],
+  "safety": [
+    "No charger control write, voltage/current/thermal limit change, authentication change, fake data or bypass.",
+    "No OPlus charger module, protocol implementation or adapter identity is added.",
+    "No new KMI export."
+  ],
+  "verification": {
+    "merged_rootless_apply_check": "PASS",
+    "arm64_qti_battery_charger_main_object": "PASS",
+    "command_workspace": "/home/lazybones/work-tmp/chg-port-AdicpXOX",
+    "telemetry_host_replay": "PASS: existing 18 live-read/error cases and frozen conversion checks",
+    "hardware": "not performed; adb prohibited"
+  },
+  "limitations": [
+    "The OPlus configfs control/diagnostic nodes are intentionally not ported.",
+    "charger_present boot string is not treated as USB ONLINE or power role.",
+    "A complete Image, module signing, SELinux and target HAL acceptance are not claimed."
+  ]
+}

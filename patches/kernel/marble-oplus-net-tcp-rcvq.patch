@@ -1,0 +1,28 @@
+diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
+index 7a622b2..044dead 100644
+--- a/net/ipv4/tcp_input.c
++++ b/net/ipv4/tcp_input.c
+@@ -745,7 +745,7 @@ static inline void tcp_rcv_rtt_measure_ts(struct sock *sk,
+ void tcp_rcv_space_adjust(struct sock *sk)
+ {
+ 	struct tcp_sock *tp = tcp_sk(sk);
+-	u32 copied;
++	u32 copied, inq;
+ 	int time;
+ 
+ 	trace_tcp_rcv_space_adjust(sk);
+@@ -757,6 +757,14 @@ void tcp_rcv_space_adjust(struct sock *sk)
+ 
+ 	/* Number of bytes copied to user in last RTT */
+ 	copied = tp->copied_seq - tp->rcvq_space.seq;
++
++	/* Discount data still queued for the reader. Both sequence deltas
++	 * wrap at 32 bits, but a backlog must not wrap the growth sample.
++	 */
++	inq = tp->rcv_nxt - tp->copied_seq;
++	if (inq >= copied)
++		goto new_measure;
++	copied -= inq;
+ 	if (copied <= tp->rcvq_space.space)
+ 		goto new_measure;
+ 

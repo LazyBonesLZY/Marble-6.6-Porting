@@ -1,0 +1,213 @@
+diff --git a/net/wireless/Kconfig b/net/wireless/Kconfig
+index f620acd..acf9459 100644
+--- a/net/wireless/Kconfig
++++ b/net/wireless/Kconfig
+@@ -38,6 +38,16 @@ config CFG80211
+ 
+ if CFG80211
+ 
++config OPLUS_FEATURE_WIFI_CAPCENTER
++	bool "OPlus WCC synchronous supported-channel queries"
++	help
++	  Add a read-only subset of the oplus_wcc_sync v1 family to
++	  cfg80211. A client with CAP_NET_ADMIN can register its netlink
++	  port and query the supported MHz list for wlan0. Results come
++	  from the current wiphy channel table without disabled channels.
++	  No scans, firmware changes or asynchronous reports. Say N if
++	  unsure or using a separate OPlus Wi-Fi capability driver.
++
+ config NL80211_TESTMODE
+ 	bool "nl80211 testmode command"
+ 	help
+diff --git a/net/wireless/Makefile b/net/wireless/Makefile
+index 527ae66..190bb4f 100644
+--- a/net/wireless/Makefile
++++ b/net/wireless/Makefile
+@@ -13,6 +13,7 @@ obj-$(CONFIG_WEXT_PRIV) += wext-priv.o
+ cfg80211-y += core.o sysfs.o radiotap.o util.o reg.o scan.o nl80211.o
+ cfg80211-y += mlme.o ibss.o sme.o chan.o ethtool.o mesh.o ap.o trace.o ocb.o
+ cfg80211-y += pmsr.o
++cfg80211-$(CONFIG_OPLUS_FEATURE_WIFI_CAPCENTER) += oplus_wificapcenter.o
+ cfg80211-$(CONFIG_OF) += of.o
+ cfg80211-$(CONFIG_CFG80211_DEBUGFS) += debugfs.o
+ cfg80211-$(CONFIG_CFG80211_WEXT) += wext-compat.o wext-sme.o
+diff --git a/net/wireless/core.c b/net/wireless/core.c
+index b62e5ce..686eb77 100644
+--- a/net/wireless/core.c
++++ b/net/wireless/core.c
+@@ -1775,6 +1775,8 @@ static int __init cfg80211_init(void)
+ 		goto out_fail_wq;
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_OPLUS_FEATURE_WIFI_CAPCENTER))
++		oplus_wcc_init();
+ 	return 0;
+ 
+ out_fail_wq:
+@@ -1795,6 +1797,8 @@ fs_initcall(cfg80211_init);
+ 
+ static void __exit cfg80211_exit(void)
+ {
++	if (IS_ENABLED(CONFIG_OPLUS_FEATURE_WIFI_CAPCENTER))
++		oplus_wcc_exit();
+ 	debugfs_remove(ieee80211_debugfs_dir);
+ 	nl80211_exit();
+ 	unregister_netdevice_notifier(&cfg80211_netdev_notifier);
+diff --git a/net/wireless/core.h b/net/wireless/core.h
+index 9b85142..d519d13 100644
+--- a/net/wireless/core.h
++++ b/net/wireless/core.h
+@@ -156,6 +156,9 @@ static inline u64 cfg80211_assign_cookie(struct cfg80211_registered_device *rdev
+ 	return r;
+ }
+ 
++void oplus_wcc_init(void);
++void oplus_wcc_exit(void);
++
+ extern struct workqueue_struct *cfg80211_wq;
+ extern struct list_head cfg80211_rdev_list;
+ extern int cfg80211_rdev_list_generation;
+diff --git a/net/wireless/oplus_wificapcenter.c b/net/wireless/oplus_wificapcenter.c
+new file mode 100644
+index 0000000..ea9df15
+--- /dev/null
++++ b/net/wireless/oplus_wificapcenter.c
+@@ -0,0 +1,138 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Read-only subset of OPlus WCC v1, backed by cfg80211 on Marble. */
++#include <linux/module.h>
++#include "core.h"
++
++#define OPLUS_WCC_SYNC_FAMILY "oplus_wcc_sync"
++#define OPLUS_WIFI_CAP_CENTER_SYNC_CMD 1
++#define OPLUS_WIFI_CAP_CENTER_NOTIFY_PID 2
++#define OPLUS_SYNC_SUPPORTED_CHANNELS_GET 9
++#define OPLUS_WFD_FREQS_NUM_MAX 100
++
++/* Serialized by generic netlink. Never use the saved ID as a destination. */
++static u32 wcc_portid;
++static bool wcc_registered;
++
++/* Wire format: a native u32 count followed by that many frequencies in MHz.
++ * These are supported channels, not permission to initiate radiation.
++ */
++static int wcc_channels(const struct wiphy *wiphy, u32 band, u32 *freqs)
++{
++	static const enum nl80211_band bands[] = {
++		NL80211_BAND_2GHZ, NL80211_BAND_5GHZ, NL80211_BAND_6GHZ,
++	};
++	const struct ieee80211_supported_band *sband;
++	unsigned int count = 0;
++	int i;
++
++	if (band >= ARRAY_SIZE(bands))
++		return -EINVAL;
++	sband = wiphy->bands[bands[band]];
++	if (sband) {
++		for (i = 0; i < sband->n_channels; i++) {
++			const struct ieee80211_channel *chan = &sband->channels[i];
++
++			if (chan->flags & IEEE80211_CHAN_DISABLED)
++				continue;
++			if (count == OPLUS_WFD_FREQS_NUM_MAX)
++				return -EOVERFLOW;
++			freqs[++count] = chan->center_freq;
++		}
++	}
++	freqs[0] = count;
++	return (count + 1) * sizeof(*freqs);
++}
++
++static int wcc_get_channels(struct genl_info *info, u32 band)
++{
++	u32 freqs[OPLUS_WFD_FREQS_NUM_MAX + 1];
++	struct net_device *dev;
++	struct sk_buff *reply;
++	struct wiphy *wiphy;
++	int len = -ENODEV;
++	void *hdr;
++
++	/* The WCC request has no interface selector. Use the primary WLAN
++	 * only. Like nl80211, take RTNL before the wiphy lock.
++	 */
++	rtnl_lock();
++	dev = __dev_get_by_name(genl_info_net(info), "wlan0");
++	if (dev && dev->ieee80211_ptr && dev->ieee80211_ptr->wiphy) {
++		wiphy = dev->ieee80211_ptr->wiphy;
++		wiphy_lock(wiphy);
++		if (wiphy->registered && net_eq(wiphy_net(wiphy), genl_info_net(info)))
++			len = wcc_channels(wiphy, band, freqs);
++		wiphy_unlock(wiphy);
++	}
++	rtnl_unlock();
++	if (len < 0)
++		return len;
++
++	reply = genlmsg_new(nla_total_size(len), GFP_KERNEL);
++	if (!reply)
++		return -ENOMEM;
++	hdr = genlmsg_iput(reply, info);
++	if (!hdr || nla_put(reply, OPLUS_SYNC_SUPPORTED_CHANNELS_GET, len, freqs)) {
++		nlmsg_free(reply);
++		return -EMSGSIZE;
++	}
++	genlmsg_end(reply, hdr);
++	return genlmsg_reply(reply, info);
++}
++
++static int wcc_sync(struct sk_buff *skb, struct genl_info *info)
++{
++	const struct nlattr *notify = info->attrs[OPLUS_WIFI_CAP_CENTER_NOTIFY_PID];
++	const struct nlattr *query = info->attrs[OPLUS_SYNC_SUPPORTED_CHANNELS_GET];
++	const struct nlattr *attr = notify ?: query;
++
++	/* WCC uses exactly one attribute as its message selector. */
++	if (!attr || !info->snd_portid || (notify && query) ||
++	    genlmsg_len(info->genlhdr) != nla_total_size(nla_len(attr)))
++		return -EINVAL;
++	if (notify) {
++		if (nla_len(notify) && nla_len(notify) != sizeof(u32))
++			return -EINVAL;
++		/* Only trust the actual sender, not a PID from the message. */
++		wcc_portid = info->snd_portid;
++		return 0;
++	}
++	if (nla_len(query) != sizeof(u32))
++		return -EINVAL;
++	if (wcc_portid != info->snd_portid)
++		return -EPERM;
++	return wcc_get_channels(info, nla_get_u32(query));
++}
++
++static const struct genl_ops wcc_ops[] = {
++	{
++		.cmd = OPLUS_WIFI_CAP_CENTER_SYNC_CMD,
++		.flags = GENL_ADMIN_PERM,
++		.doit = wcc_sync,
++	},
++};
++
++static struct genl_family wcc_family = {
++	.name = OPLUS_WCC_SYNC_FAMILY,
++	.version = 1,
++	.module = THIS_MODULE,
++	.ops = wcc_ops,
++	.n_ops = ARRAY_SIZE(wcc_ops),
++	.maxattr = OPLUS_SYNC_SUPPORTED_CHANNELS_GET,
++};
++
++void __init oplus_wcc_init(void)
++{
++	int err = genl_register_family(&wcc_family);
++
++	if (err)
++		pr_warn("oplus_wcc_sync unavailable: %d\n", err);
++	else
++		wcc_registered = true;
++}
++
++void __exit oplus_wcc_exit(void)
++{
++	if (wcc_registered)
++		genl_unregister_family(&wcc_family);
++}

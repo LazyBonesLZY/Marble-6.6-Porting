@@ -1,0 +1,156 @@
+diff --git a/drivers/md/dm-verity-target.c b/drivers/md/dm-verity-target.c
+index a5fea40a79b10d5a9ec403b83498e4d2f8524204..8a066e8dedb3b92c58b3a75e6414be3017816120 100644
+--- a/drivers/md/dm-verity-target.c
++++ b/drivers/md/dm-verity-target.c
+@@ -751,7 +751,10 @@ static void verity_end_io(struct bio *bio)
+ 		}
+ 	}
+ 	INIT_WORK(&io->work, verity_work);
+-	queue_work(io->v->verify_wq, &io->work);
++	if (io->v->fg_verify_wq && bio_flagged(bio, BIO_MARBLE_FG))
++		queue_work(io->v->fg_verify_wq, &io->work);
++	else
++		queue_work(io->v->verify_wq, &io->work);
+ }
+ 
+ /*
+@@ -879,6 +882,8 @@ static int verity_map(struct dm_target *ti, struct bio *bio)
+ static void verity_postsuspend(struct dm_target *ti)
+ {
+ 	struct dm_verity *v = ti->private;
++	if (v->fg_verify_wq)
++		flush_workqueue(v->fg_verify_wq);
+ 	flush_workqueue(v->verify_wq);
+ 	dm_bufio_client_reset(v->bufio);
+ }
+@@ -1043,6 +1048,8 @@ static void verity_dtr(struct dm_target *ti)
+ {
+ 	struct dm_verity *v = ti->private;
+ 
++	if (v->fg_verify_wq)
++		destroy_workqueue(v->fg_verify_wq);
+ 	if (v->verify_wq)
+ 		destroy_workqueue(v->verify_wq);
+ 
+@@ -1628,6 +1635,15 @@ static int verity_ctr(struct dm_target *ti, unsigned int argc, char **argv)
+ 		goto bad;
+ 	}
+ 
++	/*
++	 * Separate demand verification from metadata prefetch and bulk reads.
++	 * Optional per-target queue: never share a drain domain across stacked
++	 * devices. Keep prefetch and the fallback on the original kverityd.
++	 */
++	if (IS_ENABLED(CONFIG_BLK_CGROUP))
++		v->fg_verify_wq = alloc_workqueue("kverityd-fg",
++				WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_HIGHPRI, 2);
++
+ 	ti->per_io_data_size = sizeof(struct dm_verity_io) + v->hash_reqsize;
+ 
+ 	r = verity_fec_ctr(v);
+diff --git a/drivers/md/dm-verity.h b/drivers/md/dm-verity.h
+index e4aba3395a44d7c944191f787e630a3534414668..eb124cbf6181f5fb22f482d0d9d7788437161799 100644
+--- a/drivers/md/dm-verity.h
++++ b/drivers/md/dm-verity.h
+@@ -64,6 +64,7 @@ struct dm_verity {
+ 	atomic_t corrupted_errs;/* Number of errors for corrupted blocks */
+ 
+ 	struct workqueue_struct *verify_wq;
++	struct workqueue_struct *fg_verify_wq;
+ 
+ 	/* starting blocks for each tree level. 0 is the lowest level. */
+ 	sector_t hash_level_block[DM_VERITY_MAX_LEVELS];
+diff --git a/fs/ext4/readpage.c b/fs/ext4/readpage.c
+index 46af5c2882a973dc09a9ea1714250f6471a972a9..97e20d3c0d95cd08f4284d1f114481485a1333eb 100644
+--- a/fs/ext4/readpage.c
++++ b/fs/ext4/readpage.c
+@@ -140,7 +140,7 @@ static void bio_post_read_processing(struct bio_post_read_ctx *ctx)
+ 	case STEP_VERITY:
+ 		if (ctx->enabled_steps & (1 << STEP_VERITY)) {
+ 			INIT_WORK(&ctx->work, verity_work);
+-			fsverity_enqueue_verify_work(&ctx->work);
++			fsverity_enqueue_verify_bio(&ctx->work, ctx->bio);
+ 			return;
+ 		}
+ 		ctx->cur_step++;
+diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
+index 321cd9b87cafdc88c22c0e6e4bc24b218747d670..6b59a18edf96fa3c0ce3c733643210189bb0d83d 100644
+--- a/fs/f2fs/data.c
++++ b/fs/f2fs/data.c
+@@ -224,7 +224,7 @@ static void f2fs_verify_and_finish_bio(struct bio *bio, bool in_task)
+ 
+ 	if (ctx && (ctx->enabled_steps & STEP_VERITY)) {
+ 		INIT_WORK(&ctx->work, f2fs_verify_bio);
+-		fsverity_enqueue_verify_work(&ctx->work);
++		fsverity_enqueue_verify_bio(&ctx->work, ctx->bio);
+ 	} else {
+ 		f2fs_finish_read_bio(bio, in_task);
+ 	}
+diff --git a/fs/verity/verify.c b/fs/verity/verify.c
+index a07651c22520e2d18bb0cd9d0968dfb50653e018..0bc43f7b9f790c6216ef7b1116f3784c97ca2605 100644
+--- a/fs/verity/verify.c
++++ b/fs/verity/verify.c
+@@ -32,6 +32,7 @@ struct fsverity_verification_context {
+ };
+ 
+ static struct workqueue_struct *fsverity_read_workqueue;
++static struct workqueue_struct *oplus_fsverity_read_workqueue;
+ 
+ /*
+  * Returns true if the hash block with index @hblock_idx in the tree, located in
+@@ -457,6 +458,16 @@ void fsverity_enqueue_verify_work(struct work_struct *work)
+ }
+ EXPORT_SYMBOL_GPL(fsverity_enqueue_verify_work);
+ 
++/* Use the submitter's immutable hint, not the completing CPU's current. */
++void fsverity_enqueue_verify_bio(struct work_struct *work, struct bio *bio)
++{
++	if (oplus_fsverity_read_workqueue && bio_flagged(bio, BIO_MARBLE_FG))
++		queue_work(oplus_fsverity_read_workqueue, work);
++	else
++		fsverity_enqueue_verify_work(work);
++}
++EXPORT_SYMBOL_GPL(fsverity_enqueue_verify_bio);
++
+ void __init fsverity_init_workqueue(void)
+ {
+ 	/*
+@@ -472,4 +483,13 @@ void __init fsverity_init_workqueue(void)
+ 						  num_online_cpus());
+ 	if (!fsverity_read_workqueue)
+ 		panic("failed to allocate fsverity_read_queue");
++
++	/*
++	 * Only small foreground reads may trade CPU locality for a separate
++	 * pool. No shared decrypt/decompress workers or modified callbacks.
++	 * Allocation failure leaves every read on the bound queue above.
++	 */
++	if (IS_ENABLED(CONFIG_BLK_CGROUP))
++		oplus_fsverity_read_workqueue = alloc_workqueue("oplusfsverity",
++				WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_HIGHPRI, 2);
+ }
+diff --git a/include/linux/fsverity.h b/include/linux/fsverity.h
+index 139a6f5c621719d7c61326609789f8cf3f575513..802307865392bd3f298e215a924e4a831d028cda 100644
+--- a/include/linux/fsverity.h
++++ b/include/linux/fsverity.h
+@@ -172,6 +172,7 @@ int fsverity_ioctl_read_metadata(struct file *filp, const void __user *uarg);
+ bool fsverity_verify_blocks(struct folio *folio, size_t len, size_t offset);
+ void fsverity_verify_bio(struct bio *bio);
+ void fsverity_enqueue_verify_work(struct work_struct *work);
++void fsverity_enqueue_verify_bio(struct work_struct *work, struct bio *bio);
+ 
+ #else /* !CONFIG_FS_VERITY */
+ 
+@@ -244,6 +245,12 @@ static inline void fsverity_enqueue_verify_work(struct work_struct *work)
+ 	WARN_ON_ONCE(1);
+ }
+ 
++static inline void fsverity_enqueue_verify_bio(struct work_struct *work,
++					       struct bio *bio)
++{
++	WARN_ON_ONCE(1);
++}
++
+ #endif	/* !CONFIG_FS_VERITY */
+ 
+ static inline bool fsverity_verify_folio(struct folio *folio)

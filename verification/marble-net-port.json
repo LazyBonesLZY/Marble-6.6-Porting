@@ -1,0 +1,37 @@
+{
+  "source": "6.6.165-android15-8-geea27d8eb2f7-4k",
+  "donor": {
+    "modules": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "soc": "d56830f69fa7cdda22716d65c8a7c89848938cf2",
+    "common": "4f5102fdbc811bcc0fd952daaa584db66d40c725"
+  },
+  "patches": [
+    "patches/kernel/marble-oplus-net-gro-linear-head.patch",
+    "patches/kernel/marble-oplus-net-tcp-rcvq.patch",
+    "patches/kernel/marble-oplus-net-wcc-channels.patch"
+  ],
+  "mechanisms": {
+    "gro_linear_head": "Cache skb linear data as the GRO header fast path; only copy from frag0 when the header is actually in a directly accessible page fragment.",
+    "tcp_rcvq": "Subtract bytes still queued in rcv_nxt..copied_seq from the receive-buffer growth sample; guard wrapped/empty samples.",
+    "wcc_channels": "Expose the original oplus_wcc_sync family and supported-channel attribute, but read actual wlan0 cfg80211 bands and exclude IEEE80211_CHAN_DISABLED channels."
+  },
+  "compile": {
+    "toolchain": "Android clang r510928",
+    "kernelrelease": "6.6.165-android15-8-geea27d8eb2f7-4k",
+    "objects": [
+      "net/core/gro.o",
+      "net/ipv4/tcp_input.o",
+      "net/wireless/cfg80211.o"
+    ],
+    "cf_flags": ["CONFIG_LTO_CLANG_THIN=y", "CONFIG_CFI_CLANG=y", "CONFIG_CFG80211=m"],
+    "wcc_compile_config": "CONFIG_OPLUS_FEATURE_WIFI_CAPCENTER=y",
+    "result": "success"
+  },
+  "apply_check": "git apply --check and apply succeeded on a separate copy of the merged Rootless source",
+  "limits": [
+    "No full Image, module signing, DTBO, ROM activation, adb, or device benchmark.",
+    "WCC is opt-in and intentionally supplies only supported channels; DBS/PHY capacity, avoid-channel, async, scan, app/game and telemetry paths are not ported.",
+    "The WCC implementation is integrated into cfg80211, not a fake standalone oplus_wificapcenter. The existing config must explicitly enable CONFIG_OPLUS_FEATURE_WIFI_CAPCENTER.",
+    "No claim is made that 5.10-only oplus_vnet code is source-compatible with 6.6; its donor body is guarded out at >=6.1."
+  ]
+}

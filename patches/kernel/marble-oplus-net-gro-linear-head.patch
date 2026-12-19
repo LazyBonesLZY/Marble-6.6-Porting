@@ -1,0 +1,67 @@
+diff --git a/include/net/gro.h b/include/net/gro.h
+index 3c1fcd0..606a0d7 100644
+--- a/include/net/gro.h
++++ b/include/net/gro.h
+@@ -16,7 +16,7 @@
+ struct napi_gro_cb {
+ 	union {
+ 		struct {
+-			/* Virtual address of skb_shinfo(skb)->frags[0].page + offset. */
++			/* Linear data or the first directly accessible fragment. */
+ 			void	*frag0;
+ 
+ 			/* Length of frag0. */
+diff --git a/net/core/gro.c b/net/core/gro.c
+index 7d90211..d6eefa9 100644
+--- a/net/core/gro.c
++++ b/net/core/gro.c
+@@ -413,17 +413,21 @@ static void gro_list_prepare(const struct list_head *head,
+ 
+ static inline void skb_gro_reset_offset(struct sk_buff *skb, u32 nhoff)
+ {
+-	const struct skb_shared_info *pinfo = skb_shinfo(skb);
+-	const skb_frag_t *frag0 = &pinfo->frags[0];
++	const struct skb_shared_info *pinfo;
++	const skb_frag_t *frag0;
++	unsigned int headlen = skb_headlen(skb);
+ 
+ 	NAPI_GRO_CB(skb)->network_offset = 0;
+ 	NAPI_GRO_CB(skb)->data_offset = 0;
+-	NAPI_GRO_CB(skb)->frag0 = NULL;
+-	NAPI_GRO_CB(skb)->frag0_len = 0;
++	NAPI_GRO_CB(skb)->frag0 = skb->data;
++	NAPI_GRO_CB(skb)->frag0_len = headlen;
++	if (headlen)
++		return;
+ 
++	pinfo = skb_shinfo(skb);
++	frag0 = &pinfo->frags[0];
+ 	/* Shared fragments must be pulled into the linear head before parsing. */
+-	if (!skb_headlen(skb) && pinfo->nr_frags &&
+-	    !skb_has_shared_frag(skb) &&
++	if (pinfo->nr_frags && !skb_has_shared_frag(skb) &&
+ 	    !PageHighMem(skb_frag_page(frag0)) &&
+ 	    (!NET_IP_ALIGN || !((skb_frag_off(frag0) + nhoff) & 3))) {
+ 		NAPI_GRO_CB(skb)->frag0 = skb_frag_address(frag0);
+@@ -461,8 +465,9 @@ static bool gro_try_pull_from_frag0(struct sk_buff *skb)
+ 	if (grow <= 0)
+ 		return true;
+ 
+-	/* frag0 can only be used if no pull happened. */
+-	if (likely(NAPI_GRO_CB(skb)->frag0_len)) {
++	/* Only a cached page fragment can extend the linear head. */
++	if (likely(NAPI_GRO_CB(skb)->frag0 != skb->data &&
++		   grow <= NAPI_GRO_CB(skb)->frag0_len)) {
+ 		gro_pull_from_frag0(skb, grow);
+ 		return true;
+ 	}
+@@ -770,7 +775,8 @@ static struct sk_buff *napi_frags_skb(struct napi_struct *napi)
+ 		}
+ 	} else {
+ 		eth = (const struct ethhdr *)skb->data;
+-		gro_pull_from_frag0(skb, hlen);
++		if (NAPI_GRO_CB(skb)->frag0 != skb->data)
++			gro_pull_from_frag0(skb, hlen);
+ 		NAPI_GRO_CB(skb)->frag0 += hlen;
+ 		NAPI_GRO_CB(skb)->frag0_len -= hlen;
+ 	}

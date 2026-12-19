@@ -1,0 +1,66 @@
+diff --git a/drivers/block/loop.c b/drivers/block/loop.c
+index d3a2f2bd937a15b5d9fb7dd5a96f3869eec19f9c..ae135c3926a5dc656c20ed9d8fff26684891f0f2 100644
+--- a/drivers/block/loop.c
++++ b/drivers/block/loop.c
+@@ -1960,18 +1960,58 @@ static void loop_handle_cmd(struct loop_cmd *cmd)
+ 	}
+ }
+ 
++/*
++ * Only reorder within one read-only loop worker, under lo_work_lock. Keep
++ * its original freezable queue, blkcg association and single consumer.
++ * A promoted read incurs one mandatory FIFO turn before another promotion.
++ */
++static struct loop_cmd *loop_pick_read(struct list_head *list, bool *fifo_due)
++{
++	struct loop_cmd *head = list_first_entry(list, struct loop_cmd, list_entry);
++	struct request *base = blk_mq_rq_from_pdu(head);
++	struct loop_cmd *cmd;
++	int left = 5;
++
++	if (*fifo_due) {
++		*fifo_due = false;
++		return head;
++	}
++	list_for_each_entry(cmd, list, list_entry) {
++		struct request *rq = blk_mq_rq_from_pdu(cmd);
++
++		if (!left-- || req_op(rq) != REQ_OP_READ || !rq->bio ||
++		    (rq->cmd_flags & (REQ_META | REQ_PRIO | REQ_SWAP | REQ_POLLED |
++				      REQ_PREFLUSH | REQ_FUA)) ||
++		    req_get_ioprio(rq) != req_get_ioprio(base) ||
++		    cmd->blkcg_css != head->blkcg_css)
++			break;
++		if (bio_flagged(rq->bio, BIO_MARBLE_FG)) {
++			if (cmd == head || rq->bio != rq->biotail)
++				break;
++			*fifo_due = true;
++			return cmd;
++		}
++	}
++	return head;
++}
++
+ static void loop_process_work(struct loop_worker *worker,
+ 			struct list_head *cmd_list, struct loop_device *lo)
+ {
+ 	int orig_flags = current->flags;
++	bool fifo_due = false;
+ 	struct loop_cmd *cmd;
+ 
+ 	current->flags |= PF_LOCAL_THROTTLE | PF_MEMALLOC_NOIO;
+ 	spin_lock_irq(&lo->lo_work_lock);
+ 	while (!list_empty(cmd_list)) {
+-		cmd = container_of(
+-			cmd_list->next, struct loop_cmd, list_entry);
+-		list_del(cmd_list->next);
++		/* Do not reorder a list supplied by a vendor hook. */
++		if ((worker || cmd_list == &lo->rootcg_cmd_list) &&
++		    (lo->lo_flags & LO_FLAGS_READ_ONLY) && !list_is_singular(cmd_list))
++			cmd = loop_pick_read(cmd_list, &fifo_due);
++		else
++			cmd = list_first_entry(cmd_list, struct loop_cmd, list_entry);
++		list_del(&cmd->list_entry);
+ 		spin_unlock_irq(&lo->lo_work_lock);
+ 
+ 		loop_handle_cmd(cmd);

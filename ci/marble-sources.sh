@@ -89,6 +89,7 @@ if (( ! offline_rootless )); then
     if [ "$VARIANT" = rootless ]; then
         git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-dsi.patch"
         git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-esd-status.patch"
+        git -C modules apply "$repo/patches/drivers/marble-oplus-touch-game.patch"
     fi
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
@@ -158,6 +159,13 @@ rootless)
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-healthinfo-cpu-info.patch"
     git -C src apply "$repo/patches/kernel/marble-och-cpu-voltage.patch"
     git -C src apply "$repo/patches/kernel/marble-mm-validate-compaction-fast-min-target.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-net-gro-linear-head.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-net-tcp-rcvq.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-net-wcc-channels.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-fgio-01-bio-bfq.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-fgio-02-verity-workqueues.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-fgio-03-loop-reads.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-chg-wired-event.patch"
     git -C src apply "$repo/patches/kernel/marble-walt-binder-epoch-prime-vote.patch"
     ;;
 *) exit 2 ;;

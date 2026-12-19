@@ -1,0 +1,53 @@
+{
+  "scope": "real foreground I/O service path, not telemetry",
+  "source": {
+    "product": "OnePlus SM8850 ColorOS 17.0.0",
+    "vendor_commit": "4c03af1d6d462b9573a7a9f85b983c6bae49497a",
+    "vendor_module": "vendor/oplus/kernel/storage/storage_feature_in_module/common/wq_dynamic_priority/oplus_wq_dynamic_priority.c",
+    "vendor_boot_entry": "oplus_wq_dynamic_priority.ko",
+    "target_kernel": "Marble 6.6.165 Rootless prepared src",
+    "target_runtime_observation": "/sys/block/sda/queue/scheduler=[bfq], blkio v1"
+  },
+  "patches": [
+    "patches/kernel/marble-oplus-fgio-01-bio-bfq.patch",
+    "patches/kernel/marble-oplus-fgio-02-verity-workqueues.patch",
+    "patches/kernel/marble-oplus-fgio-03-loop-reads.patch"
+  ],
+  "mechanisms": {
+    "bio_bfq": {
+      "marker": "BIO_MARBLE_FG",
+      "input": "small demand read, real submitter blkio css equals current io css, top-app/foreground CPU cgroup, optional marble_sa_task_ux",
+      "bounds": "<=64 sectors; BE/NORM only; excludes readahead, background, swap, metadata, flush/FUA, polled and RT/idle priorities",
+      "scheduler": "BFQ legal injection path only; same actuator, same group/ioprio/weight, budget available, max four scan candidates, one FIFO debt turn"
+    },
+    "verity": {
+      "queues": ["kverityd-fg", "oplusfsverity"],
+      "fallback": "original fsverity_read_queue and per-target kverityd remain authoritative when allocation or marker is absent",
+      "no_security_change": true
+    },
+    "loop": {
+      "path": "read-only loop worker list only",
+      "bounds": "same blkcg/ioprio, read-only, max five candidates, one FIFO turn after promotion",
+      "preserves": ["original freezable loop workqueue", "per-blkcg worker association", "single consumer", "write ordering"]
+    }
+  },
+  "verification": {
+    "git_apply_check": true,
+    "clang_arm64_objects": [
+      "block/blk-core.o", "block/bio.o", "block/bfq-iosched.o", "block/bfq-cgroup.o",
+      "block/bfq-wf2q.o", "block/blk-mq.o", "block/oplus_wq_dynamic_priority.o",
+      "drivers/md/dm-verity-target.o", "drivers/md/dm-verity-fec.o", "fs/verity/verify.o",
+      "fs/ext4/readpage.o", "fs/f2fs/data.o", "fs/f2fs/compress.o", "drivers/block/loop.o"
+    ],
+    "standalone_relocatable_link": true,
+    "config_changed": false,
+    "checkpatch_errors": 0,
+    "runtime": "not run; no adb and no target kernel boot supplied"
+  },
+  "limitations": [
+    "No measured foreground/background latency or throughput on the 5.10.226 device.",
+    "No claim that the device enables blkio ioprio policy; existing policy and permissions are preserved.",
+    "No new proc/sysfs ABI is invented: donor wq_dynamic_priority has no user-facing control node.",
+    "The old donor sa_blockio dm-bufio hook is not portable to Marble and is intentionally excluded."
+  ]
+}

@@ -1,0 +1,171 @@
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -412,6 +412,79 @@
+ 	}
+ }
+ 
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++/*
++ * Like the OPlus wired subscriber, refresh battery on a real online/type
++ * transition. Observe QTI's existing reads; never issue a GET from GLINK RX.
++ */
++#define OPLUS_WIRED_COALESCE_MS	500
++static void oplus_wired_work(struct work_struct *work)
++{
++	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
++					struct battery_chg_dev, oplus_wired_work);
++
++	down_write(&bcdev->state_sem);
++	if (bcdev->initialized && bcdev->oplus_wired_changed &&
++	    atomic_read(&bcdev->state) == PMIC_GLINK_STATE_UP)
++		power_supply_changed(bcdev->psy_list[PSY_TYPE_BATTERY].psy);
++	bcdev->oplus_wired_changed = false;
++	up_write(&bcdev->state_sem);
++}
++
++static void oplus_wired_notify(struct battery_chg_dev *bcdev)
++{
++	down_write(&bcdev->state_sem);
++	if (bcdev->initialized && bcdev->oplus_wired_ready &&
++	    atomic_read(&bcdev->state) == PMIC_GLINK_STATE_UP) {
++		bcdev->oplus_wired_pending = BIT(USB_ONLINE) | BIT(USB_ADAP_TYPE);
++		bcdev->oplus_wired_deadline = ktime_add_ms(ktime_get_boottime(), BC_WAIT_TIME_MS);
++	}
++	up_write(&bcdev->state_sem);
++}
++
++static void oplus_wired_sample(struct battery_chg_dev *bcdev,
++			       const struct battery_charger_resp_msg *resp, size_t len)
++{
++	u32 id, val, *last;
++	ktime_t now;
++	bool changed;
++
++	if (len != sizeof(*resp) || resp->ret_code)
++		return;
++	id = resp->property_id;
++	val = resp->value;
++	if (id == USB_ONLINE && val <= 1)
++		last = &bcdev->oplus_wired_online;
++	else if (id == USB_ADAP_TYPE &&
++		 (val <= POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID ||
++		  (val >= QTI_POWER_SUPPLY_USB_TYPE_HVDCP &&
++		   val <= QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3_CLASSB)))
++		last = &bcdev->oplus_wired_type;
++	else
++		return;
++
++	down_write(&bcdev->state_sem);
++	if (!bcdev->initialized || atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
++		goto out;
++
++	/* First sample is a baseline. A poll alone must not cause a uevent. */
++	now = ktime_get_boottime();
++	changed = (bcdev->oplus_wired_pending & BIT(id)) &&
++		  now < bcdev->oplus_wired_deadline &&
++		  (bcdev->oplus_wired_seen & BIT(id)) && *last != val;
++	if (changed) {
++		bcdev->oplus_wired_changed = true;
++		schedule_delayed_work(&bcdev->oplus_wired_work,
++				      msecs_to_jiffies(OPLUS_WIRED_COALESCE_MS));
++	}
++	bcdev->oplus_wired_pending &= ~BIT(id);
++	bcdev->oplus_wired_seen |= BIT(id);
++	*last = val;
++out:
++	up_write(&bcdev->state_sem);
++}
++#endif
++
+ static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
+ {
+ 	struct battery_chg_dev *bcdev = priv;
+@@ -425,6 +498,13 @@
+ 		return;
+ 	}
+ 	atomic_set(&bcdev->state, state);
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++	if (state == PMIC_GLINK_STATE_DOWN) {
++		bcdev->oplus_wired_seen = 0;
++		bcdev->oplus_wired_pending = 0;
++		bcdev->oplus_wired_changed = false;
++	}
++#endif
+ 	up_write(&bcdev->state_sem);
+ 
+ 	if (state == PMIC_GLINK_STATE_UP)
+@@ -608,6 +688,9 @@
+ 		if (validate_message(bcdev, resp_msg, len) &&
+ 		    resp_msg->property_id < pst->prop_count) {
+ 			pst->prop[resp_msg->property_id] = resp_msg->value;
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++			oplus_wired_sample(bcdev, resp_msg, len);
++#endif
+ 			ack_set = true;
+ 		}
+ 
+@@ -741,6 +824,12 @@
+ 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_USB];
+ 	int rc;
+ 
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++	/* Resolve the event from QTI's real USB status, outside GLINK RX. */
++	rc = read_property_id(bcdev, pst, USB_ONLINE);
++	if (rc < 0)
++		return;
++#endif
+ 	rc = read_property_id(bcdev, pst, USB_ADAP_TYPE);
+ 	if (rc < 0) {
+ 		pr_err("Failed to read USB_ADAP_TYPE rc=%d\n", rc);
+@@ -977,6 +1066,9 @@
+ 		break;
+ 	case BC_USB_STATUS_GET:
+ 		pst = &bcdev->psy_list[PSY_TYPE_USB];
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++		oplus_wired_notify(bcdev);
++#endif
+ 		schedule_work(&bcdev->usb_type_work);
+ 		break;
+ 	case BC_WLS_STATUS_GET:
+@@ -3641,6 +3733,13 @@
+ 		goto error;
+ 	}
+ 
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++	/* All native supplies are live, past the last probe failure path. */
++	INIT_DELAYED_WORK(&bcdev->oplus_wired_work, oplus_wired_work);
++	down_write(&bcdev->state_sem);
++	bcdev->oplus_wired_ready = true;
++	up_write(&bcdev->state_sem);
++#endif
+ 	bcdev->wls_fw_update_time_ms = WLS_FW_UPDATE_TIME_MS;
+ 	battery_chg_add_debugfs(bcdev);
+ 	bcdev->notify_en = false;
+@@ -3710,6 +3809,9 @@
+ 	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
+ 	bcdev->initialized = false;
+ 	up_write(&bcdev->state_sem);
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++	cancel_delayed_work_sync(&bcdev->oplus_wired_work);
++#endif
+ 
+ 	if (bcdev->notifier_cookie)
+ 		panel_event_notifier_unregister(bcdev->notifier_cookie);
+--- a/drivers/power/supply/qti_battery_charger.h
++++ b/drivers/power/supply/qti_battery_charger.h
+@@ -678,6 +678,15 @@
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+ 	struct device			*oplus_usb_dev;
+ 	atomic64_t			oplus_usb_reply;
++	/* Protected by state_sem; never used to drive charger policy. */
++	struct delayed_work		oplus_wired_work;
++	ktime_t				oplus_wired_deadline;
++	u32				oplus_wired_online;
++	u32				oplus_wired_type;
++	u8				oplus_wired_seen;
++	u8				oplus_wired_pending;
++	bool				oplus_wired_ready;
++	bool				oplus_wired_changed;
+ #endif
+ };
+ 

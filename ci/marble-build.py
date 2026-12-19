@@ -101,7 +101,8 @@ def build(stage):
                 "CONFIG_ZRAM_TRACK_ENTRY_ACTIME=y", "CONFIG_ZRAM_MULTI_COMP=y",
                 "CONFIG_CRYPTO_LZ4=y", "CONFIG_CRYPTO_LZ4HC=y", "CONFIG_CRYPTO_ZSTD=y",
                 "CONFIG_MODULE_SIG=y", "CONFIG_MODULE_SIG_ALL=y", "CONFIG_MODULE_SIG_SHA256=y",
-                'CONFIG_MODULE_SIG_HASH="sha256"', 'CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"'}
+                'CONFIG_MODULE_SIG_HASH="sha256"', 'CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"',
+                'CONFIG_OPLUS_FEATURE_WIFI_CAPCENTER=y'}
     if not nova:
         require_rootless_btf_config(actual)
         required.update({"CONFIG_OPLUS_SYNC_FENCE=y", "CONFIG_DMA_FENCE_SW_TIMELINE=y",
