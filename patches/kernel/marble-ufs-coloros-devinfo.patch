@@ -1,0 +1,197 @@
+diff --git a/drivers/ufs/core/Kconfig b/drivers/ufs/core/Kconfig
+--- a/drivers/ufs/core/Kconfig
++++ b/drivers/ufs/core/Kconfig
+@@ -59,3 +59,11 @@
+ 	  completions and block request completion counts and sizes. This does
+ 	  not change I/O policy, overwrite timestamps or expose filesystem,
+ 	  debugging, writable controls or dump functionality.
++
++config MARBLE_OPLUS_UFS_DEVINFO
++	bool "Marble ColorOS UFS identity compatibility"
++	depends on SCSI_UFSHCD=y && PROC_FS
++	help
++	  Provide the ColorOS read-only /proc/devinfo/ufs and ufs_version
++	  identity files from the already-probed UFS SCSI INQUIRY fields.
++	  No device command, serial number, or control is added.
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -20,6 +20,10 @@
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
++#ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#endif
+ #include <linux/regulator/consumer.h>
+ #include <linux/sched/clock.h>
+ #include <linux/iopoll.h>
+@@ -5231,6 +5235,151 @@
+ 	return scsi_change_queue_depth(sdev, min(depth, sdev->host->can_queue));
+ }
+ 
++#ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
++/*
++ * Mirror the ordinary UFS INQUIRY labels used by ColorOS. This is not the
++ * vendor debug interface and never sends a command to the device.
++ */
++struct oplus_ufs_devinfo {
++	struct list_head node;
++	const struct scsi_device *sdev;	/* key only, not dereferenced */
++	const struct Scsi_Host *host;	/* distinguishes storage controllers */
++	char vendor[9];
++	char model[17];
++	char revision[5];
++};
++
++static DEFINE_MUTEX(oplus_ufs_identity_lock);
++static DEFINE_MUTEX(oplus_ufs_proc_lock);
++static LIST_HEAD(oplus_ufs_identities);
++static struct proc_dir_entry *oplus_ufs_devinfo_parent;
++
++static int oplus_ufs_devinfo_show(struct seq_file *m, bool firmware)
++{
++	const struct oplus_ufs_devinfo *id, *first = NULL;
++	char value[sizeof(id->model)];
++	char vendor[sizeof(id->vendor)];
++
++	mutex_lock(&oplus_ufs_identity_lock);
++	list_for_each_entry(id, &oplus_ufs_identities, node) {
++		if (!first)
++			first = id;
++		else if (id->host != first->host) {
++			/* A global ABI must not report an arbitrary controller. */
++			first = NULL;
++			break;
++		}
++	}
++	if (!first) {
++		mutex_unlock(&oplus_ufs_identity_lock);
++		return -ENODEV;
++	}
++
++	if (firmware)
++		memcpy(value, first->revision, sizeof(first->revision));
++	else
++		memcpy(value, first->model, sizeof(value));
++	memcpy(vendor, first->vendor, sizeof(vendor));
++	mutex_unlock(&oplus_ufs_identity_lock);
++
++	seq_printf(m, "Device version:\t\t%s\n", value);
++	seq_printf(m, "Device manufacture:\t\t%s\n", vendor);
++	return 0;
++}
++
++static int oplus_ufs_devinfo_model(struct seq_file *m, void *unused)
++{
++	return oplus_ufs_devinfo_show(m, false);
++}
++
++static int oplus_ufs_devinfo_revision(struct seq_file *m, void *unused)
++{
++	return oplus_ufs_devinfo_show(m, true);
++}
++
++static bool oplus_ufs_devinfo_prepare(void)
++{
++	struct proc_dir_entry *parent;
++	bool ready;
++
++	mutex_lock(&oplus_ufs_proc_lock);
++	if (!oplus_ufs_devinfo_parent) {
++		parent = proc_mkdir("devinfo", NULL);
++		if (parent) {
++			if (proc_create_single("ufs", 0444, parent,
++					       oplus_ufs_devinfo_model) &&
++			    proc_create_single("ufs_version", 0444, parent,
++					       oplus_ufs_devinfo_revision))
++				oplus_ufs_devinfo_parent = parent;
++			else
++				proc_remove(parent);
++		}
++	}
++	ready = !!oplus_ufs_devinfo_parent;
++	mutex_unlock(&oplus_ufs_proc_lock);
++	return ready;
++}
++
++/* Invoke only after the SCSI layer has installed sanitized INQUIRY strings. */
++static void oplus_ufs_devinfo_note(struct scsi_device *sdev)
++{
++	struct oplus_ufs_devinfo *id, *old;
++
++	if (!sdev->inquiry || sdev->inquiry_len < 36 ||
++	    !sdev->vendor || !sdev->model || !sdev->rev ||
++	    !sdev->vendor[0] || !sdev->model[0] || !sdev->rev[0] ||
++	    !strncmp(sdev->model, "nullnullnullnull", 16) ||
++	    !memchr_inv(sdev->model, ' ', 16))
++		return;
++
++	id = kzalloc(sizeof(*id), GFP_KERNEL | __GFP_NOWARN);
++	if (!id)
++		return;
++	if (!oplus_ufs_devinfo_prepare()) {
++		kfree(id);
++		return;
++	}
++
++	id->sdev = sdev;
++	id->host = sdev->host;
++	memcpy(id->vendor, sdev->vendor, sizeof(id->vendor) - 1);
++	memcpy(id->model, sdev->model, sizeof(id->model) - 1);
++	memcpy(id->revision, sdev->rev, sizeof(id->revision) - 1);
++
++	mutex_lock(&oplus_ufs_identity_lock);
++	list_for_each_entry(old, &oplus_ufs_identities, node) {
++		if (old->sdev == sdev) {
++			list_replace(&old->node, &id->node);
++			mutex_unlock(&oplus_ufs_identity_lock);
++			kfree(old);
++			return;
++		}
++	}
++	list_add_tail(&id->node, &oplus_ufs_identities);
++	mutex_unlock(&oplus_ufs_identity_lock);
++}
++
++static void oplus_ufs_devinfo_forget(struct scsi_device *sdev)
++{
++	struct oplus_ufs_devinfo *id;
++
++	mutex_lock(&oplus_ufs_identity_lock);
++	list_for_each_entry(id, &oplus_ufs_identities, node) {
++		if (id->sdev == sdev) {
++			list_del(&id->node);
++			mutex_unlock(&oplus_ufs_identity_lock);
++			kfree(id);
++			return;
++		}
++	}
++	mutex_unlock(&oplus_ufs_identity_lock);
++}
++#else
++static inline void oplus_ufs_devinfo_note(struct scsi_device *sdev) { }
++static inline void oplus_ufs_devinfo_forget(struct scsi_device *sdev) { }
++#endif
++
++
+ /**
+  * ufshcd_slave_configure - adjust SCSI device configurations
+  * @sdev: pointer to SCSI device
+@@ -5263,6 +5412,7 @@
+ 		hba->vops->config_scsi_dev(sdev);
+ 
+ 	ufshcd_crypto_register(hba, q);
++	oplus_ufs_devinfo_note(sdev);
+ 
+ 	return 0;
+ }
+@@ -5276,6 +5426,7 @@
+ 	struct ufs_hba *hba;
+ 	unsigned long flags;
+ 
++	oplus_ufs_devinfo_forget(sdev);
+ 	hba = shost_priv(sdev->host);
+ 
+ 	/* Drop the reference as it won't be needed anymore */

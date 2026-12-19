@@ -1,0 +1,48 @@
+{
+  "scope": "Source-only. Two read-only identity labels backed by existing SCSI INQUIRY; not the full OPlus UFS debug module, no device command, serial number, writer, permissions override, or external KMI export. No complete build, physical device, or target ColorOS consumer proof.",
+  "source": {
+    "base_recipe": "f91e7397612af68708fd3453d23dedbee43bee61",
+    "native_kernel": "828187e31c110a2b29df6927cf7e07aaaf287242",
+    "refs": {
+      "donor_product_list": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/kernel_platform/oplus/config/modules.vendor_boot.list.oplus#L8-L16",
+      "donor_ufs_producer": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/storage/storage_feature_in_module/common/ufs_oplus_dbg/ufs-oplus-dbg.c#L693-L729",
+      "donor_proc_root": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/device_info/device_info/device_info.c#L1571-L1580",
+      "donor_format": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/device_info/device_info/device_info.c#L158-L183",
+      "donor_mode": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/device_info/device_info/device_info.c#L374-L390",
+      "marble_scsi_scan": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/drivers/scsi/scsi_scan.c#L872-L889",
+      "marble_slave_destroy": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/drivers/scsi/scsi_sysfs.c#L1493-L1517"
+    },
+    "ufshcd_sha256_before": "6cfdadc0dbf608ab3176a9230db9ebf23f297db4781e05f6e4b09cdb86ca18d8",
+    "ufshcd_sha256_after": "3afe046fd0d55f90dd7700d976f12146ec29a9227b0c2b20bb0dabfcd64bcfd0",
+    "native_patch_sha256": "36b610c2f9106196f57da63e3065fd268ea269b7d5c634965aaa798c628e5c3d",
+    "kconfig_sha256_before": "9240188e9df58aa3fbee8781cf57303f2ba5ee51ed0fbf50da19111224fe68b1",
+    "kconfig_sha256_after": "4471a9813df02ad6c540f2ccb8c89c00103bc75389e7e29d3e6bf8ae74b82466"
+  },
+  "interfaces": {
+    "/proc/devinfo/ufs": "0444; model and vendor",
+    "/proc/devinfo/ufs_version": "0444; revision and vendor"
+  },
+  "lifecycle": "Register only after valid cached metadata arrives, copy fixed-size fields, remove matching snapshot synchronously at existing slave_destroy; refuse ambiguous multi-controller data; rollback only own proc directory if initialization fails. No other provider is selected in this recipe. Leave disabled in any configuration with a competing devinfo owner.",
+  "validated": {
+    "host": "1217 checks of exact added C with UBSan in mock; no real storage operations.",
+    "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+    "config_sha256_before_new_bool": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+    "architecture_and_mode": "Final ARM64 relocatable linked after native ThinLTO+KCFI from pinned reconstructed headers and previous product config; on/off variation for the one new bool.",
+    "elf_sha256": {
+      "baseline": "13aa87d21c64a40ae5e750eead46fe0b583494d58efbb4132cc23126d5fc4a91",
+      "disabled": "3bc53141e82ed61668de25a7a1acdc7dcf09c886f1250b12378ad96cebdfb3df",
+      "enabled": "5fb9d24a5f83d534fbd4709f7cd45eb8c090a26fe696c10fafa093b12e387dbb"
+    },
+    "common_external_definitions": 145,
+    "unchanged_disabled_external_dependencies": 248,
+    "new_enabled_builtin_dependencies": [
+      "__list_add_valid_or_report",
+      "__list_del_entry_valid_or_report",
+      "memchr_inv",
+      "proc_create_single_data",
+      "proc_mkdir",
+      "proc_remove",
+      "seq_printf"
+    ]
+  }
+}
