@@ -445,7 +445,7 @@ static int ofb_system(struct ofb_ctrl_data *d)
 			return -ENOSPC;
 	} else if (id < MULTI_FBG_ID || id >= MAX_NUM_FBG_ID) {
 		return -EINVAL;
-	} else if (!groups[id].ui) {
+	} else if (!groups[id].ui && !(d->stage == BOOST_MOVE_FG && d->pid != -1 && d->tid != -1)) {
 		return -ENOENT;
 	}
 
@@ -914,6 +914,8 @@ static void fb_plan(u64 now)
 	}
 	if (next && !stopping)
 		hrtimer_start(&fb_timer, ns_to_ktime(next), HRTIMER_MODE_ABS);
+	else
+		hrtimer_try_to_cancel(&fb_timer);
 }
 
 static void fb_timeout_work(struct work_struct *work);
@@ -1189,6 +1191,8 @@ static int fb_show(struct seq_file *m, void *unused)
 	enum fb_node node = (unsigned long)m->private;
 	int i;
 
+	if (node == INFO && !fb_system())
+		return -EPERM;
 	mutex_lock(&fb_lock);
 	switch (node) {
 	case INFO:
@@ -1370,14 +1374,16 @@ static int __init fb_init(void)
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		dir = i == UA_CTRL ? ua_dir : fb_dir;
 		if (i == INFO)
-			entry = proc_create_single_data(names[i], 0444, dir, fb_show, (void *)i);
+			entry = proc_create_single_data(names[i], 0440, dir, fb_show, (void *)i);
 		else if (i <= SYS_CTRL)
 			entry = proc_create_data(names[i], 0666, dir, &fb_ioctl_ops, (void *)i);
 		else
 			entry = proc_create_data(names[i], 0664, dir, &fb_config_ops, (void *)i);
 		if (!entry)
 			goto fail;
-		if (i == SYS_CTRL || i > INFO)
+		if (i == INFO)
+			proc_set_user(entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+		else if (i == SYS_CTRL || i > INFO)
 			proc_set_user(entry, KUIDT_INIT(1000), KGIDT_INIT(1000));
 	}
 	return 0;
@@ -1388,5 +1394,6 @@ fail:
 
 module_init(fb_init);
 module_exit(fb_cleanup);
+MODULE_SOFTDEP("pre: sched-walt oplus_bsp_sched_assist");
 MODULE_DESCRIPTION("Marble ColorOS UAD, frame groups and camera frame boost for WALT");
 MODULE_LICENSE("GPL v2");

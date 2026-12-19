@@ -42,7 +42,7 @@ index 7ae131c64fbfd776db319dcc916cf5d9c2168dbd..6cc07693a0d2121326f84c53ec52a592
  		pr_err("Failed to register for panel events\n");
  		return;
  	}
-@@ -360,6 +360,200 @@ static ssize_t chip_info_show(struct device  *dev,
+@@ -360,6 +360,221 @@ static ssize_t chip_info_show(struct device  *dev,
  	return cnt;
  }
  
@@ -128,27 +128,41 @@ index 7ae131c64fbfd776db319dcc916cf5d9c2168dbd..6cc07693a0d2121326f84c53ec52a592
 +	return simple_read_from_buffer(buf, count, pos, line, len);
 +}
 +
++static bool goodix_game_privileged(void)
++{
++	kuid_t uid = current_uid();
++
++	return uid_eq(uid, GLOBAL_ROOT_UID) || uid_eq(uid, KUIDT_INIT(1000));
++}
++
 +static ssize_t goodix_game_write_value(struct file *file, const char __user *buf,
 +				       size_t count, bool direction)
 +{
 +	struct goodix_ts_core *cd = pde_data(file_inode(file));
 +	struct goodix_game_state *game = &cd->game;
-+	char text[101];
++	char text[101], *trimmed;
 +	int value, ret;
 +
-+	if (!count || count > (direction ? 2 : sizeof(text) - 1))
++	if (!goodix_game_privileged())
++		return -EPERM;
++	if (!count || count > (direction ? 16 : sizeof(text) - 1))
 +		return -EINVAL;
 +	if (copy_from_user(text, buf, count))
 +		return -EFAULT;
 +	if (memchr(text, '\0', count))
 +		return -EINVAL;
 +	text[count] = '\0';
-+	if (!direction && !strncmp(text, "high_frame_rate", 15))
++	trimmed = strim(text);
++	if (!*trimmed)
++		return -EINVAL;
++	if (!direction && !strncmp(trimmed, "high_frame_rate", 15))
 +		return -EOPNOTSUPP;
-+	ret = kstrtoint(text, direction ? 10 : 16, &value);
++	ret = kstrtoint(trimmed, direction ? 10 : 16, &value);
 +	if (ret)
 +		return ret;
 +	if (value < 0 || (direction && value > 2))
++		return -EINVAL;
++	if (!direction && value > 0xffff)
 +		return -EINVAL;
 +
 +	mutex_lock(&game->lock);
@@ -218,10 +232,17 @@ index 7ae131c64fbfd776db319dcc916cf5d9c2168dbd..6cc07693a0d2121326f84c53ec52a592
 +	dir = proc_mkdir("touchpanel", NULL);
 +	if (!dir)
 +		return;
-+	if (!proc_create_data("game_switch_enable", 0666, dir, &goodix_game_ops, cd) ||
-+	    !proc_create_data("oplus_tp_direction", 0666, dir, &goodix_direction_ops, cd)) {
-+		proc_remove(dir);
-+		return;
++	{
++		struct proc_dir_entry *g_ent, *d_ent;
++
++		g_ent = proc_create_data("game_switch_enable", 0660, dir, &goodix_game_ops, cd);
++		d_ent = proc_create_data("oplus_tp_direction", 0660, dir, &goodix_direction_ops, cd);
++		if (!g_ent || !d_ent) {
++			proc_remove(dir);
++			return;
++		}
++		proc_set_user(g_ent, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
++		proc_set_user(d_ent, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 +	}
 +	mutex_lock(&cd->game.lock);
 +	cd->game.dir = dir;

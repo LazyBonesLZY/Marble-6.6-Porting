@@ -65,9 +65,10 @@ def build(stage):
         raise SystemExit("Use the hosted workflow")
     root = Path(os.environ["RUNNER_TEMP"]) / "marble"
     out = root / "out"
+    cc = "ccache clang" if shutil.which("ccache") else "clang"
+    jobs = int(os.environ.get("MARBLE_JOBS") or min(6, len(os.sched_getaffinity(0))))
     base = ["make", "-C", str(root / "src"), f"O={out}", "ARCH=arm64", "LLVM=1",
-            "LLVM_IAS=1", "LOCALVERSION=", "CC=ccache clang", "LD=ld.lld",
-            "-j" + str(min(6, len(os.sched_getaffinity(0))))]
+            "LLVM_IAS=1", "LOCALVERSION=", f"CC={cc}", "LD=ld.lld", f"-j{jobs}"]
     nova = os.environ["VARIANT"] == "nova"
     if nova:
         lock = json.loads((config / "nova-lock.json").read_text())["nova"]
@@ -103,15 +104,15 @@ def build(stage):
                 "CONFIG_MODULE_SIG=y", "CONFIG_MODULE_SIG_ALL=y", "CONFIG_MODULE_SIG_SHA256=y",
                 'CONFIG_MODULE_SIG_HASH="sha256"', 'CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"',
                 'CONFIG_OPLUS_FEATURE_WIFI_CAPCENTER=y', 'CONFIG_OPLUS_FEATURE_SCHED_ASSIST=m',
-                'CONFIG_MARBLE_SA_CORE=y'}
+                'CONFIG_MARBLE_SA_CORE=y',
+                "CONFIG_OPLUS_SYNC_FENCE=y", "CONFIG_DMA_FENCE_SW_TIMELINE=y",
+                "CONFIG_OPLUS_JANK_FREQ_DURATION=y", "CONFIG_OPLUS_JANK_CPU_LOAD=y",
+                "CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS=m",
+                "CONFIG_OPLUS_BATTERY_TELEMETRY=y", "CONFIG_QTI_BATTERY_CHARGER=m",
+                "CONFIG_SCSI_UFSHCD=y", "CONFIG_ANDROID_VENDOR_HOOKS=y",
+                "CONFIG_EROFS_FS_ZIP_ZSTD=y", "# CONFIG_SW_SYNC is not set"}
     if not nova:
         require_rootless_btf_config(actual)
-        required.update({"CONFIG_OPLUS_SYNC_FENCE=y", "CONFIG_DMA_FENCE_SW_TIMELINE=y",
-                         "CONFIG_OPLUS_JANK_FREQ_DURATION=y", "CONFIG_OPLUS_JANK_CPU_LOAD=y",
-                         "CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS=m",
-                         "CONFIG_OPLUS_BATTERY_TELEMETRY=y", "CONFIG_QTI_BATTERY_CHARGER=m",
-                         "CONFIG_SCSI_UFSHCD=y", "CONFIG_ANDROID_VENDOR_HOOKS=y",
-                         "# CONFIG_SW_SYNC is not set"})
     if required - actual:
         raise ValueError(sorted(required - actual))
     if nova:

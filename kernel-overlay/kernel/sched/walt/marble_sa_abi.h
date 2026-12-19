@@ -19,8 +19,8 @@ static int msa_update_ux(u32 old, u32 value, bool ioctl, u32 *next)
 	if (value & MSA_RESET) {
 		types = mask;
 	} else if (value & MSA_SET) {
-		if (!ioctl)
-			prio |= value & MSA_PRIO;
+		if (!ioctl && (value & MSA_PRIO))
+			prio = value & MSA_PRIO;
 		types = (mask || !ioctl) ? types | mask : 0;
 	} else if (ioctl && (value & MSA_SET_PRIO)) {
 		if (!types)
@@ -31,6 +31,8 @@ static int msa_update_ux(u32 old, u32 value, bool ioctl, u32 *next)
 	} else {
 		types = mask ? types & ~mask : 0;
 	}
+	if (!types)
+		prio = 0;
 	if ((prio >> 24) > MSA_PRIO_MAX)
 		return -EINVAL;
 	*next = prio | types;

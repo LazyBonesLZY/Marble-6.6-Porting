@@ -31,11 +31,25 @@ lock() { jq -er --arg name "$1" --arg field "$2" '.sources[$name][$field]' "$rep
 nova_lock() { jq -er --arg name "$1" --arg field "$2" '.[$name][$field]' "$repo/config/nova-lock.json"; }
 fetch_pinned() {
     local dir=$1 url=$2 rev=$3
-    git init -q "$dir"
-    for delay in 2 8 16; do
-        git -C "$dir" fetch -q --depth=1 --no-tags "$url" "$rev" && break
-        sleep "$delay"
-    done
+    local cache_dir=""
+    if [[ -n "${MARBLE_LOCAL_CACHE-}" ]]; then
+        local key="${dir##*/}"
+        case "$key" in
+            src) cache_dir="$MARBLE_LOCAL_CACHE/src" ;;
+            modules) cache_dir="$MARBLE_LOCAL_CACHE/modules" ;;
+            Nova) cache_dir="$MARBLE_LOCAL_CACHE/nova" ;;
+        esac
+    fi
+    if [[ -n "$cache_dir" && -d "$cache_dir/.git" ]] && \
+       git -C "$cache_dir" cat-file -e "${rev}^{commit}" 2>/dev/null; then
+        git clone -q --no-hardlinks --no-checkout "$cache_dir" "$dir"
+    else
+        git init -q "$dir"
+        for delay in 2 8 16; do
+            git -C "$dir" fetch -q --depth=1 --no-tags "$url" "$rev" && break
+            sleep "$delay"
+        done
+    fi
     git -C "$dir" checkout -q --detach "$rev"
     test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
 }
@@ -86,12 +100,10 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/0001-0002-group-e.mbox"
     git -C modules apply "$repo/patches/thinlto/drivers.patch"
     sha256sum --quiet -c "$repo/config/thinlto-sources.sha256"
-    if [ "$VARIANT" = rootless ]; then
-        git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-dsi.patch"
-        git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-esd-status.patch"
-        git -C modules apply "$repo/patches/drivers/marble-oplus-touch-game.patch"
-        git -C modules apply "$repo/patches/drivers/marble-devinfo-providers.patch"
-    fi
+    git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-dsi.patch"
+    git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-esd-status.patch"
+    git -C modules apply "$repo/patches/drivers/marble-oplus-touch-game.patch"
+    git -C modules apply "$repo/patches/drivers/marble-devinfo-providers.patch"
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"
@@ -143,62 +155,58 @@ nova)
     test -f src/fs/susfs.c
     ;;
 rootless)
-    git -C src apply "$repo/patches/kernel/oplus-marble-direct-slab-after-goal.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-madvise-pte-latency.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-psi-state-mask.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-swap-cache-reuse-folio.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-folio-read-completion.patch"
-    git -C src apply "$repo/patches/kernel/marble-erofs-zstd-read.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-f2fs-small-dic.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-blkcg-ioprio-no-queue-data.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-fq-cold-bucket-gc.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-sync-fence.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-jank-freq-duration.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-cpu-load.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-shmem-swapped.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-zstdn.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-storage-ufs.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-storage-block.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-telemetry.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-fcc.patch"
-    git -C src apply "$repo/patches/kernel/marble-mm-swap-out-skip-shadow.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-usb-cc-orientation.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-gauge-voltage.patch"
-    git -C src apply "$repo/patches/kernel/marble-f2fs-plain-casefold-exact-match.patch"
-    git -C src apply "$repo/patches/kernel/marble-f2fs-last-readahead-bio-vector.patch"
-    git -C src apply "$repo/patches/kernel/marble-vmstat-reuse-failed-cas.patch"
-    git -C src apply "$repo/patches/kernel/marble-readahead-stop-on-cache-oom.patch"
-    git -C src apply "$repo/patches/kernel/marble-fq-separate-internal-count.patch"
-    git -C src apply "$repo/patches/kernel/marble-zram-local-map-same-filled-scan.patch"
-    git -C src apply "$repo/patches/kernel/marble-ufs-coloros-devinfo.patch"
-    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-healthinfo-cpu-info.patch"
-    git -C src apply "$repo/patches/kernel/marble-och-cpu-voltage.patch"
-    git -C src apply "$repo/patches/kernel/marble-mm-validate-compaction-fast-min-target.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-net-gro-linear-head.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-net-tcp-rcvq.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-fgio-01-bio-bfq.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-fgio-02-verity-workqueues.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-fgio-03-loop-reads.patch"
-    git -C src apply "$repo/patches/kernel/marble-oplus-chg-wired-event.patch"
-    git -C src apply "$repo/patches/kernel/marble-devinfo-providers.patch"
     ;;
 *) exit 2 ;;
 esac
+# Shared ColorOS 17 kernel capabilities for both Rootless and Nova variants.
+git -C src apply "$repo/patches/kernel/oplus-marble-direct-slab-after-goal.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-madvise-pte-latency.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-psi-state-mask.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-swap-cache-reuse-folio.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-folio-read-completion.patch"
+git -C src apply "$repo/patches/kernel/marble-erofs-zstd-read.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-f2fs-small-dic.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-blkcg-ioprio-no-queue-data.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-fq-cold-bucket-gc.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-sync-fence.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-jank-freq-duration.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-cpu-load.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-shmem-swapped.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-zstdn.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-storage-ufs.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-storage-block.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-telemetry.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-fcc.patch"
+git -C src apply "$repo/patches/kernel/marble-mm-swap-out-skip-shadow.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-usb-cc-orientation.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-gauge-voltage.patch"
+git -C src apply "$repo/patches/kernel/marble-f2fs-plain-casefold-exact-match.patch"
+git -C src apply "$repo/patches/kernel/marble-f2fs-last-readahead-bio-vector.patch"
+git -C src apply "$repo/patches/kernel/marble-vmstat-reuse-failed-cas.patch"
+git -C src apply "$repo/patches/kernel/marble-readahead-stop-on-cache-oom.patch"
+git -C src apply "$repo/patches/kernel/marble-fq-separate-internal-count.patch"
+git -C src apply "$repo/patches/kernel/marble-zram-local-map-same-filled-scan.patch"
+git -C src apply "$repo/patches/kernel/marble-ufs-coloros-devinfo.patch"
+git -C src apply "$repo/patches/kernel/marble-coloros-oplus-healthinfo-cpu-info.patch"
+git -C src apply "$repo/patches/kernel/marble-och-cpu-voltage.patch"
+git -C src apply "$repo/patches/kernel/marble-mm-validate-compaction-fast-min-target.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-net-gro-linear-head.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-net-tcp-rcvq.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-fgio-01-bio-bfq.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-fgio-02-verity-workqueues.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-fgio-03-loop-reads.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-chg-wired-event.patch"
+git -C src apply "$repo/patches/kernel/marble-devinfo-providers.patch"
 git -C src apply "$repo/patches/kernel/marble-mm-fault-control.patch"
 git -C src apply "$repo/patches/kernel/marble-hans-hooks.patch"
 cp "$repo/config/kernels/abi_symbollist.raw" src/
-if [ "$VARIANT" = rootless ]; then
-    cat "$repo/config/kernels/marble-devinfo-providers.symbols" >> src/abi_symbollist.raw
-fi
+cat "$repo/config/kernels/marble-devinfo-providers.symbols" >> src/abi_symbollist.raw
 mkdir out
 fragments=("$repo/config/kernels/$VARIANT.config" "$repo/config/kernels/marble66-thin.fragment")
 if [ "$VARIANT" = nova ]; then
     fragments+=("$repo/config/kernels/nova-full.fragment")
 fi
-fragments+=("$repo/config/kernels/marble-cos.fragment")
-if [ "$VARIANT" = rootless ]; then
-    fragments+=("$repo/config/kernels/marble-coloros-abi.fragment")
-fi
+fragments+=("$repo/config/kernels/marble-cos.fragment" "$repo/config/kernels/marble-coloros-abi.fragment")
 # Keep merge_config from inheriting an unrelated output config or prefix.
 KCONFIG_CONFIG="$root/out/.config" CONFIG_=CONFIG_ \
     bash -f src/scripts/kconfig/merge_config.sh -m -O out "${fragments[@]}"
@@ -209,23 +217,29 @@ if (( offline_rootless )); then
     exit 0
 fi
 
-url=$(lock clang url)
-rev=$(lock clang revision)
-tc=$(lock clang toolchain)
-mkdir -p "llvm/$tc"
-if curl -fLsS --retry 2 --connect-timeout 20 --max-time 420 \
-    "$url/+archive/$rev/$tc.tar.gz" -o clang.tar.gz && tar -xzf clang.tar.gz -C "llvm/$tc"; then
-    bin="$root/llvm/$tc/bin"
+if [[ -n "${MARBLE_LOCAL_CLANG-}" && -x "$MARBLE_LOCAL_CLANG/clang" ]]; then
+    bin="$MARBLE_LOCAL_CLANG"
 else
-    git init -q prebuilt
-    git -C prebuilt fetch --filter=blob:none --depth=1 --no-tags "$url" "$rev"
-    git -C prebuilt remote add aosp "$url"
-    git -C prebuilt config remote.aosp.promisor true
-    git -C prebuilt config remote.aosp.partialclonefilter blob:none
-    git -C prebuilt checkout "$rev" -- "$tc"
-    bin="$root/prebuilt/$tc/bin"
+    url=$(lock clang url)
+    rev=$(lock clang revision)
+    tc=$(lock clang toolchain)
+    mkdir -p "llvm/$tc"
+    if curl -fLsS --retry 2 --connect-timeout 20 --max-time 420 \
+        "$url/+archive/$rev/$tc.tar.gz" -o clang.tar.gz && tar -xzf clang.tar.gz -C "llvm/$tc"; then
+        bin="$root/llvm/$tc/bin"
+    else
+        git init -q prebuilt
+        git -C prebuilt fetch --filter=blob:none --depth=1 --no-tags "$url" "$rev"
+        git -C prebuilt remote add aosp "$url"
+        git -C prebuilt config remote.aosp.promisor true
+        git -C prebuilt config remote.aosp.partialclonefilter blob:none
+        git -C prebuilt checkout "$rev" -- "$tc"
+        bin="$root/prebuilt/$tc/bin"
+    fi
 fi
 "$bin/clang" --version | tee clang-version.txt
 grep -F 'r510928' clang-version.txt
 for tool in ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip; do test -x "$bin/$tool"; done
-echo "$bin" >> "$GITHUB_PATH"
+if [[ -n "${GITHUB_PATH-}" ]]; then
+    echo "$bin" >> "$GITHUB_PATH"
+fi

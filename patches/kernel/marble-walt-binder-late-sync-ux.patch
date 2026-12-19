@@ -76,12 +76,13 @@ index a18d30126771be6c61b504d57fb7ed65b915606a..f1ac890957d3c35f200e6c7499f43ed9
  static void binder_set_priority_hook(void *data,
  				struct binder_transaction *bndrtrans, struct task_struct *task)
  {
-@@ -1208,8 +1268,10 @@ static void binder_set_priority_hook(void *data,
+@@ -1208,8 +1268,11 @@ static void binder_set_priority_hook(void *data,
  		wts->boost = TASK_BOOST_STRICT_MAX;
  	}
  
 -	if (current == task)
 +	if (current == task) {
++		WRITE_ONCE(wts->binder_legacy_ux, false);
 +		walt_binder_admit_late_sync_ux(bndrtrans, task, wts);
  		return;
 +	}

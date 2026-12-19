@@ -42,6 +42,7 @@ static void game_stop(void)
 {
 	struct task_struct *p = game_task();
 
+	cancel_delayed_work(&expiry);
 	if (p) {
 		marble_sa_game_hint(p, 0, false);
 		put_task_struct(p);
@@ -121,8 +122,8 @@ static int game_frame(int type, struct frame_event *event, bool missed)
 			marble_sa_game_hint(p, until, late);
 		else
 			marble_sa_game_hint(p, 0, false);
-		if (settings[ED])
-			marble_game_qos_event(NSEC_PER_SEC / settings[ED_FPS], late);
+		marble_game_qos_event(settings[ED] ? NSEC_PER_SEC / settings[ED_FPS] : period,
+				      settings[ED] && late);
 		mod_delayed_work(system_wq, &expiry, nsecs_to_jiffies(period) + 1);
 	}
 	put_task_struct(p);
@@ -176,6 +177,8 @@ static int game_show(struct seq_file *m, void *unused)
 	struct task_struct *p;
 	char comm[TASK_COMM_LEN];
 
+	if (!mgq_privileged())
+		return -EPERM;
 	mutex_lock(&game_lock);
 	p = game_task();
 	if (node <= PREDICT) {
@@ -270,11 +273,13 @@ static void game_cleanup(void)
 {
 	mutex_lock(&game_lock);
 	ready = false;
+	mutex_unlock(&game_lock);
+	marble_game_qos_exit();
+	proc_remove(root);
+	mutex_lock(&game_lock);
 	game_bind(0, false);
 	mutex_unlock(&game_lock);
 	cancel_delayed_work_sync(&expiry);
-	marble_game_qos_exit();
-	proc_remove(root);
 }
 
 static int __init game_init(void)
@@ -313,4 +318,5 @@ fail:
 }
 module_init(game_init);
 module_exit(game_cleanup);
+MODULE_SOFTDEP("pre: sched-walt oplus_bsp_sched_assist");
 MODULE_LICENSE("GPL");

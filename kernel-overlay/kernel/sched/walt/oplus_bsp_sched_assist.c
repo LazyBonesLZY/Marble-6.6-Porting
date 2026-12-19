@@ -558,6 +558,7 @@ static void __exit msa_exit(void)
 {
 	struct msa_slot empty[MSA_SLOTS] = {};
 
+	WRITE_ONCE(msa_live, false);
 	proc_remove(msa_root);
 	mutex_lock(&msa_lock);
 	WRITE_ONCE(marble_sa.enabled, 0);
@@ -572,5 +573,6 @@ static void __exit msa_exit(void)
 }
 module_init(msa_init);
 module_exit(msa_exit);
+MODULE_SOFTDEP("pre: sched-walt");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Marble ColorOS UX, audio and pipeline admission for WALT");

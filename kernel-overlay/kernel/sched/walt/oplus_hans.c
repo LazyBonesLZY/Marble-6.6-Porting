@@ -213,7 +213,7 @@ static void hans_transaction(void *unused, struct task_struct *from,
 		return;
 	uid = __kuid_val(task_uid(to));
 	if (reply) {
-		if (uid <= HANS_SYSTEM_MAX)
+		if (uid >= HANS_APP_UID && __kuid_val(task_uid(from)) <= HANS_SYSTEM_MAX)
 			hans_report(portid, SYNC_BINDER, from, to, "SYNC_BINDER_REPLY", -1);
 	} else if (uid >= HANS_APP_UID) {
 		if (tr->flags & TF_ONE_WAY) {
@@ -312,12 +312,26 @@ static const char *hans_pending(struct binder_proc *proc, struct hans_message *m
 	lockdep_assert_held(&proc->inner_lock);
 	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
 		struct binder_thread *thread = rb_entry(n, struct binder_thread, rb_node);
+		struct binder_transaction *t;
+		int depth = 0;
 
 		if (hans_todo(&thread->todo, msg, detail, proc->pid))
 			return detail ? "FROZEN_TRANS_THREAD1" : "FROZEN_TRANS_THREAD";
-		if (thread->transaction_stack &&
-		    hans_incoming(thread->transaction_stack, thread, msg, detail, proc->pid))
-			return "FROZEN_TRANS_STACK";
+		for (t = thread->transaction_stack; t && depth < 64; depth++) {
+			struct binder_transaction *next = NULL;
+
+			if (hans_incoming(t, thread, msg, detail, proc->pid))
+				return "FROZEN_TRANS_STACK";
+			spin_lock(&t->lock);
+			if (t->to_thread == thread)
+				next = t->to_parent;
+			else if (t->from == thread)
+				next = t->from_parent;
+			spin_unlock(&t->lock);
+			if (next == t)
+				break;
+			t = next;
+		}
 	}
 	if (hans_todo(&proc->todo, msg, detail, proc->pid))
 		return detail ? "FROZEN_TRANS_PROC2" : "FROZEN_TRANS_PROC";
@@ -493,6 +507,7 @@ static unsigned int hans_input(void *unused, struct sk_buff *skb,
 		if (watch->armed) {
 			struct hans_message msg = hans_msg(PKG, uid, "PKG", -1);
 
+			msg.caller_uid = uid;
 			if (!hans_queue(portid, &msg)) {
 				watch->armed = false;
 				if (!watch->persistent)

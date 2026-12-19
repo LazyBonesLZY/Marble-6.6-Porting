@@ -1,10 +1,125 @@
-"""Archive exactly the already-verified early modules for one build."""
+"""Archive verified early modules with depmod metadata and topological load order."""
 from hashlib import file_digest
 import os
 from pathlib import Path, PurePosixPath
+import shutil
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
+
+_META_FILES = ("modules.dep", "modules.alias", "modules.softdep", "modules.load")
+
+
+def _depmod_bin():
+    for candidate in (shutil.which("depmod"), "/usr/sbin/depmod", "/sbin/depmod"):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError("depmod not found on host")
+
+
+def compute_depmod(workspace, release, system_map, module_paths, prefix="/lib/modules/",
+                   allow_external_missing=False):
+    """Run depmod on a staged flat module set and return normalized metadata texts."""
+    depmod = _depmod_bin()
+    names = {Path(p).name for p in module_paths}
+    with TemporaryDirectory(prefix="marble-depmod-", dir=workspace) as work:
+        root = Path(work)
+        moddir = root / "lib/modules" / release
+        moddir.mkdir(parents=True)
+        for src in module_paths:
+            shutil.copyfile(src, moddir / Path(src).name)
+        res = subprocess.run(
+            [depmod, "-b", str(root), "-F", str(system_map), "-e", release],
+            capture_output=True, text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"depmod failed (rc={res.returncode}):\n{res.stderr}")
+        if not allow_external_missing and "needs unknown symbol" in res.stderr:
+            raise ValueError(f"depmod reported unresolved symbols:\n{res.stderr}")
+
+        raw_dep = (moddir / "modules.dep").read_text()
+        dep_lines = []
+        deps_map = {}
+        for line in raw_dep.splitlines():
+            if not line.strip():
+                continue
+            lhs, sep, rhs = line.partition(":")
+            if not sep:
+                raise ValueError(f"Malformed modules.dep line: {line!r}")
+            mod_name = Path(lhs.strip()).name
+            dep_names = [Path(tok).name for tok in rhs.split() if tok.strip()]
+            deps_map[mod_name] = dep_names
+            rhs_fmt = " ".join(f"{prefix}{d}" for d in dep_names)
+            dep_lines.append(f"{prefix}{mod_name}:" + (f" {rhs_fmt}" if rhs_fmt else ""))
+        if set(deps_map) != names:
+            raise ValueError(f"modules.dep mismatch: {sorted(set(deps_map) ^ names)}")
+
+        softdep_text = (moddir / "modules.softdep").read_text()
+        soft_pre = {}
+        for line in softdep_text.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[0] == "softdep" and "pre:" in parts:
+                mod = parts[1].replace("_", "-")
+                idx = parts.index("pre:") + 1
+                pres = []
+                while idx < len(parts) and not parts[idx].endswith(":"):
+                    pres.append(parts[idx].replace("_", "-"))
+                    idx += 1
+                soft_pre.setdefault(mod, []).extend(pres)
+
+        alias_text = (moddir / "modules.alias").read_text()
+        return {
+            "modules.dep": "\n".join(dep_lines) + "\n",
+            "modules.alias": alias_text,
+            "modules.softdep": softdep_text,
+            "deps_map": deps_map,
+            "soft_pre": soft_pre,
+        }
+
+
+def topological_load_order(ordered_names, deps_map, soft_pre):
+    """Order modules so every hard dep and in-set softdep pre: loads before its consumer."""
+    present = list(dict.fromkeys(ordered_names))
+    present_set = set(present)
+    norm_to_ko = {Path(n).stem.replace("_", "-"): n for n in present}
+    edges = {n: [] for n in present}
+    for mod in present:
+        seen = set()
+        for dep in deps_map.get(mod, ()):
+            if dep in present_set and dep != mod and dep not in seen:
+                edges[mod].append(dep)
+                seen.add(dep)
+        stem = Path(mod).stem.replace("_", "-")
+        for pre in soft_pre.get(stem, ()):
+            dep_ko = norm_to_ko.get(pre)
+            if dep_ko and dep_ko != mod and dep_ko not in seen:
+                edges[mod].append(dep_ko)
+                seen.add(dep_ko)
+
+    result = []
+    state = {}  # 1 = visiting, 2 = done
+
+    def visit(node):
+        st = state.get(node, 0)
+        if st == 2:
+            return
+        if st == 1:
+            raise ValueError(f"Module dependency cycle involving {node}")
+        state[node] = 1
+        for dep in edges[node]:
+            visit(dep)
+        state[node] = 2
+        result.append(node)
+
+    for name in present:
+        visit(name)
+
+    pos = {name: i for i, name in enumerate(result)}
+    for mod, deps in edges.items():
+        for dep in deps:
+            if pos[dep] >= pos[mod]:
+                raise ValueError(f"Load order violation: {dep} must precede {mod}")
+    return result
 
 
 def _verify_archive(archive, expected):
@@ -39,12 +154,13 @@ def _verify_archive(archive, expected):
         raise ValueError(f"Incomplete early module archive: {sorted((dirs | expected.keys()) - seen)}")
 
 
-def create_early_archive(workspace, output, paths, verified):
-    """Archive trusted relative names and digests; never reuse a previous staging tree."""
+def create_early_archive(workspace, output, paths, verified, release, system_map):
+    """Archive trusted relative names, depmod tables, and topological modules.load."""
     if not paths:
         raise ValueError("Missing early module entries")
     expected = {}
     source_files = {}
+    ordered_names = []
     for path in paths:
         rel = PurePosixPath(path)
         if (len(rel.parts) != 3 or rel.parts[:2] != ("lib", "modules")
@@ -58,14 +174,43 @@ def create_early_archive(workspace, output, paths, verified):
             raise ValueError(f"Early input is not a regular verified module: {rel.name}")
         expected[name] = digest
         source_files[name] = source
+        ordered_names.append(rel.name)
+
+    meta = compute_depmod(
+        workspace, release, system_map,
+        [source_files[f"early/lib/modules/{n}"] for n in ordered_names],
+        prefix="/lib/modules/",
+    )
+    load_order = topological_load_order(ordered_names, meta["deps_map"], meta["soft_pre"])
+    idx = {name: i for i, name in enumerate(load_order)}
+    for before, after in (
+        ("sched-walt.ko", "oplus_bsp_sched_assist.ko"),
+        ("oplus_bsp_sched_assist.ko", "oplus_bsp_frame_boost.ko"),
+        ("oplus_bsp_sched_assist.ko", "oplus_bsp_game_opt.ko"),
+    ):
+        if before in idx and after in idx and idx[before] >= idx[after]:
+            raise ValueError(f"Invalid early load order: {before} must precede {after}")
+    meta_payloads = {
+        "modules.dep": meta["modules.dep"],
+        "modules.alias": meta["modules.alias"],
+        "modules.softdep": meta["modules.softdep"],
+        "modules.load": "\n".join(load_order) + "\n",
+    }
+
     with TemporaryDirectory(prefix="marble-early-", dir=workspace) as work:
         stage = Path(work)
-        (stage / "early/lib/modules").mkdir(parents=True)
+        mod_dir = stage / "early/lib/modules"
+        mod_dir.mkdir(parents=True)
         for name, source in source_files.items():
-            os.link(source, stage / name)
+            shutil.copyfile(source, stage / name)
+        for mname in _META_FILES:
+            dest_meta = mod_dir / mname
+            dest_meta.write_text(meta_payloads[mname], encoding="utf-8", newline="\n")
+            with dest_meta.open("rb") as fp:
+                expected[f"early/lib/modules/{mname}"] = file_digest(fp, "sha256").hexdigest()
         packed = stage / "early.tar.zst"
-        subprocess.run(["tar", "--hard-dereference", "-I", "zstd -T2 -3",
-                        "-cf", packed, "--", "early"], cwd=stage, check=True)
+        subprocess.run(["tar", "-I", "zstd -T2 -3", "-cf", packed, "--", "early"],
+                       cwd=stage, check=True)
         _verify_archive(packed, expected)
-        os.link(packed, output)
-    return len(expected)
+        shutil.copyfile(packed, output)
+    return len(ordered_names)

@@ -47,7 +47,7 @@ static DEFINE_MUTEX(mgq_lock);
 static struct mgq_vote mgq_votes[NR_CPUS];
 static unsigned int mgq_khz[MGQ_DISABLE][NR_CPUS];
 static bool mgq_ready, mgq_disabled, mgq_late, mgq_active;
-static unsigned long mgq_expiry, mgq_burst_end;
+static unsigned long mgq_expiry;
 static void mgq_timeout(struct work_struct *work);
 static DECLARE_DELAYED_WORK(mgq_timer, mgq_timeout);
 
@@ -225,19 +225,16 @@ static void __maybe_unused marble_game_qos_event(u64 window_ns, bool late)
 			pr_warn_ratelimited("game_opt: QoS rollback: %d\n", ret);
 		goto release;
 	}
-	/* Never leave a floor pinned by a dead producer or endless renewals. */
-	duration = nsecs_to_jiffies(2 * min_t(u64, window_ns, 25 * NSEC_PER_MSEC));
-	if (!mgq_active)
-		mgq_burst_end = now + msecs_to_jiffies(100);
-	mgq_expiry = now + max(1UL, duration);
-	if (time_after(mgq_expiry, mgq_burst_end))
-		mgq_expiry = mgq_burst_end;
+	/* Each frame renews a bounded lease (<= 50 ms) without tearing down and
+	 * re-adding active freq_qos requests every 100 ms; mgq_timeout, CONSUME,
+	 * and game_stop revoke the vote if the producer stalls or exits.
+	 */
+	duration = max(1UL, nsecs_to_jiffies(2 * min_t(u64, window_ns, 25 * NSEC_PER_MSEC)));
+	now = jiffies;
+	mgq_expiry = now + duration;
 	mgq_active = true;
 	mgq_late = late;
-	now = jiffies;
-	if (time_after_eq(now, mgq_expiry))
-		goto release;
-	mod_delayed_work(system_highpri_wq, &mgq_timer, mgq_expiry - now);
+	mod_delayed_work(system_highpri_wq, &mgq_timer, duration);
 	goto out;
 release:
 	mgq_release();

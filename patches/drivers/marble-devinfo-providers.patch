@@ -98,12 +98,13 @@ index 0ccd010..82f10ac 100644
  	bool primary;
  	int ret;
  
-@@ -196,6 +210,14 @@ void marble_oplus_display_bind(struct dsi_display *display)
+@@ -196,6 +210,15 @@ void marble_oplus_display_bind(struct dsi_display *display)
  	oplus_primary = display;
  	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
  	oplus_display_kobj = kobj;
 +
-+	if (!display->fw && !display->panel->host_config.ext_bridge_mode) {
++	if (!display->fw && !display->panel->host_config.ext_bridge_mode &&
++	    display->panel_node && display->panel_node->name) {
 +		name = strrchr(display->panel_node->name, ',');
 +		name = name ? name + 1 : display->panel_node->name;
 +		if (*name)

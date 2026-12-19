@@ -83,7 +83,7 @@ diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
 index e840066ee99cd6a06dc9ca77f22533e27ee6ae54..9f40036463bb1712a424082b8f3e7923b8e7aa36 100644
 --- a/kernel/sched/walt/walt_cfs.c
 +++ b/kernel/sched/walt/walt_cfs.c
-@@ -1217,30 +1217,31 @@
+@@ -1217,30 +1217,33 @@
  			bndrtrans && bndrtrans->need_reply && !(bndrtrans->flags & TF_ONE_WAY),
  			tagged, walt_binder_sync_ux_policy(task));
  
@@ -109,7 +109,10 @@ index e840066ee99cd6a06dc9ca77f22533e27ee6ae54..9f40036463bb1712a424082b8f3e7923
 +	WRITE_ONCE(wts->binder_legacy_ux,
 +		   (task_in_related_thread_group(current) &&
 +		    task->group_leader->prio < MAX_RT_PRIO) ||
-+		   (tagged && !scoped) ||
++		   (tagged && !scoped &&
++		    !(bndrtrans && bndrtrans->need_reply &&
++		      !(bndrtrans->flags & TF_ONE_WAY) &&
++		      !walt_binder_sync_ux_policy(task))) ||
 +		   (current->group_leader->prio < MAX_RT_PRIO &&
 +		    task_in_related_thread_group(task)));
 +
@@ -118,8 +121,7 @@ index e840066ee99cd6a06dc9ca77f22533e27ee6ae54..9f40036463bb1712a424082b8f3e7923
 +static bool walt_binder_end_legacy_ux(struct task_struct *task,
 +				     struct walt_task_struct *wts, bool idle)
 +{
-+	if (!idle || !READ_ONCE(wts->binder_legacy_ux) ||
-+	    !walt_binder_sync_ux_policy(task))
++	if (!idle || !READ_ONCE(wts->binder_legacy_ux))
 +		return false;
 +
 +	return xchg(&wts->binder_legacy_ux, false);

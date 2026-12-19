@@ -8,7 +8,7 @@ import subprocess
 
 import sys
 from marble_btf import module_btf_sha256, require_image_btf, require_rootless_btf_config
-from marble_early import create_early_archive
+from marble_early import compute_depmod, create_early_archive, topological_load_order
 from marble_release import provenance, require_module_release
 from marble_sign import check_signer, sign_all
 
@@ -78,14 +78,13 @@ required = {Path(r["path"]).name for entries in layout.values() for r in entries
             if r["path"].endswith(".ko") and r.get("payload_sha256")}
 if len(required) != 441:
     raise ValueError("Unexpected historical module manifest")
-# Rootless additions are built from source, not historical payload hashes.
+# Shared ColorOS additions are built from source, not historical payload hashes.
 ufs_module = "oplus_bsp_storage_io_metrics.ko"
-if variant == "rootless":
-    if "CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS=m" not in (out / ".config").read_text().splitlines():
-        raise ValueError("Rootless ColorOS UFS metrics module not selected")
-    if ufs_module in required:
-        raise ValueError("Unexpected duplicate UFS metrics module")
-    required.add(ufs_module)
+if "CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS=m" not in (out / ".config").read_text().splitlines():
+    raise ValueError("ColorOS UFS metrics module not selected")
+if ufs_module in required:
+    raise ValueError("Unexpected duplicate UFS metrics module")
+required.add(ufs_module)
 controls = ["oplus_bsp_sched_assist.ko", "oplus_bsp_frame_boost.ko",
             "oplus_bsp_game_opt.ko", "storage_log.ko", "oplus_hans.ko"]
 required.update(controls)
@@ -150,25 +149,41 @@ early = [r["path"] for r in layout["vendor_boot"]
 by_name = {mod.name: dest / rel for mod, rel in modules}
 if len(set(early)) != 86 or len(early) != 86:
     raise ValueError("Invalid historical early module manifest")
-if variant == "rootless":
-    early.append(f"lib/modules/{ufs_module}")
+early.append(f"lib/modules/{ufs_module}")
 early.extend(f"lib/modules/{name}" for name in controls)
 wifi = by_name["qca_cld3_qca6490.ko"]
 print("Signed Wi-Fi bytes:", wifi.stat().st_size)
 if not 10_000_000 < wifi.stat().st_size < 20_000_000:
     raise ValueError("Check Wi-Fi debug stripping")
 verified = {name: (by_name[name], digest) for name, digest in signed_hashes.items()}
-early_count = create_early_archive(root, dest / "early.tar.zst", early, verified)
-print(f"Verified early archive: {early_count} modules")
+# Full-set depmod verifies zero unresolved symbols across all in-tree + 28 external groups.
+full_meta = compute_depmod(root, release, out / "System.map",
+                           [by_name[n] for n in sorted(by_name)],
+                           prefix="/vendor/lib/modules/")
+full_load = topological_load_order(sorted(by_name), full_meta["deps_map"], full_meta["soft_pre"])
+meta_dir = dest / "modules" / "metadata"
+meta_dir.mkdir(parents=True, exist_ok=True)
+(meta_dir / "modules.dep").write_text(full_meta["modules.dep"], encoding="utf-8", newline="\n")
+(meta_dir / "modules.alias").write_text(full_meta["modules.alias"], encoding="utf-8", newline="\n")
+(meta_dir / "modules.softdep").write_text(full_meta["modules.softdep"], encoding="utf-8", newline="\n")
+(meta_dir / "modules.load").write_text("\n".join(full_load) + "\n", encoding="utf-8", newline="\n")
+print(f"Verified full depmod across {len(full_load)} signed modules (0 unresolved symbols)")
+early_count = create_early_archive(root, dest / "early.tar.zst", early, verified,
+                                   release, out / "System.map")
+print(f"Verified early archive: {early_count} modules + depmod/load tables")
 dtbo = Path(os.environ["RUNNER_TEMP"]) / "verified-dtbo.img"
-shutil.copyfile(dtbo, dest / "dtbo.img")
-if sha256((dest / "dtbo.img").read_bytes()).hexdigest() != "534314b025c7c039e57fc90307218a09e53a32d36bbcb47f964f6c06c8cdfca8":
-    raise ValueError("DTBO changed after preflight")
+if dtbo.is_file():
+    shutil.copyfile(dtbo, dest / "dtbo.img")
+    if sha256((dest / "dtbo.img").read_bytes()).hexdigest() != "534314b025c7c039e57fc90307218a09e53a32d36bbcb47f964f6c06c8cdfca8":
+        raise ValueError("DTBO changed after preflight")
+elif os.environ.get("MARBLE_ALLOW_SKIP_DTBO") != "1":
+    raise FileNotFoundError(dtbo)
 summary = (f"{len(rows)} CMS signatures verified against Image, "
            f"{len(required)}/{len(required)} expected names, vermagic: {magic}")
 print(summary)
-with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-    print(summary, file=f)
+if os.environ.get("GITHUB_STEP_SUMMARY"):
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+        print(summary, file=f)
 subprocess.run(["tar", "-I", "zstd -T2 -3", "-cf", "modules.tar.zst", "modules"], cwd=dest, check=True)
 with (dest / "SHA256SUMS").open("w") as manifest:
     for item in sorted([*dest.iterdir(), dest / "certs/signing_key.x509"]):

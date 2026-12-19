@@ -58,19 +58,19 @@ static inline u32 marble_sa_timed_ux(struct walt_task_struct *wts)
 
 static inline bool marble_sa_current(const struct walt_task_struct *wts)
 {
-	return READ_ONCE(wts->sa_generation) == READ_ONCE(marble_sa.generation);
+	return smp_load_acquire(&wts->sa_generation) == READ_ONCE(marble_sa.generation);
 }
 
 /* Application hints never grant block priority or a Binder donation. */
 static inline u32 marble_sa_system_ux(struct walt_task_struct *wts)
 {
-	u32 ux = READ_ONCE(wts->sa_ux);
-	u32 pipe = READ_ONCE(wts->sa_pipe);
-	u32 timed = marble_sa_timed_ux(wts);
+	u32 ux, pipe, timed = marble_sa_timed_ux(wts);
 
 	if (!marble_sa_current(wts))
 		return timed;
 
+	ux = READ_ONCE(wts->sa_ux);
+	pipe = READ_ONCE(wts->sa_pipe);
 	if (pipe)
 		ux = pipe & (MSA_PRIO | MSA_TYPES);
 	if ((READ_ONCE(wts->sa_im) & MSA_AUDIO) && READ_ONCE(marble_sa.audio_enable))
