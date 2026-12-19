@@ -1,0 +1,69 @@
+{
+  "scope": "ZRAM write, pre-compression same-filled scan only; local mapping in its current execution context",
+  "donor_driver": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/drivers/block/zram/zram_drv.c",
+  "donor_focus": "zram_write_page uses kmap_local_page/kunmap_local around the same-filled scan",
+  "donor_config": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/arch/arm64/configs/gki_defconfig",
+  "donor_zram_file_sha256": "16456f60e7d1fc6495be161d85ec949ec4bf103aab0429e75a1509812405936b",
+  "marble_source_preimage_sha256": "cc934efbb59df08471e84d4f87bd7b466871a53df402ecc5629933017db7bcf5",
+  "marble_source_postimage_sha256": "9433d9bcab491708f8750b69f1450367d08d2d87ac64df90fd4f3dba7a754d59",
+  "native_patch_sha256": "33b5114c77bc523748090255df13b37cb47b7df4a5c1b8cab9a892527dd15cfc",
+  "marble_target": {
+    "config": "ZRAM=m, SWAP=y, 4 KiB ARM64, PREEMPT=y, no HIGHMEM; LZ4 default preserved",
+    "config_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd"
+  },
+  "invariants": [
+    "Only the stable-write same-filled page scan drops an unnecessary explicit disable of preemption and page faults on the direct-map target.",
+    "Page and BIO lifetimes, balanced local map/unmap, stable-write queue flag, data scan, same-page values and counters are unchanged.",
+    "All post-scan code, compression stream lookup/release, slot locks, policies, formats and device interface are unchanged."
+  ],
+  "arm64": {
+    "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+    "unchanged_public_bitcode_defs": 7,
+    "unchanged_bitcode_imports": 122,
+    "submit_bio_relocation_counts": {
+      "before": {
+        "preempt_schedule": 8,
+        "zcomp_compress": 1,
+        "zcomp_stream_get": 2,
+        "zcomp_stream_put": 4
+      },
+      "after": {
+        "preempt_schedule": 6,
+        "zcomp_compress": 1,
+        "zcomp_stream_get": 2,
+        "zcomp_stream_put": 4
+      }
+    },
+    "elf_sha256": {
+      "before": "497748d9063736d010bda086da96256a2b5baf1c0c81b22a06564e80cea8dd01",
+      "after": "31a069cd3fb0b40bef1e7fa2c134d5cf825d12a63a38520481f76c16bf3ca4eb"
+    }
+  },
+  "host_mock": {
+    "total": 86424,
+    "methods": "extracted unchanged page_same_filled and actual original/candidate pre-compression code, mapped-buffer/whole-word, branch/counter and mapping lifetime checks under UBSan",
+    "page_size_variants": [
+      {
+        "page_size": 4096,
+        "comparisons": 4232,
+        "same_pages": 8,
+        "paired_maps_balanced": 1
+      },
+      {
+        "page_size": 16384,
+        "comparisons": 16520,
+        "same_pages": 8,
+        "paired_maps_balanced": 1
+      },
+      {
+        "page_size": 65536,
+        "comparisons": 65672,
+        "same_pages": 8,
+        "paired_maps_balanced": 1
+      }
+    ]
+  },
+  "not_validated": [
+    "No new full Image/module build, ColorOS boot, activated swap device, real-device timing or performance."
+  ]
+}

@@ -1,0 +1,22 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -1453,15 +1453,15 @@
+ 	unsigned long element = 0;
+ 	enum zram_pageflags flags = 0;
+ 
+-	mem = kmap_atomic(page);
++	mem = kmap_local_page(page);
+ 	if (page_same_filled(mem, &element)) {
+-		kunmap_atomic(mem);
++		kunmap_local(mem);
+ 		/* Free memory associated with this sector now. */
+ 		flags = ZRAM_SAME;
+ 		atomic64_inc(&zram->stats.same_pages);
+ 		goto out;
+ 	}
+-	kunmap_atomic(mem);
++	kunmap_local(mem);
+ 
+ compress_again:
+ 	zstrm = zcomp_stream_get(zram->comps[ZRAM_PRIMARY_COMP]);
