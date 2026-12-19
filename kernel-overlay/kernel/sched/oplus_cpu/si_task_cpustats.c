@@ -254,8 +254,8 @@ int si_task_cpustats_init(void)
 		return -ENOMEM;
 	proc_set_user(tcs_root_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
-	/* Mount under /proc/task_info owned by sched-walt.ko (MODULE_SOFTDEP). */
-	tcs_dir = proc_mkdir("task_info/task_cpustats", NULL);
+	/* Keep the supplemental sampler separate from sched-walt's native nodes. */
+	tcs_dir = proc_mkdir("oplus_task_cpustats", NULL);
 	if (!tcs_dir) {
 		si_task_cpustats_exit();
 		return -ENOMEM;

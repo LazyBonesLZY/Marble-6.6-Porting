@@ -184,8 +184,8 @@ int si_task_load_init(void)
 	};
 	unsigned long i;
 
-	/* Mount under /proc/task_info owned by sched-walt.ko (MODULE_SOFTDEP). */
-	tl_dir = proc_mkdir("task_info/task_load_info", NULL);
+	/* Keep the supplemental sampler separate from sched-walt's native nodes. */
+	tl_dir = proc_mkdir("oplus_task_load_info", NULL);
 	if (!tl_dir)
 		return -ENOMEM;
 	for (i = 0; i < ARRAY_SIZE(names); i++) {

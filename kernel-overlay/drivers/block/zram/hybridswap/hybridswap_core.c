@@ -82,6 +82,7 @@ static DEFINE_MUTEX(hybs_zram_lock);
 static struct zram *g_hybs_zram;
 
 static atomic_t hybs_ready = ATOMIC_INIT(0);
+static bool hybs_initialized;
 static atomic_t hybs_enable = ATOMIC_INIT(0);
 static atomic_t hybs_core_enable = ATOMIC_INIT(0);
 static atomic_t hybs_swapd_pause = ATOMIC_INIT(0);
@@ -836,6 +837,7 @@ int hybridswap_pre_init(void)
 	}
 
 	atomic_set(&hybs_ready, 1);
+	WRITE_ONCE(hybs_initialized, true);
 	pr_info("HybridSwap 6.6 initialized (xarray memcg tracking, zero KABI change)\n");
 	return 0;
 
@@ -861,6 +863,10 @@ void hybridswap_exit(void)
 {
 	unsigned long idx;
 	struct memcg_hybs *h;
+
+	if (!READ_ONCE(hybs_initialized))
+		return;
+	WRITE_ONCE(hybs_initialized, false);
 
 	proc_remove(ns_ui_ctrl);
 	proc_remove(ns_dev_life);

@@ -51,6 +51,9 @@ static DEFINE_MUTEX(kcomp_ctrl_lock);
 static struct kcomp_worker *kcomp_workers;
 static unsigned int kcomp_worker_cnt;
 static atomic_t kcomp_ready = ATOMIC_INIT(0);
+static atomic_t kcomp_pending = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(kcomp_idle_wq);
+static bool kcomp_paused;
 static atomic_t kcomp_rr = ATOMIC_INIT(0);
 static atomic64_t kcomp_queued = ATOMIC64_INIT(0);
 static atomic64_t kcomp_done = ATOMIC64_INIT(0);
@@ -59,10 +62,19 @@ static struct proc_dir_entry *kcomp_stat_entry;
 
 int kcompressd_enabled(void)
 {
-	return atomic_read(&kcomp_ready) && READ_ONCE(g_kcomp_enable) &&
-	       READ_ONCE(kcomp_worker_cnt) > 0;
+	return atomic_read(&kcomp_ready) && !READ_ONCE(kcomp_paused) &&
+	       READ_ONCE(g_kcomp_enable) && READ_ONCE(kcomp_worker_cnt) > 0;
 }
 EXPORT_SYMBOL_GPL(kcompressd_enabled);
+
+static void kcomp_complete(struct kcomp_work *item)
+{
+	if (item->bio)
+		bio_put(item->bio);
+	if (atomic_dec_and_test(&kcomp_pending))
+		wake_up(&kcomp_idle_wq);
+	atomic64_inc(&kcomp_done);
+}
 
 static void kcomp_drain_fifo(struct kcomp_worker *w)
 {
@@ -76,12 +88,9 @@ static void kcomp_drain_fifo(struct kcomp_worker *w)
 			break;
 		}
 		spin_unlock_irqrestore(&w->lock, flags);
-		if (item.bio) {
-			if (item.cb)
-				item.cb(item.mem, item.bio);
-			bio_put(item.bio);
-			atomic64_inc(&kcomp_done);
-		}
+		if (item.cb)
+			item.cb(item.mem, item.bio);
+		kcomp_complete(&item);
 	}
 }
 
@@ -106,11 +115,9 @@ static int kcompressd_fn(void *data)
 				break;
 			}
 			spin_unlock_irqrestore(&w->lock, flags);
-			if (item.bio && item.cb)
+			if (item.cb)
 				item.cb(item.mem, item.bio);
-			if (item.bio)
-				bio_put(item.bio);
-			atomic64_inc(&kcomp_done);
+			kcomp_complete(&item);
 		}
 	}
 
@@ -137,13 +144,14 @@ int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb)
 	item.cb = cb;
 
 	spin_lock_irqsave(&w->lock, flags);
-	if (!atomic_read(&kcomp_ready) ||
+	if (!atomic_read(&kcomp_ready) || READ_ONCE(kcomp_paused) ||
 	    kfifo_in(&w->fifo, &item, sizeof(item)) != sizeof(item)) {
 		spin_unlock_irqrestore(&w->lock, flags);
 		bio_put(bio);
 		atomic64_inc(&kcomp_dropped);
 		return -ENOSPC;
 	}
+	atomic_inc(&kcomp_pending);
 	atomic_set(&w->active, 1);
 	spin_unlock_irqrestore(&w->lock, flags);
 
@@ -220,6 +228,8 @@ int kcompressd_init(void)
 		goto err_alloc;
 
 	WRITE_ONCE(kcomp_worker_cnt, cnt);
+	atomic_set(&kcomp_pending, 0);
+	WRITE_ONCE(kcomp_paused, false);
 	atomic_set(&kcomp_ready, 1);
 
 	if (oplus_mem_proc_dir)
@@ -241,20 +251,42 @@ err_alloc:
 	kfree(kcomp_workers);
 	kcomp_workers = NULL;
 	WRITE_ONCE(kcomp_worker_cnt, 0);
+	WRITE_ONCE(kcomp_paused, true);
 out_unlock:
 	mutex_unlock(&kcomp_ctrl_lock);
 	return ret;
 }
 
+void kcompressd_quiesce(void)
+{
+	mutex_lock(&kcomp_ctrl_lock);
+	WRITE_ONCE(kcomp_paused, true);
+	atomic_set(&kcomp_ready, 0);
+	mutex_unlock(&kcomp_ctrl_lock);
+	wait_event(kcomp_idle_wq, atomic_read(&kcomp_pending) == 0);
+}
+EXPORT_SYMBOL_GPL(kcompressd_quiesce);
+
+void kcompressd_resume(void)
+{
+	mutex_lock(&kcomp_ctrl_lock);
+	if (READ_ONCE(kcomp_worker_cnt)) {
+		WRITE_ONCE(kcomp_paused, false);
+		atomic_set(&kcomp_ready, 1);
+	}
+	mutex_unlock(&kcomp_ctrl_lock);
+}
+EXPORT_SYMBOL_GPL(kcompressd_resume);
+
 void kcompressd_exit(void)
 {
 	unsigned int i, cnt;
 
+	kcompressd_quiesce();
 	mutex_lock(&kcomp_ctrl_lock);
 	proc_remove(kcomp_stat_entry);
 	kcomp_stat_entry = NULL;
 
-	atomic_set(&kcomp_ready, 0);
 	cnt = READ_ONCE(kcomp_worker_cnt);
 	WRITE_ONCE(kcomp_worker_cnt, 0);
 
@@ -272,5 +304,6 @@ void kcompressd_exit(void)
 		kfree(kcomp_workers);
 		kcomp_workers = NULL;
 	}
+	WRITE_ONCE(kcomp_paused, true);
 	mutex_unlock(&kcomp_ctrl_lock);
 }

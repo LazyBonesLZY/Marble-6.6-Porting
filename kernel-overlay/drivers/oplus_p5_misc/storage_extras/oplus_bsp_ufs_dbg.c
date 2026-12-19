@@ -43,6 +43,7 @@ static u64 ufs_last_compl_ns;
 static struct proc_dir_entry *ufs_sig_dir;
 static struct proc_dir_entry *ufs_dbg_dir;
 static struct proc_dir_entry *ufs_storage_stat;
+static struct proc_dir_entry *ufs_storage_dir;
 static bool hooks_registered;
 
 void recordSignalerr(int type, int err_code);
@@ -217,8 +218,10 @@ static int __init oplus_ufs_dbg_init(void)
 		goto err_dbg;
 	}
 
-	ufs_storage_stat = proc_create("oplus_storage/ufs_dbg_stat", 0444,
-				       NULL, &ufs_dbg_stat_ops);
+	ufs_storage_dir = proc_mkdir("oplus_storage", NULL);
+	if (ufs_storage_dir)
+		ufs_storage_stat = proc_create("ufs_dbg_stat", 0444,
+				       ufs_storage_dir, &ufs_dbg_stat_ops);
 	return 0;
 
 err_dbg:

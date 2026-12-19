@@ -10,11 +10,15 @@ typedef void (*kcompress_cb_t)(void *mem, struct bio *bio);
 int kcompressd_init(void);
 void kcompressd_exit(void);
 int kcompressd_enabled(void);
+void kcompressd_quiesce(void);
+void kcompressd_resume(void);
 int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb);
 #else
 static inline int kcompressd_init(void) { return 0; }
 static inline void kcompressd_exit(void) {}
 static inline int kcompressd_enabled(void) { return 0; }
+static inline void kcompressd_quiesce(void) {}
+static inline void kcompressd_resume(void) {}
 static inline int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb)
 {
 	return -EOPNOTSUPP;

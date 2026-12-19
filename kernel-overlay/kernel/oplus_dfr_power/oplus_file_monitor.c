@@ -36,6 +36,7 @@ static size_t remove_len;
 static int g_unlink_switch;
 
 static struct proc_dir_entry *fmon_dir;
+static struct proc_dir_entry *fmon_storage_dir;
 static struct proc_dir_entry *fmon_filter;
 static struct proc_dir_entry *fmon_remove;
 static struct proc_dir_entry *fmon_switch;
@@ -252,9 +253,11 @@ static int __init oplus_fmonitor_init(void)
 
 	strscpy(pfilter_buf, "file_monitor", FMON_BUF_SIZE);
 
-	fmon_dir = proc_mkdir("oplus_storage/file_monitor", NULL);
+	fmon_storage_dir = proc_mkdir("oplus_storage", NULL);
+	if (fmon_storage_dir)
+		fmon_dir = proc_mkdir("file_monitor", fmon_storage_dir);
 	if (!fmon_dir) {
-		pr_warn("parent /proc/oplus_storage missing; creating /proc/oplus_file_monitor\n");
+		pr_warn("/proc/oplus_storage unavailable; creating /proc/oplus_file_monitor\n");
 		fmon_dir = proc_mkdir("oplus_file_monitor", NULL);
 	}
 	if (!fmon_dir) {
