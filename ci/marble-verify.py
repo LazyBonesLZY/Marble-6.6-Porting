@@ -99,6 +99,7 @@ cpu_ext_modules = ["oplus_bsp_uad.ko", "oplus_bsp_freqqos.ko",
                    "oplus_bsp_schedinfo.ko", "oplus_bsp_geas.ko",
                    "oplus_bsp_midas.ko"]
 ddr_module = "marble_ddr_devinfo.ko"
+task_ctx_module = "marble_task_ctx.ko"
 net_modules = ["oplus_game_first.ko", "oplus_connectivity_routerboost.ko",
                "oplus_score.ko"]
 net_ext_modules = ["oplus_network_data_module.ko",
@@ -187,6 +188,7 @@ required.update(mm_modules)
 required.update(mm_ext_modules)
 required.update(cpu_ext_modules)
 required.add(ddr_module)
+required.add(task_ctx_module)
 required.update(net_modules)
 required.update(net_ext_modules)
 required.update(dfr_power_modules)
@@ -220,6 +222,8 @@ for group, folder in [("kernel", out), ("external", root / "modules")]:
             raise ValueError(f"Expected in-tree P5 module {p5_modules[mod.name]}: {mod}")
         if mod.name == ddr_module and mod != out / "drivers/soc/qcom" / ddr_module:
             raise ValueError(f"Expected in-tree DDR devinfo module: {mod}")
+        if mod.name == task_ctx_module and mod != out / "drivers/oplus_p5_misc/task_ctx" / task_ctx_module:
+            raise ValueError(f"Expected in-tree task_ctx module: {mod}")
         if mod.name in net_modules and mod != out / "net/oplus_net" / mod.name:
             raise ValueError(f"Expected in-tree ColorOS network module: {mod}")
         if mod.name == ufs_module and mod != out / "drivers/ufs/core" / ufs_module:
@@ -280,6 +284,7 @@ early.extend(f"lib/modules/{name}" for name in mm_modules)
 early.extend(f"lib/modules/{name}" for name in mm_ext_early)
 early.extend(f"lib/modules/{name}" for name in cpu_ext_modules)
 early.append(f"lib/modules/{ddr_module}")
+early.append(f"lib/modules/{task_ctx_module}")
 early.extend(f"lib/modules/{name}" for name in net_ext_modules)
 early.extend(f"lib/modules/{name}" for name in net_modules)
 early.extend(f"lib/modules/{name}" for name in dfr_power_early)

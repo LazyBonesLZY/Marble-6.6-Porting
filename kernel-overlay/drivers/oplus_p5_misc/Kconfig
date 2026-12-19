@@ -67,4 +67,12 @@ config OPLUS_PATCH
 	  Exposes /proc/kprobe_log and root-only /proc/kprobe_ctl. Empty and
 	  disabled by default at module load.
 
+config MARBLE_TASK_CTX
+	tristate "Marble per-process task context isolation and property overlay"
+	depends on ARM64 && KPROBES && ANDROID_VENDOR_HOOKS && TRACEPOINTS
+	help
+	  Provides per-process /dev/__properties__ read/splice/mmap view overlays
+	  and hidden-UID priority/ioprio scoping via root-only TCTX_IOCTL_TX
+	  multiplexed on /dev/__properties__/properties_serial.
+
 endmenu
