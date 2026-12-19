@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (C) 2022-2028 Oplus. All rights reserved.
+ * Marble Linux 6.6.165 port:
+ * - Sets .resv_start_op = __OPLUS_GAME_FIRST_CMD_MAX (required in 6.6 genetlink)
+ * - Bounds-checks netlink attributes before dereferencing payload
+ * - Fixes donor inverted UID guard & matches either DPI OEM tag or active s_game_uid
+ * - Properly unregisters netfilter hooks + synchronize_net() on module exit
+ */
+#include <linux/bitops.h>
+#include <linux/err.h>
+#include <linux/file.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter_ipv4.h>
+#include <linux/netlink.h>
+#include <linux/preempt.h>
+#include <linux/skbuff.h>
+#include <linux/sysctl.h>
+#include <linux/tcp.h>
+#include <linux/types.h>
+#include <linux/version.h>
+#include <net/dst.h>
+#include <net/genetlink.h>
+#include <net/inet_connection_sock.h>
+#include <net/ip.h>
+#include <net/ipv6.h>
+#include <net/route.h>
+#include <net/sock.h>
+#include <net/tcp.h>
+#include <net/tcp_states.h>
+
+#define LOG_TAG "GAME_FIRST"
+#define LOGK(fmt, args...)						\
+	do {								\
+		if (READ_ONCE(s_debug))					\
+			pr_info("[%s]:" fmt "\n", LOG_TAG, ##args);	\
+	} while (0)
+
+#define OPLUS_TRUE	1
+#define OPLUS_FALSE	0
+
+#define DPI_ID_TMGP_SGAME_STREAM_GAME_DATA	0x10101
+#define GAME_SKB_PRIORITY			6
+#define GAME_THREAD_NAME			"Apoll"
+
+static int s_debug;
+static int s_game_uid;
+static int s_battle_flag = OPLUS_FALSE;
+static int s_game_alive = OPLUS_FALSE;
+static struct ctl_table_header *oplus_game_first_ctl_header;
+static u32 oplus_game_first_user_pid;
+static int s_last_tgid;
+static int s_last_pid;
+static int s_tx_first = OPLUS_FALSE;
+static int s_rx_first = OPLUS_FALSE;
+static int s_test_tgid;
+static int s_test_pid;
+static int s_test_mode;
+
+enum oplus_game_first_msg_type_et {
+	OPLUS_GAME_FIRST_MSG_UNSPEC,
+	OPLUS_GAME_FIRST_MSG_SET_GAME_UID,
+	OPLUS_GAME_FIRST_MSG_BATTLE_STATE,
+	OPLUS_GAME_FIRST_MSG_GAME_EXIT,
+	OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
+	__OPLUS_GAME_FIRST_MSG_MAX,
+};
+#define OPLUS_GAME_FIRST_MSG_MAX (__OPLUS_GAME_FIRST_MSG_MAX - 1)
+
+enum oplus_game_first_cmd_type_et {
+	OPLUS_GAME_FIRST_CMD_UNSPEC,
+	OPLUS_GAME_FIRST_CMD_DOWNLINK,
+	__OPLUS_GAME_FIRST_CMD_MAX,
+};
+#define OPLUS_GAME_FIRST_CMD_MAX (__OPLUS_GAME_FIRST_CMD_MAX - 1)
+
+#define OPLUS_GAME_FIRST_FAMILY_VERSION	1
+#define OPLUS_GAME_FIRST_FAMILY_NAME	"game_first"
+
+struct game_thread_info_st {
+	u32 uid;
+	u32 tgid;
+	u32 pid;
+};
+
+static int oplus_game_first_netlink_rcv_msg(struct sk_buff *skb, struct genl_info *info);
+
+static const struct genl_ops oplus_game_first_genl_ops[] = {
+	{
+		.cmd = OPLUS_GAME_FIRST_CMD_DOWNLINK,
+		.flags = 0,
+		.doit = oplus_game_first_netlink_rcv_msg,
+	},
+};
+
+static struct genl_family oplus_game_first_genl_family = {
+	.id = 0,
+	.hdrsize = 0,
+	.name = OPLUS_GAME_FIRST_FAMILY_NAME,
+	.version = OPLUS_GAME_FIRST_FAMILY_VERSION,
+	.maxattr = OPLUS_GAME_FIRST_MSG_MAX,
+	.resv_start_op = __OPLUS_GAME_FIRST_CMD_MAX,
+	.ops = oplus_game_first_genl_ops,
+	.n_ops = ARRAY_SIZE(oplus_game_first_genl_ops),
+	.module = THIS_MODULE,
+};
+
+static struct ctl_table oplus_game_first_sysctl_table[] = {
+	{
+		.procname = "s_debug",
+		.data = &s_debug,
+		.maxlen = sizeof(int),
+		.mode = 0644,
+		.proc_handler = proc_dointvec,
+	},
+	{
+		.procname = "s_game_uid",
+		.data = &s_game_uid,
+		.maxlen = sizeof(int),
+		.mode = 0644,
+		.proc_handler = proc_dointvec,
+	},
+	{
+		.procname = "s_test_tgid",
+		.data = &s_test_tgid,
+		.maxlen = sizeof(int),
+		.mode = 0644,
+		.proc_handler = proc_dointvec,
+	},
+	{
+		.procname = "s_test_pid",
+		.data = &s_test_pid,
+		.maxlen = sizeof(int),
+		.mode = 0644,
+		.proc_handler = proc_dointvec,
+	},
+	{
+		.procname = "s_test_mode",
+		.data = &s_test_mode,
+		.maxlen = sizeof(int),
+		.mode = 0644,
+		.proc_handler = proc_dointvec,
+	},
+	{
+		.procname = "tx_first",
+		.data = &s_tx_first,
+		.maxlen = sizeof(int),
+		.mode = 0644,
+		.proc_handler = proc_dointvec,
+	},
+	{
+		.procname = "rx_first",
+		.data = &s_rx_first,
+		.maxlen = sizeof(int),
+		.mode = 0644,
+		.proc_handler = proc_dointvec,
+	},
+	{}
+};
+
+static int oplus_game_first_send_netlink_msg(int msg_type, const void *payload, int payload_len)
+{
+	u32 portid = READ_ONCE(oplus_game_first_user_pid);
+	struct sk_buff *skbuff;
+	void *head;
+	int ret;
+
+	if (!portid)
+		return -ENOTCONN;
+
+	skbuff = genlmsg_new(nla_total_size(payload_len), GFP_ATOMIC);
+	if (!skbuff)
+		return -ENOMEM;
+
+	head = genlmsg_put(skbuff, portid, 0, &oplus_game_first_genl_family, 0,
+			   OPLUS_GAME_FIRST_CMD_DOWNLINK);
+	if (!head || nla_put(skbuff, msg_type, payload_len, payload)) {
+		nlmsg_free(skbuff);
+		return -EMSGSIZE;
+	}
+	genlmsg_end(skbuff, head);
+
+	ret = genlmsg_unicast(&init_net, skbuff, portid);
+	if (ret < 0 && net_ratelimit())
+		LOGK("send_netlink_msg failed ret=%d", ret);
+	return ret;
+}
+
+static int oplus_game_first_netlink_rcv_msg(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlmsghdr *nlhdr = nlmsg_hdr(skb);
+	struct genlmsghdr *genlhdr;
+	struct nlattr *nla;
+	int rem;
+
+	if (nlmsg_len(nlhdr) < GENL_HDRLEN + NLA_HDRLEN)
+		return -EINVAL;
+
+	genlhdr = nlmsg_data(nlhdr);
+	nla = genlmsg_data(genlhdr);
+	rem = nlmsg_len(nlhdr) - GENL_HDRLEN;
+	if (!nla_ok(nla, rem))
+		return -EINVAL;
+
+	if (nlhdr->nlmsg_pid)
+		WRITE_ONCE(oplus_game_first_user_pid, nlhdr->nlmsg_pid);
+
+	LOGK("netlink_rcv_msg type=%u len=%u", nla_type(nla), nla_len(nla));
+	switch (nla_type(nla)) {
+	case OPLUS_GAME_FIRST_MSG_SET_GAME_UID:
+		if (nla_len(nla) < sizeof(u32))
+			return -EINVAL;
+		WRITE_ONCE(s_game_uid, (int)*(const u32 *)nla_data(nla));
+		LOGK("set s_game_uid = %d", READ_ONCE(s_game_uid));
+		return 0;
+	case OPLUS_GAME_FIRST_MSG_BATTLE_STATE: {
+		const u32 *data;
+
+		if (nla_len(nla) < 3 * sizeof(u32))
+			return -EINVAL;
+		data = nla_data(nla);
+		WRITE_ONCE(s_battle_flag, (int)data[0]);
+		WRITE_ONCE(s_tx_first, (int)data[1]);
+		WRITE_ONCE(s_rx_first, (int)data[2]);
+		if (data[0]) {
+			WRITE_ONCE(s_game_alive, OPLUS_TRUE);
+			WRITE_ONCE(s_last_tgid, 0);
+			WRITE_ONCE(s_last_pid, 0);
+		}
+		return 0;
+	}
+	case OPLUS_GAME_FIRST_MSG_GAME_EXIT:
+		WRITE_ONCE(s_battle_flag, OPLUS_FALSE);
+		WRITE_ONCE(s_game_alive, OPLUS_FALSE);
+		WRITE_ONCE(s_tx_first, OPLUS_FALSE);
+		WRITE_ONCE(s_rx_first, OPLUS_FALSE);
+		WRITE_ONCE(s_last_tgid, 0);
+		WRITE_ONCE(s_last_pid, 0);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static bool oplus_game_first_match_sock(struct sock *sk)
+{
+	int game_uid = READ_ONCE(s_game_uid);
+
+#ifdef CONFIG_ANDROID_VENDOR_OEM_DATA
+	if (sk->android_oem_data1 == DPI_ID_TMGP_SGAME_STREAM_GAME_DATA)
+		return true;
+#endif
+	if (game_uid > 0 && __kuid_val(sock_i_uid(sk)) == (u32)game_uid)
+		return true;
+	return false;
+}
+
+static unsigned int oplus_tx_class_postrouting_hook(void *priv, struct sk_buff *skb,
+						    const struct nf_hook_state *state)
+{
+	struct sock *sk;
+
+	if (!READ_ONCE(s_tx_first))
+		return NF_ACCEPT;
+	sk = skb_to_full_sk(skb);
+	if (!sk)
+		return NF_ACCEPT;
+	if (oplus_game_first_match_sock(sk))
+		skb->priority = GAME_SKB_PRIORITY;
+	return NF_ACCEPT;
+}
+
+static unsigned int oplus_rx_thread_info_output_hook(void *priv, struct sk_buff *skb,
+						     const struct nf_hook_state *state)
+{
+	struct game_thread_info_st info_msg;
+	struct sock *sk;
+
+	if (unlikely(READ_ONCE(s_test_mode))) {
+		int uid = READ_ONCE(s_game_uid);
+		int tgid = READ_ONCE(s_test_tgid);
+		int pid = READ_ONCE(s_test_pid);
+
+		if (uid && tgid && pid) {
+			info_msg.uid = (u32)uid;
+			info_msg.tgid = (u32)tgid;
+			info_msg.pid = (u32)pid;
+			oplus_game_first_send_netlink_msg(OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
+							  &info_msg, sizeof(info_msg));
+		}
+		return NF_ACCEPT;
+	}
+
+	if (!READ_ONCE(s_battle_flag) || !READ_ONCE(s_game_alive) || !READ_ONCE(s_rx_first))
+		return NF_ACCEPT;
+	if (!in_task())
+		return NF_ACCEPT;
+
+	sk = skb_to_full_sk(skb);
+	if (!sk || !oplus_game_first_match_sock(sk))
+		return NF_ACCEPT;
+
+	if (strnstr(current->comm, GAME_THREAD_NAME, 5) == NULL)
+		return NF_ACCEPT;
+
+	if (!READ_ONCE(s_last_tgid) && !READ_ONCE(s_last_pid)) {
+		info_msg.uid = (u32)READ_ONCE(s_game_uid);
+		info_msg.tgid = (u32)current->tgid;
+		info_msg.pid = (u32)current->pid;
+		WRITE_ONCE(s_last_tgid, current->tgid);
+		WRITE_ONCE(s_last_pid, current->pid);
+		oplus_game_first_send_netlink_msg(OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
+						  &info_msg, sizeof(info_msg));
+	} else if (READ_ONCE(s_last_tgid) != current->tgid ||
+		   READ_ONCE(s_last_pid) != current->pid) {
+		WRITE_ONCE(s_last_tgid, current->tgid);
+		WRITE_ONCE(s_last_pid, current->pid);
+	}
+	return NF_ACCEPT;
+}
+
+static const struct nf_hook_ops oplus_tx_class_netfilter_ops[] = {
+	{
+		.hook = oplus_rx_thread_info_output_hook,
+		.pf = NFPROTO_IPV4,
+		.hooknum = NF_INET_POST_ROUTING,
+		.priority = NF_IP_PRI_FIRST,
+	},
+	{
+		.hook = oplus_rx_thread_info_output_hook,
+		.pf = NFPROTO_IPV6,
+		.hooknum = NF_INET_POST_ROUTING,
+		.priority = NF_IP_PRI_FIRST,
+	},
+	{
+		.hook = oplus_tx_class_postrouting_hook,
+		.pf = NFPROTO_IPV4,
+		.hooknum = NF_INET_POST_ROUTING,
+		.priority = NF_IP_PRI_FILTER + 1,
+	},
+	{
+		.hook = oplus_tx_class_postrouting_hook,
+		.pf = NFPROTO_IPV6,
+		.hooknum = NF_INET_POST_ROUTING,
+		.priority = NF_IP_PRI_FILTER + 1,
+	},
+};
+
+static int __init oplus_game_first_init(void)
+{
+	int ret;
+
+	ret = nf_register_net_hooks(&init_net, oplus_tx_class_netfilter_ops,
+				    ARRAY_SIZE(oplus_tx_class_netfilter_ops));
+	if (ret)
+		return ret;
+
+	oplus_game_first_ctl_header = register_net_sysctl(&init_net, "net/oplus_game_first",
+							  oplus_game_first_sysctl_table);
+	if (!oplus_game_first_ctl_header) {
+		ret = -ENOMEM;
+		goto err_nf;
+	}
+
+	ret = genl_register_family(&oplus_game_first_genl_family);
+	if (ret)
+		goto err_ctl;
+	return 0;
+
+err_ctl:
+	unregister_net_sysctl_table(oplus_game_first_ctl_header);
+	oplus_game_first_ctl_header = NULL;
+err_nf:
+	nf_unregister_net_hooks(&init_net, oplus_tx_class_netfilter_ops,
+				ARRAY_SIZE(oplus_tx_class_netfilter_ops));
+	synchronize_net();
+	return ret;
+}
+
+static void __exit oplus_game_first_exit(void)
+{
+	genl_unregister_family(&oplus_game_first_genl_family);
+	if (oplus_game_first_ctl_header) {
+		unregister_net_sysctl_table(oplus_game_first_ctl_header);
+		oplus_game_first_ctl_header = NULL;
+	}
+	nf_unregister_net_hooks(&init_net, oplus_tx_class_netfilter_ops,
+				ARRAY_SIZE(oplus_tx_class_netfilter_ops));
+	synchronize_net();
+}
+
+module_init(oplus_game_first_init);
+module_exit(oplus_game_first_exit);
+MODULE_LICENSE("GPL v2");
+MODULE_DESCRIPTION("OPlus game_first game packet prioritization and thread tracker");

@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (C), 2008-2020, OPLUS Mobile Comm Corp., Ltd
+ * Marble Linux 6.6.165 port:
+ * - Fixes NULL skb_dst(skb) dereference
+ * - Replaces unsafe sk->sk_socket->file->f_cred deref with sock_i_uid(sk)
+ * - Synchronizes game monitor config under spinlock + synchronize_net() on exit
+ */
+#include <linux/atomic.h>
+#include <linux/ip.h>
+#include <linux/netdevice.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter_ipv4.h>
+#include <linux/skbuff.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <net/dst.h>
+#include <net/netfilter/nf_conntrack.h>
+#include <net/sock.h>
+#include "oplus_routerboost.h"
+
+#define DETECT_PKT_THRED	32
+
+static DEFINE_SPINLOCK(rb_cfg_lock);
+static u32 detect_game_uid;
+static char detect_ifname[IFNAMSIZ];
+static atomic_t detect_playing_pkt_cnt = ATOMIC_INIT(0);
+static int is_game_playing;
+
+void set_game_monitor_uid(u32 uid)
+{
+	WRITE_ONCE(detect_game_uid, uid);
+}
+
+void set_game_monitor_wlan_index(u32 monitor_wlan_index)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rb_cfg_lock, flags);
+	if (monitor_wlan_index == 0)
+		strscpy(detect_ifname, WLAN0, sizeof(detect_ifname));
+	else if (monitor_wlan_index == 1)
+		strscpy(detect_ifname, WLAN1, sizeof(detect_ifname));
+	else
+		detect_ifname[0] = '\0';
+	spin_unlock_irqrestore(&rb_cfg_lock, flags);
+}
+
+void set_game_playing_state(u32 is_playing)
+{
+	int active = (is_playing == 1) ? 1 : 0;
+
+	if (active)
+		atomic_set(&detect_playing_pkt_cnt, 0);
+	WRITE_ONCE(is_game_playing, active);
+}
+
+static bool is_game_monitor_interface(const char *dev_name)
+{
+	unsigned long flags;
+	bool match;
+
+	if (!dev_name)
+		return false;
+	spin_lock_irqsave(&rb_cfg_lock, flags);
+	match = (detect_ifname[0] == '\0') || (strcmp(dev_name, detect_ifname) == 0);
+	spin_unlock_irqrestore(&rb_cfg_lock, flags);
+	return match;
+}
+
+static void detect_game_stream_info(struct sk_buff *skb)
+{
+	int send_msg[10] = { 0 };
+	struct dst_entry *dst;
+	struct net_device *dev;
+	struct nf_conn *ct;
+	enum ip_conntrack_info ctinfo;
+	struct sock *sk;
+	struct iphdr *iph;
+	const unsigned char *dstip, *srcip;
+	u32 target_uid = READ_ONCE(detect_game_uid);
+	u32 uid;
+
+	if (!skb || !target_uid)
+		return;
+
+	dst = skb_dst(skb);
+	if (!dst || !dst->dev)
+		return;
+	dev = dst->dev;
+	if (!is_game_monitor_interface(dev->name))
+		return;
+
+	ct = nf_ct_get(skb, &ctinfo);
+	if (!ct)
+		return;
+
+	sk = skb_to_full_sk(skb);
+	if (!sk)
+		return;
+
+	uid = __kuid_val(sock_i_uid(sk));
+	if (uid != target_uid)
+		return;
+
+	iph = ip_hdr(skb);
+	if (!iph || iph->protocol != IPPROTO_UDP)
+		return;
+
+	dstip = (const unsigned char *)&iph->daddr;
+	srcip = (const unsigned char *)&iph->saddr;
+	send_msg[0] = (int)uid;
+	send_msg[1] = iph->protocol;
+	send_msg[2] = dstip[0];
+	send_msg[3] = dstip[1];
+	send_msg[4] = dstip[2];
+	send_msg[5] = dstip[3];
+	send_msg[6] = srcip[0];
+	send_msg[7] = srcip[1];
+	send_msg[8] = srcip[2];
+	send_msg[9] = srcip[3];
+
+	if (ctinfo == IP_CT_NEW) {
+		routerboost_genl_msg_send_to_user(ROUTERBOOST_MSG_REPOET_GAME_STREEM_INFO,
+						  send_msg, sizeof(send_msg));
+	} else if (READ_ONCE(is_game_playing)) {
+		int cnt = atomic_inc_return(&detect_playing_pkt_cnt);
+
+		if (cnt <= DETECT_PKT_THRED) {
+			routerboost_genl_msg_send_to_user(ROUTERBOOST_MSG_REPOET_GAME_PKT_INFO,
+							  send_msg, sizeof(send_msg));
+			if (cnt == DETECT_PKT_THRED)
+				routerboost_genl_msg_send_to_user(ROUTERBOOST_MSG_REPOET_GAME_PKT_INFO_FIN,
+								  send_msg, sizeof(send_msg));
+		}
+	}
+}
+
+static unsigned int routerboost_nf_output_hook_func(void *priv, struct sk_buff *skb,
+						    const struct nf_hook_state *state)
+{
+	detect_game_stream_info(skb);
+	return NF_ACCEPT;
+}
+
+static const struct nf_hook_ops routerboost_nf_hook_ops[] = {
+	{
+		.hook = routerboost_nf_output_hook_func,
+		.pf = NFPROTO_IPV4,
+		.hooknum = NF_INET_LOCAL_OUT,
+		.priority = NF_IP_PRI_CONNTRACK + 2,
+	},
+};
+
+int routerboost_game_monitor_init(void)
+{
+	return nf_register_net_hooks(&init_net, routerboost_nf_hook_ops,
+				     ARRAY_SIZE(routerboost_nf_hook_ops));
+}
+
+void routerboost_game_monitor_exit(void)
+{
+	nf_unregister_net_hooks(&init_net, routerboost_nf_hook_ops,
+				ARRAY_SIZE(routerboost_nf_hook_ops));
+	synchronize_net();
+}

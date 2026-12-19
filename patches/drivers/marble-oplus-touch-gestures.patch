@@ -1,0 +1,179 @@
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+index aee21e0..700134c 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -563,6 +563,120 @@ static const struct proc_ops goodix_direction_ops = {
+ 	.proc_lseek = default_llseek,
+ };
+ 
++static int goodix_set_cur_value(void *private, enum touch_mode mode, int value);
++
++static ssize_t goodix_double_tap_read(struct file *file, char __user *buf,
++				      size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	char line[8];
++	int len;
++
++	mutex_lock(&cd->game.lock);
++	len = scnprintf(line, sizeof(line), "%d\n", cd->game.double_tap_enable);
++	mutex_unlock(&cd->game.lock);
++	return simple_read_from_buffer(buf, count, pos, line, len);
++}
++
++static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf,
++				       size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	char text[16];
++	int val;
++
++	if (!goodix_game_privileged())
++		return -EPERM;
++	if (!count || count >= sizeof(text))
++		return -EINVAL;
++	if (copy_from_user(text, buf, count))
++		return -EFAULT;
++	if (memchr(text, '\0', count))
++		return -EINVAL;
++	text[count] = '\0';
++	if (kstrtoint(strim(text), 10, &val) || val < 0 || val > 3)
++		return -EINVAL;
++
++	mutex_lock(&cd->game.lock);
++	cd->game.double_tap_enable = val;
++	mutex_unlock(&cd->game.lock);
++
++	/* ColorOS semantics: 0=off, 1=DT, 2=nonui/pocket suppress, 3=DT+ST */
++	switch (val) {
++	case 0:
++		goodix_set_cur_value(cd, TOUCH_MODE_NONUI_MODE, 0);
++		goodix_set_cur_value(cd, TOUCH_MODE_DOUBLETAP_GESTURE, 0);
++		goodix_set_cur_value(cd, TOUCH_MODE_SINGLETAP_GESTURE, 0);
++		break;
++	case 1:
++		goodix_set_cur_value(cd, TOUCH_MODE_NONUI_MODE, 0);
++		goodix_set_cur_value(cd, TOUCH_MODE_DOUBLETAP_GESTURE, 1);
++		goodix_set_cur_value(cd, TOUCH_MODE_SINGLETAP_GESTURE, 0);
++		break;
++	case 2:
++		goodix_set_cur_value(cd, TOUCH_MODE_NONUI_MODE, 1);
++		break;
++	case 3:
++		goodix_set_cur_value(cd, TOUCH_MODE_NONUI_MODE, 0);
++		goodix_set_cur_value(cd, TOUCH_MODE_DOUBLETAP_GESTURE, 1);
++		goodix_set_cur_value(cd, TOUCH_MODE_SINGLETAP_GESTURE, 1);
++		break;
++	}
++	return count;
++}
++
++static const struct proc_ops goodix_double_tap_ops = {
++	.proc_read = goodix_double_tap_read,
++	.proc_write = goodix_double_tap_write,
++	.proc_lseek = default_llseek,
++};
++
++static ssize_t goodix_fp_read(struct file *file, char __user *buf,
++			      size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	char line[8];
++	int len;
++
++	mutex_lock(&cd->game.lock);
++	len = scnprintf(line, sizeof(line), "%d\n", cd->game.fp_enable);
++	mutex_unlock(&cd->game.lock);
++	return simple_read_from_buffer(buf, count, pos, line, len);
++}
++
++static ssize_t goodix_fp_write(struct file *file, const char __user *buf,
++			       size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	char text[16];
++	int val;
++
++	if (!goodix_game_privileged())
++		return -EPERM;
++	if (!count || count >= sizeof(text))
++		return -EINVAL;
++	if (copy_from_user(text, buf, count))
++		return -EFAULT;
++	if (memchr(text, '\0', count))
++		return -EINVAL;
++	text[count] = '\0';
++	if (kstrtoint(strim(text), 10, &val) || val < 0 || val > 2)
++		return -EINVAL;
++
++	mutex_lock(&cd->game.lock);
++	cd->game.fp_enable = val;
++	mutex_unlock(&cd->game.lock);
++
++	goodix_set_cur_value(cd, TOUCH_MODE_FOD_PRESS_GESTURE, val ? 1 : 0);
++	return count;
++}
++
++static const struct proc_ops goodix_fp_ops = {
++	.proc_read = goodix_fp_read,
++	.proc_write = goodix_fp_write,
++	.proc_lseek = default_llseek,
++};
++
+ static void goodix_game_init(struct goodix_ts_core *cd)
+ {
+ 	struct device_node *np = cd->bus->dev->of_node;
+@@ -596,16 +710,20 @@ static void goodix_game_init(struct goodix_ts_core *cd)
+ 	if (!dir)
+ 		return;
+ 	{
+-		struct proc_dir_entry *g_ent, *d_ent;
++		struct proc_dir_entry *g_ent, *d_ent, *dt_ent, *fp_ent;
+ 
+ 		g_ent = proc_create_data("game_switch_enable", 0660, dir, &goodix_game_ops, cd);
+ 		d_ent = proc_create_data("oplus_tp_direction", 0660, dir, &goodix_direction_ops, cd);
+-		if (!g_ent || !d_ent) {
++		dt_ent = proc_create_data("double_tap_enable", 0660, dir, &goodix_double_tap_ops, cd);
++		fp_ent = proc_create_data("fp_enable", 0660, dir, &goodix_fp_ops, cd);
++		if (!g_ent || !d_ent || !dt_ent || !fp_ent) {
+ 			proc_remove(dir);
+ 			return;
+ 		}
+ 		proc_set_user(g_ent, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+ 		proc_set_user(d_ent, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
++		proc_set_user(dt_ent, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
++		proc_set_user(fp_ent, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+ 	}
+ 	mutex_lock(&cd->game.lock);
+ 	cd->game.dir = dir;
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+index 8af8754..0f91168 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+@@ -516,6 +516,8 @@ struct goodix_game_state {
+ 	struct proc_dir_entry *dir;
+ 	int level;
+ 	int direction;
++	int double_tap_enable;
++	int fp_enable;
+ 	bool configured;
+ 	bool paused;
+ 	bool updating;
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c
+index 2e17250..201608e 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c
+@@ -269,9 +269,11 @@ static int gsx_gesture_ist(struct goodix_ts_core *cd,
+ 		break;
+ 	case GOODIX_GESTURE_DOUBLE_TAP:
+ 		if (cd->gesture_type & GESTURE_DOUBLE_TAP) {
++			int oplus_dt = READ_ONCE(cd->game.double_tap_enable);
++
+ 			ts_info("get DOUBLE-TAP gesture");
+-			/* Older ROMs also expect an input key for accepted gestures. */
+-			if (xiaomi_touch_notify_double_tap()) {
++			/* Report KEY_WAKEUP for Xiaomi oneshot OR ColorOS /proc/touchpanel/double_tap_enable. */
++			if (xiaomi_touch_notify_double_tap() || oplus_dt == 1 || oplus_dt == 3) {
+ 				input_report_key(cd->input_dev, KEY_WAKEUP, 1);
+ 				input_sync(cd->input_dev);
+ 				input_report_key(cd->input_dev, KEY_WAKEUP, 0);

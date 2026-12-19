@@ -1,0 +1,493 @@
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+index 92301eb..915e296 100644
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -183,12 +183,37 @@ static int battery_chg_fw_write(struct battery_chg_dev *bcdev, void *data,
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+ static u32 oplus_chg_reply_key(u32 opcode, u32 property)
+ {
+-	if (opcode == BC_XM_STATUS_GET)
+-		return property == XM_PROP_CC_ORIENTATION ? BIT(31) : 0;
++	if (opcode == BC_XM_STATUS_GET) {
++		switch (property) {
++		case XM_PROP_CC_ORIENTATION:
++		case XM_PROP_FG1_RM:
++		case XM_PROP_REAL_TYPE:
++		case XM_PROP_SMART_CHG:
++		case XM_PROP_CC_TOGGLE:
++		case XM_PROP_CONNECTOR_TEMP:
++		case XM_PROP_TYPEC_MODE:
++			return BIT(31) | (property + 1);
++		default:
++			return 0;
++		}
++	}
++	if (opcode == BC_USB_STATUS_GET) {
++		switch (property) {
++		case USB_MOISTURE_DET_STS:
++		case USB_REAL_TYPE:
++		case USB_ONLINE:
++			return BIT(30) | (property + 1);
++		default:
++			return 0;
++		}
++	}
+ 	if (opcode != BC_BATTERY_STATUS_GET)
+ 		return 0;
+ 
+ 	switch (property) {
++	case BATT_CAPACITY:
++	case BATT_TEMP:
++	case BATT_CHG_COUNTER:
+ 	case BATT_VOLT_NOW:
+ 	case BATT_SOH:
+ 	case BATT_CYCLE_COUNT:
+@@ -202,7 +227,7 @@ static u32 oplus_chg_reply_key(u32 opcode, u32 property)
+ 
+ static atomic64_t *oplus_chg_reply_slot(struct battery_chg_dev *bcdev, u32 opcode)
+ {
+-	if (opcode == BC_XM_STATUS_GET)
++	if (opcode == BC_XM_STATUS_GET || opcode == BC_USB_STATUS_GET)
+ 		return &bcdev->oplus_usb_reply;
+ 	return &bcdev->oplus_battery_reply;
+ }
+@@ -739,6 +764,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
+ 		    resp_msg->property_id < pst->prop_count) {
+ 			pst->prop[resp_msg->property_id] = resp_msg->value;
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++			oplus_chg_capture_reply(bcdev, resp_msg, len);
+ 			oplus_wired_sample(bcdev, resp_msg, len);
+ #endif
+ 			ack_set = true;
+@@ -1722,6 +1748,13 @@ static DEVICE_ATTR_RO(state_of_health);
+ static int oplus_battery_decode(u32 property, u32 raw)
+ {
+ 	switch (property) {
++	case BATT_CAPACITY:
++		return clamp_t(int, (int)(raw / 100), 0, 100);
++	case BATT_TEMP:
++		/* BQ fuel gauge reports centi-degC; OPlus batt_temp expects deci-degC. */
++		return (s32)raw / 10;
++	case BATT_CHG_COUNTER:
++		return raw <= INT_MAX ? (int)raw : -ENODATA;
+ 	case BATT_SOH:
+ 		return raw > 0 && raw <= 100 ? (int)raw : -ENODATA;
+ 	case BATT_CYCLE_COUNT:
+@@ -1791,12 +1824,188 @@ static ssize_t gauge_vbat_show(struct device *dev,
+ }
+ static DEVICE_ATTR_RO(gauge_vbat);
+ 
++static ssize_t battery_rm_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++				   XM_PROP_FG1_RM, &val);
++	if (rc == 0)
++		return sysfs_emit(buf, "%d\n", max_t(int, (s32)val, 0));
++	return oplus_battery_metric(dev, BATT_CHG_COUNTER, buf);
++}
++static DEVICE_ATTR_RO(battery_rm);
++
++static ssize_t ui_soc_show(struct device *dev,
++			   struct device_attribute *attr, char *buf)
++{
++	return oplus_battery_metric(dev, BATT_CAPACITY, buf);
++}
++static DEVICE_ATTR_RO(ui_soc);
++
++static ssize_t batt_temp_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	return oplus_battery_metric(dev, BATT_TEMP, buf);
++}
++static DEVICE_ATTR_RO(batt_temp);
++
++static ssize_t batt_vol_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	return oplus_battery_metric(dev, BATT_VOLT_NOW, buf);
++}
++static DEVICE_ATTR_RO(batt_vol);
++
++/*
++ * Safe Xiaomi firmware navigation/bypass pause: votes FCC=0 in ADSP while
++ * keeping all PMIC OVP/OCP/JEITA/NTC safety loops intact. Charging resumes
++ * only when BOTH mmi_charging_enable==1 and stop_charging_enable==0.
++ */
++static int oplus_apply_smart_chg_locked(struct battery_chg_dev *bcdev)
++{
++	bool pause = bcdev->oplus_mmi_stop || bcdev->oplus_user_stop;
++	int rc;
++
++	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++			       XM_PROP_SMART_CHG, pause ? 0x3 : 0x2);
++	if (!rc && bcdev->psy_list[PSY_TYPE_BATTERY].psy)
++		power_supply_changed(bcdev->psy_list[PSY_TYPE_BATTERY].psy);
++	return rc;
++}
++
++static ssize_t mmi_charging_enable_show(struct device *dev,
++					struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++				   XM_PROP_SMART_CHG, &val);
++	if (rc < 0)
++		return rc;
++	return sysfs_emit(buf, "%d\n", !(val & BIT(1)));
++}
++
++static ssize_t mmi_charging_enable_store(struct device *dev,
++					 struct device_attribute *attr,
++					 const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	bool en, prev;
++	int rc;
++
++	if (kstrtobool(buf, &en))
++		return -EINVAL;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	prev = bcdev->oplus_mmi_stop;
++	bcdev->oplus_mmi_stop = !en;
++	rc = oplus_apply_smart_chg_locked(bcdev);
++	if (rc < 0)
++		bcdev->oplus_mmi_stop = prev;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return rc < 0 ? rc : count;
++}
++static DEVICE_ATTR(mmi_charging_enable, 0660,
++		   mmi_charging_enable_show, mmi_charging_enable_store);
++
++static ssize_t stop_charging_enable_show(struct device *dev,
++					 struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++				   XM_PROP_SMART_CHG, &val);
++	if (rc < 0)
++		return rc;
++	return sysfs_emit(buf, "%d\n", !!(val & BIT(1)));
++}
++
++static ssize_t stop_charging_enable_store(struct device *dev,
++					  struct device_attribute *attr,
++					  const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	bool stop, prev;
++	int rc;
++
++	if (kstrtobool(buf, &stop))
++		return -EINVAL;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	prev = bcdev->oplus_user_stop;
++	bcdev->oplus_user_stop = stop;
++	rc = oplus_apply_smart_chg_locked(bcdev);
++	if (rc < 0)
++		bcdev->oplus_user_stop = prev;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return rc < 0 ? rc : count;
++}
++static DEVICE_ATTR(stop_charging_enable, 0660,
++		   stop_charging_enable_show, stop_charging_enable_store);
++
++#ifndef CONFIG_MI_CHARGER_M81
++static ssize_t cool_down_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	mutex_lock(&bcdev->thermal_lock);
++	val = bcdev->user_thermal_level;
++	mutex_unlock(&bcdev->thermal_lock);
++	return sysfs_emit(buf, "%d\n", val);
++}
++
++static ssize_t cool_down_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int max_levels = bcdev->num_thermal_levels > 0 ?
++			 bcdev->num_thermal_levels : MAX_THERMAL_LEVEL;
++	int val, prev, rc;
++
++	if (kstrtoint(buf, 0, &val) || val < 0)
++		return -EINVAL;
++	/* Never send an out-of-range thermal index to ADSP; clamp safely. */
++	if (val >= max_levels)
++		val = max_levels - 1;
++
++	mutex_lock(&bcdev->thermal_lock);
++	prev = bcdev->user_thermal_level;
++	bcdev->user_thermal_level = val;
++	rc = battery_psy_apply_thermal_limit_locked(bcdev);
++	if (rc < 0)
++		bcdev->user_thermal_level = prev;
++	mutex_unlock(&bcdev->thermal_lock);
++	return rc < 0 ? rc : count;
++}
++static DEVICE_ATTR(cool_down, 0660, cool_down_show, cool_down_store);
++#endif
++
+ static struct attribute *oplus_battery_attrs[] = {
+ 	&dev_attr_battery_soh.attr,
+ 	&dev_attr_battery_cc.attr,
+ 	&dev_attr_battery_fcc.attr,
+ 	&dev_attr_design_capacity.attr,
+ 	&dev_attr_gauge_vbat.attr,
++	&dev_attr_battery_rm.attr,
++	&dev_attr_ui_soc.attr,
++	&dev_attr_batt_temp.attr,
++	&dev_attr_batt_vol.attr,
++	&dev_attr_mmi_charging_enable.attr,
++	&dev_attr_stop_charging_enable.attr,
++#ifndef CONFIG_MI_CHARGER_M81
++	&dev_attr_cool_down.attr,
++#endif
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(oplus_battery);
+@@ -1818,8 +2027,114 @@ static ssize_t typec_cc_orientation_show(struct device *dev,
+ }
+ static DEVICE_ATTR_RO(typec_cc_orientation);
+ 
++static ssize_t usb_status_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 moisture = 0, conn_temp = 0;
++	int status = 0;
++
++	if (!battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
++				   USB_MOISTURE_DET_STS, &moisture) && moisture)
++		status |= BIT(2);
++	if (!battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++				   XM_PROP_CONNECTOR_TEMP, &conn_temp) &&
++	    (s32)conn_temp >= 700)
++		status |= BIT(0);
++	return sysfs_emit(buf, "%d\n", status);
++}
++static DEVICE_ATTR_RO(usb_status);
++
++static ssize_t otg_online_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 mode = 0;
++	int rc, online = 0;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++				   XM_PROP_TYPEC_MODE, &mode);
++	if (rc == 0 && (mode == 5 || mode == 6 || mode == 8))
++		online = 1;
++	return sysfs_emit(buf, "%d\n", online);
++}
++static DEVICE_ATTR_RO(otg_online);
++
++static ssize_t power_role_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 mode = 0;
++	int rc, role = 0;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++				   XM_PROP_TYPEC_MODE, &mode);
++	if (rc == 0) {
++		if (mode == 5 || mode == 6 || mode == 8)
++			role = 1; /* source / OTG host */
++		else if (mode >= 1 && mode <= 4)
++			role = 2; /* sink / charging */
++	}
++	return sysfs_emit(buf, "%d\n", role);
++}
++static DEVICE_ATTR_RO(power_role);
++
++static ssize_t otg_switch_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++				   XM_PROP_CC_TOGGLE, &val);
++	if (rc < 0)
++		return rc;
++	return sysfs_emit(buf, "%u\n", !!val);
++}
++
++static ssize_t otg_switch_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	bool en;
++	int rc;
++
++	if (kstrtobool(buf, &en))
++		return -EINVAL;
++	rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++			       XM_PROP_CC_TOGGLE, en ? 1 : 0);
++	return rc < 0 ? rc : count;
++}
++static DEVICE_ATTR(otg_switch, 0660, otg_switch_show, otg_switch_store);
++
++static ssize_t real_type_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	u32 val = 0;
++	int rc;
++
++	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
++				   XM_PROP_REAL_TYPE, &val);
++	if (rc < 0) {
++		rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_USB],
++					   USB_REAL_TYPE, &val);
++		if (rc < 0)
++			return rc;
++	}
++	return sysfs_emit(buf, "%s\n", get_usb_type_name(val));
++}
++static DEVICE_ATTR_RO(real_type);
++
+ static struct attribute *oplus_usb_attrs[] = {
+ 	&dev_attr_typec_cc_orientation.attr,
++	&dev_attr_usb_status.attr,
++	&dev_attr_otg_online.attr,
++	&dev_attr_otg_switch.attr,
++	&dev_attr_power_role.attr,
++	&dev_attr_real_type.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(oplus_usb);
+@@ -3691,6 +4006,9 @@ static int battery_chg_probe(struct platform_device *pdev)
+ 	mutex_init(&bcdev->rw_lock);
+ #ifndef CONFIG_MI_CHARGER_M81
+ 	mutex_init(&bcdev->thermal_lock);
++#endif
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++	mutex_init(&bcdev->oplus_chg_lock);
+ #endif
+ 	init_rwsem(&bcdev->state_sem);
+ 	init_completion(&bcdev->ack);
+diff --git a/drivers/power/supply/qti_battery_charger.h b/drivers/power/supply/qti_battery_charger.h
+index f0c9cc0..c7d2eca 100644
+--- a/drivers/power/supply/qti_battery_charger.h
++++ b/drivers/power/supply/qti_battery_charger.h
+@@ -682,6 +682,9 @@ struct battery_chg_dev {
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+ 	struct device			*oplus_usb_dev;
+ 	atomic64_t			oplus_usb_reply;
++	struct mutex			oplus_chg_lock;
++	bool				oplus_mmi_stop;
++	bool				oplus_user_stop;
+ 	/* Protected by state_sem; never used to drive charger policy. */
+ 	struct delayed_work		oplus_wired_work;
+ 	ktime_t				oplus_wired_deadline;
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index f03b5b9..7effed4 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -1297,4 +1297,11 @@ config SENSORS_SSC
+ 	  exercising sensor use-cases. This driver loads firmware files
+ 	  for SSC and also does time synchronization with DSP clock.
+ 
++config MARBLE_DDR_DEVINFO
++	tristate "Marble ColorOS /proc/devinfo/{ddr,ddr_type} provider"
++	depends on QCOM_SMEM && MARBLE_OPLUS_UFS_DEVINFO
++	help
++	  Populates /proc/devinfo/ddr and /proc/devinfo/ddr_type using
++	  /memory DT ddr_device_type, SMEM item 603, and physical DRAM size.
++
+ endmenu
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index e109c2c..b05ae78 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -121,3 +121,4 @@ obj-$(CONFIG_QTI_DMOF_SCMI) += qti_dmof_scmi.o
+ obj-$(CONFIG_QCOM_PMIC_ECID) += qcom-pmic-ecid.o
+ obj-$(CONFIG_QCOM_CX_IPEAK) += cx_ipeak.o
+ obj-$(CONFIG_SENSORS_SSC) += sensors_ssc.o
++obj-$(CONFIG_MARBLE_DDR_DEVINFO) += marble_ddr_devinfo.o
+diff --git a/fs/proc/marble_devinfo.c b/fs/proc/marble_devinfo.c
+index fec5bbd..016ad48 100644
+--- a/fs/proc/marble_devinfo.c
++++ b/fs/proc/marble_devinfo.c
+@@ -13,6 +13,8 @@ static const char * const devinfo_names[] = {
+ 	[MARBLE_DEVINFO_BATTERY] = "battery",
+ 	[MARBLE_DEVINFO_MAINBOARD] = "mainboard",
+ 	[MARBLE_DEVINFO_AUDIO_MAINBOARD] = "audio_mainboard",
++	[MARBLE_DEVINFO_DDR] = "ddr",
++	[MARBLE_DEVINFO_DDR_TYPE] = "ddr_type",
+ };
+ static struct proc_dir_entry *devinfo_entries[ARRAY_SIZE(devinfo_names)];
+ static struct proc_dir_entry *devinfo_root;
+diff --git a/include/linux/marble_devinfo.h b/include/linux/marble_devinfo.h
+index edbdb99..d533fbb 100644
+--- a/include/linux/marble_devinfo.h
++++ b/include/linux/marble_devinfo.h
+@@ -14,6 +14,8 @@ enum marble_devinfo_id {
+ 	MARBLE_DEVINFO_BATTERY,
+ 	MARBLE_DEVINFO_MAINBOARD,
+ 	MARBLE_DEVINFO_AUDIO_MAINBOARD,
++	MARBLE_DEVINFO_DDR,
++	MARBLE_DEVINFO_DDR_TYPE,
+ };
+ 
+ /* Optional metadata only. NULL means unpublished; never fail native probe.
+diff --git a/net/Kconfig b/net/Kconfig
+index 5d772a6..615bdea 100644
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -516,4 +516,25 @@ config NETDEV_ADDR_LIST_TEST
+ 	default KUNIT_ALL_TESTS
+ 	depends on KUNIT
+ 
++config OPLUS_FEATURE_GAME_FIRST
++	tristate "OPlus game_first game packet prioritization"
++	depends on INET && NETFILTER
++	help
++	  Provides the game_first generic netlink family and packet
++	  prioritization for active game sessions.
++
++config OPLUS_FEATURE_WIFI_ROUTERBOOST
++	tristate "OPlus Wi-Fi RouterBoost game stream monitor"
++	depends on INET && NETFILTER && NF_CONNTRACK
++	help
++	  Provides the routerboost generic netlink family and UDP game
++	  stream monitoring over Wi-Fi interfaces.
++
++config OPLUS_FEATURE_NET_SCORE
++	tristate "OPlus net_score TCP link quality monitor"
++	depends on INET && NETFILTER
++	help
++	  Provides the net_score generic netlink family and foreground
++	  TCP uplink/downlink quality scoring.
++
+ endif   # if NET
+diff --git a/net/Makefile b/net/Makefile
+index 79c2a16..28590d7 100644
+--- a/net/Makefile
++++ b/net/Makefile
+@@ -81,3 +81,4 @@ obj-$(CONFIG_XDP_SOCKETS)	+= xdp/
+ obj-$(CONFIG_MPTCP)		+= mptcp/
+ obj-$(CONFIG_MCTP)		+= mctp/
+ obj-$(CONFIG_NET_HANDSHAKE)	+= handshake/
++obj-y				+= oplus_net/

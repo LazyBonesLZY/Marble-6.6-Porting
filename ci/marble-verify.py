@@ -91,8 +91,13 @@ controls = ["oplus_bsp_sched_assist.ko", "oplus_bsp_frame_boost.ko",
             "oplus_bsp_eas_opt.ko"]
 mm_modules = ["oplus_bsp_mm_osvelte.ko", "oplus_bsp_uxmem_opt.ko",
               "oplus_bsp_proactive_compact.ko"]
+ddr_module = "marble_ddr_devinfo.ko"
+net_modules = ["oplus_game_first.ko", "oplus_connectivity_routerboost.ko",
+               "oplus_score.ko"]
 required.update(controls)
 required.update(mm_modules)
+required.add(ddr_module)
+required.update(net_modules)
 names = set()
 modules = []
 rows = []
@@ -107,6 +112,10 @@ for group, folder in [("kernel", out), ("external", root / "modules")]:
             raise ValueError(f"Expected in-tree ColorOS module: {mod}")
         if mod.name in mm_modules and mod != out / "mm/oplus_mm" / mod.name:
             raise ValueError(f"Expected in-tree ColorOS MM module: {mod}")
+        if mod.name == ddr_module and mod != out / "drivers/soc/qcom" / ddr_module:
+            raise ValueError(f"Expected in-tree DDR devinfo module: {mod}")
+        if mod.name in net_modules and mod != out / "net/oplus_net" / mod.name:
+            raise ValueError(f"Expected in-tree ColorOS network module: {mod}")
         if mod.name == ufs_module and mod != out / "drivers/ufs/core" / ufs_module:
             raise ValueError(f"UFS metrics must be the in-tree module: {mod}")
         names.add(mod.name)
@@ -159,6 +168,8 @@ if len(set(early)) != 86 or len(early) != 86:
 early.append(f"lib/modules/{ufs_module}")
 early.extend(f"lib/modules/{name}" for name in controls)
 early.extend(f"lib/modules/{name}" for name in mm_modules)
+early.append(f"lib/modules/{ddr_module}")
+early.extend(f"lib/modules/{name}" for name in net_modules)
 wifi = by_name["qca_cld3_qca6490.ko"]
 print("Signed Wi-Fi bytes:", wifi.stat().st_size)
 if not 10_000_000 < wifi.stat().st_size < 20_000_000:
