@@ -161,6 +161,8 @@ static struct nf_hook_ops s_wzry_nf_ops[] __read_mostly = {
 static void wzry_delay_timer_cb(struct timer_list *t)
 {
 	struct wzry_delay_item *it;
+	u64 rx_gap, tx_gap;
+	u32 up_pkts, down_pkts;
 	int intvl = clamp_t(int, READ_ONCE(s_wzry_delay_intvl), 1, 60);
 
 	if (READ_ONCE(s_wzry_unloading) || !READ_ONCE(s_wzry_active))
@@ -170,10 +172,14 @@ static void wzry_delay_timer_cb(struct timer_list *t)
 	it = &s_wzry_ring[s_wzry_ring_head];
 	memset(it, 0, sizeof(*it));
 	it->timestamp = ktime_get_boottime_ns();
-	it->rx_ip_delay = s_wzry_cur.max_rx_gap_ns;
-	it->tx_sched_delay = s_wzry_cur.max_tx_gap_ns;
-	it->down_packets = s_wzry_cur.down_packets;
-	it->up_packets = s_wzry_cur.up_packets;
+	rx_gap = s_wzry_cur.max_rx_gap_ns;
+	tx_gap = s_wzry_cur.max_tx_gap_ns;
+	down_pkts = s_wzry_cur.down_packets;
+	up_pkts = s_wzry_cur.up_packets;
+	it->rx_ip_delay = rx_gap;
+	it->tx_sched_delay = tx_gap;
+	it->down_packets = down_pkts;
+	it->up_packets = up_pkts;
 	memcpy(it->down_delay_max, s_wzry_cur.down_delay_max,
 	       sizeof(it->down_delay_max));
 	s_wzry_ring_head = (s_wzry_ring_head + 1) % WZRY_DELAY_RING_SIZE;
@@ -186,8 +192,7 @@ static void wzry_delay_timer_cb(struct timer_list *t)
 
 	if (READ_ONCE(s_wzry_debug))
 		pr_info_ratelimited("tmgp_sgame: flush up=%u down=%u rx_gap=%llu tx_gap=%llu\n",
-				    it->up_packets, it->down_packets,
-				    it->rx_ip_delay, it->tx_sched_delay);
+				    up_pkts, down_pkts, rx_gap, tx_gap);
 
 	if (!READ_ONCE(s_wzry_unloading) && READ_ONCE(s_wzry_active))
 		mod_timer(&s_wzry_timer, jiffies + intvl * HZ);

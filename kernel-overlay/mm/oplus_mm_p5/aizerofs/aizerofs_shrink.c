@@ -1461,7 +1461,7 @@ void dmabuf_cache_exit(void)
 	g_dbuf_cache_stat = NULL;
 	proc_remove(g_dbuf_cache_dir);
 	g_dbuf_cache_dir = NULL;
-	del_timer_sync(&aizerofs_scene_timer);
+	timer_delete_sync(&aizerofs_scene_timer);
 	if (g_dbuf_shrinker_registered) {
 		unregister_shrinker(&g_dbuf_cache_shrinker);
 		g_dbuf_shrinker_registered = false;

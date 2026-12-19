@@ -184,7 +184,7 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	}
 
 	size = i_size_read(file_inode(bin_file));
-	if (size > SZ_2G || pos >= size || buf.dma_buf_offs) {
+	if (size > SZ_2G || pos < 0 || pos >= size || buf.dma_buf_offs) {
 		filp_close(bin_file, NULL);
 		return -EINVAL;
 	}
@@ -228,13 +228,17 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		}
 
 		if (!buf.size) {
+			long remained_pages = dbuf_cache->remained_pages;
+			long read_pages = dbuf_cache->read_pages;
+			long total_pages = dbuf_cache->total_pages;
+
 			dbuf_cache->stop_io_worker = 1;
 			spin_unlock(&dbuf_cache->lock);
 			flush_work(&dbuf_cache->io_worker);
 			mutex_unlock(&aizerofs_mutex);
 			pr_info("%s bypass sync read: dbuf_cache:%lx remained_pages:%ld read_pages:%ld total_pages:%ld\n",
-				__func__, (unsigned long)dbuf_cache, dbuf_cache->remained_pages, dbuf_cache->read_pages,
-				dbuf_cache->total_pages);
+				__func__, (unsigned long)dbuf_cache, remained_pages, read_pages,
+				total_pages);
 			dma_buf_put(dbuf);
 			filp_close(bin_file, NULL);
 
@@ -377,11 +381,20 @@ out:
 			pr_err("%s thread%i io failed, ret:%d\n", __func__, i, ret);
 		}
 	}
-	mutex_unlock(&aizerofs_mutex);
+	{
+		long remained_pages, read_pages, total_pages;
 
-	pr_info("%s end sync read: dbuf_cache:%lx remained_pages:%ld read_pages:%ld total_pages:%ld ret:%d\n",
-		__func__, (unsigned long)dbuf_cache, dbuf_cache->remained_pages, dbuf_cache->read_pages,
-		dbuf_cache->total_pages, ret);
+		spin_lock(&dbuf_cache->lock);
+		remained_pages = dbuf_cache->remained_pages;
+		read_pages = dbuf_cache->read_pages;
+		total_pages = dbuf_cache->total_pages;
+		spin_unlock(&dbuf_cache->lock);
+		mutex_unlock(&aizerofs_mutex);
+
+		pr_info("%s end sync read: dbuf_cache:%lx remained_pages:%ld read_pages:%ld total_pages:%ld ret:%d\n",
+			__func__, (unsigned long)dbuf_cache, remained_pages, read_pages,
+			total_pages, ret);
+	}
 	dma_buf_put(dbuf);
 	filp_close(bin_file, NULL);
 
@@ -392,6 +405,7 @@ static const struct file_operations aizerofs_fops = {
 	.owner = THIS_MODULE,
 	.open = aizerofs_open,
 	.unlocked_ioctl = aizerofs_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
 };
 
 static struct miscdevice aizerofs_misc_device = {

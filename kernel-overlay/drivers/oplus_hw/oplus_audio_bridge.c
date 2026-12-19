@@ -272,8 +272,10 @@ static ssize_t aud_msg_write(struct file *file, const char __user *buf,
 		return -EPERM;
 	if (!count)
 		return -EINVAL;
+	if (count >= AUDIO_MAX_PAYLOAD)
+		return -EMSGSIZE;
 
-	len = min_t(size_t, count, AUDIO_MAX_PAYLOAD - 1);
+	len = count;
 	tmp = kzalloc(AUDIO_MAX_PAYLOAD, GFP_KERNEL);
 	if (!tmp)
 		return -ENOMEM;

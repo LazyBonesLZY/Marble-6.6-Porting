@@ -241,6 +241,12 @@ static struct sk_buff *build_dns_rsp(struct sk_buff *skb, int l3_off,
 		ans[i].addr = matches[i].addr;
 	}
 
+	if (ans_len <= 0 || l3_off < 0 || l4_off < l3_off ||
+	    dns_off < l4_off + (int)sizeof(*uh) || query_len < 0) {
+		kfree(ans);
+		return NULL;
+	}
+
 	rsp = skb_copy_expand(skb, skb_headroom(skb),
 			      skb_tailroom(skb) + ans_len, GFP_ATOMIC);
 	if (!rsp) {
@@ -252,6 +258,8 @@ static struct sk_buff *build_dns_rsp(struct sk_buff *skb, int l3_off,
 		kfree_skb(rsp);
 		return NULL;
 	}
+	if ((unsigned int)dns_off + sizeof(*dh) + (unsigned int)query_len > rsp->len)
+		goto err_free;
 	__skb_put_zero(rsp, ans_len);
 
 	skb_set_network_header(rsp, l3_off);
@@ -260,28 +268,50 @@ static struct sk_buff *build_dns_rsp(struct sk_buff *skb, int l3_off,
 	if (rsp->protocol == htons(ETH_P_IP)) {
 		struct iphdr *iph = ip_hdr(rsp);
 		__be32 tmp = iph->saddr;
+		u32 tot_len;
 
+		if ((unsigned int)l3_off + sizeof(*iph) > rsp->len)
+			goto err_free;
+		tot_len = ntohs(iph->tot_len);
+		if (tot_len > U16_MAX - ans_len ||
+		    (unsigned int)l3_off + tot_len + ans_len > rsp->len)
+			goto err_free;
 		iph->saddr = iph->daddr;
 		iph->daddr = tmp;
-		iph->tot_len = htons(ntohs(iph->tot_len) + ans_len);
+		iph->tot_len = htons(tot_len + ans_len);
 		ip_send_check(iph);
 	} else {
 		struct ipv6hdr *ip6h = ipv6_hdr(rsp);
 		struct in6_addr tmp = ip6h->saddr;
+		u32 plen;
 
+		if ((unsigned int)l3_off + sizeof(*ip6h) > rsp->len)
+			goto err_free;
+		plen = ntohs(ip6h->payload_len);
+		if (plen > U16_MAX - ans_len ||
+		    (unsigned int)l3_off + sizeof(*ip6h) + plen + ans_len > rsp->len)
+			goto err_free;
 		ip6h->saddr = ip6h->daddr;
 		ip6h->daddr = tmp;
-		ip6h->payload_len = htons(ntohs(ip6h->payload_len) + ans_len);
+		ip6h->payload_len = htons(plen + ans_len);
 	}
 
 	uh = udp_hdr(rsp);
-	uh->dest = uh->source;
-	uh->source = htons(DNS_DST_PORT);
-	uh->len = htons(ntohs(uh->len) + ans_len);
-	uh->check = 0;
+	{
+		u32 orig_ulen = ntohs(uh->len);
 
-	left_len = (int)ntohs(uh->len) - (int)sizeof(*uh) -
-		   (int)sizeof(*dh) - query_len - ans_len;
+		if (orig_ulen < sizeof(*uh) + sizeof(*dh) + (unsigned int)query_len ||
+		    orig_ulen > U16_MAX - ans_len ||
+		    (unsigned int)l4_off + orig_ulen + ans_len > rsp->len)
+			goto err_free;
+		uh->dest = uh->source;
+		uh->source = htons(DNS_DST_PORT);
+		uh->len = htons(orig_ulen + ans_len);
+		uh->check = 0;
+
+		left_len = (int)orig_ulen - (int)sizeof(*uh) -
+			   (int)sizeof(*dh) - query_len;
+	}
 	if (left_len < 0)
 		goto err_free;
 

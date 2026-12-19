@@ -900,6 +900,7 @@ static const struct file_operations theia_dev_fops = {
 	.write		= theia_dev_write,
 	.poll		= theia_dev_poll,
 	.unlocked_ioctl	= theia_dev_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
 	.llseek		= no_llseek,
 };
 

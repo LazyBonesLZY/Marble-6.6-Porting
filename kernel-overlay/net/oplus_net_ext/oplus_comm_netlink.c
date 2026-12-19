@@ -756,8 +756,11 @@ int comm_nl_notify_event(const u8 *data, u32 len)
 	}
 	spin_unlock_bh(&notify_list_lock);
 
-	for (i = 0; i < count; i++)
-		send_one_msg(pids[i], COMM_NETLINK_MSG_NOTIFY, data, len);
+	for (i = 0; i < count; i++) {
+		if (send_one_msg(pids[i], COMM_NETLINK_MSG_NOTIFY,
+				 data, len) == -ECONNREFUSED)
+			del_notify_client(pids[i]);
+	}
 	return 0;
 }
 
