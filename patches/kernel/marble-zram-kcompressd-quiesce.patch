@@ -1,18 +1,5 @@
 --- a/drivers/block/zram/zram_drv.c
 +++ b/drivers/block/zram/zram_drv.c
-@@ -1270,8 +1270,10 @@
- 
- 	num_pages = disksize >> PAGE_SHIFT;
- 	zram->table = vzalloc(array_size(num_pages, sizeof(*zram->table)));
--	if (zram->table)
--		hybridswap_meta_alloc(zram, num_pages);
-+	if (zram->table && hybridswap_meta_alloc(zram, num_pages)) {
-+		vfree(zram->table);
-+		zram->table = NULL;
-+	}
- 	if (!zram->table)
- 		return false;
- 
 @@ -2067,6 +2069,7 @@
  
  static void zram_reset_device(struct zram *zram)
