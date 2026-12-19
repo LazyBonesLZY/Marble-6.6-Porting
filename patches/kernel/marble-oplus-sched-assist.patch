@@ -1,9 +1,9 @@
 diff --git a/include/linux/marble_sa.h b/include/linux/marble_sa.h
 new file mode 100644
-index 000000000..ed8da7cb2
+index 000000000..81da092f9
 --- /dev/null
 +++ b/include/linux/marble_sa.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,71 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _LINUX_MARBLE_SA_H
 +#define _LINUX_MARBLE_SA_H
@@ -31,6 +31,10 @@ index 000000000..ed8da7cb2
 +
 +struct marble_sa_policy {
 +	u32 enabled, scene, audio_enable, audio_status, audio_threshold;
++	u32 game_enabled, target_fps, htb_strategy, htb_enable;
++	u32 frame_ctrl, frame_sys_ctrl, stune_boost, game_ed_info;
++	u32 cfbt_cx_opt_enable, cfbt_select_opt_enable, cfbt_debug;
++	u32 cfbt_enable, cfbt_suspend, cfbt_util_down, cfbt_rescue, cfbt_scene;
 +	struct pid __rcu *top, *audio;
 +};
 +extern struct marble_sa_policy marble_sa;
@@ -72,13 +76,15 @@ index 000000000..ed8da7cb2
 +#endif
 +#endif
 diff --git a/include/linux/sched/walt.h b/include/linux/sched/walt.h
-index a9be42e37..4b2345089 100644
+index cbc3e912c..4b2345089 100644
 --- a/include/linux/sched/walt.h
 +++ b/include/linux/sched/walt.h
-@@ -170,6 +170,10 @@ struct walt_task_struct {
+@@ -168,6 +168,12 @@ struct walt_task_struct {
+ 	bool				lst;
+ 	int				pipeline_activity_cnt;
  	atomic_t			event_windows;
- 	u32				binder_sync_ux_id;
- 	bool				binder_legacy_ux;
++	u32				binder_sync_ux_id;
++	bool				binder_legacy_ux;
 +#ifdef CONFIG_MARBLE_SA_CORE
 +	/* Separate owners; do not clear native Xiaomi tags on a UX reset. */
 +	u32				sa_ux, sa_app_ux, sa_im, sa_app_im, sa_pipe;
@@ -87,27 +93,17 @@ index a9be42e37..4b2345089 100644
  
  #define wts_to_ts(wts) ({ \
 diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
-index a07833097..c753f91de 100644
+index 61ca22d60..c753f91de 100644
 --- a/kernel/sched/Makefile
 +++ b/kernel/sched/Makefile
-@@ -35,3 +35,4 @@ obj-y += build_utility.o
- obj-$(CONFIG_OPLUS_JANK_CPU_LOAD) += oplus_jank_load.o
+@@ -32,5 +32,7 @@ obj-y += core.o
+ obj-y += fair.o
+ obj-y += build_policy.o
+ obj-y += build_utility.o
++obj-$(CONFIG_OPLUS_JANK_CPU_LOAD) += oplus_jank_load.o
  obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
  obj-$(CONFIG_SCHED_WALT) += walt/
 +obj-$(CONFIG_MARBLE_SA_CORE) += marble_sa_core.o
-diff --git a/kernel/sched/marble_sa_core.c b/kernel/sched/marble_sa_core.c
-new file mode 100644
-index 000000000..9717c05c2
---- /dev/null
-+++ b/kernel/sched/marble_sa_core.c
-@@ -0,0 +1,7 @@
-+// SPDX-License-Identifier: GPL-2.0-only
-+/* Non-modular readers (including block I/O) must not depend on a .ko. */
-+#include <linux/export.h>
-+#include <linux/marble_sa.h>
-+
-+struct marble_sa_policy marble_sa;
-+EXPORT_SYMBOL_GPL(marble_sa);
 diff --git a/kernel/sched/walt/Kconfig b/kernel/sched/walt/Kconfig
 index 4157dffa0..0644bc7f7 100644
 --- a/kernel/sched/walt/Kconfig
@@ -138,94 +134,12 @@ index 5ca1950c4..052d1e10e 100644
  sched-walt-debug-$(CONFIG_SCHED_WALT_DEBUG) := walt_debug.o preemptirq_long.o
 +
 +obj-$(CONFIG_OPLUS_FEATURE_SCHED_ASSIST) += oplus_bsp_sched_assist.o
-diff --git a/kernel/sched/walt/marble_sa_abi.h b/kernel/sched/walt/marble_sa_abi.h
-new file mode 100644
-index 000000000..a8f313f16
---- /dev/null
-+++ b/kernel/sched/walt/marble_sa_abi.h
-@@ -0,0 +1,76 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
-+/* ColorOS control words: sched_assist/{sa_sysfs,sa_priority,sa_pipeline}.c */
-+#define MSA_SET		BIT(7)
-+#define MSA_RESET	BIT(8)
-+#define MSA_SET_PRIO	BIT(9)
-+#define MSA_PRIO_MAX	10
-+#define MSA_SLOTS	6
-+
-+static int msa_update_ux(u32 old, u32 value, bool ioctl, u32 *next)
-+{
-+	u32 prio = old & MSA_PRIO, types = old & MSA_TYPES;
-+	u32 mask = value & MSA_TYPES;
-+
-+	if ((value & ~(MSA_TYPES | MSA_PRIO | MSA_SET | MSA_RESET | MSA_SET_PRIO)) ||
-+	    (value >> 24) > MSA_PRIO_MAX || (!ioctl && (value & MSA_RESET)))
-+		return -EINVAL;
-+	if (value & MSA_SET_PRIO)
-+		prio = value & MSA_PRIO;
-+	if (value & MSA_RESET) {
-+		types = mask;
-+	} else if (value & MSA_SET) {
-+		if (!ioctl)
-+			prio |= value & MSA_PRIO;
-+		types = (mask || !ioctl) ? types | mask : 0;
-+	} else if (ioctl && (value & MSA_SET_PRIO)) {
-+		if (!types)
-+			return -EPERM;
-+	} else if (!value && !ioctl) {
-+		types &= MSA_ANIMATOR;
-+		prio = 0;
-+	} else {
-+		types = mask ? types & ~mask : 0;
-+	}
-+	if ((prio >> 24) > MSA_PRIO_MAX)
-+		return -EINVAL;
-+	*next = prio | types;
-+	return 0;
-+}
-+
-+static int msa_update_im(u32 old, int value, bool app, u32 *next)
-+{
-+	int bit = value > 64 ? value - 64 : value;
-+	u32 allowed = MSA_AUDIO | BIT(1) | BIT(3) | BIT(4) | BIT(5) | BIT(8) | BIT(18);
-+
-+	if (bit <= 0 || bit > 18 || !(allowed & BIT(bit)))
-+		return -EOPNOTSUPP;
-+	if (app && BIT(bit) != MSA_AUDIO)
-+		return -EPERM;
-+	*next = value > 64 ? old & ~BIT(bit) : old | BIT(bit);
-+	return 0;
-+}
-+
-+static int msa_pipe_word(int code, unsigned int cpus, u32 *word)
-+{
-+	u32 ux = (5U << 24) | MSA_HEAVY;
-+	int cpu = code;
-+
-+	if (code == -3 || code > 300) {
-+		ux = (10U << 24) | MSA_LIGHT;
-+		cpu = code == -3 ? -1 : code - 300;
-+	} else if (code == -2 || code > 200) {
-+		ux = (6U << 24) | MSA_LIGHT;
-+		cpu = code == -2 ? -1 : code - 200;
-+	}
-+	if (cpu != -1 && (cpu <= 0 || cpu >= cpus || cpu >= WALT_NR_CPUS))
-+		return -EINVAL;
-+	*word = ux | ((cpu + 1) << 8);
-+	return 0;
-+}
-+
-+static u32 msa_scene_change(u32 old, u32 value)
-+{
-+	if (!value)
-+		return 0;
-+	return value & MSA_SET ? old | (value & ~MSA_SET) : old & ~value;
-+}
 diff --git a/kernel/sched/walt/marble_sa_walt.h b/kernel/sched/walt/marble_sa_walt.h
 new file mode 100644
-index 000000000..19e600dfa
+index 000000000..4c7247c16
 --- /dev/null
 +++ b/kernel/sched/walt/marble_sa_walt.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,74 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Included only by WALT, after its native admission and topology helpers. */
 +#ifdef CONFIG_MARBLE_SA_CORE
@@ -263,6 +177,9 @@ index 000000000..19e600dfa
 +		return true;
 +	if (top && (READ_ONCE(wts->sa_app_ux) & MSA_TYPES))
 +		return true;
++	if (READ_ONCE(marble_sa.game_enabled) && READ_ONCE(marble_sa.target_fps) >= 90 &&
++	    (ux & MSA_HEAVY))
++		return true;
 +	if ((scene & MSA_CAMERA) && ((ux & MSA_LISTPICK) || (im & BIT(5))))
 +		return true;
 +	if ((scene & (MSA_ANIM | MSA_ANIM_START | MSA_SLIDE | MSA_LAUNCHER_SI)) &&
@@ -299,10 +216,10 @@ index 000000000..19e600dfa
 +#endif
 diff --git a/kernel/sched/walt/oplus_bsp_sched_assist.c b/kernel/sched/walt/oplus_bsp_sched_assist.c
 new file mode 100644
-index 000000000..49d947f03
+index 000000000..8e5e7e5c2
 --- /dev/null
 +++ b/kernel/sched/walt/oplus_bsp_sched_assist.c
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,520 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Marble control plane for the OnePlus SM8850 sched_assist ABI.
@@ -333,7 +250,8 @@ index 000000000..49d947f03
 +enum msa_entry {
 +	ENABLE, SCENE, UX, UX_APP, IM, IM_APP, IMPORTANT, PIPELINE,
 +	AUDIO_ENABLE, AUDIO_STATUS, AUDIO_THRESHOLD,
-+	FRAME_CTRL, FRAME_INFO, GAME_OPT, GAME_ENABLE, HMBIRD_ENABLE, HMBIRD_PROPERTY, CFBT_BOOST,
++	FRAME_CTRL, FRAME_INFO, GAME_OPT, GAME_ENABLE, GAME_TARGET_FPS, GAME_HTB_STRATEGY, GAME_HTB_ENABLE, GAME_FLT_ENABLE,
++	HMBIRD_ENABLE, HMBIRD_PROPERTY, CFBT_BOOST, CFBT_CX, CFBT_SELECT, CFBT_DEBUG, CFBT_ENABLE, CFBT_SUSPEND, CFBT_UTIL_DOWN, CFBT_RESCUE, CFBT_SCENE,
 +};
 +
 +static int msa_pid_value(int pid, u32 ux, u32 pipe, bool clear)
@@ -578,7 +496,21 @@ index 000000000..49d947f03
 +	case AUDIO_ENABLE: len = scnprintf(out, sizeof(out), "enabled=%u\n", READ_ONCE(marble_sa.audio_enable)); break;
 +	case AUDIO_STATUS: len = scnprintf(out, sizeof(out), "status=%u\n", READ_ONCE(marble_sa.audio_status)); break;
 +	case AUDIO_THRESHOLD: len = scnprintf(out, sizeof(out), "threshold_util=%u\n", READ_ONCE(marble_sa.audio_threshold)); break;
-+	case FRAME_INFO: len = scnprintf(out, sizeof(out), "enabled=%u scene=%u\n", READ_ONCE(marble_sa.enabled), READ_ONCE(marble_sa.scene)); break;
++	case GAME_ENABLE: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.game_enabled)); break;
++	case GAME_TARGET_FPS: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.target_fps)); break;
++	case GAME_HTB_STRATEGY: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.htb_strategy)); break;
++	case GAME_HTB_ENABLE: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.htb_enable)); break;
++	case GAME_FLT_ENABLE: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_util_down)); break;
++	case FRAME_CTRL: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.frame_ctrl)); break;
++	case CFBT_CX: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_cx_opt_enable)); break;
++	case CFBT_SELECT: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_select_opt_enable)); break;
++	case CFBT_DEBUG: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_debug)); break;
++	case CFBT_ENABLE: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_enable)); break;
++	case CFBT_SUSPEND: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_suspend)); break;
++	case CFBT_UTIL_DOWN: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_util_down)); break;
++	case CFBT_RESCUE: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_rescue)); break;
++	case CFBT_SCENE: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_scene)); break;
++	case FRAME_INFO: len = scnprintf(out, sizeof(out), "enabled=%u scene=%u frame=%u game=%u fps=%u\n", READ_ONCE(marble_sa.enabled), READ_ONCE(marble_sa.scene), READ_ONCE(marble_sa.frame_ctrl), READ_ONCE(marble_sa.game_enabled), READ_ONCE(marble_sa.target_fps)); break;
 +	case UX: case UX_APP: case IM: case IM_APP: {
 +		struct pid *sel = selected[entry == IM || entry == IM_APP];
 +		if (entry == UX_APP || entry == IM_APP)
@@ -647,24 +579,56 @@ index 000000000..49d947f03
 +{
 +	int pid, value, code;
 +	u32 pipe;
-+	if (entry == GAME_ENABLE || entry == HMBIRD_ENABLE) {
-+		if (kstrtoint(s, 0, &value)) return -EINVAL;
-+		WRITE_ONCE(marble_sa.enabled, !!value);
++
++	if (entry == GAME_ENABLE || entry == GAME_HTB_ENABLE || entry == GAME_FLT_ENABLE ||
++	    entry == CFBT_CX || entry == CFBT_SELECT || entry == CFBT_DEBUG ||
++	    entry == CFBT_ENABLE || entry == CFBT_SUSPEND || entry == CFBT_UTIL_DOWN ||
++	    entry == CFBT_RESCUE || entry == CFBT_SCENE) {
++		if (kstrtoint(s, 0, &value) || value < 0 || value > 1)
++			return -EINVAL;
++		switch (entry) {
++		case GAME_ENABLE: WRITE_ONCE(marble_sa.game_enabled, value); break;
++		case GAME_HTB_ENABLE: WRITE_ONCE(marble_sa.htb_enable, value); break;
++		case GAME_FLT_ENABLE: WRITE_ONCE(marble_sa.cfbt_util_down, value); break;
++		case CFBT_CX: WRITE_ONCE(marble_sa.cfbt_cx_opt_enable, value); break;
++		case CFBT_SELECT: WRITE_ONCE(marble_sa.cfbt_select_opt_enable, value); break;
++		case CFBT_DEBUG: WRITE_ONCE(marble_sa.cfbt_debug, value); break;
++		case CFBT_ENABLE: WRITE_ONCE(marble_sa.cfbt_enable, value); break;
++		case CFBT_SUSPEND: WRITE_ONCE(marble_sa.cfbt_suspend, value); break;
++		case CFBT_UTIL_DOWN: WRITE_ONCE(marble_sa.cfbt_util_down, value); break;
++		case CFBT_RESCUE: WRITE_ONCE(marble_sa.cfbt_rescue, value); break;
++		case CFBT_SCENE: WRITE_ONCE(marble_sa.cfbt_scene, value); break;
++		default: break;
++		}
 +		return 0;
 +	}
-+	if (kstrtoint(msa_token(&s), 10, &pid)) return -EINVAL;
-+	if (entry == GAME_OPT || entry == HMBIRD_PROPERTY) {
-+		if (kstrtoint(msa_token(&s), 10, &code) || msa_pipe_word(code, nr_cpu_ids, &pipe)) return -EINVAL;
-+		return msa_pid_value(pid, (5U << 24) | MSA_HEAVY, pipe, false);
++	if (entry == GAME_TARGET_FPS || entry == GAME_HTB_STRATEGY) {
++		if (kstrtoint(s, 0, &value)) return -EINVAL;
++		if (entry == GAME_TARGET_FPS) {
++			if (value < 30 || value > 240) return -EINVAL;
++			WRITE_ONCE(marble_sa.target_fps, value);
++		} else {
++			if (value < 0 || value > 7) return -EINVAL;
++			WRITE_ONCE(marble_sa.htb_strategy, value);
++		}
++		return 0;
 +	}
-+	if (entry == FRAME_CTRL || entry == CFBT_BOOST) {
-+		if (kstrtoint(msa_token(&s), 0, &value)) return -EINVAL;
-+		if (value <= 0) return msa_pid_value(pid, 0, 0, true);
-+		return msa_pid_value(pid, (value >= 2 ? (6U << 24) | MSA_ANIMATOR : (5U << 24) | MSA_HEAVY), 0, false);
++	if (entry == GAME_OPT || entry == HMBIRD_PROPERTY || entry == FRAME_CTRL || entry == CFBT_BOOST) {
++		char *word = msa_token(&s);
++		if (!word || kstrtoint(word, 10, &pid)) return -EINVAL;
++		word = msa_token(&s);
++		if (!word || kstrtoint(word, 10, &code)) return -EINVAL;
++		if (entry == GAME_OPT || entry == HMBIRD_PROPERTY) {
++			if (!READ_ONCE(marble_sa.game_enabled)) return -EAGAIN;
++			if (msa_pipe_word(code, nr_cpu_ids, &pipe)) return -EINVAL;
++			return msa_pid_value(pid, (5U << 24) | MSA_HEAVY, pipe, false);
++		}
++		if (entry == CFBT_BOOST && !READ_ONCE(marble_sa.cfbt_enable)) return -EAGAIN;
++		if (entry == FRAME_CTRL) WRITE_ONCE(marble_sa.frame_ctrl, code);
++		return msa_pid_value(pid, code >= 2 ? (6U << 24) | MSA_ANIMATOR : (5U << 24) | MSA_HEAVY, 0, code <= 0);
 +	}
 +	return -EINVAL;
 +}
-+
 +static ssize_t msa_write(struct file *f, const char __user *ubuf, size_t count, loff_t *ppos)
 +{
 +	enum msa_entry entry = msa_entry(f);
@@ -739,9 +703,13 @@ index 000000000..49d947f03
 +		struct proc_dir_entry *frame = proc_mkdir("oplus_frame_boost", NULL);
 +		struct proc_dir_entry *game = proc_mkdir("oplus_game", NULL);
 +		struct proc_dir_entry *game_opt = proc_mkdir("game_opt", NULL);
++		struct proc_dir_entry *task_boost = NULL, *frame_load = NULL;
 +		struct proc_dir_entry *hmbird = proc_mkdir("oplus_hmbird", NULL);
 +		struct proc_dir_entry *cfbt = proc_mkdir("oplus_cfb", NULL);
 +		if (!frame || !game || !game_opt || !hmbird || !cfbt) return -ENOMEM;
++		task_boost = proc_mkdir("task_boost", game_opt);
++		frame_load = proc_mkdir("frame_load_track", game_opt);
++		if (!task_boost || !frame_load) return -ENOMEM;
 +		if (!proc_create_data("ctrl", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
 +		    !proc_create_data("sys_ctrl", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
 +		    !proc_create_data("stune_boost", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
@@ -758,11 +726,14 @@ index 000000000..49d947f03
 +		    !proc_create_data("game_opt", 0666, game, &msa_ops, (void *)(unsigned long)GAME_OPT) ||
 +		    !proc_create_data("enable", 0666, game, &msa_ops, (void *)(unsigned long)GAME_ENABLE) ||
 +		    !proc_create_data("enable", 0666, game_opt, &msa_ops, (void *)(unsigned long)GAME_ENABLE) ||
-+		    !proc_mkdir("task_boost", game_opt) || !proc_mkdir("frame_sync", game_opt) ||
-+		    !proc_mkdir("frame_load_track", game_opt) ||
++		    !proc_mkdir("frame_sync", game_opt) ||
 +		    !proc_create_data("enable", 0666, hmbird, &msa_ops, (void *)(unsigned long)HMBIRD_ENABLE) ||
 +		    !proc_create_data("property", 0666, hmbird, &msa_ops, (void *)(unsigned long)HMBIRD_PROPERTY) ||
-+		    !proc_create_data("boost", 0666, cfbt, &msa_ops, (void *)(unsigned long)CFBT_BOOST)) return -ENOMEM;
++		    !proc_create_data("boost", 0666, cfbt, &msa_ops, (void *)(unsigned long)CFBT_BOOST) ||
++		    !proc_create_data("target_fps", 0664, task_boost, &msa_ops, (void *)(unsigned long)GAME_TARGET_FPS) ||
++		    !proc_create_data("htb_strategy", 0664, task_boost, &msa_ops, (void *)(unsigned long)GAME_HTB_STRATEGY) ||
++		    !proc_create_data("htb_enable", 0664, task_boost, &msa_ops, (void *)(unsigned long)GAME_HTB_ENABLE) ||
++		    !proc_create_data("flt_enable", 0660, frame_load, &msa_ops, (void *)(unsigned long)GAME_FLT_ENABLE)) return -ENOMEM;
 +	}
 +	return 0;
 +}
@@ -770,13 +741,14 @@ index 000000000..49d947f03
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("Marble OPlus sched_assist compatibility control plane");
 diff --git a/kernel/sched/walt/walt.c b/kernel/sched/walt/walt.c
-index 5bcfae547..e1de8693c 100644
+index bf1cec87d..e1de8693c 100644
 --- a/kernel/sched/walt/walt.c
 +++ b/kernel/sched/walt/walt.c
-@@ -2821,6 +2821,13 @@ static inline void __sched_fork_init(struct task_struct *p)
+@@ -2820,6 +2820,14 @@ static inline void __sched_fork_init(struct task_struct *p)
+ 	wts->boost_expires	= 0;
  	wts->boost_period	= false;
  	wts->low_latency	= false;
- 	wts->binder_legacy_ux	= false;
++	wts->binder_legacy_ux	= false;
 +#ifdef CONFIG_MARBLE_SA_CORE
 +	wts->sa_ux = 0;
 +	wts->sa_app_ux = 0;
@@ -787,8 +759,73 @@ index 5bcfae547..e1de8693c 100644
  	wts->iowaited		= false;
  	wts->load_boost		= 0;
  	wts->boosted_task_load	= 0;
+@@ -2887,9 +2895,10 @@ static void init_new_task_load(struct task_struct *p)
+ 
+ 	INIT_LIST_HEAD(&wts->mvp_list);
+ 	wts->sum_exec_snapshot_for_slice = 0;
+-	wts->sum_exec_snapshot_for_total = 0;
++	wts->sum_exec_snapshot_for_total = U64_MAX;
+ 	wts->total_exec = 0;
+ 	wts->mvp_prio = WALT_NOT_MVP;
++	wts->binder_sync_ux_id = 0;
+ 	wts->cidx = 0;
+ 	wts->mark_start_birth_ts = 0;
+ 	wts->high_util_history = 0;
+@@ -3780,23 +3789,24 @@ static void android_rvh_cpu_cgroup_attach(void *unused,
+ {
+ 	struct task_struct *task;
+ 	struct cgroup_subsys_state *css;
+-	struct task_group *tg;
+-	struct walt_task_group *wtg;
+-	unsigned int grp_id;
+-	int ret;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
+-	cgroup_taskset_first(tset, &css);
+-	if (!css)
+-		return;
++	/*
++	 * On cgroup v2, one migration can target different CSSes. Apply
++	 * WALT's existing colocation policy to each task's own destination.
++	 */
++	cgroup_taskset_for_each(task, css, tset) {
++		struct walt_task_group *wtg;
++		unsigned int grp_id;
++		int ret;
+ 
+-	tg = container_of(css, struct task_group, css);
+-	wtg = (struct walt_task_group *) tg->android_vendor_data1;
++		if (!css)
++			continue;
+ 
+-	cgroup_taskset_for_each(task, css, tset) {
+-		grp_id = wtg->colocate ? DEFAULT_CGROUP_COLOC_ID : 0;
++		wtg = (struct walt_task_group *)css_tg(css)->android_vendor_data1;
++		grp_id = READ_ONCE(wtg->colocate) ? DEFAULT_CGROUP_COLOC_ID : 0;
+ 		ret = __sched_set_group_id(task, grp_id);
+ 		trace_sched_cgroup_attach(task, grp_id, ret);
+ 	}
+@@ -4920,6 +4930,16 @@ static void android_rvh_dequeue_task(void *unused, struct rq *rq,
+ 		walt_cfs_dequeue_task(rq, p);
+ 	}
+ 
++	/*
++	 * Only a true sleep starts a new MVP budget. Reset even if the task
++	 * changed to a non-fair class between its last MVP slice and sleep.
++	 */
++	if ((flags & DEQUEUE_SLEEP) &&
++	    wts->sum_exec_snapshot_for_total != U64_MAX) {
++		wts->sum_exec_snapshot_for_total = U64_MAX;
++		wts->total_exec = 0;
++	}
++
+ 	if (!double_dequeue)
+ 		walt_dec_cumulative_runnable_avg(rq, p);
+ 
 diff --git a/kernel/sched/walt/walt.h b/kernel/sched/walt/walt.h
-index 59869224b..9b74f31f5 100644
+index ee8c32cc0..9b74f31f5 100644
 --- a/kernel/sched/walt/walt.h
 +++ b/kernel/sched/walt/walt.h
 @@ -12,6 +12,7 @@
@@ -799,11 +836,127 @@ index 59869224b..9b74f31f5 100644
  #include <linux/jump_label.h>
  
  #include <linux/cgroup.h>
+@@ -465,6 +466,8 @@ extern unsigned int sysctl_sched_ravg_window_nr_ticks;
+ extern unsigned int sysctl_sched_walt_rotate_big_tasks;
+ extern unsigned int sysctl_sched_task_unfilter_period;
+ extern unsigned int sysctl_walt_low_latency_task_threshold; /* disabled by default */
++extern unsigned int sysctl_marked_prev_idle_exit_us;
++extern unsigned int sysctl_marked_rt_idle_exit_us;
+ extern unsigned int sysctl_sched_sync_hint_enable;
+ extern unsigned int sysctl_sched_suppress_region2;
+ extern unsigned int sysctl_sched_skip_sp_newly_idle_lb;
+@@ -635,17 +638,38 @@ static inline unsigned long cpu_util_cum(int cpu)
+ 	return READ_ONCE(cpu_rq(cpu)->cfs.avg.util_avg);
+ }
+ 
++static inline bool walt_binder_sync_ux_policy(struct task_struct *p)
++{
++	return READ_ONCE(p->policy) == SCHED_NORMAL &&
++	       READ_ONCE(p->prio) >= MAX_RT_PRIO;
++}
++
++static inline bool walt_binder_sync_ux_active(struct task_struct *p,
++					    struct walt_task_struct *wts)
++{
++	return READ_ONCE(wts->binder_sync_ux_id) && walt_binder_sync_ux_policy(p);
++}
++
++/* Reconstruct the existing flag format for WALT trace readers. */
++static inline u8 walt_task_low_latency_flags(struct walt_task_struct *wts)
++{
++	return READ_ONCE(wts->low_latency) |
++	       (READ_ONCE(wts->binder_legacy_ux) ? WALT_LOW_LATENCY_BINDER_BIT : 0);
++}
++
+ /* applying the task threshold for all types of low latency tasks. */
+ static inline bool walt_low_latency_task(struct task_struct *p)
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
++	u8 flags = READ_ONCE(wts->low_latency);
+ 
+-	if (!wts->low_latency)
+-		return false;
+-
+-	if (wts->low_latency & WALT_LOW_LATENCY_BIT_MASK)
++	if (flags & WALT_LOW_LATENCY_BIT_MASK)
+ 		return true;
+ 
++	if (!flags && !READ_ONCE(wts->binder_legacy_ux) &&
++	    !walt_binder_sync_ux_active(p, wts))
++		return false;
++
+ 	/* WALT_LOW_LATENCY_BINDER_BIT and WALT_LOW_LATENCY_PROCFS_BIT remain */
+ 	return (task_util(p) < sysctl_walt_low_latency_task_threshold);
+ }
+@@ -654,7 +678,8 @@ static inline bool walt_binder_low_latency_task(struct task_struct *p)
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+ 
+-	return (wts->low_latency & WALT_LOW_LATENCY_BINDER_BIT) &&
++	return (READ_ONCE(wts->binder_legacy_ux) ||
++		walt_binder_sync_ux_active(p, wts)) &&
+ 		(task_util(p) < sysctl_walt_low_latency_task_threshold);
+ }
+ 
+@@ -1234,6 +1259,7 @@ static inline bool walt_flag_test(struct task_struct *p, unsigned int feature)
+ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p);
+ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p);
+ void walt_cfs_tick(struct rq *rq);
++bool walt_cfs_mvp_has_pull_budget(struct rq *rq, struct task_struct *p);
+ void walt_lb_tick(struct rq *rq);
+ 
+ extern __read_mostly unsigned int walt_scale_demand_divisor;
+@@ -1279,17 +1305,16 @@ static inline bool task_reject_partialhalt_cpu(struct task_struct *p, int cpu)
+ 	return false;
+ }
+ 
+-/* walt_find_and_choose_cluster_packing_cpu - Return a packing_cpu choice common for this cluster.
+- * @start_cpu:  The cpu from the cluster to choose from
+- *
+- * If the cluster has a 32bit capable cpu return it regardless
+- * of whether it is halted or not.
+- *
+- * If the cluster does not have a 32 bit capable cpu, find the
+- * first unhalted, active cpu in this cluster.
+- *
+- * Returns -1 if packing_cpu if not found or is unsuitable to be packed on  to
+- * Returns a valid cpu number if packing_cpu is found and is usable
++static inline bool walt_cluster_packing_freq_ok(int cpu)
++{
++	/* Do not pack CPUs running above 43.9% of their maximum frequency. */
++	return arch_scale_freq_capacity(cpu) <= 450;
++}
++
++/*
++ * Choose the first active, unhalted CPU in start_cpu's cluster (from its
++ * 32-bit capable subset for compat threads). Return it only if both CPU
++ * and task pass the packing gates; otherwise return -1.
+  */
+ static inline int walt_find_and_choose_cluster_packing_cpu(int start_cpu, struct task_struct *p)
+ {
+@@ -1341,8 +1366,7 @@ static inline int walt_find_and_choose_cluster_packing_cpu(int start_cpu, struct
+ 	if (task_reject_partialhalt_cpu(p, packing_cpu))
+ 		return -1;
+ 
+-	/* don't pack if running at a freq higher than 43.9pct of its fmax */
+-	if (arch_scale_freq_capacity(packing_cpu) > 450)
++	if (!walt_cluster_packing_freq_ok(packing_cpu))
+ 		return -1;
+ 
+ 	/* the packing cpu can be used, so pack! */
 diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
-index 7b6cdfad1..4a2df2f48 100644
+index c040f8bd0..ac43d963b 100644
 --- a/kernel/sched/walt/walt_cfs.c
 +++ b/kernel/sched/walt/walt_cfs.c
-@@ -282,6 +282,8 @@ static inline bool walt_should_reject_fbt_cpu(struct walt_rq *wrq, struct task_s
+@@ -4,6 +4,7 @@
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
+ 
++#include <linux/sched/task.h>
+ #include <linux/seq_file.h>
+ #include <trace/hooks/sched.h>
+ #include <trace/hooks/binder.h>
+@@ -281,12 +282,16 @@ static inline bool walt_should_reject_fbt_cpu(struct walt_rq *wrq, struct task_s
  	return false;
  }
  
@@ -812,7 +965,33 @@ index 7b6cdfad1..4a2df2f48 100644
  bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
  		struct task_struct *p)
  {
-@@ -373,6 +375,16 @@ static void walt_find_best_target(struct sched_domain *sd,
+ 	struct walt_rq *prev_wrq = &per_cpu(walt_rq, prev_cpu);
+ 	struct walt_rq *start_wrq = &per_cpu(walt_rq, start_cpu);
++	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
+ 	bool valid_part_haltable_prev_cpu = false, valid_prev_cpu = false;
++	unsigned int budget_us;
+ 
+ 	if (!cpu_active(prev_cpu))
+ 		return false;
+@@ -311,6 +316,17 @@ bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
+ 	if (!(valid_part_haltable_prev_cpu || valid_prev_cpu))
+ 		return false;
+ 
++	/*
++	 * OPlus audio sched-assist avoids deep idle states for marked work.
++	 * Only give up the shortcut: the normal WALT scan can still pick this
++	 * CPU if no better allowed CPU exists. Its caller holds RCU.
++	 */
++	budget_us = READ_ONCE(sysctl_marked_prev_idle_exit_us);
++	if (unlikely(budget_us) &&
++	    (READ_ONCE(wts->low_latency) & WALT_LOW_LATENCY_PROCFS_BIT) &&
++	    walt_get_idle_exit_latency(cpu_rq(prev_cpu)) > budget_us)
++		return false;
++
+ 	return true;
+ }
+ 
+@@ -359,6 +375,16 @@ static void walt_find_best_target(struct sched_domain *sd,
  		most_spare_wake_cap = LONG_MIN;
  	}
  
@@ -829,7 +1008,7 @@ index 7b6cdfad1..4a2df2f48 100644
  	/* fast path for packing_cpu */
  	packing_cpu = walt_find_and_choose_cluster_packing_cpu(start_cpu, p);
  	if (packing_cpu >= 0) {
-@@ -840,6 +852,10 @@ static inline int wake_to_idle(struct task_struct *p)
+@@ -826,6 +852,10 @@ static inline int wake_to_idle(struct task_struct *p)
  	struct walt_task_struct *cur_wts =
  		(struct walt_task_struct *) current->android_vendor_data1;
  
@@ -840,7 +1019,355 @@ index 7b6cdfad1..4a2df2f48 100644
  	return (cur_wts->wake_up_idle || wts->wake_up_idle);
  }
  
-@@ -1372,6 +1388,11 @@ int walt_get_mvp_task_prio(struct task_struct *p)
+@@ -869,6 +899,66 @@ static inline unsigned int capacity_spare_of(int cpu)
+ 	return capacity_orig_of(cpu) - cpu_util(cpu);
+ }
+ 
++static bool walt_wake_cpu_eligible(struct task_struct *p, int cpu)
++{
++	return cpu >= 0 && cpu < nr_cpu_ids &&
++	       cpumask_test_cpu(cpu, p->cpus_ptr) &&
++	       cpu_active(cpu) && !cpu_halted(cpu);
++}
++
++static inline bool walt_bulk_wake_eligible(struct task_struct *p, int prev_cpu,
++					   int sibling_count_hint)
++{
++	return walt_is_many_wakeup(sibling_count_hint) &&
++	       walt_wake_cpu_eligible(p, prev_cpu);
++}
++
++/*
++ * Keep the same eligible set for the assigned CPU and every substitute.
++ * Prefer a free previous pipeline CPU, then the first free eligible one.
++ * Preserve the assigned CPU if every alternative is busy or unavailable.
++ */
++static bool walt_pipeline_wake_eligible(struct task_struct *p, int cpu,
++					bool manual)
++{
++	return walt_wake_cpu_eligible(p, cpu) &&
++	       (!manual || (cpu_online(cpu) && !task_reject_partialhalt_cpu(p, cpu)));
++}
++
++static int walt_choose_pipeline_cpu(struct task_struct *p, int prev_cpu,
++				     int assigned_cpu)
++{
++	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
++	bool manual = !READ_ONCE(sysctl_sched_heavy_nr) &&
++		      !READ_ONCE(sysctl_sched_pipeline_util_thres) &&
++		      (READ_ONCE(wts->low_latency) & WALT_LOW_LATENCY_PIPELINE_BIT) &&
++		      READ_ONCE(p->policy) == SCHED_NORMAL &&
++		      READ_ONCE(p->prio) >= MAX_RT_PRIO &&
++		      !is_migration_disabled(p);
++	int cpu;
++
++	if (!walt_pipeline_wake_eligible(p, assigned_cpu, manual))
++		return -1;
++
++	if (!walt_pipeline_low_latency_task(READ_ONCE(cpu_rq(assigned_cpu)->curr)))
++		return assigned_cpu;
++
++	if (prev_cpu != assigned_cpu && walt_pipeline_wake_eligible(p, prev_cpu, manual) &&
++	    cpumask_test_cpu(prev_cpu, &cpus_for_pipeline) &&
++	    !walt_pipeline_low_latency_task(READ_ONCE(cpu_rq(prev_cpu)->curr)))
++		return prev_cpu;
++
++	for_each_cpu(cpu, &cpus_for_pipeline) {
++		if (cpu == assigned_cpu || !walt_pipeline_wake_eligible(p, cpu, manual))
++			continue;
++
++		if (!walt_pipeline_low_latency_task(READ_ONCE(cpu_rq(cpu)->curr)))
++			return cpu;
++	}
++
++	return assigned_cpu;
++}
++
+ static DEFINE_PER_CPU(cpumask_t, energy_cpus);
+ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 				     int sync, int sibling_count_hint)
+@@ -891,11 +981,16 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 	bool energy_eval_needed = true;
+ 	struct compute_energy_output output;
+ 	struct walt_task_struct *wts;
+-	int pipeline_cpu;
+ 	bool force_energy_eval = false;
++	bool bulk_wakeup;
+ 
+-	if (walt_is_many_wakeup(sibling_count_hint) && prev_cpu != cpu &&
+-			cpumask_test_cpu(prev_cpu, p->cpus_ptr))
++	/*
++	 * An unavailable previous CPU cannot carry this batch's placement
++	 * hint. Keep the normal search, including the waker's CPU, in that
++	 * case. Use the same decision for the shortcut and the later scan.
++	 */
++	bulk_wakeup = walt_bulk_wake_eligible(p, prev_cpu, sibling_count_hint);
++	if (bulk_wakeup && prev_cpu != cpu)
+ 		return prev_cpu;
+ 
+ 	if (unlikely(!cpu_array))
+@@ -906,42 +1001,17 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 	cpumask_clear(candidates);
+ 
+ 	wts = (struct walt_task_struct *) p->android_vendor_data1;
+-	pipeline_cpu = wts->pipeline_cpu;
+-
+-	if (pipeline_in_progress() &&
+-		walt_pipeline_low_latency_task(p) &&
+-		(pipeline_cpu != -1) &&
+-		cpumask_test_cpu(pipeline_cpu, p->cpus_ptr) &&
+-		cpu_active(pipeline_cpu) &&
+-		!cpu_halted(pipeline_cpu)) {
+-		if (walt_pipeline_low_latency_task(cpu_rq(pipeline_cpu)->curr)) {
+-			/*
+-			 * In case if target pipeline cpu is already running a pipeline task
+-			 * then scan through all the pipeline cpus and place task on the cpu
+-			 * not running any pipeline task(preference is give to prev_cpu if it
+-			 * is a pipeline cpu).
+-			 */
+-			if (cpumask_test_cpu(prev_cpu, &cpus_for_pipeline) &&
+-				!walt_pipeline_low_latency_task(cpu_rq(prev_cpu)->curr)) {
+-				pipeline_cpu = prev_cpu;
+-			} else {
+-				int itr_cpu;
+-
+-				for_each_cpu(itr_cpu, &cpus_for_pipeline) {
+-					if (itr_cpu == pipeline_cpu) {
+-						continue;
+-					} else if (!walt_pipeline_low_latency_task(
+-									cpu_rq(itr_cpu)->curr)) {
+-						pipeline_cpu = itr_cpu;
+-						break;
+-					}
+-				}
+-			}
+-		}
++	fbt_env.need_idle = need_idle;
+ 
+-		best_energy_cpu = pipeline_cpu;
+-		fbt_env.fastpath = PIPELINE_FASTPATH;
+-		goto out;
++	if (pipeline_in_progress() && walt_pipeline_low_latency_task(p)) {
++		int pipeline_cpu = walt_choose_pipeline_cpu(p, prev_cpu,
++							   wts->pipeline_cpu);
++
++		if (pipeline_cpu >= 0) {
++			best_energy_cpu = pipeline_cpu;
++			fbt_env.fastpath = PIPELINE_FASTPATH;
++			goto out;
++		}
+ 	}
+ 
+ 	/*
+@@ -971,7 +1041,6 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 	rcu_read_lock();
+ 
+ 	fbt_env.fastpath = 0;
+-	fbt_env.need_idle = need_idle;
+ 
+ 	if (sync && (need_idle || (is_rtg && curr_is_rtg)))
+ 		sync = 0;
+@@ -996,8 +1065,7 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
+ 	fbt_env.end_index = end_index;
+ 	fbt_env.strict_max = is_rtg &&
+ 		(task_boost == TASK_BOOST_STRICT_MAX);
+-	fbt_env.skip_cpu = walt_is_many_wakeup(sibling_count_hint) ?
+-			   cpu : -1;
++	fbt_env.skip_cpu = bulk_wakeup ? cpu : -1;
+ 
+ 	walt_find_best_target(NULL, candidates, p, &fbt_env, &force_energy_eval);
+ 
+@@ -1134,12 +1202,93 @@ walt_select_task_rq_fair(void *unused, struct task_struct *p, int prev_cpu,
+ 	*target_cpu = walt_find_energy_efficient_cpu(p, prev_cpu, sync, sibling_count_hint);
+ }
+ 
++static bool walt_binder_sync_ux_begin(struct walt_task_struct *wts,
++				     u32 id, bool synchronous, bool tagged,
++				     bool fair_receiver)
++{
++	if (!id || !synchronous || !tagged || !fair_receiver)
++		return false;
++
++	/*
++	 * Keep the outer scope if a nested synchronous call is delivered
++	 * to the same thread. Never replace its original transaction ID.
++	 */
++	cmpxchg(&wts->binder_sync_ux_id, 0, id);
++	return true;
++}
++
++static bool walt_binder_sync_ux_end(struct walt_task_struct *wts, u32 id)
++{
++	return id && cmpxchg(&wts->binder_sync_ux_id, id, 0) == id;
++}
++
++/*
++ * When no worker was chosen at submission, Binder first calls the priority
++ * hook on the receiving worker after dequeue, not on the original sender.
++ * Pin only the sender task while holding Binder's lock that protects ->from.
++ * The delayed receive path has dropped the process lock before this hook.
++ */
++static bool walt_binder_late_sender_tagged(struct binder_transaction *t,
++					 struct task_struct *receiver)
++{
++	struct task_struct *sender = NULL;
++	bool tagged;
++
++	spin_lock(&t->lock);
++	if (t->from && t->from->task != receiver) {
++		sender = t->from->task;
++		get_task_struct(sender);
++	}
++	spin_unlock(&t->lock);
++
++	if (!sender)
++		return false;
++	tagged = !(READ_ONCE(sender->flags) & PF_EXITING) &&
++		 walt_binder_sync_ux_policy(sender) &&
++		 walt_get_mvp_task_prio(sender) == WALT_LL_MVP;
++	put_task_struct(sender);
++	return tagged;
++}
++
++static void walt_binder_admit_late_sync_ux(struct binder_transaction *t,
++					 struct task_struct *task,
++					 struct walt_task_struct *wts)
++{
++	struct rq_flags rf;
++	struct rq *rq;
++	u32 id;
++
++	if (!t || !t->need_reply || (t->flags & TF_ONE_WAY) ||
++	    !walt_binder_sync_ux_policy(task) || READ_ONCE(wts->binder_sync_ux_id))
++		return;
++	id = (u32)READ_ONCE(t->debug_id);
++	if (!id || !walt_binder_late_sender_tagged(t, task))
++		return;
++
++	rq = task_rq_lock(task, &rf);
++	if (rq->curr == task && task_on_rq_queued(task) && walt_fair_task(task) &&
++	    walt_binder_sync_ux_policy(task) && !READ_ONCE(wts->binder_sync_ux_id) &&
++	    likely(!walt_disabled)) {
++		/*
++		 * The worker is already running. Reuse normal MVP admission
++		 * without replacing an existing class or resetting its budget.
++		 */
++		walt_binder_sync_ux_begin(wts, id, true, true, true);
++		if (wts->mvp_list.next && list_empty(&wts->mvp_list) &&
++		    walt_get_mvp_task_prio(task) == WALT_BINDER_MVP)
++			walt_cfs_enqueue_task(rq, task);
++	}
++	task_rq_unlock(rq, task, &rf);
++}
++
+ static void binder_set_priority_hook(void *data,
+ 				struct binder_transaction *bndrtrans, struct task_struct *task)
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) task->android_vendor_data1;
+ 	struct walt_task_struct *current_wts =
+ 			(struct walt_task_struct *) current->android_vendor_data1;
++	bool tagged, scoped;
++	u32 id;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+@@ -1149,39 +1298,77 @@ static void binder_set_priority_hook(void *data,
+ 		wts->boost = TASK_BOOST_STRICT_MAX;
+ 	}
+ 
+-	if (current == task)
++	if (current == task) {
++		walt_binder_admit_late_sync_ux(bndrtrans, task, wts);
+ 		return;
++	}
+ 
+-	if (task && ((task_in_related_thread_group(current) &&
+-			task->group_leader->prio < MAX_RT_PRIO) ||
+-			(walt_get_mvp_task_prio(current) == WALT_LL_MVP) ||
+-			(current->group_leader->prio < MAX_RT_PRIO &&
+-			task_in_related_thread_group(task))))
+-		wts->low_latency |= WALT_LOW_LATENCY_BINDER_BIT;
+-	else
+-		/*
+-		 * Clear low_latency flag if criterion above is not met, this
+-		 * will handle usecase where for a binder thread WALT_LOW_LATENCY_BINDER_BIT
+-		 * is set by one task and before WALT clears this flag after timer expiry
+-		 * some other task tries to use same binder thread.
+-		 *
+-		 * The only gets cleared when binder transaction is initiated
+-		 * and the above condition to set flags is not satisfied.
+-		 */
+-		wts->low_latency &= ~WALT_LOW_LATENCY_BINDER_BIT;
++	tagged = walt_get_mvp_task_prio(current) == WALT_LL_MVP;
++	id = bndrtrans ? (u32)READ_ONCE(bndrtrans->debug_id) : 0;
++	scoped = walt_binder_sync_ux_begin(wts, id,
++			bndrtrans && bndrtrans->need_reply && !(bndrtrans->flags & TF_ONE_WAY),
++			tagged, walt_binder_sync_ux_policy(task));
++
++	/* Keep the original admission rule, separately from pipeline flags. */
++	WRITE_ONCE(wts->binder_legacy_ux,
++		   (task_in_related_thread_group(current) &&
++		    task->group_leader->prio < MAX_RT_PRIO) ||
++		   (tagged && !scoped) ||
++		   (current->group_leader->prio < MAX_RT_PRIO &&
++		    task_in_related_thread_group(task)));
+ 
+ }
+ 
++static bool walt_binder_end_legacy_ux(struct task_struct *task,
++				     struct walt_task_struct *wts, bool idle)
++{
++	if (!idle || !READ_ONCE(wts->binder_legacy_ux) ||
++	    !walt_binder_sync_ux_policy(task))
++		return false;
++
++	return xchg(&wts->binder_legacy_ux, false);
++}
++
+ static void binder_restore_priority_hook(void *data,
+ 				struct binder_transaction *bndrtrans, struct task_struct *task)
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) task->android_vendor_data1;
++	bool ended_sync, ended_legacy;
++	u32 id;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
+ 	if (bndrtrans && wts->boost == TASK_BOOST_STRICT_MAX)
+ 		wts->boost = bndrtrans->android_vendor_data1;
++
++	if (task != current)
++		return;
++
++	/*
++	 * A non-NULL restore ends precisely this synchronous request. The
++	 * native NULL restore is issued before waiting for fresh work with
++	 * no active transaction stack; retire only the scope observed here.
++	 * Keep this on the existing KMI restore hook.
++	 */
++	id = bndrtrans ? (u32)READ_ONCE(bndrtrans->debug_id) :
++			 READ_ONCE(wts->binder_sync_ux_id);
++	ended_sync = walt_binder_sync_ux_end(wts, id);
++	/* The worker has no transaction stack or pending private work. */
++	ended_legacy = walt_binder_end_legacy_ux(task, wts, !bndrtrans);
++	if (ended_sync || ended_legacy) {
++		struct rq_flags rf;
++		struct rq *rq = task_rq_lock(task, &rf);
++
++		/* Do not remove concurrently active, non-scoped MVP hints. */
++		if (wts->mvp_prio == WALT_BINDER_MVP && wts->mvp_list.next &&
++		    !list_empty(&wts->mvp_list) && !walt_binder_low_latency_task(task)) {
++			walt_cfs_deactivate_mvp_task(rq, task);
++			if (rq->cfs.h_nr_running > 1)
++				resched_curr(rq);
++		}
++		task_rq_unlock(rq, task, &rf);
++	}
+ }
+ 
+ /*
+@@ -1197,6 +1384,11 @@ int walt_get_mvp_task_prio(struct task_struct *p)
  	if (walt_pipeline_low_latency_task(p))
  		return WALT_PIPELINE_MVP;
  
@@ -852,15 +1379,224 @@ index 7b6cdfad1..4a2df2f48 100644
  	if (walt_procfs_low_latency_task(p))
  		return WALT_LL_MVP;
  
-@@ -1589,6 +1610,42 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
- 	walt_cfs_insert_mvp_task(wrq, wts, task_on_cpu(rq, p));
+@@ -1212,20 +1404,69 @@ int walt_get_mvp_task_prio(struct task_struct *p)
+ 	return WALT_NOT_MVP;
  }
  
+-static inline unsigned int walt_cfs_mvp_task_limit(struct task_struct *p)
++static inline unsigned int walt_cfs_mvp_prio_limit(int prio)
+ {
+-	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+-
+-	/* Binder MVP tasks are high prio but have only single slice */
+-	if (wts->mvp_prio == WALT_BINDER_MVP)
++	/* Binder MVP tasks have only a single runtime slice. */
++	if (prio == WALT_BINDER_MVP)
+ 		return WALT_MVP_SLICE;
+ 
+-	if (wts->mvp_prio == WALT_PIPELINE_MVP)
++	if (prio == WALT_PIPELINE_MVP)
+ 		return 2 * WALT_MVP_LIMIT;
+ 
+ 	return WALT_MVP_LIMIT;
+ }
+ 
++static inline unsigned int walt_cfs_mvp_task_limit(struct task_struct *p)
++{
++	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
++
++	return walt_cfs_mvp_prio_limit(wts->mvp_prio);
++}
++
++static u64 walt_cfs_mvp_total_exec(const struct walt_task_struct *wts, u64 runtime)
++{
++	u64 start = wts->sum_exec_snapshot_for_total;
++
++	if (start != U64_MAX && runtime > start)
++		return max(wts->total_exec, runtime - start);
++
++	return wts->total_exec;
++}
++
++static void walt_cfs_mvp_update_exec(struct walt_task_struct *wts, u64 runtime)
++{
++	wts->total_exec = walt_cfs_mvp_total_exec(wts, runtime);
++}
++
++bool walt_cfs_mvp_has_pull_budget(struct rq *rq, struct task_struct *p)
++{
++	const struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
++
++	lockdep_assert_held(&rq->__lock);
++	if (!is_mvp(wts) || !wts->mvp_list.next || list_empty(&wts->mvp_list) ||
++	    wts->sum_exec_snapshot_for_total == U64_MAX)
++		return false;
++
++	return walt_cfs_mvp_total_exec(wts, p->se.sum_exec_runtime) <
++	       walt_cfs_mvp_prio_limit(wts->mvp_prio);
++}
++
++/*
++ * A runnable move can account CFS runtime after the old CPU's WALT dequeue
++ * hook. Admit on the destination with the new class and updated runtime,
++ * keeping the original snapshots until a real sleep.
++ */
++static bool walt_cfs_mvp_admit(struct walt_task_struct *wts, int prio, u64 runtime)
++{
++	if (wts->sum_exec_snapshot_for_total == U64_MAX) {
++		wts->sum_exec_snapshot_for_total = runtime;
++		wts->sum_exec_snapshot_for_slice = runtime;
++	}
++	walt_cfs_mvp_update_exec(wts, runtime);
++
++	return wts->total_exec < walt_cfs_mvp_prio_limit(prio);
++}
++
+ static void walt_cfs_insert_mvp_task(struct walt_rq *wrq, struct walt_task_struct *wts,
+ 				     bool at_front)
+ {
+@@ -1267,46 +1508,67 @@ void walt_cfs_deactivate_mvp_task(struct rq *rq, struct task_struct *p)
+  */
+ #define MAX_MVP_TIME_NS			500000000ULL
+ #define MVP_THROTTLE_TIME_NS		100000000ULL
+-static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr)
++/*
++ * The throttle belongs to the runqueue, not its current task. End it even
++ * when CFS is running only ordinary tasks during the cooldown. Start the
++ * same existing throttle only from a running MVP task.
++ */
++static bool walt_cfs_update_mvp_throttle(struct rq *rq, bool running_mvp)
+ {
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+-	struct walt_task_struct *wts = (struct walt_task_struct *) curr->android_vendor_data1;
+-	u64 slice;
+-	unsigned int limit;
+ 
+ 	walt_lockdep_assert_rq(rq, NULL);
++	if (!wrq->mvp_throttle_time && (!running_mvp || !wrq->mvp_arrival_time))
++		return false;
+ 
+-	/*
+-	 * RQ clock update happens in tick path in the scheduler.
+-	 * Since we drop the lock in the scheduler before calling
+-	 * into vendor hook, it is possible that update flags are
+-	 * reset by another rq lock and unlock. Do the update here
+-	 * if required.
+-	 */
++	/* A vendor tick hook may have acquired the rq again after clock update. */
+ 	if (!(rq->clock_update_flags & RQCF_UPDATED))
+ 		update_rq_clock(rq);
+ 
+ 	if (wrq->mvp_throttle_time) {
+-		if ((rq->clock - wrq->mvp_throttle_time) > MVP_THROTTLE_TIME_NS) {
++		if (rq->clock > wrq->mvp_throttle_time &&
++		    rq->clock - wrq->mvp_throttle_time > MVP_THROTTLE_TIME_NS) {
+ 			wrq->skip_mvp = false;
+ 			wrq->mvp_throttle_time = 0;
++			return true;
+ 		}
+-	} else if (wrq->mvp_arrival_time) {
+-		if ((rq->clock - wrq->mvp_arrival_time) > MAX_MVP_TIME_NS) {
+-			wrq->skip_mvp = true;
+-			wrq->mvp_arrival_time = 0;
+-			wrq->mvp_throttle_time = rq->clock;
+-		}
++	} else if (rq->clock > wrq->mvp_arrival_time &&
++		   rq->clock - wrq->mvp_arrival_time > MAX_MVP_TIME_NS) {
++		wrq->skip_mvp = true;
++		wrq->mvp_arrival_time = 0;
++		wrq->mvp_throttle_time = rq->clock;
++		return true;
+ 	}
+ 
++	return false;
++}
++
++static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr)
++{
++	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
++	struct walt_task_struct *wts = (struct walt_task_struct *) curr->android_vendor_data1;
++	u64 slice;
++	unsigned int limit;
++
++	walt_lockdep_assert_rq(rq, NULL);
++
+ 	/*
+ 	 * continue accounting even in skip_mvp state if a MVP task is selected
+ 	 * by scheduler core to run on CPU.
+ 	 */
+-	if (curr->se.sum_exec_runtime > wts->sum_exec_snapshot_for_total)
+-		wts->total_exec = curr->se.sum_exec_runtime - wts->sum_exec_snapshot_for_total;
+-	else
+-		wts->total_exec = 0;
++	walt_cfs_mvp_update_exec(wts, curr->se.sum_exec_runtime);
++	limit = walt_cfs_mvp_task_limit(curr);
++	if (wts->total_exec >= limit) {
++		walt_cfs_deactivate_mvp_task(rq, curr);
++		/*
++		 * The last exhausted task can stay on CPU as plain CFS.
++		 * A later MVP wake may arrive before an empty fair pick.
++		 */
++		if (!wrq->num_mvp_tasks)
++			wrq->mvp_arrival_time = 0;
++		trace_walt_cfs_deactivate_mvp_task(curr, wts, limit);
++		return;
++	}
+ 
+ 	if (curr->se.sum_exec_runtime > wts->sum_exec_snapshot_for_slice)
+ 		slice = curr->se.sum_exec_runtime - wts->sum_exec_snapshot_for_slice;
+@@ -1318,19 +1580,7 @@ static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr
+ 		return;
+ 
+ 	wts->sum_exec_snapshot_for_slice = curr->se.sum_exec_runtime;
+-	/*
+-	 * slice is expired, check if we have to deactivate the
+-	 * MVP task, otherwise requeue the task in the list so
+-	 * that other MVP tasks gets a chance.
+-	 */
+-
+-	limit = walt_cfs_mvp_task_limit(curr);
+-	if (wts->total_exec > limit) {
+-		walt_cfs_deactivate_mvp_task(rq, curr);
+-		trace_walt_cfs_deactivate_mvp_task(curr, wts, limit);
+-		return;
+-	}
+-
++	/* Rotate only after checking the existing total-runtime budget. */
+ 	if (wrq->num_mvp_tasks == 1)
+ 		return;
+ 
+@@ -1349,27 +1599,48 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
+ 	if (mvp_prio == WALT_NOT_MVP)
+ 		return;
+ 
+-	/*
+-	 * This can happen during migration or enq/deq for prio/class change.
+-	 * it was once MVP but got demoted, it will not be MVP until
+-	 * it goes to sleep again.
+-	 */
+-	if (wts->total_exec > walt_cfs_mvp_task_limit(p))
++	if (!walt_cfs_mvp_admit(wts, mvp_prio, p->se.sum_exec_runtime))
+ 		return;
+ 
+ 	wts->mvp_prio = mvp_prio;
+ 	walt_cfs_insert_mvp_task(wrq, wts, task_on_cpu(rq, p));
++}
+ 
+-	/*
+-	 * We inserted the task at the appropriate position. Take the
+-	 * task runtime snapshot. From now onwards we use this point as a
+-	 * baseline to enforce the slice and demotion.
+-	 */
+-	if (!wts->total_exec) /* queue after sleep */ {
+-		wts->sum_exec_snapshot_for_total = p->se.sum_exec_runtime;
+-		wts->sum_exec_snapshot_for_slice = p->se.sum_exec_runtime;
+-	}
 +#ifdef CONFIG_MARBLE_SA_CORE
 +bool marble_walt_sa_ready(void)
 +{
 +	return !READ_ONCE(walt_disabled);
-+}
+ }
 +EXPORT_SYMBOL_GPL(marble_walt_sa_ready);
 +
 +/* Called from the control plane, never from an rq or Binder callback. */
@@ -891,7 +1627,119 @@ index 7b6cdfad1..4a2df2f48 100644
 +}
 +EXPORT_SYMBOL_GPL(marble_walt_sa_refresh);
 +#endif
-+
+ 
  void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
  {
- 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+@@ -1377,43 +1648,30 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
+ 
+ 	if (!list_empty(&wts->mvp_list) && wts->mvp_list.next)
+ 		walt_cfs_deactivate_mvp_task(rq, p);
+-
+-	/*
+-	 * Reset the exec time during sleep so that it starts
+-	 * from scratch upon next wakeup. total_exec should
+-	 * be preserved when task is enq/deq while it is on
+-	 * runqueue.
+-	 */
+-	if (READ_ONCE(p->__state) != TASK_RUNNING)
+-		wts->total_exec = 0;
+ }
+ 
+ void walt_cfs_tick(struct rq *rq)
+ {
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) rq->curr->android_vendor_data1;
+-	bool skip_mvp;
++	bool running_mvp, changed;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
+ 	raw_spin_lock(&rq->__lock);
+-
+-	if (list_empty(&wts->mvp_list) || (wts->mvp_list.next == NULL))
+-		goto out;
+-
+-	/* Reschedule if RQ's skip_mvp state changes */
+-	skip_mvp = wrq->skip_mvp;
+-	walt_cfs_account_mvp_runtime(rq, rq->curr);
+-	/*
+-	 * If the current is not MVP means, we have to re-schedule to
+-	 * see if we can run any other task including MVP tasks.
+-	 */
+-	if (((skip_mvp != wrq->skip_mvp) ||
+-		(wrq->mvp_tasks.next != &wts->mvp_list)) && rq->cfs.h_nr_running > 1)
++	running_mvp = !list_empty(&wts->mvp_list) && wts->mvp_list.next;
++	changed = walt_cfs_update_mvp_throttle(rq, running_mvp);
++	if (running_mvp)
++		walt_cfs_account_mvp_runtime(rq, rq->curr);
++
++	/* A throttle transition with no pending MVP work need not reschedule. */
++	if (rq->cfs.h_nr_running > 1 &&
++	    ((changed && (running_mvp || !list_empty(&wrq->mvp_tasks))) ||
++	     (running_mvp && !wrq->skip_mvp &&
++	      wrq->mvp_tasks.next != &wts->mvp_list)))
+ 		resched_curr(rq);
+ 
+-out:
+ 	raw_spin_unlock(&rq->__lock);
+ }
+ 
+@@ -1430,7 +1688,7 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
+ 	struct walt_task_struct *wts_p = (struct walt_task_struct *) p->android_vendor_data1;
+ 	struct task_struct *c = rq->curr;
+ 	struct walt_task_struct *wts_c = (struct walt_task_struct *) rq->curr->android_vendor_data1;
+-	bool resched = false, skip_mvp;
++	bool changed, resched;
+ 	bool p_is_mvp, curr_is_mvp;
+ 
+ 	if (unlikely(walt_disabled))
+@@ -1439,24 +1697,25 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
+ 	p_is_mvp = !list_empty(&wts_p->mvp_list) && wts_p->mvp_list.next;
+ 	curr_is_mvp = !list_empty(&wts_c->mvp_list) && wts_c->mvp_list.next;
+ 
+-	/*
+-	 * current is not MVP, so preemption decision
+-	 * is simple.
+-	 */
++	changed = walt_cfs_update_mvp_throttle(rq, curr_is_mvp);
++	if (curr_is_mvp)
++		walt_cfs_account_mvp_runtime(rq, c);
++
++	if (wrq->skip_mvp) {
++		/* Give CFS the wake decision throughout an existing cooldown. */
++		if (changed && curr_is_mvp)
++			goto preempt;
++		return;
++	}
++
+ 	if (!curr_is_mvp) {
+-		if (p_is_mvp && !wrq->skip_mvp)
++		if (p_is_mvp || (changed && !list_empty(&wrq->mvp_tasks)))
+ 			goto preempt;
+ 		return; /* CFS decides preemption */
+ 	}
+ 
+-	/*
+-	 * current is MVP. update its runtime before deciding the
+-	 * preemption.
+-	 */
+-	skip_mvp = wrq->skip_mvp;
+-	walt_cfs_account_mvp_runtime(rq, c);
+-	resched = (skip_mvp != wrq->skip_mvp) || (wrq->mvp_tasks.next != &wts_c->mvp_list) ||
+-			(wts_p->mvp_prio > wts_c->mvp_prio);
++	resched = changed || wrq->mvp_tasks.next != &wts_c->mvp_list ||
++		  wts_p->mvp_prio > wts_c->mvp_prio;
+ 
+ 	/*
+ 	 * current is no longer eligible to run. It must have been
+@@ -1508,7 +1767,8 @@ static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct
+ 			 (*p)->on_rq, task_thread_info(*p)->cpu,
+ 			 cpu_of(rq), ((*p)->flags & PF_KTHREAD));
+ 
+-	/* RQ is in MVP throttled state*/
++	/* A fair pick may be the first fair-class event after cooldown. */
++	walt_cfs_update_mvp_throttle(rq, false);
+ 	if (wrq->skip_mvp)
+ 		return;
+ 
