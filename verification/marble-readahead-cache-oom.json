@@ -1,0 +1,46 @@
+{
+  "scope": "Rootless order-0 file cache readahead, on a terminal ENOMEM insertion error only",
+  "native_authority": {
+    "donor": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/mm/readahead.c#L289-L328",
+    "target_preimage": "6ee4376f5eeedb573b929f2b8ef76bfbda4fd3e701228259771dca29b2eb681f",
+    "target_postimage": "b3d0cf2fbe6d4dd0263f3074b4c0aa4840be315962aa34681a00a4e047e3a18f",
+    "target_recipe_preimage": "7e0ac3e241adb54f14add83e8491845f3da8b66a",
+    "target_kernel_base": "828187e31c110a2b29df6927cf7e07aaaf287242",
+    "patch_sha256": "31c6827f6f78040043d923a1d5920d0dabb9c0591bada7f38736daa2314a8d4d",
+    "donor_file_sha256": "146e04a876ef91d9e5e418990d2ac02ed42efb7c4507b9be41d0da27593861f9"
+  },
+  "invariants": [
+    "An insertion ENOMEM drops only the failed folio reference, then the existing final read_pages call submits the ready prefix and restores the shared invalidate lock and NOFS context.",
+    "EEXIST, other insertion errors, successful reads, preexisting folios, speculative/actual anchoring and pressure policy are unchanged.",
+    "This stops a single order-0 read-ahead batch; caller-level windows, the higher-order path and force_page_cache_ra chunk scheduling are unchanged.",
+    "Blocking buffered reads still use filemap_create_folio when the demand page is not found; mapped faults still do their own FGP_CREAT lookup. No new cache semantics or data-format changes.",
+    "F2FS and EROFS native providers use this common page-cache path when doing order-0 readahead; product config contains both filesystems."
+  ],
+  "arm64": {
+    "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+    "config_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+    "unchanged_external_definitions": 12,
+    "unchanged_imports": 57,
+    "elf": {
+      "before": "72ec1bae910fa8bca724e93c978433fddc338c68e4859fd9bc0aa12401a7061b",
+      "after": "7a010895aadb1ace900e7f200a9e257599a0261f36316aad92f5817719a76c3d"
+    }
+  },
+  "host_extracted_ubsan": {
+    "comparisons": 58368,
+    "insert_oom_reached": 46464,
+    "optional_suffix_skipped": 40608,
+    "variants": [
+      "native read_pages and readahead_folio helpers",
+      "random/sequential/small windows",
+      "prefetch trigger and demand",
+      "cache hits, shadow entries, competing insertion, generic error, formal allocation failure",
+      "readahead callback all/partial or simple read_folio fallback",
+      "balanced lock/NOFS/refs and cleanup"
+    ],
+    "fixture_sha256": "7ec9f6f5704004fa721bee1903bff5ad694cf0d14388a96f3822e54948be120e"
+  },
+  "not_validated": [
+    "No current version integrated Image or modules. No actual ROM boot, device load, timing or benchmark claim."
+  ]
+}

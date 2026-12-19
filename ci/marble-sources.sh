@@ -148,6 +148,7 @@ rootless)
     git -C src apply "$repo/patches/kernel/marble-walt-mvp-empty-budget-epoch.patch"
     git -C src apply "$repo/patches/kernel/marble-f2fs-plain-casefold-exact-match.patch"
     git -C src apply "$repo/patches/kernel/marble-vmstat-reuse-failed-cas.patch"
+    git -C src apply "$repo/patches/kernel/marble-readahead-stop-on-cache-oom.patch"
     ;;
 *) exit 2 ;;
 esac
