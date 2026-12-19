@@ -1,9 +1,9 @@
 diff --git a/include/linux/marble_sa.h b/include/linux/marble_sa.h
 new file mode 100644
-index 000000000..81da092f9
+index 000000000..d574616cd
 --- /dev/null
 +++ b/include/linux/marble_sa.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,76 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef _LINUX_MARBLE_SA_H
 +#define _LINUX_MARBLE_SA_H
@@ -35,6 +35,9 @@ index 000000000..81da092f9
 +	u32 frame_ctrl, frame_sys_ctrl, stune_boost, game_ed_info;
 +	u32 cfbt_cx_opt_enable, cfbt_select_opt_enable, cfbt_debug;
 +	u32 cfbt_enable, cfbt_suspend, cfbt_util_down, cfbt_rescue, cfbt_scene;
++	u32 frame_load_enable, frame_window_ms, frame_active, frame_task_pid;
++	u32 frame_overrun;
++	u64 frame_start_ns, frame_last_ns, frame_count;
 +	struct pid __rcu *top, *audio;
 +};
 +extern struct marble_sa_policy marble_sa;
@@ -55,9 +58,11 @@ index 000000000..81da092f9
 +{
 +	u32 ux = READ_ONCE(wts->sa_ux);
 +	u32 pipe = READ_ONCE(wts->sa_pipe);
++	u32 frame = READ_ONCE(wts->sa_frame);
 +
 +	if (pipe)
 +		ux = pipe & (MSA_PRIO | MSA_TYPES);
++	ux |= frame & (MSA_PRIO | MSA_TYPES);
 +	if ((READ_ONCE(wts->sa_im) & MSA_AUDIO) && READ_ONCE(marble_sa.audio_enable))
 +		ux |= MSA_SWIFT;
 +	return ux;
@@ -76,7 +81,7 @@ index 000000000..81da092f9
 +#endif
 +#endif
 diff --git a/include/linux/sched/walt.h b/include/linux/sched/walt.h
-index cbc3e912c..4b2345089 100644
+index cbc3e912c..f4ce623b9 100644
 --- a/include/linux/sched/walt.h
 +++ b/include/linux/sched/walt.h
 @@ -168,6 +168,12 @@ struct walt_task_struct {
@@ -87,7 +92,7 @@ index cbc3e912c..4b2345089 100644
 +	bool				binder_legacy_ux;
 +#ifdef CONFIG_MARBLE_SA_CORE
 +	/* Separate owners; do not clear native Xiaomi tags on a UX reset. */
-+	u32				sa_ux, sa_app_ux, sa_im, sa_app_im, sa_pipe;
++	u32				sa_ux, sa_app_ux, sa_im, sa_app_im, sa_pipe, sa_frame;
 +#endif
  };
  
@@ -104,6 +109,19 @@ index 61ca22d60..c753f91de 100644
  obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
  obj-$(CONFIG_SCHED_WALT) += walt/
 +obj-$(CONFIG_MARBLE_SA_CORE) += marble_sa_core.o
+diff --git a/kernel/sched/marble_sa_core.c b/kernel/sched/marble_sa_core.c
+new file mode 100644
+index 000000000..9717c05c2
+--- /dev/null
++++ b/kernel/sched/marble_sa_core.c
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Non-modular readers (including block I/O) must not depend on a .ko. */
++#include <linux/export.h>
++#include <linux/marble_sa.h>
++
++struct marble_sa_policy marble_sa;
++EXPORT_SYMBOL_GPL(marble_sa);
 diff --git a/kernel/sched/walt/Kconfig b/kernel/sched/walt/Kconfig
 index 4157dffa0..0644bc7f7 100644
 --- a/kernel/sched/walt/Kconfig
@@ -134,6 +152,88 @@ index 5ca1950c4..052d1e10e 100644
  sched-walt-debug-$(CONFIG_SCHED_WALT_DEBUG) := walt_debug.o preemptirq_long.o
 +
 +obj-$(CONFIG_OPLUS_FEATURE_SCHED_ASSIST) += oplus_bsp_sched_assist.o
+diff --git a/kernel/sched/walt/marble_sa_abi.h b/kernel/sched/walt/marble_sa_abi.h
+new file mode 100644
+index 000000000..a8f313f16
+--- /dev/null
++++ b/kernel/sched/walt/marble_sa_abi.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* ColorOS control words: sched_assist/{sa_sysfs,sa_priority,sa_pipeline}.c */
++#define MSA_SET		BIT(7)
++#define MSA_RESET	BIT(8)
++#define MSA_SET_PRIO	BIT(9)
++#define MSA_PRIO_MAX	10
++#define MSA_SLOTS	6
++
++static int msa_update_ux(u32 old, u32 value, bool ioctl, u32 *next)
++{
++	u32 prio = old & MSA_PRIO, types = old & MSA_TYPES;
++	u32 mask = value & MSA_TYPES;
++
++	if ((value & ~(MSA_TYPES | MSA_PRIO | MSA_SET | MSA_RESET | MSA_SET_PRIO)) ||
++	    (value >> 24) > MSA_PRIO_MAX || (!ioctl && (value & MSA_RESET)))
++		return -EINVAL;
++	if (value & MSA_SET_PRIO)
++		prio = value & MSA_PRIO;
++	if (value & MSA_RESET) {
++		types = mask;
++	} else if (value & MSA_SET) {
++		if (!ioctl)
++			prio |= value & MSA_PRIO;
++		types = (mask || !ioctl) ? types | mask : 0;
++	} else if (ioctl && (value & MSA_SET_PRIO)) {
++		if (!types)
++			return -EPERM;
++	} else if (!value && !ioctl) {
++		types &= MSA_ANIMATOR;
++		prio = 0;
++	} else {
++		types = mask ? types & ~mask : 0;
++	}
++	if ((prio >> 24) > MSA_PRIO_MAX)
++		return -EINVAL;
++	*next = prio | types;
++	return 0;
++}
++
++static int msa_update_im(u32 old, int value, bool app, u32 *next)
++{
++	int bit = value > 64 ? value - 64 : value;
++	u32 allowed = MSA_AUDIO | BIT(1) | BIT(3) | BIT(4) | BIT(5) | BIT(8) | BIT(18);
++
++	if (bit <= 0 || bit > 18 || !(allowed & BIT(bit)))
++		return -EOPNOTSUPP;
++	if (app && BIT(bit) != MSA_AUDIO)
++		return -EPERM;
++	*next = value > 64 ? old & ~BIT(bit) : old | BIT(bit);
++	return 0;
++}
++
++static int msa_pipe_word(int code, unsigned int cpus, u32 *word)
++{
++	u32 ux = (5U << 24) | MSA_HEAVY;
++	int cpu = code;
++
++	if (code == -3 || code > 300) {
++		ux = (10U << 24) | MSA_LIGHT;
++		cpu = code == -3 ? -1 : code - 300;
++	} else if (code == -2 || code > 200) {
++		ux = (6U << 24) | MSA_LIGHT;
++		cpu = code == -2 ? -1 : code - 200;
++	}
++	if (cpu != -1 && (cpu <= 0 || cpu >= cpus || cpu >= WALT_NR_CPUS))
++		return -EINVAL;
++	*word = ux | ((cpu + 1) << 8);
++	return 0;
++}
++
++static u32 msa_scene_change(u32 old, u32 value)
++{
++	if (!value)
++		return 0;
++	return value & MSA_SET ? old | (value & ~MSA_SET) : old & ~value;
++}
 diff --git a/kernel/sched/walt/marble_sa_walt.h b/kernel/sched/walt/marble_sa_walt.h
 new file mode 100644
 index 000000000..4c7247c16
@@ -216,10 +316,10 @@ index 000000000..4c7247c16
 +#endif
 diff --git a/kernel/sched/walt/oplus_bsp_sched_assist.c b/kernel/sched/walt/oplus_bsp_sched_assist.c
 new file mode 100644
-index 000000000..8e5e7e5c2
+index 000000000..fb09f0850
 --- /dev/null
 +++ b/kernel/sched/walt/oplus_bsp_sched_assist.c
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,578 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Marble control plane for the OnePlus SM8850 sched_assist ABI.
@@ -231,6 +331,7 @@ index 000000000..8e5e7e5c2
 +#include <linux/cred.h>
 +#include <linux/marble_sa.h>
 +#include <linux/module.h>
++#include <linux/ktime.h>
 +#include <linux/mutex.h>
 +#include <linux/pid.h>
 +#include <linux/proc_fs.h>
@@ -245,13 +346,15 @@ index 000000000..8e5e7e5c2
 +
 +static struct task_struct *msa_task(int tid);
 +static int msa_permission(struct task_struct *p, bool app);
++static char *msa_token(char **str);
 +
 +
 +enum msa_entry {
 +	ENABLE, SCENE, UX, UX_APP, IM, IM_APP, IMPORTANT, PIPELINE,
 +	AUDIO_ENABLE, AUDIO_STATUS, AUDIO_THRESHOLD,
 +	FRAME_CTRL, FRAME_INFO, GAME_OPT, GAME_ENABLE, GAME_TARGET_FPS, GAME_HTB_STRATEGY, GAME_HTB_ENABLE, GAME_FLT_ENABLE,
-+	HMBIRD_ENABLE, HMBIRD_PROPERTY, CFBT_BOOST, CFBT_CX, CFBT_SELECT, CFBT_DEBUG, CFBT_ENABLE, CFBT_SUSPEND, CFBT_UTIL_DOWN, CFBT_RESCUE, CFBT_SCENE,
++	HMBIRD_ENABLE, HMBIRD_PROPERTY, CFBT_BOOST, FRAME_SYNC, FRAME_PRODUCE, FRAME_CONSUME, FRAME_TLPRED,
++	FRAME_LOAD, FRAME_TRACKED, FRAME_WINDOW, CFBT_CX, CFBT_SELECT, CFBT_DEBUG, CFBT_ENABLE, CFBT_SUSPEND, CFBT_UTIL_DOWN, CFBT_RESCUE, CFBT_SCENE,
 +};
 +
 +static int msa_pid_value(int pid, u32 ux, u32 pipe, bool clear)
@@ -278,6 +381,38 @@ index 000000000..8e5e7e5c2
 +	}
 +	put_task_struct(p);
 +	return ret;
++}
++
++static int msa_frame_event(enum msa_entry entry, char *s)
++{
++	char *word = msa_token(&s);
++	int pid;
++	struct task_struct *p;
++	struct walt_task_struct *wts;
++	u64 now, duration;
++	if (!word || kstrtoint(word, 10, &pid)) return -EINVAL;
++	p = msa_task(pid);
++	if (!p || msa_permission(p, false)) { if (p) put_task_struct(p); return -EPERM; }
++	wts = marble_sa_wts(p);
++	now = ktime_get_ns();
++	if (entry == FRAME_SYNC || entry == FRAME_PRODUCE) {
++		WRITE_ONCE(wts->sa_frame, (6U << 24) | MSA_ANIMATOR);
++		WRITE_ONCE(marble_sa.frame_task_pid, pid);
++		WRITE_ONCE(marble_sa.frame_start_ns, now);
++		WRITE_ONCE(marble_sa.frame_active, 1);
++		marble_walt_sa_refresh(p);
++	} else {
++		duration = now - READ_ONCE(marble_sa.frame_start_ns);
++		WRITE_ONCE(marble_sa.frame_last_ns, duration);
++		WRITE_ONCE(marble_sa.frame_count, READ_ONCE(marble_sa.frame_count) + 1);
++		if (READ_ONCE(marble_sa.target_fps) && duration > div_u64(NSEC_PER_SEC, READ_ONCE(marble_sa.target_fps)))
++			WRITE_ONCE(marble_sa.frame_overrun, READ_ONCE(marble_sa.frame_overrun) + 1);
++		WRITE_ONCE(wts->sa_frame, 0);
++		WRITE_ONCE(marble_sa.frame_active, 0);
++		marble_walt_sa_refresh(p);
++	}
++	put_task_struct(p);
++	return 0;
 +}
 +
 +static const char * const names[] = {
@@ -511,6 +646,9 @@ index 000000000..8e5e7e5c2
 +	case CFBT_RESCUE: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_rescue)); break;
 +	case CFBT_SCENE: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.cfbt_scene)); break;
 +	case FRAME_INFO: len = scnprintf(out, sizeof(out), "enabled=%u scene=%u frame=%u game=%u fps=%u\n", READ_ONCE(marble_sa.enabled), READ_ONCE(marble_sa.scene), READ_ONCE(marble_sa.frame_ctrl), READ_ONCE(marble_sa.game_enabled), READ_ONCE(marble_sa.target_fps)); break;
++	case FRAME_LOAD: len = scnprintf(out, sizeof(out), "count=%llu last_ns=%llu overrun=%u enabled=%u\n", READ_ONCE(marble_sa.frame_count), READ_ONCE(marble_sa.frame_last_ns), READ_ONCE(marble_sa.frame_overrun), READ_ONCE(marble_sa.frame_load_enable)); break;
++	case FRAME_TRACKED: len = scnprintf(out, sizeof(out), "%d\n", READ_ONCE(marble_sa.frame_task_pid)); break;
++	case FRAME_WINDOW: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.frame_window_ms)); break;
 +	case UX: case UX_APP: case IM: case IM_APP: {
 +		struct pid *sel = selected[entry == IM || entry == IM_APP];
 +		if (entry == UX_APP || entry == IM_APP)
@@ -580,6 +718,18 @@ index 000000000..8e5e7e5c2
 +	int pid, value, code;
 +	u32 pipe;
 +
++	if (entry == FRAME_SYNC || entry == FRAME_PRODUCE || entry == FRAME_CONSUME || entry == FRAME_TLPRED)
++		return msa_frame_event(entry, s);
++	if (entry == FRAME_LOAD) {
++		if (kstrtoint(s, 0, &value) || value < 0 || value > 1) return -EINVAL;
++		WRITE_ONCE(marble_sa.frame_load_enable, value);
++		return 0;
++	}
++	if (entry == FRAME_WINDOW) {
++		if (kstrtoint(s, 0, &value) || value < 1 || value > 1000) return -EINVAL;
++		WRITE_ONCE(marble_sa.frame_window_ms, value);
++		return 0;
++	}
 +	if (entry == GAME_ENABLE || entry == GAME_HTB_ENABLE || entry == GAME_FLT_ENABLE ||
 +	    entry == CFBT_CX || entry == CFBT_SELECT || entry == CFBT_DEBUG ||
 +	    entry == CFBT_ENABLE || entry == CFBT_SUSPEND || entry == CFBT_UTIL_DOWN ||
@@ -703,13 +853,14 @@ index 000000000..8e5e7e5c2
 +		struct proc_dir_entry *frame = proc_mkdir("oplus_frame_boost", NULL);
 +		struct proc_dir_entry *game = proc_mkdir("oplus_game", NULL);
 +		struct proc_dir_entry *game_opt = proc_mkdir("game_opt", NULL);
-+		struct proc_dir_entry *task_boost = NULL, *frame_load = NULL;
++		struct proc_dir_entry *task_boost = NULL, *frame_load = NULL, *frame_sync = NULL;
 +		struct proc_dir_entry *hmbird = proc_mkdir("oplus_hmbird", NULL);
 +		struct proc_dir_entry *cfbt = proc_mkdir("oplus_cfb", NULL);
 +		if (!frame || !game || !game_opt || !hmbird || !cfbt) return -ENOMEM;
 +		task_boost = proc_mkdir("task_boost", game_opt);
 +		frame_load = proc_mkdir("frame_load_track", game_opt);
-+		if (!task_boost || !frame_load) return -ENOMEM;
++		frame_sync = proc_mkdir("frame_sync", game_opt);
++		if (!task_boost || !frame_load || !frame_sync) return -ENOMEM;
 +		if (!proc_create_data("ctrl", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
 +		    !proc_create_data("sys_ctrl", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
 +		    !proc_create_data("stune_boost", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
@@ -726,14 +877,21 @@ index 000000000..8e5e7e5c2
 +		    !proc_create_data("game_opt", 0666, game, &msa_ops, (void *)(unsigned long)GAME_OPT) ||
 +		    !proc_create_data("enable", 0666, game, &msa_ops, (void *)(unsigned long)GAME_ENABLE) ||
 +		    !proc_create_data("enable", 0666, game_opt, &msa_ops, (void *)(unsigned long)GAME_ENABLE) ||
-+		    !proc_mkdir("frame_sync", game_opt) ||
++
 +		    !proc_create_data("enable", 0666, hmbird, &msa_ops, (void *)(unsigned long)HMBIRD_ENABLE) ||
 +		    !proc_create_data("property", 0666, hmbird, &msa_ops, (void *)(unsigned long)HMBIRD_PROPERTY) ||
 +		    !proc_create_data("boost", 0666, cfbt, &msa_ops, (void *)(unsigned long)CFBT_BOOST) ||
 +		    !proc_create_data("target_fps", 0664, task_boost, &msa_ops, (void *)(unsigned long)GAME_TARGET_FPS) ||
 +		    !proc_create_data("htb_strategy", 0664, task_boost, &msa_ops, (void *)(unsigned long)GAME_HTB_STRATEGY) ||
 +		    !proc_create_data("htb_enable", 0664, task_boost, &msa_ops, (void *)(unsigned long)GAME_HTB_ENABLE) ||
-+		    !proc_create_data("flt_enable", 0660, frame_load, &msa_ops, (void *)(unsigned long)GAME_FLT_ENABLE)) return -ENOMEM;
++		    !proc_create_data("flt_enable", 0660, frame_load, &msa_ops, (void *)(unsigned long)GAME_FLT_ENABLE) ||
++		    !proc_create_data("ctrl", 0666, frame_sync, &msa_ops, (void *)(unsigned long)FRAME_SYNC) ||
++		    !proc_create_data("produce", 0444, frame_sync, &msa_ops, (void *)(unsigned long)FRAME_PRODUCE) ||
++		    !proc_create_data("consume", 0444, frame_sync, &msa_ops, (void *)(unsigned long)FRAME_CONSUME) ||
++		    !proc_create_data("tl_pred", 0444, frame_sync, &msa_ops, (void *)(unsigned long)FRAME_TLPRED) ||
++		    !proc_create_data("frame_load", 0440, frame_load, &msa_ops, (void *)(unsigned long)FRAME_LOAD) ||
++		    !proc_create_data("tracked_tasks", 0440, frame_load, &msa_ops, (void *)(unsigned long)FRAME_TRACKED) ||
++		    !proc_create_data("std_window_size", 0660, frame_load, &msa_ops, (void *)(unsigned long)FRAME_WINDOW)) return -ENOMEM;
 +	}
 +	return 0;
 +}
@@ -741,10 +899,10 @@ index 000000000..8e5e7e5c2
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("Marble OPlus sched_assist compatibility control plane");
 diff --git a/kernel/sched/walt/walt.c b/kernel/sched/walt/walt.c
-index bf1cec87d..e1de8693c 100644
+index bf1cec87d..4dc586ec2 100644
 --- a/kernel/sched/walt/walt.c
 +++ b/kernel/sched/walt/walt.c
-@@ -2820,6 +2820,14 @@ static inline void __sched_fork_init(struct task_struct *p)
+@@ -2820,6 +2820,15 @@ static inline void __sched_fork_init(struct task_struct *p)
  	wts->boost_expires	= 0;
  	wts->boost_period	= false;
  	wts->low_latency	= false;
@@ -755,11 +913,12 @@ index bf1cec87d..e1de8693c 100644
 +	wts->sa_im = 0;
 +	wts->sa_app_im = 0;
 +	wts->sa_pipe = 0;
++	wts->sa_frame = 0;
 +#endif
  	wts->iowaited		= false;
  	wts->load_boost		= 0;
  	wts->boosted_task_load	= 0;
-@@ -2887,9 +2895,10 @@ static void init_new_task_load(struct task_struct *p)
+@@ -2887,9 +2896,10 @@ static void init_new_task_load(struct task_struct *p)
  
  	INIT_LIST_HEAD(&wts->mvp_list);
  	wts->sum_exec_snapshot_for_slice = 0;
@@ -771,7 +930,7 @@ index bf1cec87d..e1de8693c 100644
  	wts->cidx = 0;
  	wts->mark_start_birth_ts = 0;
  	wts->high_util_history = 0;
-@@ -3780,23 +3789,24 @@ static void android_rvh_cpu_cgroup_attach(void *unused,
+@@ -3780,23 +3790,24 @@ static void android_rvh_cpu_cgroup_attach(void *unused,
  {
  	struct task_struct *task;
  	struct cgroup_subsys_state *css;
@@ -807,7 +966,7 @@ index bf1cec87d..e1de8693c 100644
  		ret = __sched_set_group_id(task, grp_id);
  		trace_sched_cgroup_attach(task, grp_id, ret);
  	}
-@@ -4920,6 +4930,16 @@ static void android_rvh_dequeue_task(void *unused, struct rq *rq,
+@@ -4920,6 +4931,16 @@ static void android_rvh_dequeue_task(void *unused, struct rq *rq,
  		walt_cfs_dequeue_task(rq, p);
  	}
  
