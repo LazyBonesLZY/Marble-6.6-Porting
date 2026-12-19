@@ -158,6 +158,7 @@ rootless)
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-healthinfo-cpu-info.patch"
     git -C src apply "$repo/patches/kernel/marble-och-cpu-voltage.patch"
     git -C src apply "$repo/patches/kernel/marble-mm-validate-compaction-fast-min-target.patch"
+    git -C src apply "$repo/patches/kernel/marble-walt-binder-epoch-prime-vote.patch"
     ;;
 *) exit 2 ;;
 esac

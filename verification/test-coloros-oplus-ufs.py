@@ -55,6 +55,27 @@ typedef _Atomic unsigned int raw_spinlock_t;
 #define ktime_to_ns(t) (t)
 #define ktime_sub(a, b) ((a) - (b))
 #define be32_to_cpu(n) ntohl(n)
+/* The final module registers both probes; exercise the combined lifecycle. */
+typedef unsigned int blk_status_t;
+struct request { unsigned int op, bytes; };
+#define SZ_4K 4096U
+#define SZ_32K 32768U
+#define SZ_128K 131072U
+#define SZ_512K 524288U
+#define BLK_STS_OK 0
+#define REQ_OP_READ 0
+#define REQ_OP_WRITE 1
+#define DEFINE_PER_CPU(type, name) type name[8]
+#define for_each_possible_cpu(cpu) for (cpu = 0; cpu < 8; cpu++)
+#define per_cpu_ptr(p, cpu) (&(*(p))[cpu])
+#define get_cpu_ptr(p) per_cpu_ptr(p, 0)
+#define put_cpu_ptr(p) ((void)0)
+#define req_op(rq) ((rq)->op)
+#define blk_rq_bytes(rq) ((rq)->bytes)
+#define div64_u64(a, b) ((a) / (b))
+static void (*block_probe)(void *, struct request *, blk_status_t, unsigned int);
+#define register_trace_block_rq_complete(fn, arg) (assert(!block_probe), block_probe=(fn), 0)
+#define unregister_trace_block_rq_complete(fn, arg) (assert(block_probe==(fn)), block_probe=NULL)
 static u64 now;
 static u64 ktime_get_ns(void) { return now; }
 static u64 div_u64(u64 n, u32 d) { return n / d; }
@@ -102,7 +123,7 @@ static int unregister_trace_android_vh_ufs_compl_command(probe_t probe, void *da
 }
 static void tracepoint_synchronize_unregister(void)
 {
-    assert(!observed_probe && unregistrations == syncs + 1);
+    assert(!block_probe && !observed_probe && unregistrations == syncs + 1);
     syncs++;
 }
 struct proc_dir_entry {
@@ -112,7 +133,7 @@ struct proc_dir_entry {
     void *data;
     int (*show)(struct seq_file *, void *);
 };
-static struct proc_dir_entry nodes[13];
+static struct proc_dir_entry nodes[19];
 static unsigned int attempts, num_nodes;
 static int fail_alloc = -1;
 static struct proc_dir_entry *proc_mkdir(const char *name, struct proc_dir_entry *parent)
@@ -267,7 +288,7 @@ int main(void)
     assert(!observed_probe && registrations == unregistrations && syncs == registrations);
     for (unsigned int j = 0; j < num_nodes; j++)
         assert(!nodes[j].live);
-    puts("PASS: 23 boundaries, 10 exact proc payloads, 14 init failures, stale epochs and 12000 concurrent completions");
+    puts("PASS: 23 boundaries, 10 exact proc payloads, 20 init failures, stale epochs and 12000 concurrent completions");
     return 0;
 }
 """

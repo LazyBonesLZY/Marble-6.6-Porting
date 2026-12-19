@@ -1,0 +1,34 @@
+diff --git a/kernel/sched/walt/pipeline.c b/kernel/sched/walt/pipeline.c
+index a78955e89..b3f399486 100644
+--- a/kernel/sched/walt/pipeline.c
++++ b/kernel/sched/walt/pipeline.c
+@@ -1055,7 +1055,8 @@ void rearrange_pipeline_preferred_cpus(u64 window_start)
+ 			/* Promote only when the chosen hint is usable. */
+ 			if (pipeline_manual_swap_available(NULL, other_wts))
+ 				swap_pipeline_with_prime_locked(NULL, other_wts);
+-			set_unisolation = true;
++			/* Do not vote for a prime the task cannot run on. */
++			set_unisolation = is_max_possible_cluster_cpu(other_wts->pipeline_cpu);
+ 		}
+ 
+ 		if (prime_wts)
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index 765ab4e10..7b6cdfad1 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -1343,11 +1343,15 @@ static void binder_restore_priority_hook(void *data,
+ 	if (ended_sync || ended_legacy) {
+ 		struct rq_flags rf;
+ 		struct rq *rq = task_rq_lock(task, &rf);
++		struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+ 
+ 		/* Do not remove concurrently active, non-scoped MVP hints. */
+ 		if (wts->mvp_prio == WALT_BINDER_MVP && wts->mvp_list.next &&
+ 		    !list_empty(&wts->mvp_list) && !walt_binder_low_latency_task(task)) {
+ 			walt_cfs_deactivate_mvp_task(rq, task);
++			/* Restore is terminal, not a temporary dequeue for migration. */
++			if (!wrq->num_mvp_tasks)
++				wrq->mvp_arrival_time = 0;
+ 			if (rq->cfs.h_nr_running > 1)
+ 				resched_curr(rq);
+ 		}

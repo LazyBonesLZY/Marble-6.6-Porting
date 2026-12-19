@@ -89,6 +89,8 @@ walt_binder_admit_late_sync_ux(struct binder_transaction *t, struct task_struct 
  (void)w;
 }
 struct rq { struct { int h_nr_running; } cfs; bool locked; int calls, resched; };
+static struct walt_rq { unsigned num_mvp_tasks, mvp_arrival_time; } wrq_state;
+#define per_cpu(name, cpu) wrq_state
 struct rq_flags { int unused; };
 static struct task_struct *current;
 static struct rq runqueue;
@@ -193,12 +195,14 @@ int main(void)
 		if (own_thread)
 			current = &s.dst;
 		runqueue.cfs.h_nr_running = multiple ? 2 : 1;
+		wrq_state = (struct walt_rq){ .num_mvp_tasks = multiple, .mvp_arrival_time = 42 };
 		binder_restore_priority_hook(NULL, idle ? NULL : matched ? &s.outer : &s.nested, &s.dst);
 		bool release = own_thread && (idle || matched);
 		assert(s.to.binder_sync_ux_id == (release ? 0u : 14u));
 		assert(s.to.binder_legacy_ux == (legacy && !(own_thread && idle)));
 		assert(runqueue.calls == (release && (idle || !legacy)));
 		assert(runqueue.resched == (release && (idle || !legacy) && multiple));
+		assert(wrq_state.mvp_arrival_time == (runqueue.calls && !multiple ? 0u : 42u));
 		assert(!runqueue.locked);
 		checks++;
 	}

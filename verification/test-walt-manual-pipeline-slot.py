@@ -222,6 +222,13 @@ int main(void)
 	active=127u&~(1u<<6);
 	rearrange_pipeline_preferred_cpus_new(3);
 	assert(wt[0].pipeline_cpu==-1 && walt_choose_pipeline_cpu_new(&ts[0],6,-1)==-1);
+	/* No boost for a denied prime promotion; voting resumes on a real move. */
+	init(1,-1); ts[0].fits_lower=false; ts[0].cpus=1u<<4; wt[0].demand=600;
+	rearrange_pipeline_preferred_cpus_new(1);
+	assert(wt[0].pipeline_cpu==4 && !moves && !last_set_unisolation_new);
+	ts[0].cpus |= 1u<<7;
+	rearrange_pipeline_preferred_cpus_new(2);
+	assert(wt[0].pipeline_cpu==7 && moves==1 && last_set_unisolation_new);
 	/* Previous and alternate wake CPUs cannot bypass a transient partial halt. */
 	init(3,5);
 	wt[0].pipeline_cpu=4; ts[0].fits_lower=false; partial=32;

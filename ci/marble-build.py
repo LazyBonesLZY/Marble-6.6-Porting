@@ -144,8 +144,7 @@ def build(stage):
             raise ValueError(f"Unexpected root or MGLRU setting: {line}")
     if "CONFIG_QCOM_HYP_CORE_CTL=y" not in actual:
         print("::warning::Haven hyp_core_ctl unavailable on this tree. WALT core_ctl only.", flush=True)
-    if not nova:
-        require_kheaders_tools(actual)
+    require_kheaders_tools(actual)
     subprocess.run(base + ["Image", "modules"], check=True)
     # The built-in policy must never depend on the modular sampling driver.
     exports = {row[1]: row[2:4] for row in

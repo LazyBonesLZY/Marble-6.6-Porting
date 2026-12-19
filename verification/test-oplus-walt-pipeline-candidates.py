@@ -104,6 +104,12 @@ with tempfile.TemporaryDirectory() as d:
     p = work / name
     p.parent.mkdir(parents=True)
     p.write_text(text)
+    # Reconstruct the historical step; manual placement has its own full test.
+    if "walt_pipeline_wake_eligible(" in text:
+        subprocess.run(["git", "apply", "--reverse", "--include=" + str(name),
+                        patch.with_name("marble-walt-manual-pipeline-eligible-slot.patch")],
+                       cwd=work, check=True)
+        text = p.read_text()
     later = patch.with_name("oplus-walt-bulk-wakeup-eligibility.patch")
     for replay in (later, patch):
         subprocess.run(["git", "apply", "--reverse", str(replay)], cwd=work, check=True)

@@ -93,6 +93,8 @@ walt_binder_admit_late_sync_ux(struct binder_transaction *t, struct task_struct 
  (void)w;
 }
 struct rq { struct { int h_nr_running; } cfs; struct task_struct *task; };
+static struct walt_rq { unsigned num_mvp_tasks, mvp_arrival_time; } wrq_state;
+#define per_cpu(name, cpu) wrq_state
 struct rq_flags { int d; };
 static struct task_struct *current;
 static struct rq runqueue={.cfs={2}};
@@ -189,6 +191,10 @@ with tempfile.TemporaryDirectory(prefix="marble-binder-idle-model-") as tmp:
         target = tmp / n
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((root / n).read_bytes())
+    if "Restore is terminal" in (tmp / paths[3]).read_text():
+        subprocess.run(["git", "apply", "--reverse", "--include=" + paths[3],
+                        patch.with_name("marble-walt-binder-epoch-prime-vote.patch")],
+                       cwd=tmp, check=True)
     # Remove the separately tested late-receive delta for the legacy preimage.
     late_patch = patch.with_name("marble-walt-binder-late-sync-ux.patch")
     if "static void walt_binder_admit_late_sync_ux(" in (tmp / paths[3]).read_text():

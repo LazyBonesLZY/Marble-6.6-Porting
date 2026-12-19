@@ -68,8 +68,7 @@ jobs:
             gcc-aarch64-linux-gnu kmod libelf-dev libssl-dev libdw-dev liblz4-tool libzstd-dev pahole \
             zlib1g-dev zstd rsync libncurses-dev jq python3 python3-cryptography openssl
 
-      - name: Install rootless kernel-header archive tools
-        if: env.VARIANT == 'rootless'
+      - name: Install kernel-header archive tools
         run: sudo apt-get install -y --no-install-recommends cpio perl tar xz-utils
 
       - name: Build pinned DTC and verify signed DTBO before kernel build

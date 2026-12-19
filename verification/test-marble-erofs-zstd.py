@@ -50,7 +50,9 @@ typedef ZSTD_outBuffer zstd_out_buffer;
 #define PAGE_ALIGN(x) (((x)+PAGE_SIZE-1)&~(PAGE_SIZE-1))
 #define min(a,b) ((a)<(b)?(a):(b))
 #define min_t(t,a,b) min((t)(a),(t)(b))
-#define EFSCORRUPTED 117
+#ifndef EFSCORRUPTED
+#define EFSCORRUPTED EUCLEAN
+#endif
 #define GFP_KERNEL 0
 #define Z_EROFS_PCLUSTER_MAX_SIZE (1024U * 1024)
 #define Z_EROFS_SHORTLIVED_PAGE 0xffffffffU

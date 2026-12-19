@@ -1,5 +1,6 @@
 """Check rootless host-tool preflight without building an image."""
 import importlib.util
+import sys
 from pathlib import Path
 from unittest import TestCase, main
 from unittest.mock import patch
@@ -7,7 +8,11 @@ from unittest.mock import patch
 path = Path(__file__).resolve().parents[1] / "ci" / "marble-build.py"
 spec = importlib.util.spec_from_file_location("marble_build", path)
 build = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(build)
+sys.path.insert(0, str(path.parent))
+try:
+    spec.loader.exec_module(build)
+finally:
+    sys.path.pop(0)
 
 
 class HeaderArchiveTools(TestCase):

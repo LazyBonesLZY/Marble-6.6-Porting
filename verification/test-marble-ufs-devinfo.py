@@ -150,9 +150,9 @@ int main(void)
 {
 	struct Scsi_Host first_host = { 1 }, second_host = { 2 };
 	char inquiry[36] = { 0 };
-	char vendor[8] = "SAMSUNG ";
-	char model[16] = "KLUFG4RHFA-B0HH ";
-	char revision[4] = "0007";
+	char vendor[] = "SAMSUNG ";
+	char model[] = "KLUFG4RHFA-B0HH ";
+	char revision[] = "0007";
 	const char model_line[] = "Device version:\t\tKLUFG4RHFA-B0HH \nDevice manufacture:\t\tSAMSUNG \n";
 	const char revision_line[] = "Device version:\t\t0007\nDevice manufacture:\t\tSAMSUNG \n";
 	const char new_rev_line[] = "Device version:\t\tB19B\nDevice manufacture:\t\tSAMSUNG \n";
@@ -161,7 +161,7 @@ int main(void)
 		.vendor = vendor, .model = model, .rev = revision,
 	};
 	struct scsi_device secondary = first, other = first, invalid;
-	const char blank[16] = "                ";
+	const char blank[] = "                ";
 
 	for (unsigned int step = 1; step <= 3; step++) {
 		fail_at = step; proc_stage = 0;
