@@ -22,6 +22,8 @@
 #include <linux/timekeeping.h>
 #include <linux/timer.h>
 #include <linux/udp.h>
+#include <net/ip.h>
+#include <net/ipv6.h>
 #include <net/sock.h>
 
 #include "oplus_data_module.h"
@@ -424,7 +426,7 @@ static int parse_skb_tuple(struct sk_buff *skb, int dir, int nh_off,
 							     sizeof(iph_buf),
 							     &iph_buf);
 
-		if (!iph || iph->ihl < 5)
+		if (!iph || iph->ihl < 5 || (iph->frag_off & htons(IP_OFFSET)))
 			return -EINVAL;
 		if (iph->protocol != IPPROTO_UDP &&
 		    iph->protocol != IPPROTO_TCP)
@@ -442,13 +444,19 @@ static int parse_skb_tuple(struct sk_buff *skb, int dir, int nh_off,
 		const struct ipv6hdr *ip6h = skb_header_pointer(skb, nh_off,
 								sizeof(ip6h_buf),
 								&ip6h_buf);
+		__be16 frag_off = 0;
+		u8 nexthdr;
 
 		if (!ip6h)
 			return -EINVAL;
-		if (ip6h->nexthdr != IPPROTO_UDP &&
-		    ip6h->nexthdr != IPPROTO_TCP)
+		nexthdr = ip6h->nexthdr;
+		l4_off = ipv6_skip_exthdr(skb, nh_off + sizeof(*ip6h),
+					  &nexthdr, &frag_off);
+		if (l4_off < 0 || (frag_off & htons(0xFFF8)))
 			return -EINVAL;
-		tuple->protocol = ip6h->nexthdr;
+		if (nexthdr != IPPROTO_UDP && nexthdr != IPPROTO_TCP)
+			return -EINVAL;
+		tuple->protocol = nexthdr;
 		tuple->is_ipv6 = 1;
 		if (dir) {
 			memcpy(tuple->local_ipv6, &ip6h->saddr, 16);
@@ -457,7 +465,6 @@ static int parse_skb_tuple(struct sk_buff *skb, int dir, int nh_off,
 			memcpy(tuple->peer_ipv6, &ip6h->saddr, 16);
 			memcpy(tuple->local_ipv6, &ip6h->daddr, 16);
 		}
-		l4_off = nh_off + sizeof(*ip6h);
 	} else {
 		return -EINVAL;
 	}

@@ -7,6 +7,7 @@
 #define pr_fmt(fmt) "oplus_subsys_sleepmon: " fmt
 
 #include <linux/err.h>
+#include <linux/math64.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/soc/qcom/smem.h>
@@ -126,7 +127,7 @@ static struct subsys_desc subsys_list[] = {
 static u64 ticks_to_us(u64 ticks)
 {
 	if (ticks != U32_MAX && ticks != U64_MAX)
-		return (ticks * 10ULL) / 192ULL;
+		return mul_u64_u32_div(ticks, 10, 192);
 	return ticks;
 }
 

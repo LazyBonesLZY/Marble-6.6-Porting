@@ -102,13 +102,15 @@ static bool kcomp_pin_little_cores(void)
 {
 	struct cpumask mask;
 	unsigned int cpu, min_max_freq = UINT_MAX;
-	bool found_policy = false;
+	bool found_policy = false, all_policies = true;
 
 	for_each_possible_cpu(cpu) {
 		struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
 
-		if (!pol)
+		if (!pol) {
+			all_policies = false;
 			continue;
+		}
 		found_policy = true;
 		if (pol->cpuinfo.max_freq && pol->cpuinfo.max_freq < min_max_freq)
 			min_max_freq = pol->cpuinfo.max_freq;
@@ -135,9 +137,9 @@ static bool kcomp_pin_little_cores(void)
 				cpumask_set_cpu(i, &mask);
 		}
 	}
-	if (!cpumask_empty(&mask))
+	if (!cpumask_empty(&mask) && !cpumask_equal(current->cpus_ptr, &mask))
 		set_cpus_allowed_ptr(current, &mask);
-	return found_policy;
+	return found_policy && all_policies;
 }
 
 static int kcompressd_fn(void *data)

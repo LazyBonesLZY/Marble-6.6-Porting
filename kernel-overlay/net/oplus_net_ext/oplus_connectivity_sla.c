@@ -648,7 +648,8 @@ static unsigned int oplus_sla_input_hook(void *priv, struct sk_buff *skb,
 	if (nh_off < 0)
 		return NF_ACCEPT;
 	iph = skb_header_pointer(skb, nh_off, sizeof(iph_buf), &iph_buf);
-	if (!iph || iph->ihl < 5 || iph->protocol != IPPROTO_TCP)
+	if (!iph || iph->ihl < 5 || ip_is_fragment(iph) ||
+	    iph->protocol != IPPROTO_TCP)
 		return NF_ACCEPT;
 
 	sk = skb_to_full_sk(skb);

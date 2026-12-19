@@ -720,7 +720,9 @@ static bool extract_tcp_hdr(struct sk_buff *skb, bool is_v6,
 							     sizeof(iph_buf),
 							     &iph_buf);
 
-		if (!iph || iph->ihl < 5 || iph->protocol != IPPROTO_TCP)
+		if (!iph || iph->ihl < 5 ||
+		    (iph->frag_off & htons(IP_OFFSET)) ||
+		    iph->protocol != IPPROTO_TCP)
 			return false;
 		l4_off = nh_off + iph->ihl * 4;
 	}

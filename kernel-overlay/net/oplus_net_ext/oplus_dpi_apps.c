@@ -347,16 +347,19 @@ static int heytap_market_match(struct sk_buff *skb, int dir,
 	struct ipv6hdr ip6h_buf;
 	const struct iphdr *iph;
 	const struct ipv6hdr *ip6h;
+	int nh_off = skb_network_offset(skb);
 	bool tcp_or_udp = false;
 
+	if (nh_off < 0)
+		return 0;
 	if (skb->protocol == htons(ETH_P_IP)) {
-		iph = skb_header_pointer(skb, skb_network_offset(skb),
+		iph = skb_header_pointer(skb, nh_off,
 					 sizeof(iph_buf), &iph_buf);
 		if (iph && (iph->protocol == IPPROTO_TCP ||
 			    iph->protocol == IPPROTO_UDP))
 			tcp_or_udp = true;
 	} else if (skb->protocol == htons(ETH_P_IPV6)) {
-		ip6h = skb_header_pointer(skb, skb_network_offset(skb),
+		ip6h = skb_header_pointer(skb, nh_off,
 					  sizeof(ip6h_buf), &ip6h_buf);
 		if (ip6h && (ip6h->nexthdr == IPPROTO_TCP ||
 			     ip6h->nexthdr == IPPROTO_UDP))

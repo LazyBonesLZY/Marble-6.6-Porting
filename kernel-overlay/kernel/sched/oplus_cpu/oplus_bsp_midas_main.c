@@ -24,6 +24,9 @@
 #define MIDAS_IOCTL_GET_MEMINFO		_IOR(MIDAS_IOCTL_BASE, 0x7, int)
 #define MIDAS_IOCTL_GET_TOTALMEM	_IOR(MIDAS_IOCTL_BASE, 0x8, unsigned long)
 #define MIDAS_IOCTL_GET_OCH		_IOW(MIDAS_IOCTL_BASE, 0x9, int)
+#ifdef CONFIG_COMPAT
+#define MIDAS_IOCTL_GET_TOTALMEM32	_IOR(MIDAS_IOCTL_BASE, 0x8, u32)
+#endif
 
 #define MIDAS_KDATA_MAX			128U
 
@@ -143,6 +146,18 @@ static long midas_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 #ifdef CONFIG_COMPAT
 static long midas_dev_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
+	if (cmd == MIDAS_IOCTL_GET_TOTALMEM32) {
+		unsigned long total_kb = 0;
+		u32 val32;
+
+		if (!filp->private_data)
+			return -EINVAL;
+		midas_ioctl_get_totalmem(&total_kb, filp->private_data);
+		val32 = (u32)min_t(unsigned long, total_kb, U32_MAX);
+		return copy_to_user(compat_ptr(arg), &val32, sizeof(val32)) ? -EFAULT : 0;
+	}
+	if (cmd == MIDAS_IOCTL_GET_TOTALMEM)
+		return -ENOTTY;
 	return midas_dev_ioctl(filp, cmd, (unsigned long)compat_ptr(arg));
 }
 #endif

@@ -68,6 +68,7 @@ static_assert(offsetof(struct hans_message, persistent) == 172);
 static_assert(sizeof(struct hans_message) == 176);
 
 static struct genl_family hans_family;
+static void hans_disconnect(void);
 static DEFINE_MUTEX(hans_session_lock);
 static struct sock *hans_peer;
 static u32 hans_portid;
@@ -108,8 +109,18 @@ static void hans_drain(struct work_struct *work)
 		spin_lock_irqsave(&hans_event_lock, flags);
 		found = kfifo_get(&hans_events, &msg);
 		spin_unlock_irqrestore(&hans_event_lock, flags);
-		if (found && hans_send(&msg))
-			pr_warn_ratelimited("oplus_hans: event delivery failed\n");
+		if (found) {
+			int send_ret = hans_send(&msg);
+
+			if (send_ret == -ECONNREFUSED) {
+				hans_disconnect();
+				mutex_unlock(&hans_session_lock);
+				break;
+			}
+			if (send_ret)
+				pr_warn_ratelimited("oplus_hans: event delivery failed (%d)\n",
+						    send_ret);
+		}
 		mutex_unlock(&hans_session_lock);
 		cond_resched();
 	} while (found);
@@ -547,11 +558,12 @@ static unsigned int hans_input(void *unused, struct sk_buff *skb,
 	u32 portid = READ_ONCE(hans_portid);
 	struct tcphdr header, *th;
 	struct hans_watch *watch;
-	unsigned int offset = 0;
+	int offset = skb_network_offset(skb);
+	unsigned short frag_off = 0;
 	struct sock *sk;
 	uid_t uid;
 
-	if (!portid || !READ_ONCE(hans_nr_watches))
+	if (!portid || !READ_ONCE(hans_nr_watches) || offset < 0)
 		return NF_ACCEPT;
 	sk = skb_to_full_sk(skb);
 	if (!sk || !sk_fullsock(sk) || sk->sk_protocol != IPPROTO_TCP)
@@ -560,10 +572,15 @@ static unsigned int hans_input(void *unused, struct sk_buff *skb,
 	if (uid < HANS_APP_UID)
 		return NF_ACCEPT;
 	if (state->pf == NFPROTO_IPV4) {
-		if (ip_hdr(skb)->protocol != IPPROTO_TCP)
+		struct iphdr iph_buf, *ih;
+
+		ih = skb_header_pointer(skb, offset, sizeof(iph_buf), &iph_buf);
+		if (!ih || ih->ihl < 5 || ih->protocol != IPPROTO_TCP ||
+		    ip_is_fragment(ih))
 			return NF_ACCEPT;
-		offset = skb_network_offset(skb) + ip_hdrlen(skb);
-	} else if (ipv6_find_hdr(skb, &offset, -1, NULL, NULL) != IPPROTO_TCP) {
+		offset += ih->ihl * 4;
+	} else if (ipv6_find_hdr(skb, &offset, -1, &frag_off, NULL) != IPPROTO_TCP ||
+		   frag_off) {
 		return NF_ACCEPT;
 	}
 	th = skb_header_pointer(skb, offset, sizeof(header), &header);

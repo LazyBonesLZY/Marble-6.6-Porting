@@ -368,7 +368,8 @@ static int dns_hook_process_output(struct sk_buff *skb,
 							     sizeof(iph_buf),
 							     &iph_buf);
 
-		if (!iph || iph->ihl < 5 || iph->protocol != IPPROTO_UDP)
+		if (!iph || iph->ihl < 5 || ip_is_fragment(iph) ||
+		    iph->protocol != IPPROTO_UDP)
 			return -1;
 		l4_off = l3_off + iph->ihl * 4;
 	} else if (skb->protocol == htons(ETH_P_IPV6)) {

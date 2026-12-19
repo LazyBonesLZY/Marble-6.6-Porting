@@ -19,6 +19,8 @@
 #include <linux/timekeeping.h>
 #include <linux/tracepoint.h>
 #include <linux/udp.h>
+#include <net/ip.h>
+#include <net/ipv6.h>
 #include <net/sock.h>
 #include <trace/hooks/suspend.h>
 
@@ -68,6 +70,8 @@ static void lp_log_wakeup_pkt(struct sk_buff *skb, bool is_v6, bool is_out)
 	if (is_v6) {
 		struct ipv6hdr ip6h_buf;
 		const struct ipv6hdr *ip6h;
+		__be16 frag_off = 0;
+		u8 nexthdr;
 
 		if (skb->protocol != htons(ETH_P_IPV6))
 			return;
@@ -78,8 +82,12 @@ static void lp_log_wakeup_pkt(struct sk_buff *skb, bool is_v6, bool is_out)
 		if (is_loopback_v6(&ip6h->saddr) ||
 		    is_loopback_v6(&ip6h->daddr))
 			return;
-		proto = ip6h->nexthdr;
-		l4_off = nh_off + sizeof(*ip6h);
+		nexthdr = ip6h->nexthdr;
+		l4_off = ipv6_skip_exthdr(skb, nh_off + sizeof(*ip6h),
+					  &nexthdr, &frag_off);
+		if (l4_off < 0 || (frag_off & htons(0xFFF8)))
+			return;
+		proto = nexthdr;
 	} else {
 		struct iphdr iph_buf;
 		const struct iphdr *iph;
@@ -88,7 +96,7 @@ static void lp_log_wakeup_pkt(struct sk_buff *skb, bool is_v6, bool is_out)
 			return;
 		iph = skb_header_pointer(skb, nh_off, sizeof(iph_buf),
 					 &iph_buf);
-		if (!iph || iph->ihl < 5)
+		if (!iph || iph->ihl < 5 || (iph->frag_off & htons(IP_OFFSET)))
 			return;
 		if (iph->saddr == htonl(INADDR_LOOPBACK) ||
 		    iph->daddr == htonl(INADDR_LOOPBACK))

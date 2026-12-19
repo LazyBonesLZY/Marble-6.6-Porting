@@ -18,6 +18,7 @@
 #include <linux/string.h>
 #include <linux/tcp.h>
 #include <net/genetlink.h>
+#include <net/ip.h>
 #include <net/ipv6.h>
 #include <net/sock.h>
 
@@ -132,7 +133,8 @@ static bool qr_extract_tcp_payload(struct sk_buff *skb, bool is_v6,
 			return false;
 		iph = skb_header_pointer(skb, nh_off, sizeof(iph_buf),
 					 &iph_buf);
-		if (!iph || iph->ihl < 5 || iph->protocol != IPPROTO_TCP)
+		if (!iph || iph->ihl < 5 || ip_is_fragment(iph) ||
+		    iph->protocol != IPPROTO_TCP)
 			return false;
 		*v4_saddr = ntohl(iph->saddr);
 		*v4_daddr = ntohl(iph->daddr);
@@ -153,7 +155,8 @@ static bool qr_extract_tcp_payload(struct sk_buff *skb, bool is_v6,
 		nexthdr = ip6h->nexthdr;
 		l3_len = ipv6_skip_exthdr(skb, nh_off + sizeof(*ip6h),
 					  &nexthdr, &frag_off);
-		if (l3_len < 0 || nexthdr != IPPROTO_TCP)
+		if (l3_len < 0 || (frag_off & htons(0xFFF8)) ||
+		    nexthdr != IPPROTO_TCP)
 			return false;
 		*v6_saddr = ip6h->saddr;
 		*v6_daddr = ip6h->daddr;

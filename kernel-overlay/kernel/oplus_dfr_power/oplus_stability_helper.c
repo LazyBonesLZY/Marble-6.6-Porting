@@ -195,6 +195,8 @@ static int send_to_frk(int event_type, size_t len, const int *data)
 
 	genlmsg_end(skb, head);
 	ret = genlmsg_unicast(&init_net, skb, portid);
+	if (ret == -ECONNREFUSED)
+		frk_client_portid = 0;
 	mutex_unlock(&frk_nl_lock);
 	return ret;
 }

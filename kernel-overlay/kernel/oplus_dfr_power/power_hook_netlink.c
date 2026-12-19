@@ -36,7 +36,7 @@ static void ws_activate_probe(void *unused, const char *name, unsigned int state
 
 	now_ns = ktime_get_ns();
 	prev_ns = atomic64_read(&last_dump_ns);
-	if (now_ns - prev_ns <= 5LL * NSEC_PER_SEC)
+	if (prev_ns && now_ns - prev_ns <= 5LL * NSEC_PER_SEC)
 		return;
 
 	if (atomic64_cmpxchg(&last_dump_ns, prev_ns, now_ns) == prev_ns) {
