@@ -1,0 +1,196 @@
+diff --git a/kernel/sched/walt/pipeline.c b/kernel/sched/walt/pipeline.c
+--- a/kernel/sched/walt/pipeline.c
++++ b/kernel/sched/walt/pipeline.c
+@@ -904,6 +904,75 @@
+ 	raw_spin_unlock_irqrestore(&heavy_lock, flags);
+ }
+ 
++/*
++ * A manual pipeline hint never overrides affinity or a thermal pause.
++ * Leave non-normal tasks and temporary migration pinning on the native path.
++ */
++static bool pipeline_manual_rehint(struct walt_task_struct *wts)
++{
++	struct task_struct *p = wts_to_ts(wts);
++
++	return READ_ONCE(p->policy) == SCHED_NORMAL &&
++	       READ_ONCE(p->prio) >= MAX_RT_PRIO &&
++	       !is_migration_disabled(p);
++}
++
++static bool pipeline_manual_cpu_available(struct walt_task_struct *wts, int cpu)
++{
++	return pipeline_hint_cpu_eligible(wts, cpu) && cpu_online(cpu) &&
++	       !task_reject_partialhalt_cpu(wts_to_ts(wts), cpu);
++}
++
++static int pipeline_manual_next_cpu(struct walt_task_struct *wts, int last,
++				    bool rehint)
++{
++	int cpu;
++
++	if (!rehint) {
++		cpu = cpumask_next_and(last, &cpus_for_pipeline, cpu_online_mask);
++		if (cpu >= nr_cpu_ids)
++			cpu = cpumask_next_and(-1, &cpus_for_pipeline, cpu_online_mask);
++		return cpu;
++	}
++
++	/* Scan each part of the original round-robin order at most once. */
++	if (last >= nr_cpu_ids)
++		last = nr_cpu_ids - 1;
++	for (cpu = cpumask_next_and(last, &cpus_for_pipeline, cpu_online_mask);
++	     cpu < nr_cpu_ids;
++	     cpu = cpumask_next_and(cpu, &cpus_for_pipeline, cpu_online_mask)) {
++		if (pipeline_manual_cpu_available(wts, cpu))
++			return cpu;
++	}
++	for (cpu = cpumask_next_and(-1, &cpus_for_pipeline, cpu_online_mask);
++	     cpu < nr_cpu_ids && cpu <= last;
++	     cpu = cpumask_next_and(cpu, &cpus_for_pipeline, cpu_online_mask)) {
++		if (pipeline_manual_cpu_available(wts, cpu))
++			return cpu;
++	}
++	return nr_cpu_ids;
++}
++
++static bool pipeline_manual_swap_available(struct walt_task_struct *prime,
++					   struct walt_task_struct *other)
++{
++	int cpu;
++
++	if (!other)
++		return true;
++
++	if (prime && pipeline_manual_rehint(prime) &&
++	    !pipeline_manual_cpu_available(prime, other->pipeline_cpu))
++		return false;
++
++	if (!pipeline_manual_rehint(other))
++		return true;
++
++	cpu = prime ? prime->pipeline_cpu :
++	      cpumask_last(&sched_cluster[num_sched_clusters - 1]->cpus);
++	return pipeline_manual_cpu_available(other, cpu);
++}
++
+ void rearrange_pipeline_preferred_cpus(u64 window_start)
+ {
+ 	unsigned long flags;
+@@ -933,12 +1002,16 @@
+ 	set_unisolation = true;
+ 
+ 	for (i = 0; i < WALT_NR_CPUS; i++) {
++		bool rehint;
++
+ 		wts = pipeline_wts[i];
+ 
+ 		if (!wts)
+ 			continue;
+ 
+-		if (!wts->grp)
++		rehint = pipeline_manual_rehint(wts);
++		if (!wts->grp ||
++		    (rehint && !pipeline_manual_cpu_available(wts, wts->pipeline_cpu)))
+ 			wts->pipeline_cpu = -1;
+ 
+ 		/*
+@@ -946,13 +1019,7 @@
+ 		 * all pipelines too do not have it set
+ 		 */
+ 		if (wts->pipeline_cpu == -1) {
+-			assign_cpu = cpumask_next_and(assign_cpu,
+-						&cpus_for_pipeline, cpu_online_mask);
+-
+-			if (assign_cpu >= nr_cpu_ids)
+-				/* reset and rotate the cpus */
+-				assign_cpu = cpumask_next_and(-1,
+-						&cpus_for_pipeline, cpu_online_mask);
++			assign_cpu = pipeline_manual_next_cpu(wts, assign_cpu, rehint);
+ 
+ 			if (assign_cpu >= nr_cpu_ids)
+ 				wts->pipeline_cpu = -1;
+@@ -975,12 +1042,8 @@
+ 		set_unisolation = false;
+ 		if (prime_wts && !is_prime_worthy(prime_wts)) {
+ 			/* demote prime_wts, it is not worthy */
+-			assign_cpu = cpumask_next_and(assign_cpu,
+-						&cpus_for_pipeline, cpu_online_mask);
+-			if (assign_cpu >= nr_cpu_ids)
+-				/* reset and rotate the cpus */
+-				assign_cpu = cpumask_next_and(-1,
+-							&cpus_for_pipeline, cpu_online_mask);
++			assign_cpu = pipeline_manual_next_cpu(prime_wts, assign_cpu,
++							 pipeline_manual_rehint(prime_wts));
+ 			if (assign_cpu >= nr_cpu_ids)
+ 				prime_wts->pipeline_cpu = -1;
+ 			else
+@@ -989,8 +1052,9 @@
+ 		}
+ 
+ 		if (!prime_wts && is_prime_worthy(other_wts)) {
+-			/* promote other_wts to prime, it is worthy */
+-			swap_pipeline_with_prime_locked(NULL, other_wts);
++			/* Promote only when the chosen hint is usable. */
++			if (pipeline_manual_swap_available(NULL, other_wts))
++				swap_pipeline_with_prime_locked(NULL, other_wts);
+ 			set_unisolation = true;
+ 		}
+ 
+@@ -1000,8 +1064,9 @@
+ 		goto release_lock;
+ 	}
+ 
+-	/* swap prime for nr_piprline >= 3 */
+-	swap_pipeline_with_prime_locked(prime_wts, other_wts);
++	/* Swap prime for three or more pipelines. */
++	if (pipeline_manual_swap_available(prime_wts, other_wts))
++		swap_pipeline_with_prime_locked(prime_wts, other_wts);
+ 
+ 	if (trace_sched_pipeline_tasks_enabled()) {
+ 		for (i = 0; i < WALT_NR_CPUS; i++) {
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -902,24 +902,38 @@
+  * Prefer a free previous pipeline CPU, then the first free eligible one.
+  * Preserve the assigned CPU if every alternative is busy or unavailable.
+  */
++static bool walt_pipeline_wake_eligible(struct task_struct *p, int cpu,
++					bool manual)
++{
++	return walt_wake_cpu_eligible(p, cpu) &&
++	       (!manual || (cpu_online(cpu) && !task_reject_partialhalt_cpu(p, cpu)));
++}
++
+ static int walt_choose_pipeline_cpu(struct task_struct *p, int prev_cpu,
+ 				     int assigned_cpu)
+ {
++	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
++	bool manual = !READ_ONCE(sysctl_sched_heavy_nr) &&
++		      !READ_ONCE(sysctl_sched_pipeline_util_thres) &&
++		      (READ_ONCE(wts->low_latency) & WALT_LOW_LATENCY_PIPELINE_BIT) &&
++		      READ_ONCE(p->policy) == SCHED_NORMAL &&
++		      READ_ONCE(p->prio) >= MAX_RT_PRIO &&
++		      !is_migration_disabled(p);
+ 	int cpu;
+ 
+-	if (!walt_wake_cpu_eligible(p, assigned_cpu))
++	if (!walt_pipeline_wake_eligible(p, assigned_cpu, manual))
+ 		return -1;
+ 
+ 	if (!walt_pipeline_low_latency_task(READ_ONCE(cpu_rq(assigned_cpu)->curr)))
+ 		return assigned_cpu;
+ 
+-	if (prev_cpu != assigned_cpu && walt_wake_cpu_eligible(p, prev_cpu) &&
++	if (prev_cpu != assigned_cpu && walt_pipeline_wake_eligible(p, prev_cpu, manual) &&
+ 	    cpumask_test_cpu(prev_cpu, &cpus_for_pipeline) &&
+ 	    !walt_pipeline_low_latency_task(READ_ONCE(cpu_rq(prev_cpu)->curr)))
+ 		return prev_cpu;
+ 
+ 	for_each_cpu(cpu, &cpus_for_pipeline) {
+-		if (cpu == assigned_cpu || !walt_wake_cpu_eligible(p, cpu))
++		if (cpu == assigned_cpu || !walt_pipeline_wake_eligible(p, cpu, manual))
+ 			continue;
+ 
+ 		if (!walt_pipeline_low_latency_task(READ_ONCE(cpu_rq(cpu)->curr)))

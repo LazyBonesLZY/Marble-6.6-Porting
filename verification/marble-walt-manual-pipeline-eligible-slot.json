@@ -1,0 +1,59 @@
+{
+  "arm64": {
+    "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+    "config_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+    "external_import_and_definition_sets_unchanged": true,
+    "states": {
+      "pipeline-baseline": {
+        "external_definitions": 22,
+        "external_imports": 59,
+        "sha256": "38845c8694b8e0b0b33bb2b5116330cde245ab5c9620c9c774bbba5370d03f09"
+      },
+      "pipeline-candidate": {
+        "external_definitions": 22,
+        "external_imports": 59,
+        "sha256": "948155577e2fda5a08a0f10e0bcd45d29fed996bdc21a9077c9177b06978d049"
+      },
+      "walt_cfs-baseline": {
+        "external_definitions": 16,
+        "external_imports": 96,
+        "sha256": "2002454e801fcbd85dd4dfc1b6cbcfbbae4009431d8715c2ed9a2df010638040"
+      },
+      "walt_cfs-candidate": {
+        "external_definitions": 16,
+        "external_imports": 96,
+        "sha256": "849c695a435e16fb308419dd8cb06a33a2977a583a76fbc41fdd95e5303818f2"
+      }
+    }
+  },
+  "behavior": "Reassign a stale or empty hint only for a normal, non-boosted-to-RT, migration-eligible task in existing manual pipeline. Scan only the original rotation with up-to-date affinity, active/online/full and partial halt safeguards. Retain an eligible existing hint. Use the same guarded request on manual demotion and swap, and recheck before selecting a wake destination. With no eligible hint, return to ordinary WALT/CFS. Preserve automatic modes, native scheduling policy, core-control ownership, task flags, RT/DL, explicit affinity, proc ownership and runtime window rate.",
+  "host": {
+    "exact_c_test": "test-walt-manual-pipeline-slot.py",
+    "result": "66560 round-robin checks, 4096 whole assignment pairs, 108 re-hints recovered; 8 prime/thermal/lifecycle scenarios",
+    "subsystem": "Synthetic ordinary CPU state; no user or hardware access."
+  },
+  "native_patch_sha256": "de6050f81dcefdbfc8a8a0745ba398cbc24403d85806854c31de219b42ec5ee7",
+  "native_pre_and_post": {
+    "cfs_source_sha_after": "44f8fa40393c12b2441502ed0200f7b83e171db367d54797925712f7ebf46c8f",
+    "cfs_source_sha_before": "11716a56ef4a173bbb7b142d60a13c55bbd3ba243724a5f18acb09221d2b1d24",
+    "native_source_sha_after": "b5d66a977fc801f96ba69081ff1026e88d7111c8008455f9c4d9c47c9e924490",
+    "native_source_sha_before": "4e2f9d2397b092047079ffb9d63095b3c26591e60905e2551287e603c5beb20b"
+  },
+  "recipe_previous": "b849b5c9c4f5fc2a87d2f7aa66cc7c6e4cc0dfe5",
+  "runtime_evidence": {
+    "device_test": false,
+    "full_image_this_commit": false,
+    "full_sched_assist": false,
+    "new_oplus_nodes": 0,
+    "production_rom": false
+  },
+  "source_links": {
+    "donor_allowed_cpu_gate": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_assist/sa_pipeline.c",
+    "native_existing_control": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/kernel/sched/walt/sysctl.c",
+    "native_wake_consumer": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/kernel/sched/walt/walt_cfs.c",
+    "native_window_processing": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/kernel/sched/walt/pipeline.c",
+    "product": "https://github.com/OnePlusOSS/android_kernel_oneplus_sm8850/blob/d56830f69fa7cdda22716d65c8a7c89848938cf2/configs/canoe_perf.bzl#L447-L454"
+  },
+  "temporary_scope": "Unchanged Rootless 4 KiB Marble config and WALT owner.",
+  "trigger": "Existing 0644 /proc/sys/walt/sched_pipeline marks a task, with no explicit per-thread CPU argument. Native cpus_for_pipeline still owns allowed rotation. This is not the OnePlus pipeline_pids_cpus producer or its group/UX policy."
+}

@@ -143,6 +143,7 @@ rootless)
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-telemetry.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-fcc.patch"
     git -C src apply "$repo/patches/kernel/marble-walt-oplus-pipeline-retry.patch"
+    git -C src apply "$repo/patches/kernel/marble-walt-manual-pipeline-eligible-slot.patch"
     git -C src apply "$repo/patches/kernel/marble-mm-swap-out-skip-shadow.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-usb-cc-orientation.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-gauge-voltage.patch"
