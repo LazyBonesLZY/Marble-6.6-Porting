@@ -1,0 +1,55 @@
+{
+  "arm64_scoped": {
+    "base_recipe": "b849b5c9c4f5fc2a87d2f7aa66cc7c6e4cc0dfe5",
+    "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+    "config_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+    "device": false,
+    "full_image": false,
+    "import_delta": {
+      "dev_pm_opp_get_voltage": "0x61e2fc25",
+      "get_device": "0x4086151a",
+      "put_device": "0x9d753381",
+      "sysfs_create_group": "0xf45b77f0",
+      "sysfs_emit_at": "0x99f2d00a",
+      "sysfs_remove_group": "0x1312ecfe"
+    },
+    "read_only": true,
+    "removed_imports": [],
+    "scopes": {
+      "before": {
+        "AArch64_REL_SHA256": "df9e20d6342d082b1859570e77fc45bcd6941b19ed4e9b7bbf97a7a460293df3",
+        "extern_defs": 16,
+        "imports": 101
+      },
+      "disabled": {
+        "AArch64_REL_SHA256": "a7b818e082db9a851b2e820665a2fed95fa77a87665a8a019ac50de08453467e",
+        "extern_defs": 16,
+        "imports": 101
+      },
+      "enabled": {
+        "AArch64_REL_SHA256": "6a56120812383d15b3ca16d274fdf9831306e3abd2267a22debc6219d5e8d4ce",
+        "extern_defs": 16,
+        "imports": 107
+      }
+    },
+    "source": "bf40b980992501a6b5bd0f8ed3d7bd58d31167f65b2410f9582fa190bef1a3a3",
+    "source_6_6_pin": "828187e31c110a2b29df6927cf7e07aaaf287242"
+  },
+  "before_after": {
+    "exact_specialist_source": true,
+    "header_sha": "e5de36891468907e4b7841c78ce81e6b91953fe8ec98c9f5b293fb8d2eb54d8a",
+    "native_patch_sha": "eb4156275999edcba285b512ad5da7321a92994ae5c0d8b23f9386d9ccbb74d3",
+    "source_sha_after": "3f879b99560981ba75d4682f1b6b8e797c923ccaaf51cd0fb4757062ca9cabd7",
+    "source_sha_before": "bf40b980992501a6b5bd0f8ed3d7bd58d31167f65b2410f9582fa190bef1a3a3",
+    "tests": "2102 passing cases (real C header; OPP holes, missing lookup, bounds, lifecycle, DAC and formatting)."
+  },
+  "donor_scope": "Original OnePlus source and ABI, not proof this optional module is shipped in this SM8850 region or always consumed by target ColorOS.",
+  "donor_source": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/cpufreq_health/cpufreq_health.c",
+  "interface": "/sys/devices/system/cpu/cpu<first_related_cpu>/cpufreq_health/cpu_voltage",
+  "lifecycle": "Publish only when all actual slots have usable get/put OPPs; no incomplete or invented values. No regulator, clock, cpufreq policy or thermal change. Drop group and wait for active access before losing the OPP provider; never remove a preexisting owner. No Nova fragment change.",
+  "mode": "0444 (actual original read-only DAC; no write handler or change to SELinux)",
+  "native_producer": "QCOM cpufreq hardware driver reads voltages with the existing LUT and populates Linux OPPs. Same policy first related CPU as the original, reverse order, comma suffix, integer mV from exact OPP uV. It is a table, not measured voltage, frequency residency or an optimization.",
+  "project_config": "Rootless ABI fragment selects CONFIG_MARBLE_OPLUS_OCH_VOLTAGE when existing ARM_QCOM_CPUFREQ_HW and PM_OPP allow it. The vanilla kernel option remains default n.",
+  "recipe_previous": "58c38e8c2aacefb4e95a593c67e2391d7c29df56",
+  "validation": "Specialist and independent same-source 2102 GNU C UBSan cases; native ARM64 original/off/on single-driver objects. Six newly used dependencies exist in exact same baseline #50 symbol table. No whole release, real runtime load, or benchmark."
+}

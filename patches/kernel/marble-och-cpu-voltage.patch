@@ -1,0 +1,164 @@
+diff --git a/drivers/cpufreq/Kconfig.arm b/drivers/cpufreq/Kconfig.arm
+--- a/drivers/cpufreq/Kconfig.arm
++++ b/drivers/cpufreq/Kconfig.arm
+@@ -182,6 +182,14 @@
+ 	  The driver implements the cpufreq interface for this HW engine.
+ 	  Say Y if you want to support CPUFreq HW.
+ 
++config MARBLE_OPLUS_OCH_VOLTAGE
++	bool "Marble read-only OPlus operating-point voltage report"
++	depends on ARM64 && ARCH_QCOM && ARM_QCOM_CPUFREQ_HW != n && PM_OPP
++	help
++	  Export a read-only cpu_voltage table from valid native QCOM OPPs
++	  under the first CPU device of each policy. This does not report the
++	  voltage currently applied or change clock, regulator or thermal limits.
++
+ config ARM_QCOM_CPUFREQ_HW_DEBUG
+ 	tristate "QCOM CPUFreq HW debug"
+ 	depends on ARM_QCOM_CPUFREQ_HW
+diff --git a/drivers/cpufreq/qcom-cpufreq-och-voltage.h b/drivers/cpufreq/qcom-cpufreq-och-voltage.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/cpufreq/qcom-cpufreq-och-voltage.h
+@@ -0,0 +1,94 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * OPlus OCH cpu_voltage read ABI (cpufreq_health/cpufreq_health.c), backed
++ * by the OPPs populated from the Qualcomm frequency/voltage LUT on Marble.
++ * No second hardware access, governor, voltage vote or policy constraint.
++ */
++#ifndef _QCOM_CPUFREQ_OCH_VOLTAGE_H
++#define _QCOM_CPUFREQ_OCH_VOLTAGE_H
++
++struct marble_och_voltage {
++	struct device *parent;
++	struct device_attribute attr;
++	struct attribute *attrs[2];
++	struct attribute_group group;
++	unsigned int count;
++	unsigned int mv[LUT_MAX_ENTRIES];
++};
++
++static ssize_t marble_och_voltage_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	const struct marble_och_voltage *v =
++		container_of(attr, struct marble_och_voltage, attr);
++	unsigned int i = v->count;
++	ssize_t n = 0;
++
++	BUILD_BUG_ON(LUT_MAX_ENTRIES * (10 + 1) >= PAGE_SIZE);
++	/* Donor iterates in reverse table order, with a trailing comma, no LF. */
++	while (i)
++		n += sysfs_emit_at(buf, n, "%u,", v->mv[--i]);
++	return n;
++}
++
++static void marble_och_voltage_register(struct marble_och_voltage *v,
++					struct cpufreq_policy *policy)
++{
++	const struct cpufreq_frequency_table *entry;
++	struct device *parent;
++	unsigned int count = 0;
++
++	if (v->parent || !policy->freq_table || cpumask_empty(policy->related_cpus))
++		return;
++	parent = get_device(get_cpu_device(cpumask_first(policy->related_cpus)));
++	if (!parent)
++		return;
++
++	cpufreq_for_each_entry(entry, policy->freq_table) {
++		struct dev_pm_opp *opp;
++		unsigned long mv;
++
++		if (count == ARRAY_SIZE(v->mv))
++			goto out;
++		/* Do not invent a zero voltage, or silently renumber a sparse table. */
++		if (entry->frequency == CPUFREQ_ENTRY_INVALID || !entry->frequency)
++			goto out;
++		opp = dev_pm_opp_find_freq_exact(parent,
++				(unsigned long)entry->frequency * HZ_PER_KHZ, true);
++		if (IS_ERR(opp))
++			goto out;
++		mv = dev_pm_opp_get_voltage(opp) / 1000;
++		dev_pm_opp_put(opp);
++		if (!mv || mv > U32_MAX)
++			goto out;
++		v->mv[count++] = mv;
++	}
++	if (!count)
++		goto out;
++	v->count = count;
++	v->attr.attr.name = "cpu_voltage";
++	v->attr.attr.mode = 0444;
++	v->attr.show = marble_och_voltage_show;
++	sysfs_attr_init(&v->attr.attr);
++	v->attrs[0] = &v->attr.attr;
++	v->attrs[1] = NULL;
++	v->group.name = "cpufreq_health";
++	v->group.attrs = v->attrs;
++	if (!sysfs_create_group(&parent->kobj, &v->group)) {
++		v->parent = parent;
++		return;
++	}
++out:
++	put_device(parent);
++}
++
++static void marble_och_voltage_remove(struct marble_och_voltage *v)
++{
++	if (!v->parent)
++		return;
++	/* Deactivation drains active reads before backing storage can go away. */
++	sysfs_remove_group(&v->parent->kobj, &v->group);
++	put_device(v->parent);
++	v->parent = NULL;
++}
++#endif
+diff --git a/drivers/cpufreq/qcom-cpufreq-hw.c b/drivers/cpufreq/qcom-cpufreq-hw.c
+--- a/drivers/cpufreq/qcom-cpufreq-hw.c
++++ b/drivers/cpufreq/qcom-cpufreq-hw.c
+@@ -61,6 +61,10 @@
+ 	bool perf_lock_support;
+ };
+ 
++#ifdef CONFIG_MARBLE_OPLUS_OCH_VOLTAGE
++#include "qcom-cpufreq-och-voltage.h"
++#endif
++
+ struct qcom_cpufreq_data {
+ 	void __iomem *base;
+ 	void __iomem *pdmem_base;
+@@ -83,6 +87,9 @@
+ 	bool per_core_dcvs;
+ 	unsigned long dcvsh_freq_limit;
+ 	struct device_attribute freq_limit_attr;
++#ifdef CONFIG_MARBLE_OPLUS_OCH_VOLTAGE
++	struct marble_och_voltage och_voltage;
++#endif
+ };
+ 
+ static unsigned long cpu_hw_rate, xo_rate;
+@@ -807,6 +814,12 @@
+ {
+ 	struct device *cpu_dev = get_cpu_device(policy->cpu);
+ 
++#ifdef CONFIG_MARBLE_OPLUS_OCH_VOLTAGE
++	struct qcom_cpufreq_data *data = policy->driver_data;
++
++	if (data)
++		marble_och_voltage_remove(&data->och_voltage);
++#endif
+ 	qcom_cpufreq_hw_lmh_exit(policy->driver_data);
+ 	dev_pm_opp_remove_all_dynamic(cpu_dev);
+ 	dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
+@@ -821,6 +834,9 @@
+ 
+ 	if (data->throttle_irq >= 0)
+ 		enable_irq(data->throttle_irq);
++#ifdef CONFIG_MARBLE_OPLUS_OCH_VOLTAGE
++	marble_och_voltage_register(&data->och_voltage, policy);
++#endif
+ }
+ 
+ static struct freq_attr *qcom_cpufreq_hw_attr[] = {
