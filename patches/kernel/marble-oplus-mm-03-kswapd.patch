@@ -1,0 +1,176 @@
+diff --git a/mm/oplus_reclaim.c b/mm/oplus_reclaim.c
+index 51fb013..84c9f43 100644
+--- a/mm/oplus_reclaim.c
++++ b/mm/oplus_reclaim.c
+@@ -4,7 +4,9 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/mm.h>
++#include <linux/memory_hotplug.h>
+ #include <linux/proc_fs.h>
++#include <linux/security.h>
+ #include <linux/seq_file.h>
+ #include <linux/seqlock.h>
+ #include <linux/swap.h>
+@@ -105,7 +107,7 @@ static int para_set(char *str)
+ 	if (!str || kstrtouint(str, 0, &val) || val > MAX_SWAPPINESS)
+ 		return -EINVAL;
+ 	if (!strcmp(key, "vm_swappiness"))
+-		WRITE_ONCE(sysctl_marble_kswapd_swappiness, val);
++		WRITE_ONCE(vm_swappiness, val);
+ 	else if (!strcmp(key, "direct_swappiness"))
+ 		WRITE_ONCE(oplus_direct_swappiness, val);
+ 	else if (!strcmp(key, "swapd_swappiness"))
+@@ -131,6 +133,97 @@ static int alloc_adjust_set(char *str)
+ 	return 0;
+ }
+ 
++/* Keep a local start per invocation, never a shared start slot per order. */
++atomic_t oplus_load_epoch = ATOMIC_INIT(0);
++static atomic64_t order_ns[NR_PAGE_ORDERS];
++
++void oplus_account_kswapd(unsigned int order, int epoch, u64 start)
++{
++	u64 end = READ_ONCE(current->stime);
++
++	if (order < NR_PAGE_ORDERS && end > start &&
++	    epoch == atomic_read(&oplus_load_epoch))
++		atomic64_add(end - start, &order_ns[order]);
++}
++
++static int load_show(struct seq_file *m, void *v)
++{
++	int i;
++
++	if (!(atomic_read(&oplus_load_epoch) & 1)) {
++		seq_puts(m, "0\n");
++		return 0;
++	}
++	seq_puts(m, "order\t runtime(ms)\n");
++	for (i = 0; i < NR_PAGE_ORDERS; i++)
++		seq_printf(m, "%d\t %llu\n", i,
++			   div_u64(atomic64_read(&order_ns[i]), NSEC_PER_MSEC));
++	return 0;
++}
++
++static int load_set(char *str)
++{
++	unsigned int val;
++	int old;
++
++	if (kstrtouint(str, 10, &val) || val > 1)
++		return -EINVAL;
++	/* Drop samples spanning a disable/re-enable, but retain prior totals. */
++	old = atomic_read(&oplus_load_epoch);
++	while ((old & 1) != val && !atomic_try_cmpxchg(&oplus_load_epoch, &old, old + 1))
++		cpu_relax();
++	return 0;
++}
++
++/* Marble is non-NUMA. Use the real node-0 task, not a comm or a cached PID. */
++static int kswapd_nice_show(struct seq_file *m, void *v)
++{
++	pg_data_t *pgdat = NODE_DATA(0);
++
++	if (!pgdat)
++		return -ENODEV;
++	pgdat_kswapd_lock(pgdat);
++	if (pgdat->kswapd)
++		seq_printf(m, "pid=%d nice=%d \n", task_pid_vnr(pgdat->kswapd),
++			   task_nice(pgdat->kswapd));
++	else
++		seq_puts(m, "pid=-1 nice=0 \n");
++	pgdat_kswapd_unlock(pgdat);
++	return 0;
++}
++
++static int kswapd_nice_set(char *str)
++{
++	pg_data_t *pgdat = NODE_DATA(0);
++	struct task_struct *task;
++	int nice, ret;
++
++	if (!capable(CAP_SYS_NICE))
++		return -EPERM;
++	if (kstrtoint(str, 10, &nice) || nice < -3 || nice > 3)
++		return -EINVAL;
++	if (!pgdat)
++		return -ENODEV;
++
++	pgdat_kswapd_lock(pgdat);
++	task = pgdat->kswapd;
++	if (!task) {
++		ret = -ESRCH;
++	} else if (READ_ONCE(task->policy) != SCHED_NORMAL ||
++		   task_nice(task) < -3 || task_nice(task) > 3) {
++		ret = -EBUSY;
++	} else {
++		ret = security_task_setnice(task, nice);
++		if (!ret) {
++			set_user_nice(task, nice);
++			if (task_nice(task) != nice)
++				ret = -EAGAIN;
++		}
++	}
++	pgdat_kswapd_unlock(pgdat);
++	return ret;
++}
++
+ struct reclaim_control {
+ 	const char *name;
+ 	umode_t mode;
+@@ -139,6 +232,8 @@ struct reclaim_control {
+ };
+ 
+ static struct reclaim_control controls[] = {
++	{ "kswapd_nice", 0660, kswapd_nice_show, kswapd_nice_set },
++	{ "kswapd_load_stat", 0660, load_show, load_set },
+ 	{ "alloc_adjust_ctrl", 0660, alloc_adjust_show, alloc_adjust_set },
+ 	{ "swappiness_para", 0644, para_show, para_set },
+ 	{ "dynamic_swappiness", 0644, dynamic_show, dynamic_set },
+diff --git a/mm/oplus_reclaim.h b/mm/oplus_reclaim.h
+index 05ebc0b..2aa8f6f 100644
+--- a/mm/oplus_reclaim.h
++++ b/mm/oplus_reclaim.h
+@@ -6,6 +6,8 @@ extern int sysctl_marble_kswapd_swappiness;
+ extern int oplus_direct_swappiness;
+ 
+ #if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++extern atomic_t oplus_load_epoch;
++void oplus_account_kswapd(unsigned int order, int epoch, u64 start);
+ int oplus_kswapd_swappiness(int base);
+ #else
+ static inline int oplus_kswapd_swappiness(int base)
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 9ad5e50..957c0ef 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -8354,6 +8354,10 @@ static int kswapd(void *p)
+ 	atomic_set(&pgdat->nr_writeback_throttled, 0);
+ 	for ( ; ; ) {
+ 		bool ret;
++#if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++		int epoch;
++		u64 start;
++#endif
+ 
+ 		alloc_order = reclaim_order = READ_ONCE(pgdat->kswapd_order);
+ 		highest_zoneidx = kswapd_highest_zoneidx(pgdat,
+@@ -8393,8 +8397,17 @@ kswapd_try_sleep:
+ 						alloc_order);
+ 		trace_android_rvh_vmscan_kswapd_wake(pgdat->node_id, highest_zoneidx,
+ 						alloc_order);
++#if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++		epoch = atomic_read(&oplus_load_epoch);
++		if (epoch & 1)
++			start = READ_ONCE(current->stime);
++#endif
+ 		reclaim_order = balance_pgdat(pgdat, alloc_order,
+ 						highest_zoneidx);
++#if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++		if (epoch & 1)
++			oplus_account_kswapd(alloc_order, epoch, start);
++#endif
+ 		trace_android_rvh_vmscan_kswapd_done(pgdat->node_id, highest_zoneidx,
+ 						alloc_order, reclaim_order);
+ 		trace_android_vh_vmscan_kswapd_done(pgdat->node_id, highest_zoneidx,

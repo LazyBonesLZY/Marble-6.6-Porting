@@ -1,0 +1,881 @@
+diff --git a/include/linux/marble_sa.h b/include/linux/marble_sa.h
+new file mode 100644
+index 000000000..ed8da7cb2
+--- /dev/null
++++ b/include/linux/marble_sa.h
+@@ -0,0 +1,67 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_MARBLE_SA_H
++#define _LINUX_MARBLE_SA_H
++
++#include <linux/sched.h>
++#include <linux/sched/walt.h>
++
++#ifdef CONFIG_MARBLE_SA_CORE
++/* Values exchanged with ColorOS. Not the native WALT low_latency bits. */
++#define MSA_LIGHT	BIT(0)
++#define MSA_HEAVY	BIT(1)
++#define MSA_ANIMATOR	BIT(2)
++#define MSA_LISTPICK	BIT(3)
++#define MSA_TYPES	GENMASK(3, 0)
++#define MSA_SWIFT	BIT(14)
++#define MSA_PRIO	GENMASK(31, 24)
++#define MSA_AUDIO	BIT(6)
++#define MSA_LAUNCH	BIT(0)
++#define MSA_SLIDE	BIT(1)
++#define MSA_CAMERA	BIT(2)
++#define MSA_ANIM_START	BIT(3)
++#define MSA_ANIM	BIT(4)
++#define MSA_INPUT	BIT(5)
++#define MSA_LAUNCHER_SI BIT(6)
++
++struct marble_sa_policy {
++	u32 enabled, scene, audio_enable, audio_status, audio_threshold;
++	struct pid __rcu *top, *audio;
++};
++extern struct marble_sa_policy marble_sa;
++
++static inline struct walt_task_struct *marble_sa_wts(struct task_struct *p)
++{
++	return (struct walt_task_struct *)p->android_vendor_data1;
++}
++
++static inline bool marble_sa_normal(struct task_struct *p)
++{
++	return READ_ONCE(p->policy) == SCHED_NORMAL && READ_ONCE(p->prio) >= MAX_RT_PRIO &&
++	       !(READ_ONCE(p->flags) & (PF_KTHREAD | PF_EXITING));
++}
++
++/* Application hints never grant block priority or a Binder donation. */
++static inline u32 marble_sa_system_ux(struct walt_task_struct *wts)
++{
++	u32 ux = READ_ONCE(wts->sa_ux);
++	u32 pipe = READ_ONCE(wts->sa_pipe);
++
++	if (pipe)
++		ux = pipe & (MSA_PRIO | MSA_TYPES);
++	if ((READ_ONCE(wts->sa_im) & MSA_AUDIO) && READ_ONCE(marble_sa.audio_enable))
++		ux |= MSA_SWIFT;
++	return ux;
++}
++
++static inline bool marble_sa_task_ux(struct task_struct *p)
++{
++	return READ_ONCE(marble_sa.enabled) && marble_sa_normal(p) &&
++	       (marble_sa_system_ux(marble_sa_wts(p)) & (MSA_TYPES | MSA_SWIFT));
++}
++
++bool marble_walt_sa_ready(void);
++void marble_walt_sa_refresh(struct task_struct *p);
++#else
++static inline bool marble_sa_task_ux(struct task_struct *p) { return false; }
++#endif
++#endif
+diff --git a/include/linux/sched/walt.h b/include/linux/sched/walt.h
+index a9be42e37..4b2345089 100644
+--- a/include/linux/sched/walt.h
++++ b/include/linux/sched/walt.h
+@@ -170,6 +170,10 @@ struct walt_task_struct {
+ 	atomic_t			event_windows;
+ 	u32				binder_sync_ux_id;
+ 	bool				binder_legacy_ux;
++#ifdef CONFIG_MARBLE_SA_CORE
++	/* Separate owners; do not clear native Xiaomi tags on a UX reset. */
++	u32				sa_ux, sa_app_ux, sa_im, sa_app_im, sa_pipe;
++#endif
+ };
+ 
+ #define wts_to_ts(wts) ({ \
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+index a07833097..c753f91de 100644
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -35,3 +35,4 @@ obj-y += build_utility.o
+ obj-$(CONFIG_OPLUS_JANK_CPU_LOAD) += oplus_jank_load.o
+ obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
+ obj-$(CONFIG_SCHED_WALT) += walt/
++obj-$(CONFIG_MARBLE_SA_CORE) += marble_sa_core.o
+diff --git a/kernel/sched/marble_sa_core.c b/kernel/sched/marble_sa_core.c
+new file mode 100644
+index 000000000..9717c05c2
+--- /dev/null
++++ b/kernel/sched/marble_sa_core.c
+@@ -0,0 +1,7 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Non-modular readers (including block I/O) must not depend on a .ko. */
++#include <linux/export.h>
++#include <linux/marble_sa.h>
++
++struct marble_sa_policy marble_sa;
++EXPORT_SYMBOL_GPL(marble_sa);
+diff --git a/kernel/sched/walt/Kconfig b/kernel/sched/walt/Kconfig
+index 4157dffa0..0644bc7f7 100644
+--- a/kernel/sched/walt/Kconfig
++++ b/kernel/sched/walt/Kconfig
+@@ -39,3 +39,15 @@ config SCHED_CONSERVATIVE_BOOST_LPM_BIAS
+ 	  will not enter low power mode for a hysteresis time period,
+ 	  which can be configured from userspace.
+ endmenu
++
++config MARBLE_SA_CORE
++	bool
++
++config OPLUS_FEATURE_SCHED_ASSIST
++	tristate "OPlus sched_assist for the Marble WALT scheduler"
++	depends on ARM64 && SCHED_WALT && PROC_FS && ANDROID_VENDOR_HOOKS
++	select MARBLE_SA_CORE
++	help
++	  Provide the ColorOS UX control ABI. The existing Qualcomm scheduler
++	  owns placement, timeslices, task lifetime and thermal exclusions.
++	  The control module is optional; until loaded all new hints are off.
+diff --git a/kernel/sched/walt/Makefile b/kernel/sched/walt/Makefile
+index 5ca1950c4..052d1e10e 100644
+--- a/kernel/sched/walt/Makefile
++++ b/kernel/sched/walt/Makefile
+@@ -8,3 +8,5 @@ sched-walt-$(CONFIG_SCHED_WALT) := walt.o boost.o sched_avg.o walt_halt.o core_c
+ 
+ obj-$(CONFIG_SCHED_WALT_DEBUG) += sched-walt-debug.o
+ sched-walt-debug-$(CONFIG_SCHED_WALT_DEBUG) := walt_debug.o preemptirq_long.o
++
++obj-$(CONFIG_OPLUS_FEATURE_SCHED_ASSIST) += oplus_bsp_sched_assist.o
+diff --git a/kernel/sched/walt/marble_sa_abi.h b/kernel/sched/walt/marble_sa_abi.h
+new file mode 100644
+index 000000000..a8f313f16
+--- /dev/null
++++ b/kernel/sched/walt/marble_sa_abi.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* ColorOS control words: sched_assist/{sa_sysfs,sa_priority,sa_pipeline}.c */
++#define MSA_SET		BIT(7)
++#define MSA_RESET	BIT(8)
++#define MSA_SET_PRIO	BIT(9)
++#define MSA_PRIO_MAX	10
++#define MSA_SLOTS	6
++
++static int msa_update_ux(u32 old, u32 value, bool ioctl, u32 *next)
++{
++	u32 prio = old & MSA_PRIO, types = old & MSA_TYPES;
++	u32 mask = value & MSA_TYPES;
++
++	if ((value & ~(MSA_TYPES | MSA_PRIO | MSA_SET | MSA_RESET | MSA_SET_PRIO)) ||
++	    (value >> 24) > MSA_PRIO_MAX || (!ioctl && (value & MSA_RESET)))
++		return -EINVAL;
++	if (value & MSA_SET_PRIO)
++		prio = value & MSA_PRIO;
++	if (value & MSA_RESET) {
++		types = mask;
++	} else if (value & MSA_SET) {
++		if (!ioctl)
++			prio |= value & MSA_PRIO;
++		types = (mask || !ioctl) ? types | mask : 0;
++	} else if (ioctl && (value & MSA_SET_PRIO)) {
++		if (!types)
++			return -EPERM;
++	} else if (!value && !ioctl) {
++		types &= MSA_ANIMATOR;
++		prio = 0;
++	} else {
++		types = mask ? types & ~mask : 0;
++	}
++	if ((prio >> 24) > MSA_PRIO_MAX)
++		return -EINVAL;
++	*next = prio | types;
++	return 0;
++}
++
++static int msa_update_im(u32 old, int value, bool app, u32 *next)
++{
++	int bit = value > 64 ? value - 64 : value;
++	u32 allowed = MSA_AUDIO | BIT(1) | BIT(3) | BIT(4) | BIT(5) | BIT(8) | BIT(18);
++
++	if (bit <= 0 || bit > 18 || !(allowed & BIT(bit)))
++		return -EOPNOTSUPP;
++	if (app && BIT(bit) != MSA_AUDIO)
++		return -EPERM;
++	*next = value > 64 ? old & ~BIT(bit) : old | BIT(bit);
++	return 0;
++}
++
++static int msa_pipe_word(int code, unsigned int cpus, u32 *word)
++{
++	u32 ux = (5U << 24) | MSA_HEAVY;
++	int cpu = code;
++
++	if (code == -3 || code > 300) {
++		ux = (10U << 24) | MSA_LIGHT;
++		cpu = code == -3 ? -1 : code - 300;
++	} else if (code == -2 || code > 200) {
++		ux = (6U << 24) | MSA_LIGHT;
++		cpu = code == -2 ? -1 : code - 200;
++	}
++	if (cpu != -1 && (cpu <= 0 || cpu >= cpus || cpu >= WALT_NR_CPUS))
++		return -EINVAL;
++	*word = ux | ((cpu + 1) << 8);
++	return 0;
++}
++
++static u32 msa_scene_change(u32 old, u32 value)
++{
++	if (!value)
++		return 0;
++	return value & MSA_SET ? old | (value & ~MSA_SET) : old & ~value;
++}
+diff --git a/kernel/sched/walt/marble_sa_walt.h b/kernel/sched/walt/marble_sa_walt.h
+new file mode 100644
+index 000000000..19e600dfa
+--- /dev/null
++++ b/kernel/sched/walt/marble_sa_walt.h
+@@ -0,0 +1,71 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Included only by WALT, after its native admission and topology helpers. */
++#ifdef CONFIG_MARBLE_SA_CORE
++static bool msa_group(struct task_struct *p, struct pid __rcu **slot)
++{
++	struct pid *id;
++	bool match;
++
++	rcu_read_lock();
++	id = rcu_dereference(*slot);
++	match = id && id == task_tgid(p);
++	rcu_read_unlock();
++	return match;
++}
++
++static bool msa_wake_idle(struct task_struct *p)
++{
++	struct walt_task_struct *wts = marble_sa_wts(p);
++	u32 scene, ux, im;
++	bool top;
++
++	if (!READ_ONCE(marble_sa.enabled) || !marble_sa_normal(p))
++		return false;
++	im = READ_ONCE(wts->sa_im);
++	ux = marble_sa_system_ux(wts);
++	if (!ux && !im && !READ_ONCE(wts->sa_app_ux) && !READ_ONCE(wts->sa_app_im))
++		return false;
++	scene = READ_ONCE(marble_sa.scene);
++	top = task_in_related_thread_group(p) || msa_group(p, &marble_sa.top);
++	/* App hints are local to foreground/audio groups and never create MVP. */
++	if (READ_ONCE(marble_sa.audio_enable) &&
++	    task_util(p) <= READ_ONCE(marble_sa.audio_threshold) &&
++	    ((im & MSA_AUDIO) || ((READ_ONCE(wts->sa_app_im) & MSA_AUDIO) &&
++	     (top || msa_group(p, &marble_sa.audio)))))
++		return true;
++	if (top && (READ_ONCE(wts->sa_app_ux) & MSA_TYPES))
++		return true;
++	if ((scene & MSA_CAMERA) && ((ux & MSA_LISTPICK) || (im & BIT(5))))
++		return true;
++	if ((scene & (MSA_ANIM | MSA_ANIM_START | MSA_SLIDE | MSA_LAUNCHER_SI)) &&
++	    (im & (BIT(1) | BIT(3) | BIT(8) | BIT(18))))
++		return true;
++	if (top && (scene & (MSA_LAUNCH | MSA_INPUT)) &&
++	    ((ux & (MSA_HEAVY | MSA_ANIMATOR)) || (im & (BIT(4) | BIT(18)))))
++		return true;
++	return (ux & (MSA_LIGHT | MSA_ANIMATOR)) ||
++	       ((ux & MSA_TYPES) && (ux >> 24) >= 5);
++}
++
++/* A preference, never an affinity change or an unconditional migration. */
++static int msa_pipeline_idle_cpu(struct task_struct *p, struct find_best_target_env *env)
++{
++	struct walt_task_struct *wts = marble_sa_wts(p);
++	int cpu;
++
++	if (!READ_ONCE(marble_sa.enabled) || !READ_ONCE(wts->sa_pipe))
++		return -1;
++	cpu = ((READ_ONCE(wts->sa_pipe) >> 8) & 0xff) - 1;
++	if (cpu < 0 || cpu >= nr_cpu_ids || cpu >= WALT_NR_CPUS ||
++	    !marble_sa_normal(p) || is_migration_disabled(p) ||
++	    walt_pipeline_low_latency_task(p) || env->strict_max ||
++	    !cpumask_test_cpu(cpu, p->cpus_ptr) || !cpu_online(cpu) ||
++	    cpu_partial_halted(cpu) || !available_idle_cpu(cpu) ||
++	    capacity_orig_of(cpu) < capacity_orig_of(env->start_cpu) ||
++	    !task_fits_max(p, cpu) || __cpu_overutilized(cpu, uclamp_task_util(p)) ||
++	    walt_should_reject_fbt_cpu(&per_cpu(walt_rq, cpu), p, cpu,
++				       env->order_index, env))
++		return -1;
++	return cpu;
++}
++#endif
+diff --git a/kernel/sched/walt/oplus_bsp_sched_assist.c b/kernel/sched/walt/oplus_bsp_sched_assist.c
+new file mode 100644
+index 000000000..d88ea4fff
+--- /dev/null
++++ b/kernel/sched/walt/oplus_bsp_sched_assist.c
+@@ -0,0 +1,450 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Marble control plane for the OnePlus SM8850 sched_assist ABI.
++ * Derived from the GPL-2.0-only OPlus sa_sysfs.c and sa_pipeline.c interfaces.
++ * All scheduling is performed by sched-walt; never install a second picker.
++ */
++#include <linux/compat.h>
++#include <linux/capability.h>
++#include <linux/cred.h>
++#include <linux/marble_sa.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pid.h>
++#include <linux/proc_fs.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/uaccess.h>
++#include "marble_sa_abi.h"
++
++#define CMD_UX_READ	_IOR(0x27, 0, int[2])
++#define CMD_UX_WRITE	_IOW(0x27, 1, int[3])
++#define MSA_SYSTEM	KUIDT_INIT(1000)
++
++static struct task_struct *msa_task(int tid);
++static int msa_permission(struct task_struct *p, bool app);
++
++
++enum msa_entry {
++	ENABLE, SCENE, UX, UX_APP, IM, IM_APP, IMPORTANT, PIPELINE,
++	AUDIO_ENABLE, AUDIO_STATUS, AUDIO_THRESHOLD,
++	FRAME_CTRL, FRAME_INFO, GAME_OPT, GAME_ENABLE, HMBIRD_ENABLE, HMBIRD_PROPERTY, CFBT_BOOST,
++};
++
++static int msa_pid_value(int pid, u32 ux, u32 pipe, bool clear)
++{
++	struct task_struct *p = msa_task(pid);
++	struct walt_task_struct *wts;
++	int ret;
++
++	if (!p)
++		return -ESRCH;
++	ret = msa_permission(p, false);
++	if (!ret) {
++		wts = marble_sa_wts(p);
++		if (clear) {
++			WRITE_ONCE(wts->sa_ux, 0);
++			WRITE_ONCE(wts->sa_pipe, 0);
++		} else {
++			if (ux)
++				WRITE_ONCE(wts->sa_ux, ux);
++			if (pipe)
++				WRITE_ONCE(wts->sa_pipe, pipe);
++		}
++		marble_walt_sa_refresh(p);
++	}
++	put_task_struct(p);
++	return ret;
++}
++
++static const char * const names[] = {
++	[ENABLE] = "sched_assist_enabled", [SCENE] = "sched_assist_scene",
++	[UX] = "ux_task", [UX_APP] = "ux_task_app", [IM] = "im_flag",
++	[IM_APP] = "im_flag_app", [IMPORTANT] = "sched_impt_task",
++	[PIPELINE] = "pipeline_pids_cpus", [AUDIO_ENABLE] = "enable",
++	[AUDIO_STATUS] = "status", [AUDIO_THRESHOLD] = "threshold_util",
++};
++
++static DEFINE_MUTEX(msa_lock);
++static struct pid *selected[2];
++static bool launcher;
++
++static enum msa_entry msa_entry(struct file *f)
++{
++	return (unsigned long)pde_data(file_inode(f));
++}
++
++static bool msa_privileged(void)
++{
++	kuid_t uid = current_uid();
++
++	return uid_eq(uid, GLOBAL_ROOT_UID) || uid_eq(uid, MSA_SYSTEM) || capable(CAP_SYS_NICE);
++}
++
++static int msa_permission(struct task_struct *p, bool app)
++{
++	unsigned int uid = __kuid_val(current_uid()) % 100000;
++
++	if (!p || !pid_alive(p) || (READ_ONCE(p->flags) & (PF_KTHREAD | PF_EXITING)))
++		return -ESRCH;
++	if (!app)
++		return msa_privileged() ? 0 : -EPERM;
++	if (uid != 1000 && (uid < 10000 || uid > 19999))
++		return -EPERM;
++	return same_thread_group(p, current) && uid_eq(task_uid(p), current_uid()) ? 0 : -EPERM;
++}
++
++static struct task_struct *msa_task(int tid)
++{
++	struct pid *id;
++	struct task_struct *p;
++
++	if (tid <= 0)
++		return NULL;
++	id = find_get_pid(tid);
++	p = get_pid_task(id, PIDTYPE_PID);
++	put_pid(id);
++	return p;
++}
++
++static u32 msa_visible_ux(struct walt_task_struct *wts)
++{
++	u32 value = marble_sa_system_ux(wts);
++	u32 app = READ_ONCE(wts->sa_app_ux);
++
++	if (!(value & (MSA_TYPES | MSA_SWIFT)))
++		value = app;
++	else
++		value |= app & MSA_TYPES;
++	return value & (MSA_TYPES | MSA_SWIFT) ? value : 0;
++}
++
++/* Caller owns a task reference and serializes updates under msa_lock. */
++static int msa_update(struct task_struct *p, enum msa_entry entry, int val, bool ioctl)
++{
++	struct walt_task_struct *wts = marble_sa_wts(p);
++	bool app = entry == UX_APP || entry == IM_APP;
++	u32 *field, next;
++	int ret;
++
++	if (entry == UX || entry == UX_APP) {
++		field = app ? &wts->sa_app_ux : &wts->sa_ux;
++		ret = msa_update_ux(READ_ONCE(*field), val, ioctl, &next);
++	} else {
++		field = app ? &wts->sa_app_im : &wts->sa_im;
++		ret = msa_update_im(READ_ONCE(*field), val, app, &next);
++	}
++	if (ret)
++		return ret;
++	if (READ_ONCE(*field) != next) {
++		WRITE_ONCE(*field, next);
++		if (!app)
++			marble_walt_sa_refresh(p);
++	}
++	return ioctl ? next : 0;
++}
++
++static long msa_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
++{
++	enum msa_entry entry = msa_entry(f);
++	struct task_struct *p;
++	int args[3], ret;
++
++	if ((entry != UX && entry != UX_APP) || (cmd != CMD_UX_READ && cmd != CMD_UX_WRITE))
++		return -ENOTTY;
++	if (copy_from_user(args, (void __user *)arg, _IOC_SIZE(cmd)))
++		return -EFAULT;
++	if (!marble_walt_sa_ready())
++		return -EAGAIN;
++	p = msa_task(args[1]);
++	if (!p)
++		return -ESRCH;
++	mutex_lock(&msa_lock);
++	ret = msa_permission(p, entry == UX_APP);
++	if (!ret && (args[0] <= 0 || task_tgid_vnr(p) != args[0]))
++		ret = -EINVAL;
++	if (!ret)
++		ret = cmd == CMD_UX_READ ? msa_visible_ux(marble_sa_wts(p)) :
++			msa_update(p, entry, args[2], true);
++	mutex_unlock(&msa_lock);
++	put_task_struct(p);
++	/* The donor returns the state as the syscall result, not via copy_to_user. */
++	return ret;
++}
++
++#ifdef CONFIG_COMPAT
++static long msa_compat_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
++{
++	return msa_ioctl(f, cmd, (unsigned long)compat_ptr(arg));
++}
++#endif
++
++static char *msa_token(char **str)
++{
++	char *word;
++
++	do {
++		word = strsep(str, " \t\n");
++	} while (word && !*word);
++	return word;
++}
++
++static int msa_number(char **str, int *value)
++{
++	char *word = msa_token(str);
++
++	return word ? kstrtoint(word, 10, value) : -EINVAL;
++}
++
++static int msa_role(char *op, int nr)
++{
++	struct pid __rcu **slot;
++	struct pid *old, *id = NULL;
++	struct task_struct *p;
++
++	if (!strcmp(op, "fg") || !strcmp(op, "fgLauncher"))
++		slot = &marble_sa.top;
++	else if (!strcmp(op, "au"))
++		slot = &marble_sa.audio;
++	else
++		return -EINVAL;
++	if (nr) {
++		p = msa_task(nr);
++		if (!p)
++			return -ESRCH;
++		if (!msa_permission(p, false) && thread_group_leader(p))
++			id = get_task_pid(p, PIDTYPE_TGID);
++		put_task_struct(p);
++		if (!id)
++			return -EINVAL;
++	}
++	if (slot == &marble_sa.top)
++		launcher = nr && !strcmp(op, "fgLauncher");
++	old = rcu_replace_pointer(*slot, id, lockdep_is_held(&msa_lock));
++	if (old) {
++		synchronize_rcu();
++		put_pid(old);
++	}
++	return 0;
++}
++
++static int msa_command(struct file *f, enum msa_entry entry, char *buf)
++{
++	struct task_struct *p;
++	int tid, value, ret;
++	char *op = msa_token(&buf);
++
++	if (!op || msa_number(&buf, &tid) || tid < 0)
++		return -EINVAL;
++	if (entry == IMPORTANT)
++		return msa_token(&buf) ? -EINVAL : msa_role(op, tid);
++	p = msa_task(tid);
++	if (!p)
++		return -ESRCH;
++	ret = msa_permission(p, entry == IM_APP);
++	if (ret)
++		goto out;
++	if (!strcmp(op, "r") && !msa_token(&buf)) {
++		struct pid **sel = entry == IM_APP ? (struct pid **)&f->private_data :
++			&selected[entry == IM];
++
++		put_pid(*sel);
++		*sel = get_task_pid(p, PIDTYPE_PID);
++	} else if (!strcmp(op, "p") && !msa_number(&buf, &value) && !msa_token(&buf)) {
++		ret = msa_update(p, entry, value, false);
++	} else {
++		ret = -EINVAL;
++	}
++out:
++	put_task_struct(p);
++	return ret;
++}
++
++static ssize_t msa_read(struct file *f, char __user *ubuf, size_t count, loff_t *ppos)
++{
++	enum msa_entry entry = msa_entry(f);
++	char out[256];
++	int len = 0, value = 0;
++	struct task_struct *p = NULL;
++	mutex_lock(&msa_lock);
++	switch (entry) {
++	case ENABLE: value = READ_ONCE(marble_sa.enabled); len = scnprintf(out, sizeof(out), "enabled=%d\n", value); break;
++	case SCENE: len = scnprintf(out, sizeof(out), "scene=%u\n", READ_ONCE(marble_sa.scene)); break;
++	case AUDIO_ENABLE: len = scnprintf(out, sizeof(out), "enabled=%u\n", READ_ONCE(marble_sa.audio_enable)); break;
++	case AUDIO_STATUS: len = scnprintf(out, sizeof(out), "status=%u\n", READ_ONCE(marble_sa.audio_status)); break;
++	case AUDIO_THRESHOLD: len = scnprintf(out, sizeof(out), "threshold_util=%u\n", READ_ONCE(marble_sa.audio_threshold)); break;
++	case UX: case UX_APP: case IM: case IM_APP: {
++		struct pid *sel = selected[entry == IM || entry == IM_APP];
++		if (entry == UX_APP || entry == IM_APP)
++			sel = f->private_data;
++		if (sel)
++			p = get_pid_task(sel, PIDTYPE_PID);
++		if (p) {
++			struct walt_task_struct *wts = marble_sa_wts(p);
++			len = scnprintf(out, sizeof(out), "comm=%s pid=%d tgid=%d ux_state=0x%08x im_flag=0x%08x\n",
++				p->comm, p->pid, p->tgid, msa_visible_ux(wts),
++				READ_ONCE(wts->sa_im) | READ_ONCE(wts->sa_app_im));
++		}
++		if (!len)
++			len = scnprintf(out, sizeof(out), "Task not found\n");
++		break;
++	}
++	default:
++		len = scnprintf(out, sizeof(out), "unsupported\n");
++		break;
++	}
++	mutex_unlock(&msa_lock);
++	if (p)
++		put_task_struct(p);
++	return simple_read_from_buffer(ubuf, count, ppos, out, len);
++}
++
++static int msa_pipeline_command(char *buf)
++{
++	int pid, code, i;
++	char *word;
++
++	for (i = 0; i < MSA_SLOTS; i++) {
++		word = msa_token(&buf);
++		if (!word)
++			break;
++		if (kstrtoint(word, 10, &pid))
++			return -EINVAL;
++		word = msa_token(&buf);
++		if (!word || kstrtoint(word, 10, &code))
++			return -EINVAL;
++		if (pid < 0)
++			break;
++		{
++			struct task_struct *p = msa_task(pid);
++			u32 pipe;
++			if (!p)
++				return -ESRCH;
++			if (msa_pipe_word(code, nr_cpu_ids, &pipe)) {
++				put_task_struct(p);
++				return -EINVAL;
++			}
++			if (msa_permission(p, false)) {
++				put_task_struct(p);
++				return -EPERM;
++			}
++			WRITE_ONCE(marble_sa_wts(p)->sa_pipe, pipe);
++			WRITE_ONCE(marble_sa_wts(p)->sa_ux, pipe & (MSA_PRIO | MSA_TYPES));
++			marble_walt_sa_refresh(p);
++			put_task_struct(p);
++		}
++	}
++	return 0;
++}
++
++static int msa_special_write(enum msa_entry entry, char *s)
++{
++	int pid, value, code;
++	u32 pipe;
++	if (entry == GAME_ENABLE || entry == HMBIRD_ENABLE) {
++		if (kstrtoint(s, 0, &value)) return -EINVAL;
++		WRITE_ONCE(marble_sa.enabled, !!value);
++		return 0;
++	}
++	if (kstrtoint(msa_token(&s), 10, &pid)) return -EINVAL;
++	if (entry == GAME_OPT || entry == HMBIRD_PROPERTY) {
++		if (kstrtoint(msa_token(&s), 10, &code) || msa_pipe_word(code, nr_cpu_ids, &pipe)) return -EINVAL;
++		return msa_pid_value(pid, (5U << 24) | MSA_HEAVY, pipe, false);
++	}
++	if (entry == FRAME_CTRL || entry == CFBT_BOOST) {
++		if (kstrtoint(msa_token(&s), 0, &value)) return -EINVAL;
++		if (value <= 0) return msa_pid_value(pid, 0, 0, true);
++		return msa_pid_value(pid, (value >= 2 ? (6U << 24) | MSA_ANIMATOR : (5U << 24) | MSA_HEAVY), 0, false);
++	}
++	return -EINVAL;
++}
++
++static ssize_t msa_write(struct file *f, const char __user *ubuf, size_t count, loff_t *ppos)
++{
++	enum msa_entry entry = msa_entry(f);
++	char buf[256];
++	char *s;
++	int value, ret = 0;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++	s = strim(buf);
++	mutex_lock(&msa_lock);
++	if (entry >= FRAME_CTRL) {
++		ret = msa_special_write(entry, s);
++	} else if (entry == ENABLE || entry == SCENE || entry >= AUDIO_ENABLE) {
++		if (kstrtoint(s, 0, &value))
++			ret = -EINVAL;
++		else if (entry == ENABLE)
++			WRITE_ONCE(marble_sa.enabled, !!value);
++		else if (entry == SCENE)
++			WRITE_ONCE(marble_sa.scene, msa_scene_change(READ_ONCE(marble_sa.scene), value));
++		else if (entry == AUDIO_ENABLE)
++			WRITE_ONCE(marble_sa.audio_enable, !!value);
++		else if (entry == AUDIO_STATUS)
++			WRITE_ONCE(marble_sa.audio_status, !!value);
++		else if (entry == AUDIO_THRESHOLD && value >= 1 && value <= 100)
++			WRITE_ONCE(marble_sa.audio_threshold, value);
++		else if (entry == AUDIO_THRESHOLD)
++			ret = -EINVAL;
++	} else if (entry == PIPELINE) {
++		ret = msa_pipeline_command(s);
++	} else {
++		ret = msa_command(f, entry, s);
++	}
++	mutex_unlock(&msa_lock);
++	return ret ? ret : count;
++}
++
++static const struct proc_ops msa_ops = {
++	.proc_read = msa_read,
++	.proc_write = msa_write,
++	.proc_lseek = default_llseek,
++	.proc_ioctl = msa_ioctl,
++#ifdef CONFIG_COMPAT
++	.proc_compat_ioctl = msa_compat_ioctl,
++#endif
++};
++
++static int __init msa_init(void)
++{
++	struct proc_dir_entry *root, *dir;
++	unsigned int i;
++
++	WRITE_ONCE(marble_sa.enabled, 1);
++	WRITE_ONCE(marble_sa.audio_enable, 1);
++	WRITE_ONCE(marble_sa.audio_threshold, 51);
++	root = proc_mkdir("oplus_scheduler", NULL);
++	if (!root)
++		return -ENOMEM;
++	dir = proc_mkdir("sched_assist", root);
++	if (!dir)
++		return -ENOMEM;
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		umode_t mode = (i == UX_APP || i == IM_APP) ? 0660 : 0666;
++		if (!proc_create_data(names[i], mode, dir, &msa_ops,
++				     (void *)(unsigned long)i))
++			return -ENOMEM;
++	}
++	{
++		struct proc_dir_entry *frame = proc_mkdir("oplus_frame_boost", NULL);
++		struct proc_dir_entry *game = proc_mkdir("oplus_game", NULL);
++		struct proc_dir_entry *hmbird = proc_mkdir("oplus_hmbird", NULL);
++		struct proc_dir_entry *cfbt = proc_mkdir("oplus_cfb", NULL);
++		if (!frame || !game || !hmbird || !cfbt) return -ENOMEM;
++		if (!proc_create_data("ctrl", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
++		    !proc_create_data("info", 0444, frame, &msa_ops, (void *)(unsigned long)FRAME_INFO) ||
++		    !proc_create_data("game_opt", 0666, game, &msa_ops, (void *)(unsigned long)GAME_OPT) ||
++		    !proc_create_data("enable", 0666, game, &msa_ops, (void *)(unsigned long)GAME_ENABLE) ||
++		    !proc_create_data("enable", 0666, hmbird, &msa_ops, (void *)(unsigned long)HMBIRD_ENABLE) ||
++		    !proc_create_data("property", 0666, hmbird, &msa_ops, (void *)(unsigned long)HMBIRD_PROPERTY) ||
++		    !proc_create_data("boost", 0666, cfbt, &msa_ops, (void *)(unsigned long)CFBT_BOOST)) return -ENOMEM;
++	}
++	return 0;
++}
++module_init(msa_init);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Marble OPlus sched_assist compatibility control plane");
+diff --git a/kernel/sched/walt/walt.c b/kernel/sched/walt/walt.c
+index 5bcfae547..e1de8693c 100644
+--- a/kernel/sched/walt/walt.c
++++ b/kernel/sched/walt/walt.c
+@@ -2821,6 +2821,13 @@ static inline void __sched_fork_init(struct task_struct *p)
+ 	wts->boost_period	= false;
+ 	wts->low_latency	= false;
+ 	wts->binder_legacy_ux	= false;
++#ifdef CONFIG_MARBLE_SA_CORE
++	wts->sa_ux = 0;
++	wts->sa_app_ux = 0;
++	wts->sa_im = 0;
++	wts->sa_app_im = 0;
++	wts->sa_pipe = 0;
++#endif
+ 	wts->iowaited		= false;
+ 	wts->load_boost		= 0;
+ 	wts->boosted_task_load	= 0;
+diff --git a/kernel/sched/walt/walt.h b/kernel/sched/walt/walt.h
+index 59869224b..9b74f31f5 100644
+--- a/kernel/sched/walt/walt.h
++++ b/kernel/sched/walt/walt.h
+@@ -12,6 +12,7 @@
+ #include "../../../kernel/sched/sched.h"
+ #include "../../../fs/proc/internal.h"
+ #include <linux/sched/walt.h>
++#include <linux/marble_sa.h>
+ #include <linux/jump_label.h>
+ 
+ #include <linux/cgroup.h>
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index 7b6cdfad1..4a2df2f48 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -282,6 +282,8 @@ static inline bool walt_should_reject_fbt_cpu(struct walt_rq *wrq, struct task_s
+ 	return false;
+ }
+ 
++#include "marble_sa_walt.h"
++
+ bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_index,
+ 		struct task_struct *p)
+ {
+@@ -373,6 +375,16 @@ static void walt_find_best_target(struct sched_domain *sd,
+ 		most_spare_wake_cap = LONG_MIN;
+ 	}
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	cpu = msa_pipeline_idle_cpu(p, fbt_env);
++	if (cpu >= 0) {
++		fbt_env->fastpath = PIPELINE_FASTPATH;
++		cpumask_set_cpu(cpu, candidates);
++		visited_clusters[cpu_cluster(cpu)->id] = true;
++		goto out;
++	}
++#endif
++
+ 	/* fast path for packing_cpu */
+ 	packing_cpu = walt_find_and_choose_cluster_packing_cpu(start_cpu, p);
+ 	if (packing_cpu >= 0) {
+@@ -840,6 +852,10 @@ static inline int wake_to_idle(struct task_struct *p)
+ 	struct walt_task_struct *cur_wts =
+ 		(struct walt_task_struct *) current->android_vendor_data1;
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	if (msa_wake_idle(p))
++		return true;
++#endif
+ 	return (cur_wts->wake_up_idle || wts->wake_up_idle);
+ }
+ 
+@@ -1372,6 +1388,11 @@ int walt_get_mvp_task_prio(struct task_struct *p)
+ 	if (walt_pipeline_low_latency_task(p))
+ 		return WALT_PIPELINE_MVP;
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	/* Only an authorized tag may enter the existing bounded LL/Binder path. */
++	if (marble_sa_task_ux(p))
++		return WALT_LL_MVP;
++#endif
+ 	if (walt_procfs_low_latency_task(p))
+ 		return WALT_LL_MVP;
+ 
+@@ -1589,6 +1610,42 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
+ 	walt_cfs_insert_mvp_task(wrq, wts, task_on_cpu(rq, p));
+ }
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++bool marble_walt_sa_ready(void)
++{
++	return !READ_ONCE(walt_disabled);
++}
++EXPORT_SYMBOL_GPL(marble_walt_sa_ready);
++
++/* Called from the control plane, never from an rq or Binder callback. */
++void marble_walt_sa_refresh(struct task_struct *p)
++{
++	struct walt_task_struct *wts = marble_sa_wts(p);
++	struct rq_flags rf;
++	struct rq *rq = task_rq_lock(p, &rf);
++	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
++	int prio;
++
++	if (!marble_walt_sa_ready() || !task_on_rq_queued(p) || !walt_fair_task(p) ||
++	    !marble_sa_normal(p) || !wts->mvp_list.next)
++		goto out;
++	prio = walt_get_mvp_task_prio(p);
++	if (prio == wts->mvp_prio || (prio != WALT_LL_MVP && wts->mvp_prio != WALT_LL_MVP))
++		goto out;
++	if (!list_empty(&wts->mvp_list))
++		walt_cfs_deactivate_mvp_task(rq, p);
++	/* Reuse the original execution snapshot, even across repeated writes. */
++	walt_cfs_enqueue_task(rq, p);
++	if (!wrq->num_mvp_tasks)
++		wrq->mvp_arrival_time = 0;
++	if (!wrq->skip_mvp && rq->cfs.h_nr_running > 1)
++		resched_curr(rq);
++out:
++	task_rq_unlock(rq, p, &rf);
++}
++EXPORT_SYMBOL_GPL(marble_walt_sa_refresh);
++#endif
++
+ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;

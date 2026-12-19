@@ -1,0 +1,300 @@
+diff --git a/mm/Makefile b/mm/Makefile
+index a7f9d4f..e77966b 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -77,6 +77,9 @@ ifdef CONFIG_MMU
+ endif
+ 
+ obj-$(CONFIG_SWAP)	+= page_io.o swap_state.o swapfile.o swap_slots.o
++ifdef CONFIG_SWAP
++obj-$(CONFIG_PROC_FS)	+= oplus_reclaim.o
++endif
+ obj-$(CONFIG_ZSWAP)	+= zswap.o
+ obj-$(CONFIG_HAS_DMA)	+= dmapool.o
+ obj-$(CONFIG_HUGETLBFS)	+= hugetlb.o
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index db56aef..9ad5e50 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -68,6 +68,7 @@
+ 
+ #include "internal.h"
+ #include "swap.h"
++#include "oplus_reclaim.h"
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/vmscan.h>
+@@ -213,7 +214,8 @@ struct scan_control {
+ int vm_swappiness = 60;
+ 
+ /* Zero inherits the existing swappiness for every reclaim context. */
+-static int sysctl_marble_kswapd_swappiness __read_mostly;
++int sysctl_marble_kswapd_swappiness __read_mostly;
++int oplus_direct_swappiness __read_mostly;
+ static int sysctl_marble_reclaim_file_trylock __read_mostly;
+ 
+ LIST_HEAD(shrinker_list);
+@@ -545,22 +547,36 @@ static int sc_swappiness(struct scan_control *sc, struct mem_cgroup *memcg)
+ }
+ #endif
+ 
+-/*
+- * OPlus separates background and direct-reclaim swappiness. In Marble
+- * this is only an optional kswapd policy for the global setting. Keep
+- * the existing vendor callback's input and precedence unchanged.
+- */
++/* Only the first, ordinary direct scan can reduce its swap pressure. */
++static int direct_swap_weight(struct scan_control *sc, int original)
++{
++	const gfp_t required = __GFP_DIRECT_RECLAIM | __GFP_IO | __GFP_FS;
++	int weight = READ_ONCE(oplus_direct_swappiness);
++
++	if (likely(!weight) || weight >= original || sc->order ||
++	    sc->priority != DEF_PRIORITY || sc->nr_to_reclaim != SWAP_CLUSTER_MAX ||
++	    sc->hibernation_mode || sc->memcg_full_walk || sc->memcg_low_reclaim ||
++	    sc->force_deactivate || sc->file_is_tiny || !sc->may_unmap ||
++	    !sc->may_writepage || (sc->gfp_mask & required) != required ||
++	    (current->flags & (PF_KTHREAD | PF_USER_WORKER | PF_EXITING)))
++		return 0;
++	return weight;
++}
++
++/* Preserve the original input to the Android hook and vendor precedence. */
+ static int tune_reclaim_swappiness(struct scan_control *sc,
+ 		struct mem_cgroup *memcg, int swappiness, long min_swap_pages)
+ {
+-	int background = READ_ONCE(sysctl_marble_kswapd_swappiness);
++	int weight = current_is_kswapd() ?
++		oplus_kswapd_swappiness(READ_ONCE(sysctl_marble_kswapd_swappiness)) :
++		direct_swap_weight(sc, swappiness);
+ 	int original = swappiness;
+-	bool vendor_tuned = background && trace_android_vh_tune_swappiness_enabled();
++	bool vendor_tuned = weight && trace_android_vh_tune_swappiness_enabled();
+ 	long usable_swap;
+ 
+ 	trace_android_vh_tune_swappiness(&swappiness);
+-	if (likely(!background) || vendor_tuned || swappiness != original ||
+-	    !swappiness || !current_is_kswapd() || !sc->may_swap ||
++	if (likely(!weight) || vendor_tuned || swappiness != original ||
++	    !swappiness || !sc->may_swap ||
+ 	    sc->proactive || cgroup_reclaim(sc) || sc->priority <= 0 ||
+ 	    !(sc->gfp_mask & __GFP_IO))
+ 		return swappiness;
+@@ -580,7 +596,7 @@ static int tune_reclaim_swappiness(struct scan_control *sc,
+ 
+ 	/* A demotion-only path or a configured zram module is not available swap. */
+ 	usable_swap = memcg ? mem_cgroup_get_nr_swap_pages(memcg) : get_nr_swap_pages();
+-	return usable_swap >= min_swap_pages ? background : swappiness;
++	return usable_swap >= min_swap_pages ? weight : swappiness;
+ }
+ 
+ static void set_task_reclaim_state(struct task_struct *task,
+diff --git ab/mm/oplus_reclaim.c b/mm/oplus_reclaim.c
+new file mode 100644
+index 0000000..516ea09
+--- /dev/null
++++ b/mm/oplus_reclaim.c
+@@ -0,0 +1,181 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Marble adaptations of Oplus zram_opt controls. No private symbol lookup. */
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/seqlock.h>
++#include <linux/swap.h>
++#include <linux/uaccess.h>
++#include <linux/vmstat.h>
++
++#include "oplus_reclaim.h"
++
++struct swap_tiers {
++	unsigned int weight[2];
++	unsigned int mib[2];
++};
++
++static DEFINE_SEQLOCK(tiers_lock);
++static struct swap_tiers tiers __read_mostly;
++
++static struct swap_tiers read_tiers(void)
++{
++	struct swap_tiers t;
++	unsigned int seq;
++
++	do {
++		seq = read_seqbegin(&tiers_lock);
++		t = tiers;
++	} while (read_seqretry(&tiers_lock, seq));
++	return t;
++}
++
++int oplus_kswapd_swappiness(int base)
++{
++	struct swap_tiers t = read_tiers();
++	unsigned long file_mib;
++	int i;
++
++	if (likely(!t.mib[0] && !t.mib[1]) || vm_swap_full())
++		return base;
++
++	file_mib = (global_node_page_state(NR_ACTIVE_FILE) +
++		    global_node_page_state(NR_INACTIVE_FILE)) >> (20 - PAGE_SHIFT);
++	/* Oplus checks in input order. A zero weight selects the base. */
++	for (i = 0; i < 2; i++) {
++		if (t.mib[i] && file_mib >= t.mib[i])
++			return t.weight[i] ?: base;
++	}
++	return base;
++}
++
++static int dynamic_show(struct seq_file *m, void *v)
++{
++	struct swap_tiers t = read_tiers();
++
++	seq_printf(m, "%u %u %u %u\n", t.weight[0], t.mib[0], t.weight[1], t.mib[1]);
++	return 0;
++}
++
++static int dynamic_set(char *str)
++{
++	struct swap_tiers t;
++	int i;
++
++	for (i = 0; i < 2; i++) {
++		char *token;
++
++		if (!str)
++			return -EINVAL;
++		str = skip_spaces(str);
++		token = strsep(&str, " \t");
++		if (kstrtouint(token, 10, &t.weight[i]) || t.weight[i] > MAX_SWAPPINESS || !str)
++			return -EINVAL;
++		str = skip_spaces(str);
++		token = strsep(&str, " \t");
++		if (kstrtouint(token, 10, &t.mib[i]) || t.mib[i] > INT_MAX)
++			return -EINVAL;
++	}
++	if (str)
++		return -EINVAL;
++
++	/* Never publish a mixture of two writes to a reclaiming CPU. */
++	write_seqlock(&tiers_lock);
++	tiers = t;
++	write_sequnlock(&tiers_lock);
++	return 0;
++}
++
++static int para_show(struct seq_file *m, void *v)
++{
++	seq_printf(m, "vm_swappiness: %d\ndirect_swappiness: %d\n",
++		   READ_ONCE(sysctl_marble_kswapd_swappiness),
++		   READ_ONCE(oplus_direct_swappiness));
++	return 0;
++}
++
++static int para_set(char *str)
++{
++	char *key = strsep(&str, "=");
++	unsigned int val;
++
++	if (!str || kstrtouint(str, 0, &val) || val > MAX_SWAPPINESS)
++		return -EINVAL;
++	if (!strcmp(key, "vm_swappiness"))
++		WRITE_ONCE(vm_swappiness, val);
++	else if (!strcmp(key, "direct_swappiness"))
++		WRITE_ONCE(oplus_direct_swappiness, val);
++	else if (!strcmp(key, "swapd_swappiness"))
++		return -EOPNOTSUPP; /* No hybridswapd on this kernel. */
++	else
++		return -EINVAL;
++	return 0;
++}
++
++struct reclaim_control {
++	const char *name;
++	umode_t mode;
++	int (*show)(struct seq_file *m, void *v);
++	int (*set)(char *str);
++};
++
++static struct reclaim_control controls[] = {
++	{ "swappiness_para", 0644, para_show, para_set },
++	{ "dynamic_swappiness", 0644, dynamic_show, dynamic_set },
++};
++
++static int control_open(struct inode *inode, struct file *file)
++{
++	const struct reclaim_control *ctl = pde_data(inode);
++
++	return single_open(file, ctl->show, NULL);
++}
++
++static ssize_t control_write(struct file *file, const char __user *buf,
++			     size_t count, loff_t *pos)
++{
++	const struct reclaim_control *ctl = pde_data(file_inode(file));
++	char text[128];
++	int ret;
++
++	if (!count || count >= sizeof(text))
++		return -EINVAL;
++	if (copy_from_user(text, buf, count))
++		return -EFAULT;
++	if (memchr(text, '\0', count))
++		return -EINVAL;
++	text[count] = '\0';
++	ret = ctl->set(strim(text));
++	if (ret)
++		return ret;
++	return count;
++}
++
++static const struct proc_ops control_ops = {
++	.proc_open = control_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++	.proc_write = control_write,
++};
++
++static int __init oplus_reclaim_init(void)
++{
++	struct proc_dir_entry *dir = proc_mkdir("oplus_mem", NULL);
++	int i;
++
++	if (!dir)
++		return -ENOMEM;
++	for (i = 0; i < ARRAY_SIZE(controls); i++) {
++		struct reclaim_control *ctl = &controls[i];
++
++		if (!proc_create_data(ctl->name, ctl->mode, dir, &control_ops, ctl)) {
++			proc_remove(dir);
++			return -ENOMEM;
++		}
++	}
++	return 0;
++}
++fs_initcall(oplus_reclaim_init);
+diff --git ab/mm/oplus_reclaim.h b/mm/oplus_reclaim.h
+new file mode 100644
+index 0000000..05ebc0b
+--- /dev/null
++++ b/mm/oplus_reclaim.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _MM_OPLUS_RECLAIM_H
++#define _MM_OPLUS_RECLAIM_H
++
++extern int sysctl_marble_kswapd_swappiness;
++extern int oplus_direct_swappiness;
++
++#if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++int oplus_kswapd_swappiness(int base);
++#else
++static inline int oplus_kswapd_swappiness(int base)
++{
++	return base;
++}
++#endif
++#endif

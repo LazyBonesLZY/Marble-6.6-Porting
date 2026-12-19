@@ -1,0 +1,134 @@
+diff --git a/drivers/iommu/dma-iommu.c b/drivers/iommu/dma-iommu.c
+index b20a89a..6d0121a 100644
+--- a/drivers/iommu/dma-iommu.c
++++ b/drivers/iommu/dma-iommu.c
+@@ -31,6 +31,7 @@
+ #include <linux/vmalloc.h>
+ #include <trace/events/swiotlb.h>
+ #include <trace/hooks/iommu.h>
++#include <trace/hooks/mm.h>
+ 
+ #include "dma-iommu.h"
+ 
+@@ -784,6 +785,25 @@ static void __iommu_dma_free_pages(struct page **pages, int count)
+ 	kvfree(pages);
+ }
+ 
++/* Only the speculative attempt: a base page must really be in the mask. */
++static bool oplus_skip_dma_reclaim(unsigned long mask, unsigned int order,
++				   gfp_t gfp, gfp_t flags)
++{
++	const gfp_t allowed = GFP_KERNEL | __GFP_HIGHMEM | __GFP_NOWARN |
++			      __GFP_ZERO | __GFP_ACCOUNT;
++	const unsigned int restricted = PF_MEMALLOC | PF_MEMALLOC_NOIO |
++					PF_MEMALLOC_NOFS | PF_MEMALLOC_PIN;
++
++	if (order <= PAGE_ALLOC_COSTLY_ORDER || !(mask & 1) ||
++	    !READ_ONCE(oplus_alloc_adjust) || (gfp & ~allowed) ||
++	    (gfp & GFP_KERNEL) != GFP_KERNEL || flags != (gfp | __GFP_NORETRY) ||
++	    !preemptible() || (current->flags & restricted))
++		return false;
++
++	return !trace_android_vh_adjust_alloc_flags_enabled() &&
++	       !trace_android_vh_customize_alloc_gfp_enabled();
++}
++
+ static struct page **__iommu_dma_alloc_pages(struct device *dev,
+ 		unsigned int count, unsigned long order_mask, gfp_t gfp)
+ {
+@@ -819,6 +839,8 @@ static struct page **__iommu_dma_alloc_pages(struct device *dev,
+ 			if (order_mask > order_size)
+ 				alloc_flags |= __GFP_NORETRY;
+ 			trace_android_vh_adjust_alloc_flags(order, &alloc_flags);
++			if (oplus_skip_dma_reclaim(order_mask, order, gfp, alloc_flags))
++				alloc_flags &= ~__GFP_RECLAIM;
+ 			page = alloc_pages_node(nid, alloc_flags, order);
+ 			if (!page)
+ 				continue;
+diff --git a/include/linux/gfp.h b/include/linux/gfp.h
+index 6e1efee..e02a8ad 100644
+--- a/include/linux/gfp.h
++++ b/include/linux/gfp.h
+@@ -9,6 +9,9 @@
+ 
+ struct vm_area_struct;
+ 
++/* Opt-in for the two speculative allocations with smaller-page fallback. */
++extern bool oplus_alloc_adjust;
++
+ /* Convert GFP flags to their corresponding migrate type */
+ #define GFP_MOVABLE_MASK (__GFP_RECLAIMABLE|__GFP_MOVABLE)
+ #define GFP_MOVABLE_SHIFT 3
+diff --git a/mm/oplus_reclaim.c b/mm/oplus_reclaim.c
+index 516ea09..51fb013 100644
+--- a/mm/oplus_reclaim.c
++++ b/mm/oplus_reclaim.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Marble adaptations of Oplus zram_opt controls. No private symbol lookup. */
++#include <linux/gfp.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/mm.h>
+@@ -104,7 +105,7 @@ static int para_set(char *str)
+ 	if (!str || kstrtouint(str, 0, &val) || val > MAX_SWAPPINESS)
+ 		return -EINVAL;
+ 	if (!strcmp(key, "vm_swappiness"))
+-		WRITE_ONCE(vm_swappiness, val);
++		WRITE_ONCE(sysctl_marble_kswapd_swappiness, val);
+ 	else if (!strcmp(key, "direct_swappiness"))
+ 		WRITE_ONCE(oplus_direct_swappiness, val);
+ 	else if (!strcmp(key, "swapd_swappiness"))
+@@ -114,6 +115,22 @@ static int para_set(char *str)
+ 	return 0;
+ }
+ 
++static int alloc_adjust_show(struct seq_file *m, void *v)
++{
++	seq_printf(m, "%d\n", READ_ONCE(oplus_alloc_adjust));
++	return 0;
++}
++
++static int alloc_adjust_set(char *str)
++{
++	unsigned int val;
++
++	if (kstrtouint(str, 10, &val) || val > 1)
++		return -EINVAL;
++	WRITE_ONCE(oplus_alloc_adjust, !!val);
++	return 0;
++}
++
+ struct reclaim_control {
+ 	const char *name;
+ 	umode_t mode;
+@@ -122,6 +139,7 @@ struct reclaim_control {
+ };
+ 
+ static struct reclaim_control controls[] = {
++	{ "alloc_adjust_ctrl", 0660, alloc_adjust_show, alloc_adjust_set },
+ 	{ "swappiness_para", 0644, para_show, para_set },
+ 	{ "dynamic_swappiness", 0644, dynamic_show, dynamic_set },
+ };
+diff --git a/mm/util.c b/mm/util.c
+index 70d40a0..2a23b8f 100644
+--- a/mm/util.c
++++ b/mm/util.c
+@@ -603,6 +603,7 @@ unsigned long vm_mmap(struct file *file, unsigned long addr,
+ EXPORT_SYMBOL(vm_mmap);
+ 
+ static int sysctl_marble_kvmalloc_probe_nowake __read_mostly;
++bool oplus_alloc_adjust __read_mostly;
+ 
+ #if defined(CONFIG_SYSCTL) && defined(CONFIG_MMU)
+ static struct ctl_table vm_marble_kvmalloc_table[] = {
+@@ -640,7 +641,8 @@ static bool marble_kvmalloc_skip_probe_wake(size_t size, gfp_t flags,
+ 					     PF_MEMALLOC_NOFS | PF_MEMALLOC_PIN;
+ 
+ 	if (!IS_ENABLED(CONFIG_MMU) ||
+-	    likely(!READ_ONCE(sysctl_marble_kvmalloc_probe_nowake)) ||
++	    likely(!READ_ONCE(sysctl_marble_kvmalloc_probe_nowake) &&
++		   !READ_ONCE(oplus_alloc_adjust)) ||
+ 	    size <= KMALLOC_MAX_CACHE_SIZE || size > KMALLOC_MAX_SIZE ||
+ 	    size > INT_MAX || get_order(size) <= PAGE_ALLOC_COSTLY_ORDER ||
+ 	    (flags & GFP_KERNEL) != GFP_KERNEL || (flags & ~allowed) ||
