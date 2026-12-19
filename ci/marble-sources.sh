@@ -152,6 +152,7 @@ rootless)
     git -C src apply "$repo/patches/kernel/marble-fq-separate-internal-count.patch"
     git -C src apply "$repo/patches/kernel/marble-zram-local-map-same-filled-scan.patch"
     git -C src apply "$repo/patches/kernel/marble-ufs-coloros-devinfo.patch"
+    git -C src apply "$repo/patches/kernel/marble-coloros-oplus-healthinfo-cpu-info.patch"
     ;;
 *) exit 2 ;;
 esac

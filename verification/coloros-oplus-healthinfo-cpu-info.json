@@ -1,0 +1,53 @@
+{
+  "base_recipe": "121eec589d4fe0c3af0ebc3b983db990f575f3d9",
+  "source_scope": "Only the original ordinary CPUInfo readout. No full schedinfo/healthinfo, no CPU load fields, no scheduler, no frequency controls, no change to existing providers.",
+  "abi": {
+    "path": "/proc/oplus_healthinfo/cpu_info",
+    "mode": "0444",
+    "order": "for_each_possible_cpu; consecutive capacity runs",
+    "source": "arch_scale_cpu_capacity and cpufreq_quick_get_max; the current policy maximum in kHz, not the hardware maximum or current clock",
+    "unavailable": "native zero sentinel when a representative CPU has no available policy; initial capacity 0 and adjacent identical capacity are skipped as in the donor",
+    "format": "Decimal maximum and one trailing space per run, no newline."
+  },
+  "refs": {
+    "oneplus_product": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/oplus_local_modules.bzl#L149-L173",
+    "module_init": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_info/oplus_sched_info.c#L134-L141",
+    "original_format": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_info/osi_healthinfo.c#L802-L832",
+    "original_registration": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_info/osi_healthinfo.c#L1201-L1217",
+    "original_permissions": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/cpu/sched/sched_info/osi_healthinfo.c#L1274-L1278",
+    "oneplus_native_getter": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/drivers/cpufreq/cpufreq.c#L1725-L1742",
+    "marble_native_getter": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/drivers/cpufreq/cpufreq.c#L1861-L1878",
+    "marble_capacity": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/arch/arm64/include/asm/topology.h#L31-L36"
+  },
+  "host": "65,542 exact-format/grouping cases with actual source compiled under UBSan; synthetic sparse masks, unavailable/changeable policy, nonadjacent equal capacity and owned-root failure rollback. Not physical CPU frequency testing.",
+  "validation": {
+    "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+    "product_config_baseline": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+    "patch_sha256": "0d797b9b4f90835832a8771ce2698f7c1190644402d3c1c8d297fad9fefab263",
+    "native_source_sha256": "45c0b93b4794e07840697708aaafbf8dae71a736e61e8901bbd17b40bf21f425",
+    "objects_sha256": {
+      "cpufreq.o": "fa0a452424288dcdf96b3fa9d88bb0a2e37c9fdf2d08551b933e6b5516f9beee",
+      "oplus_healthinfo_cpu.o": "d7bc18dfc10a85b0df6beb11bba3417979ba033a0f2c6354e4a268d076f77c88",
+      "cpu-health-scope.o": "a5e5d81b72e34020f550ff8ad79ddf5320b9433b0faa0d968afc66d7ee97f2f4"
+    },
+    "ordinary_imports": [
+      "__cpu_possible_mask",
+      "__per_cpu_offset",
+      "cpu_scale",
+      "cpufreq_quick_get_max",
+      "proc_create_single_data",
+      "proc_mkdir",
+      "proc_remove",
+      "seq_printf"
+    ],
+    "only_internal_definition": "__initstub__kmod_oplus_healthinfo_cpu__407_53_oplus_healthinfo_cpu_init7",
+    "core_link_resolved": "cpufreq_quick_get_max",
+    "native_capacity_used": "cpu_scale"
+  },
+  "release_recipe": "Rootless opts in; no other proc owner or donor schedinfo is selected in the locked tree. Do not enable alongside a competing oplus_healthinfo owner.",
+  "not_validated": [
+    "complete Image, all modules or integrated new BTF",
+    "target ROM policy and userspace",
+    "actual device"
+  ]
+}
