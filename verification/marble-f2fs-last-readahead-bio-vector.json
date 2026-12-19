@@ -1,0 +1,57 @@
+{
+  "arm64_compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+  "arm64_states": {
+    "baseline": {
+      "definitions": 49,
+      "imports": 233,
+      "relocatable_aarch64_elf_sha256": "442ebc8faf0e0e9d4c86640c9dc099f126361cdb651c2d073802b9e43c175c3a"
+    },
+    "baseline-no-compression": {
+      "definitions": 48,
+      "imports": 208,
+      "relocatable_aarch64_elf_sha256": "382d382116dc15923ef67dfd46523e505295bb26d5c3cf8f1ebf209cfce8d85f"
+    },
+    "candidate": {
+      "definitions": 49,
+      "imports": 233,
+      "relocatable_aarch64_elf_sha256": "eab703f05da8379d69ff680e4199b93a7fce5397e5e991143397408a631b3c73"
+    },
+    "candidate-no-compression": {
+      "definitions": 48,
+      "imports": 208,
+      "relocatable_aarch64_elf_sha256": "27b9fff5489c95592496e3163c4f3ebac9dc97c143ca94d16d5aa2985645156c"
+    }
+  },
+  "attribution": "Generic mpage in the selected OnePlus common tree allocates from the current readahead count. OnePlus F2FS itself does not contain this final-folio change. This is a separate native F2FS adaptation of that allocation principle, not a direct OEM node or source transplant.",
+  "base_recipe": "898221af61138981cd701e6478ee79ad9fd4f6b2",
+  "behavior": "Only a final ordinary regular-file F2FS readahead folio of exactly one block on a non-compressed inode with no queued compressed context can request one vector when opening a new BIO. One vector fits the native inline array. For an already attached BIO nothing changes. Mapping uses the original full window; compression, verity, fscrypt merge, native accounting, I/O flags, synchronous reads and submissions stay on their original paths.",
+  "config_base_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+  "configuration": "4 KiB Marble rootless. No new option or user ABI.",
+  "host_scope": {
+    "boundaries": "The actual two C read functions, over ordinary synthetic filesystem/block operations in GCC UBSan. The tests do not execute real filesystem I/O, verify a corrupt volume, probe a device or measure speed. External-vector comparisons use the native block inline size and allocation tiers as a model.",
+    "driver": "test-marble-f2fs-last-read-bio.py",
+    "observations": "13882 exact-function host comparisons; 736 smaller tail capacity requests; 526 eliminate the external vector slab"
+  },
+  "limits": {
+    "booted": false,
+    "full_rebuild_for_this_patch": false,
+    "latest_full_offline_recipe": "34b413ad87f33c1e996810e9a084d1807f261bac",
+    "new_nodes": 0,
+    "performance_measured": false,
+    "target_rom_confirmed": false
+  },
+  "native_patch_sha256": "a5074dafd7e05dd2320d31154c9e57a7533cace97b2bc09071f25b8a2bc08079",
+  "native_pin": "828187e31c110a2b29df6927cf7e07aaaf287242",
+  "native_sha256_after": "2e29462feb23da945118be61ae9d2d2483a5258660a22d7b6bef593fda88d7a1",
+  "native_sha256_before": "6be52c299b6c20f59b70c74081d816e4fb7c86e4e17af785be1667698d9e53e8",
+  "references": {
+    "marble_native_biovec": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/block/bio.c",
+    "marble_native_f2fs": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/fs/f2fs/data.c",
+    "oneplus_f2fs_separate_path": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/fs/f2fs/data.c",
+    "oneplus_generic_allocation": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/fs/mpage.c#L271-L284",
+    "oneplus_generic_readahead": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/fs/mpage.c#L348-L364",
+    "oneplus_selected_gki_config": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/arch/arm64/configs/gki_defconfig"
+  },
+  "symbols": "Exact scoped import and external definition sets unchanged versus the original with compression enabled and independently disabled.",
+  "target_basis": "The two inspected Xiaomi stock Marble CN/Global vendor-boot fstabs select F2FS for /data and per-file user compression; this is native board plumbing, not proof of exact target ColorOS mount settings or workload."
+}

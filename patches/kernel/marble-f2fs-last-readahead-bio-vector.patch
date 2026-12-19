@@ -1,0 +1,52 @@
+diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
+--- a/fs/f2fs/data.c
++++ b/fs/f2fs/data.c
+@@ -2179,7 +2179,7 @@
+ }
+ 
+ static int f2fs_read_single_page(struct inode *inode, struct folio *folio,
+-					unsigned nr_pages,
++					unsigned nr_pages, unsigned bio_pages,
+ 					struct f2fs_map_blocks *map,
+ 					struct bio **bio_ret,
+ 					sector_t *last_block_in_bio,
+@@ -2263,7 +2263,7 @@
+ 		bio = NULL;
+ 	}
+ 	if (bio == NULL) {
+-		bio = f2fs_grab_read_bio(inode, block_nr, nr_pages,
++		bio = f2fs_grab_read_bio(inode, block_nr, bio_pages,
+ 				f2fs_ra_op_flags(rac), index,
+ 				false);
+ 		if (IS_ERR(bio)) {
+@@ -2512,6 +2512,8 @@
+ 	map.m_may_create = false;
+ 
+ 	for (; nr_pages; nr_pages--) {
++		unsigned int bio_pages = max_nr_pages;
++
+ 		if (rac) {
+ 			folio = readahead_folio(rac);
+ 			prefetchw(&folio->flags);
+@@ -2558,8 +2560,19 @@
+ read_single_page:
+ #endif
+ 
+-		ret = f2fs_read_single_page(inode, folio, max_nr_pages, &map,
+-					&bio, &last_block_in_bio, rac);
++		/* A new BIO for the last plain folio needs just one vector. */
++		if (nr_pages == 1 && rac && S_ISREG(inode->i_mode) &&
++		    folio_size(folio) == F2FS_BLKSIZE &&
++		    !f2fs_compressed_file(inode)) {
++#ifdef CONFIG_F2FS_FS_COMPRESSION
++			if (f2fs_cluster_is_empty(&cc))
++#endif
++				bio_pages = 1;
++		}
++
++		ret = f2fs_read_single_page(inode, folio, max_nr_pages,
++					bio_pages, &map, &bio, &last_block_in_bio,
++					rac);
+ 		if (ret) {
+ #ifdef CONFIG_F2FS_FS_COMPRESSION
+ set_error_page:
