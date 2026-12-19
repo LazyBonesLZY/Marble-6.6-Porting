@@ -1,0 +1,43 @@
+{
+  "actual_normal_consumer": "fs/f2fs/namei.c f2fs_lookup -> f2fs_prepare_lookup->__f2fs_setup_filename->f2fs_init_casefolded_name; __f2fs_find_entry->f2fs_find_target_dentry->f2fs_match_name, both inline and ordinary dentry lookup",
+  "candidate_source_post": "fc524db5fcf365187fb3b3135926f302a556f832828e7bd04babb04174c19de4",
+  "candidate_source_pre": "6384295b6151752a2728e70b663043602839f5dd6309808b6283866210c3056d",
+  "donor_common": "4f5102fdbc811bcc0fd952daaa584db66d40c725",
+  "donor_files": {
+    "arch/arm64/configs/gki_defconfig": "2d1e2aa896711e6f6bd6f0750c530fee2fafe0242b1400f91afe7e50f9cc579a",
+    "fs/f2fs/dir.c": "5c7846d4c3067d3b095d515d496a83fc31b4bdc258ed9a6c58a14ba4db336007",
+    "fs/libfs.c": "732fe777daa5eeadff94f7c719ad1858568a2cb13b50a02de27207591744af9d"
+  },
+  "independent_review_ARM64": {
+    "after_relocatable": "a033570f38ac2a5d0b8d4682e623b4d02b2ebd7e44c9a29c393d18a970acc326",
+    "before_relocatable": "f4061956ae7b5d393d64c2dd1e654f9444e190e44336c6c9f200a604f86668bf",
+    "equal_external_definitions": 30,
+    "equal_imports": 94,
+    "flags": "ARM64 Android Clang r510928 ThinLTO/KCFI, scoped before/after native object"
+  },
+  "independent_review_host": {
+    "cases": 280800,
+    "exact_shortcuts": 432,
+    "setup_rejections": 60,
+    "unchanged_cipher_delegations": 51840,
+    "unchanged_opaque_delegations": 177120,
+    "unchanged_paths": 280368,
+    "unicode_after": 51408,
+    "unicode_before": 51840
+  },
+  "marble_target": {
+    "CONFIG_F2FS_FS": "y",
+    "CONFIG_FS_ENCRYPTION": "y",
+    "CONFIG_UNICODE": "y"
+  },
+  "product_config": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+  "product_gki": {
+    "CONFIG_F2FS_FS": "y",
+    "CONFIG_UNICODE": "y"
+  },
+  "recipe_tree": "a0649e2e2d7d35670596a182478546a334b85c25",
+  "recovery": "fs/f2fs/recovery.c:init_recovered_filename releases and clears cf_name; recovery stays on old path",
+  "runtime_scope": "Only plaintext casefold-enabled directory, valid pre-folded request and byte-identical nonempty candidate; not a new node. No proof that target ColorOS uses such directories/hits.",
+  "target_recipe": "c7b0055a211d30f6a283f881af46eaad329650f6",
+  "target_recipe_base": "b0daf106b4e30d755f5c87d5c0b271c0bd1e759d"
+}
