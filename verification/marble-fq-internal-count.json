@@ -1,0 +1,54 @@
+{
+  "scope": "Stock FQ queueing discipline, typed private nonhashed internal queue vs inactive hashed flow count",
+  "donor": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/net/sched/sch_fq.c#L568-L595",
+  "donor_dequeue": "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/net/sched/sch_fq.c#L649-L710",
+  "upstream_relationship": "Count split is inherited from the upstream 076433b FQ series; the fastpath, priority bands and new configuration are not ported.",
+  "upstream_slice": "https://github.com/torvalds/linux/commit/076433b",
+  "config": {
+    "donor_CONFIG_NET_SCH_FQ": "y",
+    "donor_config_sha256": "2d1e2aa896711e6f6bd6f0750c530fee2fafe0242b1400f91afe7e50f9cc579a",
+    "marble_CONFIG_NET_SCH_FQ": "y",
+    "marble_config_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+    "actual_qdisc_assignment": "not verified on the target ROM; unchanged"
+  },
+  "native_preimage_sha256": "ca553b9a195625bbab2ad9a8a77a534d26d59cd75e2fc8f72514cfcdf4725b65",
+  "native_postimage_sha256": "fbe92b70bf6e10eb42e24010a54c21b705ebff4c8a2c8243e04116b900b6f915",
+  "native_patch_sha256": "7eed2ea451d97ef349c73f4ff4ed81795097112eb65a95d8ad44f80e236c0bfa",
+  "donor_sch_fq_sha256": "9812835fd7142c49d441f7fbe9e487f164ea85e2b03b4a5655d3397f02f7f517",
+  "arm64": {
+    "compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+    "unchanged_global_bitcode_definition_count": 1,
+    "unchanged_bitcode_import_count": 35,
+    "ELF": {
+      "before": "99e2e9452c403278f03dfcb16b712d2a0c010fb0930891888e11a99d2312a4d2",
+      "after": "5fbba741c83fac2374e1d338a62a05a091ef7e1de8792b3182bf457ae90a7909"
+    }
+  },
+  "invariants": [
+    "flow qlen and qdisc packets/backlog remain separate and still account every queued packet.",
+    "The native internal queue (e.g. existing control/fallback path) is not a member of fq_root and does not change inactive_flows.",
+    "fq_classify/fq_gc, packet ordering, timestamp and rate checks, priority path, fallback, limits and ABI layout are unchanged.",
+    "The existing collector receives a correctly scoped inactive_flows count; no new routes, sysctls, packet handling or default-qdisc changes."
+  ],
+  "host": {
+    "paired_queue_transitions": 98304,
+    "active_internal_transitions": 51052,
+    "ordinary_choices": 59670,
+    "control_choices": 19606,
+    "allocation_fallback_choices": 19770,
+    "normalized_forwarding_identical": 1,
+    "method": "actual fq_enqueue and fq_dequeue_skb using isolated fake qdisc queues; stdlib only; no sockets or real network",
+    "previous_cold_reclaim_fixture": [
+      "candidate | 5 production-C scenarios + 4096 synthetic cold misses | final flows 16, sum retained flows 65416, releases 4080",
+      "bulk batches 4084, age checks 4101; pacing, priority, high-load GC and wrap preserved"
+    ]
+  },
+  "separate_storage_evidence": {
+    "already_implemented": "10 UFS and 6 completion-count/size nodes in the original read-only interfaces",
+    "not_added": "OnePlus bio latency ABI needs its unconditional issue timestamp; Marble writes rq->io_start_time_ns only with QUEUE_FLAG_STATS and cannot alias all samples. No extra timestamp writer or KMI change.",
+    "donor_block_blob": "fc52f9c4261d9a41e5e9ee5e1d708edc3b7d693d"
+  },
+  "not_validated": [
+    "No complete Image build, target device/ColorOS activation, benchmark or oplus_network_tuning module."
+  ]
+}
