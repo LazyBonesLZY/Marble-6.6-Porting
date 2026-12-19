@@ -5,3 +5,6 @@
 
 struct marble_sa_policy marble_sa;
 EXPORT_SYMBOL_GPL(marble_sa);
+
+u32 marble_eas_iowait_skip_min = 1;
+EXPORT_SYMBOL_GPL(marble_eas_iowait_skip_min);

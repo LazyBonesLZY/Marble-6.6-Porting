@@ -2,11 +2,18 @@
 #ifndef _LINUX_MARBLE_SA_H
 #define _LINUX_MARBLE_SA_H
 
+#include <linux/atomic.h>
 #include <linux/ktime.h>
+#include <linux/list.h>
 #include <linux/sched.h>
 #include <linux/sched/walt.h>
 
 #ifdef CONFIG_MARBLE_SA_CORE
+struct cpufreq_policy;
+struct cpumask;
+struct proc_dir_entry;
+struct rq;
+
 /* Values exchanged with ColorOS. Not the native WALT low_latency bits. */
 #define MSA_LIGHT	BIT(0)
 #define MSA_HEAVY	BIT(1)
@@ -15,6 +22,7 @@
 #define MSA_TYPES	GENMASK(3, 0)
 #define MSA_SWIFT	BIT(14)
 #define MSA_PRIO	GENMASK(31, 24)
+#define MSA_PRIO_MAX	10U
 #define MSA_AUDIO	BIT(6)
 #define MSA_LAUNCH	BIT(0)
 #define MSA_SLIDE	BIT(1)
@@ -24,11 +32,74 @@
 #define MSA_INPUT	BIT(5)
 #define MSA_LAUNCHER_SI BIT(6)
 
+/*
+ * Lockless 64-bit dynamic state packed inside walt_task_struct::sa_inherit_ux:
+ *   bits  0..3  : MUTEX inherit refcount (0..15)
+ *   bits  4..7  : RWSEM inherit refcount (0..15)
+ *   bits  8..11 : FUTEX inherit refcount (0..15)
+ *   bits 12..15 : BINDER sync inherit refcount (0..15)
+ *   bits 16..19 : BINDER async inherit refcount (0..15)
+ *   bits 40..43 : inherit chain depth (0..5)
+ *   bits 44..47 : inherited ux_prio (0..10)
+ *   bits 48..50 : preferred cluster + 1 (0=none, 1=Silver, 2=Gold, 3=Prime)
+ *   bits 52..55 : task_overload abnormal flags
+ */
+enum msa_inherit_type {
+	MSA_INH_MUTEX = 0,
+	MSA_INH_RWSEM = 1,
+	MSA_INH_FUTEX = 2,
+	MSA_INH_BINDER = 3,
+	MSA_INH_BINDER_ASYNC = 4,
+	MSA_INH_MAX = 5,
+};
+
+#define MSA_INH_SHIFT(t)	((unsigned int)(t) * 4U)
+#define MSA_INH_MASK(t)		(0xFULL << MSA_INH_SHIFT(t))
+#define MSA_INH_ANY_MASK	GENMASK_ULL(19, 0)
+#define MSA_INH_DEPTH_SHIFT	40U
+#define MSA_INH_DEPTH_MASK	GENMASK_ULL(43, 40)
+#define MSA_INH_DEPTH_MAX	5U
+#define MSA_INH_PRIO_SHIFT	44U
+#define MSA_INH_PRIO_MASK	GENMASK_ULL(47, 44)
+#define MSA_PREF_CLUS_SHIFT	48U
+#define MSA_PREF_CLUS_MASK	GENMASK_ULL(50, 48)
+#define MSA_ABNORMAL_SHIFT	52U
+#define MSA_ABNORMAL_MASK	GENMASK_ULL(55, 52)
+
+#define MSA_ABNORMAL_OVERLOAD	BIT(0)
+#define MSA_DDL_QUEUED		BIT(0)
+#define MSA_DDL_EXPIRED		BIT(1)
+#define MSA_RWSEM_DIRECT_RSTEAL	BIT(0)
+
+/*
+ * 48-byte P1 per-task extension overlaying task_struct::android_oem_data1[6].
+ * Unused by stock Marble 6.6 task_struct code.
+ */
+struct marble_p1_task_ext {
+	struct list_head ddl_node;	/* 16B: per-rq deadline list (off 0) */
+	u64 ddl_enq_ts;			/*  8B: rq_clock at enqueue (off 16) */
+	void *gts;			/*  8B: optional game_task_struct* (off 24) */
+	u64 fbg_wake_ts;		/*  8B: frame_boost last wakeup ts (off 32) */
+	u32 fbg_state;			/*  4B: frame group bitmap (off 40) */
+	u16 ddl_ms;			/*  2B: deadline budget 0..5000ms (off 44) */
+	u8 rwsem_flags;			/*  1B: rwsem_opt flags (off 46) */
+	u8 ddl_active;			/*  1B: bits 0..1 DDL, bits 4..7 futex (off 47) */
+};
+
+static_assert(sizeof(struct marble_p1_task_ext) <=
+	      sizeof(((struct task_struct *)0)->android_oem_data1));
+
+static inline struct marble_p1_task_ext *marble_p1_ext(struct task_struct *p)
+{
+	return (struct marble_p1_task_ext *)p->android_oem_data1;
+}
+
 struct marble_sa_policy {
 	u32 generation, enabled, scene, audio_enable, audio_status, audio_threshold;
 	struct pid __rcu *top, *audio;
 };
 extern struct marble_sa_policy marble_sa;
+extern u32 marble_eas_iowait_skip_min;
 
 static inline struct walt_task_struct *marble_sa_wts(struct task_struct *p)
 {
@@ -78,17 +149,160 @@ static inline u32 marble_sa_system_ux(struct walt_task_struct *wts)
 	return ((ux | timed) & ~MSA_PRIO) | max(ux & MSA_PRIO, timed & MSA_PRIO);
 }
 
+static inline u64 marble_sa_inherit_word(struct task_struct *p)
+{
+	return (u64)atomic64_read(&marble_sa_wts(p)->sa_inherit_ux);
+}
+
+static inline bool marble_sa_is_inherited(struct task_struct *p)
+{
+	return (marble_sa_inherit_word(p) & MSA_INH_ANY_MASK) != 0;
+}
+
+static inline u8 marble_sa_inherit_depth(struct task_struct *p)
+{
+	u64 w = marble_sa_inherit_word(p);
+
+	if (!(w & MSA_INH_ANY_MASK))
+		return 0;
+	return (u8)((w & MSA_INH_DEPTH_MASK) >> MSA_INH_DEPTH_SHIFT);
+}
+
+static inline u32 marble_sa_effective_ux(struct task_struct *p)
+{
+	struct walt_task_struct *wts = marble_sa_wts(p);
+	u32 ux = marble_sa_system_ux(wts);
+	u64 inh = marble_sa_inherit_word(p);
+
+	if (inh & MSA_INH_ANY_MASK) {
+		u32 iprio = min_t(u32, (u32)((inh & MSA_INH_PRIO_MASK) >> MSA_INH_PRIO_SHIFT),
+				  MSA_PRIO_MAX);
+		u32 cur_prio = ux >> 24;
+
+		ux |= MSA_LIGHT;
+		if (iprio > cur_prio)
+			ux = (ux & ~MSA_PRIO) | (iprio << 24);
+	}
+	return ux;
+}
+
+static inline int marble_sa_ux_prio(struct task_struct *p)
+{
+	u32 ux;
+	unsigned int prio;
+
+	if (!READ_ONCE(marble_sa.enabled) || !marble_sa_normal(p))
+		return -1;
+	ux = marble_sa_effective_ux(p);
+	if (!(ux & (MSA_TYPES | MSA_SWIFT)))
+		return -1;
+	prio = min_t(unsigned int, ux >> 24, MSA_PRIO_MAX);
+	if (!prio) {
+		if (ux & MSA_SWIFT)
+			prio = 6;
+		else if (ux & MSA_ANIMATOR)
+			prio = 5;
+		else if (ux & MSA_LIGHT)
+			prio = 3;
+		else if (ux & MSA_HEAVY)
+			prio = 2;
+		else
+			prio = 1;
+	}
+	return (int)prio;
+}
+
 static inline bool marble_sa_task_ux(struct task_struct *p)
 {
-	return READ_ONCE(marble_sa.enabled) && marble_sa_normal(p) &&
-	       (marble_sa_system_ux(marble_sa_wts(p)) & (MSA_TYPES | MSA_SWIFT));
+	return marble_sa_ux_prio(p) >= 0;
 }
+
+static inline int marble_sa_pref_cluster(struct task_struct *p)
+{
+	u64 w = marble_sa_inherit_word(p);
+	unsigned int v = (unsigned int)((w & MSA_PREF_CLUS_MASK) >> MSA_PREF_CLUS_SHIFT);
+
+	return v ? (int)(v - 1U) : -1;
+}
+
+static inline u8 marble_sa_abnormal_flags(struct task_struct *p)
+{
+	u64 w = marble_sa_inherit_word(p);
+
+	return (u8)((w & MSA_ABNORMAL_MASK) >> MSA_ABNORMAL_SHIFT);
+}
+
+/* Unload-safe RCU hook tables registered into sched-walt.ko */
+struct marble_fbg_ops {
+	bool (*freq_policy_util)(unsigned int policy_flags,
+				 const struct cpumask *query_cpus,
+				 unsigned long *util);
+	bool (*is_ed_task)(struct task_struct *tsk, u64 wall_clock);
+	void (*game_ed_tick)(struct task_struct *curr);
+	bool (*skip_migration)(struct task_struct *p, int src_cpu, int dst_cpu);
+};
+
+struct marble_cb_ops {
+	void (*cb_stuff_init)(struct cpufreq_policy *policy);
+	void (*cb_update)(struct cpufreq_policy *policy, u64 time);
+	unsigned int (*cb_cap)(struct cpufreq_policy *policy, unsigned int freq);
+	void (*cb_ceiling_free)(bool free);
+};
+
+struct marble_overload_ops {
+	void (*test_overload)(struct task_struct *p);
+	bool (*skip_fbt_cpu)(struct task_struct *p, int src_cpu, int dst_cpu);
+};
+
+struct marble_ddl_ops {
+	void (*on_hit)(struct task_struct *p);
+};
+
+struct marble_yield_ops {
+	/* Called under rcu_read_lock(); return sleep duration in us (0 = no sleep). */
+	unsigned int (*before_yield)(long *skip);
+};
+
+struct marble_eas_ops {
+	void (*set_iowait)(struct task_struct *p, int *should_iowait_boost);
+	void (*update_cpu_capacity)(int cpu, unsigned long *capacity);
+};
 
 bool marble_walt_sa_ready(void);
 void marble_walt_sa_refresh(struct task_struct *p);
+void marble_walt_sa_refresh_deferred(struct task_struct *p);
+void marble_sa_set_inherit_ux(struct task_struct *owner, enum msa_inherit_type type,
+			      u8 ux_prio, u8 depth);
+void marble_sa_unset_inherit_ux(struct task_struct *owner, enum msa_inherit_type type);
+void marble_sa_clear_all_inherit(void);
+void marble_sa_set_pref_cluster(struct task_struct *p, int cluster);
+void marble_sa_clear_all_pref_cluster(void);
+void marble_sa_set_abnormal_flag(struct task_struct *p, u8 flags);
+void marble_sa_clear_all_abnormal(void);
 void marble_sa_frame_hint(struct task_struct *p, u64 deadline_ns, bool rescue);
 void marble_sa_game_hint(struct task_struct *p, u64 deadline_ns, bool rescue);
+struct proc_dir_entry *marble_sa_proc_root(void);
+
+int walt_register_fbg_ops(const struct marble_fbg_ops *ops);
+void walt_unregister_fbg_ops(const struct marble_fbg_ops *ops);
+void walt_fbg_kick_cpu(int cpu, unsigned int walt_flags);
+
+int walt_register_cb_ops(const struct marble_cb_ops *ops);
+void walt_unregister_cb_ops(const struct marble_cb_ops *ops);
+
+int walt_register_overload_ops(const struct marble_overload_ops *ops);
+void walt_unregister_overload_ops(const struct marble_overload_ops *ops);
+
+int walt_register_ddl_ops(const struct marble_ddl_ops *ops);
+void walt_unregister_ddl_ops(const struct marble_ddl_ops *ops);
+
+int walt_register_yield_ops(const struct marble_yield_ops *ops);
+void walt_unregister_yield_ops(const struct marble_yield_ops *ops);
+
+int walt_register_eas_ops(const struct marble_eas_ops *ops);
+void walt_unregister_eas_ops(const struct marble_eas_ops *ops);
 #else
 static inline bool marble_sa_task_ux(struct task_struct *p) { return false; }
+static inline int marble_sa_ux_prio(struct task_struct *p) { return -1; }
 #endif
 #endif

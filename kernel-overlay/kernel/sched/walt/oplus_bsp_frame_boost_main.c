@@ -20,6 +20,7 @@
 #include <linux/topology.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
+#include "fbg_internal.h"
 
 struct ua_info_data {
 	int status;
@@ -51,9 +52,19 @@ struct ofb_frame_util_info {
 #define CMD_ID_SET_FPS		_IOWR(0xde, 1, struct ofb_ctrl_data)
 #define CMD_ID_BOOST_HIT	_IOWR(0xde, 2, struct ofb_ctrl_data)
 #define CMD_ID_END_FRAME	_IOWR(0xde, 3, struct ofb_ctrl_data)
+#define CMD_ID_SF_FRAME_MISSED	_IOWR(0xde, 4, struct ofb_ctrl_data)
+#define CMD_ID_SF_COMPOSE_HINT	_IOWR(0xde, 5, struct ofb_ctrl_data)
+#define CMD_ID_IS_HWUI_RT	_IOWR(0xde, 6, struct ofb_ctrl_data)
+#define CMD_ID_SET_TASK_TAGGING	_IOWR(0xde, 7, struct ofb_ctrl_data)
 #define CMD_ID_SET_SF_MSG_TRANS	_IOWR(0xde, 8, struct ofb_ctrl_data)
+#define CMD_ID_RELATED_SCHED_CONFIG _IOWR(0xde, 9, struct ofb_ctrl_data)
+#define CMD_ID_BOOST_STUNE	_IOWR(0xde, 10, struct ofb_stune_data)
+#define CMD_ID_BOOST_STUNE_GPU	_IOWR(0xde, 11, struct ofb_stune_data)
+#define CMD_ID_SET_TASK_PREFERED_CLUSTER _IOWR(0xdf, 1, struct ofb_ctrl_cluster)
 #define CMD_ID_ADD_TASK_TO_GROUP _IOWR(0xdf, 2, struct ofb_key_thread_info)
 #define CMD_ID_NOTIFY_FRAME_START _IOWR(0xdf, 3, struct ofb_frame_util_info)
+#define GPU_BOOST_HINT_START	100
+#define GPU_BOOST_HINT_END	101
 #ifdef CONFIG_COMPAT
 #define CPU_CTRL_SET_UA_STATUS32 _IOWR('o', 1, u32[3])
 #define CPU_CTRL_GET_UTIL_INFO32 _IOR('o', 2, u32[3])
@@ -104,8 +115,6 @@ static_assert(sizeof(struct cfbt_struct) == 564);
  * camera frames. Never index a group or shift a bit before validating its ID.
  */
 enum fb_id {
-	SF_FRAME_GROUP_ID = 2, GAME_FRAME_GROUP_ID, INPUTMETHOD_FRAME_GROUP_ID,
-	MULTI_FBG_ID, MAX_NUM_FBG_ID = MULTI_FBG_ID + 5,
 	CFBT_BASE = MAX_NUM_FBG_ID, CFBT_COMMON = CFBT_BASE + CFBT_MAX_GROUP_NUM,
 	FB_NR,
 };
@@ -134,7 +143,8 @@ struct ofb_group {
 	u64 exec, scale, prev_scale;
 	u32 busy;
 	int step;
-	bool rescue;
+	int related_depth, related_width;
+	bool rescue, obtain_view;
 };
 
 struct cfbt_frame {
@@ -166,7 +176,7 @@ static struct hrtimer fb_timer;
 static bool publishing, rescan, stopping;
 static int last_app;
 
-static bool fb_system(void)
+bool fb_system(void)
 {
 	return uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
 	       uid_eq(current_uid(), KUIDT_INIT(1000));
@@ -291,6 +301,7 @@ static void ofb_finish(int id, u64 now)
 	g->step_at = g->half_at = 0;
 	g->step = 0;
 	g->rescue = false;
+	g->obtain_view = false;
 }
 
 static void ofb_start(int id, u64 now)
@@ -555,6 +566,7 @@ static int ofb_app(unsigned int cmd, struct ofb_ctrl_data *d, u64 now)
 	case BOOST_OBTAIN_VIEW:
 		if (!g->start)
 			ofb_start(id, now);
+		g->obtain_view = true;
 		g->rescue = true;
 		break;
 	case BOOST_STAGE_VSYNC_TO_INPUT:
@@ -928,7 +940,9 @@ static DECLARE_WORK(fb_work, fb_timeout_work);
 static void fb_publish(void)
 {
 	struct fb_task *t, *tmp;
-	int passes = 0;
+	u32 group_cpus[MAX_NUM_FBG_ID] = {};
+	u32 kick_mask = 0;
+	int i, passes = 0;
 	u64 now = ktime_get_ns();
 
 	lockdep_assert_held(&fb_lock);
@@ -941,18 +955,34 @@ static void fb_publish(void)
 	publishing = true;
 	do {
 		rescan = false;
+		memset(group_cpus, 0, sizeof(group_cpus));
 		list_for_each_entry_safe(t, tmp, &fb_tasks, node) {
 			struct fb_vote v = {};
 			struct task_struct *p;
 			unsigned int bit;
+			u32 ofb_bits = (u32)(t->groups & OFB_MASK);
 
 			for_each_set_bit(bit, &t->groups, FB_NR)
 				fb_merge(&v, &votes[bit]);
+			p = get_pid_task(t->pid, PIDTYPE_PID);
+			if (p) {
+				struct marble_p1_task_ext *ext = marble_p1_ext(p);
+				int cpu = task_cpu(p);
+
+				WRITE_ONCE(ext->fbg_state, ofb_bits);
+				if (v.until && !t->applied.until)
+					WRITE_ONCE(ext->fbg_wake_ts, now);
+				else if (!v.until)
+					WRITE_ONCE(ext->fbg_wake_ts, 0);
+				if (cpu >= 0 && cpu < 32) {
+					for_each_set_bit(bit, &t->groups, MAX_NUM_FBG_ID)
+						group_cpus[bit] |= BIT(cpu);
+				}
+			}
 			if (v.until != t->applied.until || v.rescue != t->applied.rescue) {
 				t->applied = v;
-				mutex_unlock(&fb_lock);
-				p = get_pid_task(t->pid, PIDTYPE_PID);
 				if (p) {
+					mutex_unlock(&fb_lock);
 					if (!v.until || v.until <= ktime_get_ns())
 						marble_sa_frame_hint(p, 0, false);
 					else if (marble_sa_normal(p))
@@ -960,9 +990,12 @@ static void fb_publish(void)
 					else
 						marble_sa_frame_hint(p, 0, false);
 					put_task_struct(p);
+					mutex_lock(&fb_lock);
+					p = NULL;
 				}
-				mutex_lock(&fb_lock);
 			}
+			if (p)
+				put_task_struct(p);
 			if (!t->groups && !t->applied.until) {
 				list_del(&t->node);
 				put_pid(t->pid);
@@ -970,9 +1003,24 @@ static void fb_publish(void)
 			}
 		}
 	} while (rescan && ++passes < 2);
+	for (i = SF_FRAME_GROUP_ID; i < MAX_NUM_FBG_ID; i++) {
+		struct ofb_group *g = &groups[i];
+		bool active = g->until > now && fbg_sysctl_enabled();
+
+		fbg_freq_update_group(i, active, votes[i].rescue, g->obtain_view,
+				      g->start, g->until, g->period,
+				      g->scale, g->prev_scale, group_cpus[i]);
+		if (active && (votes[i].rescue || g->obtain_view || i == SF_FRAME_GROUP_ID))
+			kick_mask |= group_cpus[i];
+	}
 	publishing = false;
 	if (rescan && !stopping)
 		queue_work(system_highpri_wq, &fb_work);
+	if (kick_mask && !stopping) {
+		mutex_unlock(&fb_lock);
+		fbg_freq_kick(kick_mask);
+		mutex_lock(&fb_lock);
+	}
 }
 
 static void fb_timeout_work(struct work_struct *work)
@@ -1049,19 +1097,53 @@ static long cfbt_ioctl(unsigned int cmd, void __user *arg)
 	return copy_to_user(arg, &data, sizeof(data)) ? -EFAULT : ret;
 }
 
+static int ofb_set_pref_cluster(const struct ofb_ctrl_cluster *c)
+{
+	struct pid *id;
+	struct task_struct *p;
+
+	if (!fb_system())
+		return -EPERM;
+	if (c->tid <= 0 || (c->cluster_id != -1 && (c->cluster_id < 0 || c->cluster_id > 2)))
+		return -EINVAL;
+	id = find_get_pid(c->tid);
+	p = id ? get_pid_task(id, PIDTYPE_PID) : NULL;
+	put_pid(id);
+	if (!p)
+		return -ESRCH;
+	marble_sa_set_pref_cluster(p, c->cluster_id);
+	put_task_struct(p);
+	return 0;
+}
+
 static long ofb_ioctl(enum fb_node node, unsigned int cmd, void __user *arg, bool compat)
 {
 	struct ofb_frame_util_info out;
 	struct ofb_key_thread_info keys;
 	struct ofb_ctrl_data data;
+	struct ofb_stune_data stune;
+	struct ofb_ctrl_cluster clus;
 	int ret;
 	u64 now;
 
 	if (node == CTRL) {
-		if (cmd != CMD_ID_SET_FPS && cmd != CMD_ID_BOOST_HIT && cmd != CMD_ID_END_FRAME)
+		switch (cmd) {
+		case CMD_ID_SET_FPS:
+		case CMD_ID_BOOST_HIT:
+		case CMD_ID_END_FRAME:
+		case CMD_ID_SF_FRAME_MISSED:
+		case CMD_ID_SF_COMPOSE_HINT:
+		case CMD_ID_IS_HWUI_RT:
+		case CMD_ID_SET_TASK_TAGGING:
+		case CMD_ID_RELATED_SCHED_CONFIG:
+			break;
+		default:
 			return -ENOTTY;
-	} else if (!fb_system() && !(cmd == CMD_ID_SET_SF_MSG_TRANS &&
-		   uid_eq(current_uid(), KUIDT_INIT(1003)))) {
+		}
+	} else if (!fb_system() &&
+		   !((cmd == CMD_ID_SET_SF_MSG_TRANS || cmd == CMD_ID_SF_FRAME_MISSED ||
+		      cmd == CMD_ID_SF_COMPOSE_HINT) &&
+		     uid_eq(current_uid(), KUIDT_INIT(1003)))) {
 		return -EPERM;
 	}
 	switch (cmd) {
@@ -1074,10 +1156,30 @@ static long ofb_ioctl(enum fb_node node, unsigned int cmd, void __user *arg, boo
 	case CMD_ID_NOTIFY_FRAME_START:
 		memset(&out, 0, sizeof(out));
 		break;
+	case CMD_ID_BOOST_STUNE:
+	case CMD_ID_BOOST_STUNE_GPU:
+		if (node != SYS_CTRL)
+			return -ENOTTY;
+		if (copy_from_user(&stune, arg, sizeof(stune)))
+			return -EFAULT;
+		return cmd == CMD_ID_BOOST_STUNE ?
+		       fbg_freq_apply_stune(&stune) :
+		       fbg_freq_set_sf_gpu(stune.m_rtg.level);
+	case CMD_ID_SET_TASK_PREFERED_CLUSTER:
+		if (node != SYS_CTRL)
+			return -ENOTTY;
+		if (copy_from_user(&clus, arg, sizeof(clus)))
+			return -EFAULT;
+		return ofb_set_pref_cluster(&clus);
 	case CMD_ID_BOOST_HIT:
 	case CMD_ID_SET_SF_MSG_TRANS:
 	case CMD_ID_END_FRAME:
 	case CMD_ID_SET_FPS:
+	case CMD_ID_SF_FRAME_MISSED:
+	case CMD_ID_SF_COMPOSE_HINT:
+	case CMD_ID_IS_HWUI_RT:
+	case CMD_ID_SET_TASK_TAGGING:
+	case CMD_ID_RELATED_SCHED_CONFIG:
 		if (node == SYS_CTRL && (cmd == CMD_ID_SET_FPS || cmd == CMD_ID_END_FRAME))
 			return -ENOTTY;
 		if (copy_from_user(&data, arg, sizeof(data)))
@@ -1089,16 +1191,40 @@ static long ofb_ioctl(enum fb_node node, unsigned int cmd, void __user *arg, boo
 	mutex_lock(&fb_lock);
 	now = ktime_get_ns();
 	fb_expire(now);
-	if (node == CTRL)
+	if (cmd == CMD_ID_IS_HWUI_RT || cmd == CMD_ID_SET_TASK_TAGGING) {
+		ret = 0;
+	} else if (cmd == CMD_ID_SF_COMPOSE_HINT) {
+		if (data.stage == GPU_BOOST_HINT_START)
+			ret = fbg_freq_set_sf_gpu(1);
+		else if (data.stage == GPU_BOOST_HINT_END)
+			ret = fbg_freq_set_sf_gpu(0);
+		else
+			ret = 0;
+	} else if (cmd == CMD_ID_SF_FRAME_MISSED) {
+		if (groups[SF_FRAME_GROUP_ID].ui) {
+			ofb_start(SF_FRAME_GROUP_ID, now);
+			groups[SF_FRAME_GROUP_ID].rescue = true;
+		}
+		ret = 0;
+	} else if (cmd == CMD_ID_RELATED_SCHED_CONFIG) {
+		int id = ofb_caller() ?: (MULTI_FBG_ID + 1);
+
+		if (id >= SF_FRAME_GROUP_ID && id < MAX_NUM_FBG_ID) {
+			groups[id].related_depth = clamp(data.m_rtg.related_depth, 0, 8);
+			groups[id].related_width = clamp(data.m_rtg1.related_width, 0, 16);
+		}
+		ret = 0;
+	} else if (node == CTRL) {
 		ret = ofb_app(cmd, &data, now);
-	else if (cmd == CMD_ID_SET_SF_MSG_TRANS)
+	} else if (cmd == CMD_ID_SET_SF_MSG_TRANS) {
 		ret = ofb_sf(&data, now);
-	else if (cmd == CMD_ID_ADD_TASK_TO_GROUP)
+	} else if (cmd == CMD_ID_ADD_TASK_TO_GROUP) {
 		ret = fb_members(GAME_FRAME_GROUP_ID, keys.tid, keys.thread_num, keys.add, NULL);
-	else if (cmd == CMD_ID_NOTIFY_FRAME_START)
+	} else if (cmd == CMD_ID_NOTIFY_FRAME_START) {
 		ret = ofb_game_start(&out, now);
-	else
+	} else {
 		ret = ofb_system(&data);
+	}
 	fb_publish();
 	mutex_unlock(&fb_lock);
 	if (ret || cmd != CMD_ID_NOTIFY_FRAME_START)
@@ -1336,8 +1462,12 @@ static struct proc_dir_entry *ua_dir, *fb_dir;
 
 static void fb_cleanup(void)
 {
+	fbg_sysctl_exit();
+	fbg_freq_exit();
+	marble_sa_clear_all_pref_cluster();
 	proc_remove(fb_dir);
 	proc_remove(ua_dir);
+	fb_dir = ua_dir = NULL;
 	mutex_lock(&fb_lock);
 	stopping = true;
 	mutex_unlock(&fb_lock);
@@ -1360,6 +1490,7 @@ static int __init fb_init(void)
 	};
 	struct proc_dir_entry *entry, *dir;
 	unsigned long i;
+	int ret;
 
 	for (i = 0; i < MAX_NUM_FBG_ID; i++)
 		groups[i].period = DEFAULT_PERIOD;
@@ -1386,6 +1517,12 @@ static int __init fb_init(void)
 		else if (i == SYS_CTRL || i > INFO)
 			proc_set_user(entry, KUIDT_INIT(1000), KGIDT_INIT(1000));
 	}
+	ret = fbg_freq_init(fb_dir);
+	if (ret)
+		goto fail;
+	ret = fbg_sysctl_init();
+	if (ret)
+		goto fail;
 	return 0;
 fail:
 	fb_cleanup();

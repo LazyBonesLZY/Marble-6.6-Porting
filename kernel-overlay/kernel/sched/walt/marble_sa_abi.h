@@ -3,7 +3,9 @@
 #define MSA_SET		BIT(7)
 #define MSA_RESET	BIT(8)
 #define MSA_SET_PRIO	BIT(9)
-#define MSA_PRIO_MAX	10
+#ifndef MSA_PRIO_MAX
+#define MSA_PRIO_MAX	10U
+#endif
 #define MSA_SLOTS	6
 
 static int msa_update_ux(u32 old, u32 value, bool ioctl, u32 *next)

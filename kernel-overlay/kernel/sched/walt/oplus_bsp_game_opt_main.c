@@ -7,16 +7,19 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include "marble_game_qos.h"
+#include "game_opt_internal.h"
 
 struct frame_event { int mode, buffer; long start, end; char reserved[128]; };
 struct frame_event32 { int mode, buffer, start, end; char reserved[128]; };
 enum { PRODUCE, CONSUME, PREDICT, SYNC, PID, RENDER, HTB, STRATEGY, FPS,
-       ED, ED_FRAME, TRACK, WINDOW, LOAD, TASKS, ED_FPS };
+       ED, ED_FRAME, ED_ARGS, TRACK, WINDOW, LOAD, TASKS, ED_FPS };
 static const char * const entries[] = {
 	"produce", "consume", "tl_pred", "sync_ctrl", "game_pid", "rt_info",
 	"htb_enable", "htb_strategy", "target_fps", "ed_enable", "frame_produce",
-	"flt_enable", "std_window_size", "frame_load", "tracked_tasks", "target_fps",
+	"ed_args", "flt_enable", "std_window_size", "frame_load", "tracked_tasks", "target_fps",
 };
+static const int default_ed_args[12] = { 10, 0, 0, 2, 4, 0, 3000, 5000, 8000, 4000, 12000, 2 };
+static int ed_args[12] = { 10, 0, 0, 2, 4, 0, 3000, 5000, 8000, 4000, 12000, 2 };
 static DEFINE_MUTEX(game_lock);
 static struct proc_dir_entry *root;
 static struct pid *owner, *render;
@@ -47,6 +50,7 @@ static void game_stop(void)
 		marble_sa_game_hint(p, 0, false);
 		put_task_struct(p);
 	}
+	game_rt_task_clear_hints();
 	active = false;
 	marble_game_qos_stop();
 }
@@ -82,7 +86,25 @@ static int game_bind(int nr, bool thread)
 		put_task_struct(p);
 	memset(seen, 0, sizeof(seen));
 	last = busy = util = 0;
+	game_rt_task_on_bind(owner ? pid_vnr(owner) : 0, render ? pid_vnr(render) : 0);
+	game_cpu_load_on_bind(owner ? pid_vnr(owner) : 0);
+	game_yield_rwsem_on_bind(owner ? pid_vnr(owner) : 0);
 	return 0;
+}
+
+bool game_opt_privileged(void)
+{
+	return mgq_privileged();
+}
+
+pid_t game_opt_current_tgid(void)
+{
+	return owner ? pid_vnr(owner) : 0;
+}
+
+unsigned int game_opt_target_fps(void)
+{
+	return settings[FPS];
 }
 
 /* Never derive a lease or a runtime from a userspace clock. */
@@ -118,16 +140,31 @@ static int game_frame(int type, struct frame_event *event, bool missed)
 		if (type == PREDICT)
 			events[PRODUCE].buffer = event->buffer;
 		until = now + period;
-		if ((settings[HTB] && (!settings[STRATEGY] || late)) || (settings[ED] && late))
+		if ((settings[HTB] && (!settings[STRATEGY] || late)) || (settings[ED] && late)) {
 			marble_sa_game_hint(p, until, late);
-		else
+			game_rt_task_on_frame(until, late, true);
+		} else {
 			marble_sa_game_hint(p, 0, false);
+			game_rt_task_on_frame(0, false, false);
+		}
+		game_cpu_load_on_frame(period);
+		game_yield_on_frame(period);
 		marble_game_qos_event(settings[ED] ? NSEC_PER_SEC / settings[ED_FPS] : period,
 				      settings[ED] && late);
 		mod_delayed_work(system_wq, &expiry, nsecs_to_jiffies(period) + 1);
 	}
 	put_task_struct(p);
 	return 0;
+}
+
+void game_opt_on_external_frame(u64 ts_ns, int buffer, bool missed)
+{
+	struct frame_event e = { .mode = PRODUCE, .buffer = buffer, .start = (long)ts_ns };
+
+	mutex_lock(&game_lock);
+	if (ready && marble_walt_sa_ready() && owner)
+		game_frame(PRODUCE, &e, missed);
+	mutex_unlock(&game_lock);
 }
 
 static long game_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
@@ -196,6 +233,12 @@ static int game_show(struct seq_file *m, void *unused)
 	} else if (node == LOAD) {
 		if (settings[TRACK] && p)
 			seq_printf(m, "%llu %llu\n", busy, util);
+	} else if (node == ED_ARGS) {
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(ed_args); i++)
+			seq_printf(m, "%d%s", ed_args[i],
+				   i == ARRAY_SIZE(ed_args) - 1 ? "\n" : " ");
 	} else {
 		seq_printf(m, "%u\n", settings[node] ?: (node == WINDOW ? 1000000000U / settings[FPS] : 0));
 	}
@@ -239,6 +282,20 @@ static ssize_t game_write(struct file *f, const char __user *buf, size_t n, loff
 			ret = game_frame(PRODUCE, &e, fps + threshold < settings[ED_FPS]);
 		else
 			ret = -EAGAIN;
+	} else if (node == ED_ARGS) {
+		int parsed[12];
+		char *s = strim(data);
+
+		if (!strcmp(s, "-1")) {
+			memcpy(ed_args, default_ed_args, sizeof(ed_args));
+		} else if (sscanf(s, "%d %d %d %d %d %d %d %d %d %d %d %d",
+				  &parsed[0], &parsed[1], &parsed[2], &parsed[3],
+				  &parsed[4], &parsed[5], &parsed[6], &parsed[7],
+				  &parsed[8], &parsed[9], &parsed[10], &parsed[11]) == 12) {
+			memcpy(ed_args, parsed, sizeof(ed_args));
+		} else {
+			ret = -EINVAL;
+		}
 	} else if (kstrtoint(strim(data), 10, &v)) {
 		ret = -EINVAL;
 	} else if (node == PID || node == RENDER) {
@@ -274,8 +331,12 @@ static void game_cleanup(void)
 	mutex_lock(&game_lock);
 	ready = false;
 	mutex_unlock(&game_lock);
+	game_yield_rwsem_exit();
+	game_cpu_load_exit();
+	game_rt_task_exit();
 	marble_game_qos_exit();
 	proc_remove(root);
+	root = NULL;
 	mutex_lock(&game_lock);
 	game_bind(0, false);
 	mutex_unlock(&game_lock);
@@ -298,7 +359,7 @@ static int __init game_init(void)
 		goto fail;
 	for (i = 0; i < ARRAY_SIZE(entries); i++) {
 		dir = i <= SYNC ? frame : i <= RENDER ? root : i <= FPS ? boost :
-			i <= ED_FRAME || i == ED_FPS ? early : load;
+			i <= ED_ARGS || i == ED_FPS ? early : load;
 		node = proc_create_data(entries[i], i < SYNC || i == LOAD || i == TASKS ? 0440 : 0660,
 					dir, i == SYNC ? &sync_ops : &game_ops, (void *)(unsigned long)i);
 		if (!node)
@@ -308,12 +369,28 @@ static int __init game_init(void)
 	ret = marble_game_qos_init(root, early);
 	if (ret)
 		goto fail;
+	ret = game_rt_task_init(root);
+	if (ret)
+		goto fail_qos;
+	ret = game_cpu_load_init(root);
+	if (ret)
+		goto fail_rt;
+	ret = game_yield_rwsem_init(root);
+	if (ret)
+		goto fail_cl;
 	mutex_lock(&game_lock);
 	ready = true;
 	mutex_unlock(&game_lock);
 	return 0;
+fail_cl:
+	game_cpu_load_exit();
+fail_rt:
+	game_rt_task_exit();
+fail_qos:
+	marble_game_qos_exit();
 fail:
 	proc_remove(root);
+	root = NULL;
 	return ret;
 }
 module_init(game_init);

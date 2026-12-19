@@ -16,10 +16,10 @@
 #include <linux/sched/task.h>
 #include <linux/uaccess.h>
 #include "marble_sa_abi.h"
+#include "sa_internal.h"
 
 #define CMD_UX_READ	_IOR(0x27, 0, int[2])
 #define CMD_UX_WRITE	_IOW(0x27, 1, int[3])
-#define MSA_SYSTEM	KUIDT_INIT(1000)
 
 enum msa_entry {
 	ENABLE, SCENE, UX, UX_APP, IM, IM_APP, IMPORTANT, PIPELINE,
@@ -50,7 +50,7 @@ static enum msa_entry msa_entry(struct file *f)
 	return (unsigned long)pde_data(file_inode(f));
 }
 
-static bool msa_privileged(void)
+bool msa_privileged(void)
 {
 	kuid_t uid = current_uid();
 
@@ -83,9 +83,10 @@ static struct task_struct *msa_task(int tid)
 	return p;
 }
 
-static u32 msa_visible_ux(struct walt_task_struct *wts)
+static u32 msa_visible_ux(struct task_struct *p)
 {
-	u32 value = marble_sa_system_ux(wts);
+	struct walt_task_struct *wts = marble_sa_wts(p);
+	u32 value = marble_sa_effective_ux(p);
 	u32 app = marble_sa_current(wts) ? READ_ONCE(wts->sa_app_ux) : 0;
 
 	if (!(value & (MSA_TYPES | MSA_SWIFT)))
@@ -154,7 +155,7 @@ static long msa_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	if (!ret && (args[0] <= 0 || task_tgid_vnr(p) != args[0]))
 		ret = -EINVAL;
 	if (!ret)
-		ret = cmd == CMD_UX_READ ? msa_visible_ux(marble_sa_wts(p)) :
+		ret = cmd == CMD_UX_READ ? msa_visible_ux(p) :
 			msa_update(p, entry, args[2], true);
 	mutex_unlock(&msa_lock);
 	put_task_struct(p);
@@ -255,6 +256,12 @@ out:
 }
 
 static struct proc_dir_entry *msa_root;
+
+struct proc_dir_entry *marble_sa_proc_root(void)
+{
+	return READ_ONCE(msa_root);
+}
+EXPORT_SYMBOL_GPL(marble_sa_proc_root);
 
 /* The control modules own distinct leases, never the static UX or pipeline tags. */
 static void msa_lease(struct task_struct *p, u64 *field, u64 until, bool rescue)
@@ -376,12 +383,14 @@ static int msa_show_task(struct file *file, enum msa_entry e, char *out, size_t 
 	wts = marble_sa_wts(p);
 	get_task_comm(comm, p);
 	im = marble_sa_current(wts) ? READ_ONCE(wts->sa_im) | READ_ONCE(wts->sa_app_im) : 0;
-	ux = msa_visible_ux(wts);
+	ux = msa_visible_ux(p);
 	n = scnprintf(out, size, "comm=%s pid=%d tgid=%d ", comm, task_pid_vnr(p), task_tgid_vnr(p));
 	if (e == UX)
-		n += scnprintf(out + n, size - n, "ux_state=0x%08x ux_prio=%d binder_id=%u mvp=%d ",
-			       ux, ux ? (int)(ux >> 24) : -1, READ_ONCE(wts->binder_sync_ux_id),
-			       READ_ONCE(wts->mvp_prio));
+		n += scnprintf(out + n, size - n,
+			       "ux_state=0x%08x ux_prio=%d inherit=0x%llx binder_id=%u mvp=%d ",
+			       ux, marble_sa_ux_prio(p),
+			       (unsigned long long)(marble_sa_inherit_word(p) & MSA_INH_ANY_MASK),
+			       READ_ONCE(wts->binder_sync_ux_id), READ_ONCE(wts->mvp_prio));
 	n += scnprintf(out + n, size - n, "im_flag=0x%08x\n", im);
 done:
 	put_task_struct(p);
@@ -522,16 +531,17 @@ static int __init msa_init(void)
 {
 	struct proc_dir_entry *dir, *audio;
 	unsigned int i;
+	int ret;
 
 	msa_root = proc_mkdir("oplus_scheduler", NULL);
 	if (!msa_root)
 		return -ENOMEM;
 	dir = proc_mkdir("sched_assist", msa_root);
 	if (!dir)
-		goto fail;
+		goto fail_proc;
 	audio = proc_mkdir("audio", dir);
 	if (!audio)
-		goto fail;
+		goto fail_proc;
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		struct proc_dir_entry *node;
 		bool app = i == UX_APP || i == IM_APP;
@@ -539,7 +549,7 @@ static int __init msa_init(void)
 		node = proc_create_data(names[i], app ? 0666 : 0660, i >= AUDIO_ENABLE ? audio : dir,
 					i == UX_APP ? &ux_app_ops : &msa_ops, (void *)(unsigned long)i);
 		if (!node)
-			goto fail;
+			goto fail_proc;
 		if (!app)
 			proc_set_user(node, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	}
@@ -547,10 +557,33 @@ static int __init msa_init(void)
 	WRITE_ONCE(marble_sa.audio_enable, 1);
 	WRITE_ONCE(marble_sa.audio_threshold, 51);
 	WRITE_ONCE(marble_sa.enabled, 1);
+
+	ret = sa_ddl_init(dir);
+	if (ret)
+		goto fail_proc;
+	ret = afs_config_init();
+	if (ret)
+		goto fail_ddl;
+	ret = sa_binder_async_init();
+	if (ret)
+		goto fail_afs;
+	ret = sa_locking_init();
+	if (ret)
+		goto fail_binder;
+
 	WRITE_ONCE(msa_live, true);
 	return 0;
-fail:
+
+fail_binder:
+	sa_binder_async_exit();
+fail_afs:
+	afs_config_exit();
+fail_ddl:
+	sa_ddl_exit();
+fail_proc:
+	WRITE_ONCE(marble_sa.enabled, 0);
 	proc_remove(msa_root);
+	msa_root = NULL;
 	return -ENOMEM;
 }
 
@@ -559,7 +592,13 @@ static void __exit msa_exit(void)
 	struct msa_slot empty[MSA_SLOTS] = {};
 
 	WRITE_ONCE(msa_live, false);
+	sa_locking_exit();
+	sa_binder_async_exit();
+	afs_config_exit();
+	sa_ddl_exit();
+	marble_sa_clear_all_inherit();
 	proc_remove(msa_root);
+	msa_root = NULL;
 	mutex_lock(&msa_lock);
 	WRITE_ONCE(marble_sa.enabled, 0);
 	WRITE_ONCE(marble_sa.audio_status, 0);
@@ -575,4 +614,4 @@ module_init(msa_init);
 module_exit(msa_exit);
 MODULE_SOFTDEP("pre: sched-walt");
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Marble ColorOS UX, audio and pipeline admission for WALT");
+MODULE_DESCRIPTION("Marble ColorOS sched_assist, UX locking, async Binder UX, DDL and AFS for WALT");

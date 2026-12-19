@@ -127,6 +127,7 @@ git -C src apply "$repo/patches/kernel/marble-walt-mvp-empty-budget-epoch.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-net-wcc-channels.patch"
 git -C src apply "$repo/patches/kernel/marble-walt-binder-epoch-prime-vote.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-sched-assist.patch"
+git -C src apply "$repo/patches/kernel/marble-p1-walt-hooks.patch"
 # Overlay only new sources. Never overwrite a file from a changed base.
 while IFS= read -r -d '' path; do
     target="src/${path#"$repo/kernel-overlay/"}"

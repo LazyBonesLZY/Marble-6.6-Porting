@@ -86,7 +86,9 @@ if ufs_module in required:
     raise ValueError("Unexpected duplicate UFS metrics module")
 required.add(ufs_module)
 controls = ["oplus_bsp_sched_assist.ko", "oplus_bsp_frame_boost.ko",
-            "oplus_bsp_game_opt.ko", "storage_log.ko", "oplus_hans.ko"]
+            "oplus_bsp_game_opt.ko", "storage_log.ko", "oplus_hans.ko",
+            "cpufreq_bouncing.ko", "oplus_bsp_task_overload.ko",
+            "oplus_bsp_eas_opt.ko"]
 required.update(controls)
 names = set()
 modules = []

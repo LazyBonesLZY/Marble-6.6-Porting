@@ -1,0 +1,637 @@
+diff --git a/fs/proc/proc_sysctl.c b/fs/proc/proc_sysctl.c
+index e779abe..9483d66 100644
+--- a/fs/proc/proc_sysctl.c
++++ b/fs/proc/proc_sysctl.c
+@@ -65,6 +65,7 @@ void proc_sys_poll_notify(struct ctl_table_poll *poll)
+ 	atomic_inc(&poll->event);
+ 	wake_up_interruptible(&poll->wait);
+ }
++EXPORT_SYMBOL_GPL(proc_sys_poll_notify);
+ 
+ static struct ctl_table root_table[] = {
+ 	{
+diff --git a/include/linux/sched/walt.h b/include/linux/sched/walt.h
+index 6faffb5..16eaaf2 100644
+--- a/include/linux/sched/walt.h
++++ b/include/linux/sched/walt.h
+@@ -175,6 +175,7 @@ struct walt_task_struct {
+ 	u32				sa_ux, sa_app_ux, sa_im, sa_app_im, sa_pipe;
+ 	u32				sa_generation;
+ 	u64				sa_frame_until, sa_game_until;
++	atomic64_t			sa_inherit_ux;
+ #endif
+ };
+ 
+diff --git a/kernel/sched/walt/Makefile b/kernel/sched/walt/Makefile
+index 0ca0b58..f9890e9 100644
+--- a/kernel/sched/walt/Makefile
++++ b/kernel/sched/walt/Makefile
+@@ -9,6 +9,9 @@ sched-walt-$(CONFIG_SCHED_WALT) := walt.o boost.o sched_avg.o walt_halt.o core_c
+ obj-$(CONFIG_SCHED_WALT_DEBUG) += sched-walt-debug.o
+ sched-walt-debug-$(CONFIG_SCHED_WALT_DEBUG) := walt_debug.o preemptirq_long.o
+ 
+-obj-$(CONFIG_OPLUS_FEATURE_SCHED_ASSIST) += oplus_bsp_sched_assist.o
+-sched-walt-$(CONFIG_MARBLE_SA_CORE) += marble_task_info.o
+-obj-$(CONFIG_OPLUS_FEATURE_SCHED_ASSIST) += oplus_bsp_frame_boost.o oplus_bsp_game_opt.o storage_log.o oplus_hans.o
++sched-walt-$(CONFIG_MARBLE_SA_CORE) += marble_task_info.o marble_p1_walt.o
++
++oplus_bsp_sched_assist-y := oplus_bsp_sched_assist_main.o sa_locking.o sa_binder_async.o sa_ddl.o afs_config.o
++oplus_bsp_frame_boost-y := oplus_bsp_frame_boost_main.o fbg_freq.o fbg_sysctl.o
++oplus_bsp_game_opt-y := oplus_bsp_game_opt_main.o game_rt_task.o game_cpu_load.o game_yield_rwsem.o
++obj-$(CONFIG_OPLUS_FEATURE_SCHED_ASSIST) += oplus_bsp_sched_assist.o oplus_bsp_frame_boost.o oplus_bsp_game_opt.o storage_log.o oplus_hans.o cpufreq_bouncing.o oplus_bsp_task_overload.o oplus_bsp_eas_opt.o
+diff --git a/kernel/sched/walt/cpufreq_walt.c b/kernel/sched/walt/cpufreq_walt.c
+index f7f7735..7642834 100644
+--- a/kernel/sched/walt/cpufreq_walt.c
++++ b/kernel/sched/walt/cpufreq_walt.c
+@@ -478,6 +478,18 @@ static unsigned int get_next_freq(struct waltgov_policy *wg_policy,
+ 			(wrq->uclamp_limit[UCLAMP_MAX] != SCHED_CAPACITY_SCALE)))
+ 		wg_driv_cpu->reasons |= CPUFREQ_REASON_UCLAMP_BIT;
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	{
++		const struct marble_cb_ops *cb_ops;
++
++		rcu_read_lock();
++		cb_ops = rcu_dereference(walt_cb_ops);
++		if (cb_ops && cb_ops->cb_cap)
++			freq = cb_ops->cb_cap(policy, freq);
++		rcu_read_unlock();
++	}
++#endif
++
+ 	if (wg_policy->cached_raw_freq && freq == wg_policy->cached_raw_freq &&
+ 		!wg_policy->need_freq_update) {
+ 		final_freq = 0;
+@@ -590,6 +602,51 @@ static unsigned int waltgov_next_freq_shared(struct waltgov_cpu *wg_cpu, u64 tim
+ 	int boost = wg_policy->tunables->boost;
+ 	unsigned long max = arch_scale_cpu_capacity(wg_cpu->cpu);
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	{
++		const struct marble_fbg_ops *fbg_ops;
++
++		rcu_read_lock();
++		fbg_ops = rcu_dereference(walt_fbg_ops);
++		for_each_cpu(j, policy->cpus) {
++			struct waltgov_cpu *j_wg_cpu = &per_cpu(waltgov_cpu, j);
++			unsigned long j_util, j_nl;
++
++			j_util = j_wg_cpu->util;
++			j_nl = j_wg_cpu->walt_load.nl;
++			if (boost) {
++				j_util = mult_frac(j_util, boost + 100, 100);
++				j_nl = mult_frac(j_nl, boost + 100, 100);
++			}
++
++			if (j_util > util) {
++				util = j_util;
++				wg_policy->driving_cpu = j;
++			}
++
++			if (fbg_ops && fbg_ops->is_ed_task &&
++			    !(j_wg_cpu->flags & WALT_CPUFREQ_EARLY_DET_BIT)) {
++				struct task_struct *curr = READ_ONCE(cpu_rq(j)->curr);
++
++				if (curr && fbg_ops->is_ed_task(curr, time))
++					j_wg_cpu->flags |= WALT_CPUFREQ_EARLY_DET_BIT;
++			}
++
++			waltgov_walt_adjust(j_wg_cpu, j_util, j_nl, &util, &max);
++		}
++		if (fbg_ops && fbg_ops->freq_policy_util) {
++			unsigned long boost_util = util;
++
++			if (fbg_ops->freq_policy_util(wg_cpu->flags, policy->cpus, &boost_util)) {
++				unsigned long tp = arch_scale_thermal_pressure(wg_cpu->cpu);
++				unsigned long therm_cap = max > tp ? max - tp : 0;
++
++				util = max(util, min(boost_util, therm_cap));
++			}
++		}
++		rcu_read_unlock();
++	}
++#else
+ 	for_each_cpu(j, policy->cpus) {
+ 		struct waltgov_cpu *j_wg_cpu = &per_cpu(waltgov_cpu, j);
+ 		unsigned long j_util, j_nl;
+@@ -608,6 +665,7 @@ static unsigned int waltgov_next_freq_shared(struct waltgov_cpu *wg_cpu, u64 tim
+ 
+ 		waltgov_walt_adjust(j_wg_cpu, j_util, j_nl, &util, &max);
+ 	}
++#endif
+ 
+ 	return get_next_freq(wg_policy, util, max, wg_cpu, time);
+ }
+@@ -667,7 +725,8 @@ static void waltgov_update_freq(struct waltgov_callback *cb, u64 time,
+ 				wg_cpu->walt_load.rtgb_active, flags,
+ 				wg_policy->tunables->boost);
+ 
+-	if (waltgov_should_update_freq(wg_policy, time) &&
++	if ((waltgov_should_update_freq(wg_policy, time) ||
++	     (flags & WALT_CPUFREQ_FBG_BIT)) &&
+ 	    !(flags & WALT_CPUFREQ_CONTINUE_BIT)) {
+ 		next_f = waltgov_next_freq_shared(wg_cpu, time);
+ 
+@@ -1551,6 +1610,17 @@ static int waltgov_start(struct cpufreq_policy *policy)
+ 		waltgov_add_callback(cpu, &wg_cpu->cb, waltgov_update_freq);
+ 	}
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	{
++		const struct marble_cb_ops *cb_ops;
++
++		rcu_read_lock();
++		cb_ops = rcu_dereference(walt_cb_ops);
++		if (cb_ops && cb_ops->cb_stuff_init)
++			cb_ops->cb_stuff_init(policy);
++		rcu_read_unlock();
++	}
++#endif
+ 	waltgov_disabled = false;
+ 	return 0;
+ }
+diff --git a/kernel/sched/walt/fixup.c b/kernel/sched/walt/fixup.c
+index ac9adf9..0f31949 100644
+--- a/kernel/sched/walt/fixup.c
++++ b/kernel/sched/walt/fixup.c
+@@ -255,6 +255,23 @@ static void walt_do_sched_yield_before(void *unused, long *skip)
+ 	if (!walt_fair_task(current))
+ 		return;
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	{
++		const struct marble_yield_ops *yops;
++		unsigned int sleep_us = 0;
++
++		rcu_read_lock();
++		yops = rcu_dereference(walt_yield_ops);
++		if (yops && yops->before_yield)
++			sleep_us = yops->before_yield(skip);
++		rcu_read_unlock();
++		if (sleep_us) {
++			usleep_range_state(sleep_us, sleep_us, TASK_IDLE);
++			return;
++		}
++	}
++#endif
++
+ 	if (!sysctl_force_frequent_yielder)
+ 		return;
+ 
+diff --git a/kernel/sched/walt/input-boost.c b/kernel/sched/walt/input-boost.c
+index 516e170..9718d6e 100644
+--- a/kernel/sched/walt/input-boost.c
++++ b/kernel/sched/walt/input-boost.c
+@@ -117,6 +117,17 @@ static void do_input_boost_rem(struct work_struct *work)
+ 		i_sync_info->input_boost_min = 0;
+ 	}
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	{
++		const struct marble_cb_ops *cb_ops;
++
++		rcu_read_lock();
++		cb_ops = rcu_dereference(walt_cb_ops);
++		if (cb_ops && cb_ops->cb_ceiling_free)
++			cb_ops->cb_ceiling_free(false);
++		rcu_read_unlock();
++	}
++#endif
+ 	/* Update policies for all online CPUs */
+ 	update_policy_online();
+ 
+@@ -146,6 +157,17 @@ static void do_input_boost(struct work_struct *work)
+ 		i_sync_info->input_boost_min = sysctl_input_boost_freq[cpu];
+ 	}
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	{
++		const struct marble_cb_ops *cb_ops;
++
++		rcu_read_lock();
++		cb_ops = rcu_dereference(walt_cb_ops);
++		if (cb_ops && cb_ops->cb_ceiling_free)
++			cb_ops->cb_ceiling_free(true);
++		rcu_read_unlock();
++	}
++#endif
+ 	/* Update policies for all online CPUs */
+ 	update_policy_online();
+ 
+diff --git a/kernel/sched/walt/mvp_locking.c b/kernel/sched/walt/mvp_locking.c
+index b3c43fe..737ef9c 100644
+--- a/kernel/sched/walt/mvp_locking.c
++++ b/kernel/sched/walt/mvp_locking.c
+@@ -11,26 +11,23 @@ static void android_vh_alter_mutex_list_add(void *unused, struct mutex *lock,
+ 				struct mutex_waiter *waiter, struct list_head *list,
+ 				bool *already_on_list)
+ {
+-	struct walt_task_struct *wts_waiter =
+-		(struct walt_task_struct *)current->android_vendor_data1;
+ 	struct mutex_waiter *pos = NULL;
+ 	struct mutex_waiter *n = NULL;
+ 	struct list_head *head = list;
+-	struct walt_task_struct *wts;
++	int waiter_prio;
+ 
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
+-	if (!lock || !waiter || !list)
++	if (!lock || !waiter || !list || *already_on_list)
+ 		return;
+ 
+-	if (!is_mvp(wts_waiter))
++	waiter_prio = walt_get_mvp_task_prio(current);
++	if (waiter_prio == WALT_NOT_MVP)
+ 		return;
+ 
+ 	list_for_each_entry_safe(pos, n, head, list) {
+-		wts = (struct walt_task_struct *)
+-			((struct task_struct *)(pos->task)->android_vendor_data1);
+-		if (!is_mvp(wts)) {
++		if (!pos->task || walt_get_mvp_task_prio(pos->task) < waiter_prio) {
+ 			list_add(&waiter->list, pos->list.prev);
+ 			*already_on_list = true;
+ 			break;
+diff --git a/kernel/sched/walt/walt.c b/kernel/sched/walt/walt.c
+index ec19857..0591b2f 100644
+--- a/kernel/sched/walt/walt.c
++++ b/kernel/sched/walt/walt.c
+@@ -2822,6 +2822,7 @@ static inline void __sched_fork_init(struct task_struct *p)
+ 	wts->low_latency	= false;
+ 	wts->binder_legacy_ux	= false;
+ #ifdef CONFIG_MARBLE_SA_CORE
++	static_assert(sizeof(struct walt_task_struct) <= 512);
+ 	wts->sa_ux = 0;
+ 	wts->sa_app_ux = 0;
+ 	wts->sa_im = 0;
+@@ -2830,6 +2831,9 @@ static inline void __sched_fork_init(struct task_struct *p)
+ 	wts->sa_generation = 0;
+ 	wts->sa_frame_until = 0;
+ 	wts->sa_game_until = 0;
++	atomic64_set(&wts->sa_inherit_ux, 0);
++	memset(p->android_oem_data1, 0, sizeof(p->android_oem_data1));
++	INIT_LIST_HEAD(&marble_p1_ext(p)->ddl_node);
+ #endif
+ 	wts->iowaited		= false;
+ 	wts->load_boost		= 0;
+@@ -4168,6 +4172,21 @@ static inline void __walt_irq_work_locked(bool is_migration, bool is_asym_migrat
+ 		cpumask_and(&cluster_online_cpus, &cluster->cpus,
+ 						cpu_online_mask);
+ 		num_cpus = cpumask_weight(&cluster_online_cpus);
++#ifdef CONFIG_MARBLE_SA_CORE
++		if (!is_migration && num_cpus) {
++			const struct marble_cb_ops *cb_ops;
++			struct cpufreq_policy *pol;
++
++			rcu_read_lock();
++			cb_ops = rcu_dereference(walt_cb_ops);
++			if (cb_ops && cb_ops->cb_update) {
++				pol = cpufreq_cpu_get_raw(cpumask_first(&cluster_online_cpus));
++				if (pol)
++					cb_ops->cb_update(pol, walt_sched_clock());
++			}
++			rcu_read_unlock();
++		}
++#endif
+ 		for_each_cpu(cpu, &cluster_online_cpus) {
+ 			int wflag = 0;
+ 
+@@ -4303,8 +4322,33 @@ static void android_rvh_update_cpu_capacity(void *unused, int cpu, unsigned long
+ 
+ 	update_cpu_capacity_helper(cpu);
+ 	*capacity = max((int)(cpu_rq(cpu)->cpu_capacity_orig - rt_pressure), 0);
++#ifdef CONFIG_MARBLE_SA_CORE
++	{
++		const struct marble_eas_ops *eas_ops;
++
++		rcu_read_lock();
++		eas_ops = rcu_dereference(walt_eas_ops);
++		if (eas_ops && eas_ops->update_cpu_capacity)
++			eas_ops->update_cpu_capacity(cpu, capacity);
++		rcu_read_unlock();
++	}
++#endif
+ }
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++static void marble_android_rvh_set_iowait(void *unused, struct task_struct *p,
++					  struct rq *rq, int *should_iowait_boost)
++{
++	const struct marble_eas_ops *eas_ops;
++
++	rcu_read_lock();
++	eas_ops = rcu_dereference(walt_eas_ops);
++	if (eas_ops && eas_ops->set_iowait)
++		eas_ops->set_iowait(p, should_iowait_boost);
++	rcu_read_unlock();
++}
++#endif
++
+ /*
+  *	big_task_pid is used by the One Big Enqueue Task feature to track the
+  *	number of big tasks enqueued on largest cluster.
+@@ -5456,6 +5500,9 @@ static void register_walt_hooks(void)
+ {
+ 	register_trace_android_rvh_wake_up_new_task(android_rvh_wake_up_new_task, NULL);
+ 	register_trace_android_rvh_update_cpu_capacity(android_rvh_update_cpu_capacity, NULL);
++#ifdef CONFIG_MARBLE_SA_CORE
++	register_trace_android_rvh_set_iowait(marble_android_rvh_set_iowait, NULL);
++#endif
+ 	register_trace_android_rvh_sched_cpu_starting(android_rvh_sched_cpu_starting, NULL);
+ 	register_trace_android_rvh_sched_cpu_dying(android_rvh_sched_cpu_dying, NULL);
+ 	register_trace_android_rvh_set_task_cpu(android_rvh_set_task_cpu, NULL);
+@@ -5647,6 +5694,7 @@ static int walt_module_init(void)
+ 	walt_cpufreq_cycle_cntr_driver_register();
+ 	walt_gclk_cycle_counter_driver_register();
+ #ifdef CONFIG_MARBLE_SA_CORE
++	marble_p1_walt_init();
+ 	if (marble_task_info_init())
+ 		pr_warn("Marble: task_info registration failed\n");
+ #endif
+diff --git a/kernel/sched/walt/walt.h b/kernel/sched/walt/walt.h
+index 6964f7c..11a8ac0 100644
+--- a/kernel/sched/walt/walt.h
++++ b/kernel/sched/walt/walt.h
+@@ -15,6 +15,17 @@
+ #include <linux/marble_sa.h>
+ #ifdef CONFIG_MARBLE_SA_CORE
+ int marble_task_info_init(void);
++extern const struct marble_fbg_ops __rcu *walt_fbg_ops;
++extern const struct marble_cb_ops __rcu *walt_cb_ops;
++extern const struct marble_overload_ops __rcu *walt_overload_ops;
++extern const struct marble_ddl_ops __rcu *walt_ddl_ops;
++extern const struct marble_yield_ops __rcu *walt_yield_ops;
++extern const struct marble_eas_ops __rcu *walt_eas_ops;
++void marble_p1_walt_init(void);
++void marble_p1_ddl_enqueue(struct rq *rq, struct task_struct *p);
++void marble_p1_ddl_dequeue(struct rq *rq, struct task_struct *p);
++void marble_p1_ddl_check_rq(struct rq *rq);
++void walt_cfs_promote_ddl_task(struct rq *rq, struct task_struct *p);
+ #endif
+ #include <linux/jump_label.h>
+ 
+@@ -512,6 +523,7 @@ extern unsigned int pipeline_swap_util_th;
+ #define WALT_CPUFREQ_SMART_FREQ_BIT		BIT(9)
+ #define WALT_CPUFREQ_UCLAMP_BIT			BIT(10)
+ #define WALT_CPUFREQ_PIPELINE_BUSY_BIT		BIT(11)
++#define WALT_CPUFREQ_FBG_BIT			BIT(12)
+ 
+ /* CPUFREQ_REASON_LOAD is unused. If reasons value is 0, this indicates
+  * that no extra features were enforced, and the frequency aligns with
+@@ -1253,11 +1265,19 @@ static inline bool walt_flag_test(struct task_struct *p, unsigned int feature)
+ #define WALT_RTG_MVP		0
+ #define WALT_BINDER_MVP		1
+ #define WALT_TASK_BOOST_MVP	2
+-#define WALT_LL_MVP		3
+-#define WALT_PIPELINE_MVP	4
++#define WALT_LL_MVP_BASE	3
++#define WALT_LL_MVP_MAX		13
++#define WALT_LL_MVP		WALT_LL_MVP_BASE
++#define WALT_PIPELINE_MVP	14
++#define WALT_DDL_MVP		15
+ 
+ #define WALT_NOT_MVP		-1
+ 
++static inline bool walt_mvp_is_sa_ux(int prio)
++{
++	return prio >= WALT_LL_MVP_BASE && prio <= WALT_LL_MVP_MAX;
++}
++
+ #define is_mvp(wts) (wts->mvp_prio != WALT_NOT_MVP)
+ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p);
+ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p);
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index cca867c..a17d7b8 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -188,6 +188,19 @@ static void walt_get_indicies(struct task_struct *p, int *order_index,
+ 		return;
+ 	}
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	{
++		int pref = marble_sa_pref_cluster(p);
++
++		if (pref >= 0 && pref < num_sched_clusters) {
++			*order_index = pref;
++			*end_index = 0;
++			*energy_eval_needed = false;
++			return;
++		}
++	}
++#endif
++
+ 	if (is_full_throttle_boost()) {
+ 		*energy_eval_needed = false;
+ 		*order_index = num_sched_clusters - 1;
+@@ -279,6 +292,28 @@ static inline bool walt_should_reject_fbt_cpu(struct walt_rq *wrq, struct task_s
+ 	if (wrq->num_mvp_tasks > 0 && per_task_boost(p) != TASK_BOOST_STRICT_MAX)
+ 		return true;
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	{
++		const struct marble_overload_ops *ov_ops;
++		const struct marble_fbg_ops *fbg_ops;
++		bool reject = false;
++
++		rcu_read_lock();
++		ov_ops = rcu_dereference(walt_overload_ops);
++		if (ov_ops && ov_ops->skip_fbt_cpu && ov_ops->skip_fbt_cpu(p, task_cpu(p), cpu))
++			reject = true;
++		if (!reject) {
++			fbg_ops = rcu_dereference(walt_fbg_ops);
++			if (fbg_ops && fbg_ops->skip_migration &&
++			    fbg_ops->skip_migration(p, task_cpu(p), cpu))
++				reject = true;
++		}
++		rcu_read_unlock();
++		if (reject)
++			return true;
++	}
++#endif
++
+ 	return false;
+ }
+ 
+@@ -365,7 +400,11 @@ static void walt_find_best_target(struct sched_domain *sd,
+ 	 * For higher capacity worth I/O tasks, stop the search
+ 	 * at the end of higher capacity cluster(s).
+ 	 */
+-	if (order_index > 0 && wts->iowaited) {
++	if (order_index > 0 && wts->iowaited
++#ifdef CONFIG_MARBLE_SA_CORE
++	    && READ_ONCE(marble_eas_iowait_skip_min)
++#endif
++	   ) {
+ 		stop_index = num_sched_clusters - 2;
+ 		most_spare_wake_cap = LONG_MIN;
+ 	}
+@@ -1250,7 +1289,7 @@ static bool walt_binder_late_sender_tagged(struct binder_transaction *t,
+ 		return false;
+ 	tagged = !(READ_ONCE(sender->flags) & PF_EXITING) &&
+ 		 walt_binder_sync_ux_policy(sender) &&
+-		 walt_get_mvp_task_prio(sender) == WALT_LL_MVP;
++		 walt_mvp_is_sa_ux(walt_get_mvp_task_prio(sender));
+ 	put_task_struct(sender);
+ 	return tagged;
+ }
+@@ -1309,7 +1348,7 @@ static void binder_set_priority_hook(void *data,
+ 		return;
+ 	}
+ 
+-	tagged = walt_get_mvp_task_prio(current) == WALT_LL_MVP;
++	tagged = walt_mvp_is_sa_ux(walt_get_mvp_task_prio(current));
+ 	id = bndrtrans ? (u32)READ_ONCE(bndrtrans->debug_id) : 0;
+ 	scoped = walt_binder_sync_ux_begin(wts, id,
+ 			bndrtrans && bndrtrans->need_reply && !(bndrtrans->flags & TF_ONE_WAY),
+@@ -1393,13 +1432,20 @@ static void binder_restore_priority_hook(void *data,
+  */
+ int walt_get_mvp_task_prio(struct task_struct *p)
+ {
++#ifdef CONFIG_MARBLE_SA_CORE
++	if (READ_ONCE(marble_p1_ext(p)->ddl_active) & MSA_DDL_EXPIRED)
++		return WALT_DDL_MVP;
++#endif
+ 	if (walt_pipeline_low_latency_task(p))
+ 		return WALT_PIPELINE_MVP;
+ 
+ #ifdef CONFIG_MARBLE_SA_CORE
+-	/* Only an authorized tag may enter the existing bounded LL/Binder path. */
+-	if (marble_sa_task_ux(p))
+-		return WALT_LL_MVP;
++	{
++		int ux_prio = marble_sa_ux_prio(p);
++
++		if (ux_prio >= 0)
++			return WALT_LL_MVP_BASE + ux_prio;
++	}
+ #endif
+ 	if (walt_procfs_low_latency_task(p))
+ 		return WALT_LL_MVP;
+@@ -1425,6 +1471,19 @@ static inline unsigned int walt_cfs_mvp_prio_limit(int prio)
+ 	if (prio == WALT_PIPELINE_MVP)
+ 		return 2 * WALT_MVP_LIMIT;
+ 
++	if (prio == WALT_DDL_MVP)
++		return WALT_MVP_LIMIT;
++
++	if (walt_mvp_is_sa_ux(prio)) {
++		int up = prio - WALT_LL_MVP_BASE;
++
++		if (up >= 8)
++			return 6 * WALT_MVP_SLICE;
++		if (up >= 4)
++			return 4 * WALT_MVP_SLICE;
++		return 2 * WALT_MVP_SLICE;
++	}
++
+ 	return WALT_MVP_LIMIT;
+ }
+ 
+@@ -1606,7 +1665,12 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
+ {
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+-	int mvp_prio = walt_get_mvp_task_prio(p);
++	int mvp_prio;
++
++#ifdef CONFIG_MARBLE_SA_CORE
++	marble_p1_ddl_enqueue(rq, p);
++#endif
++	mvp_prio = walt_get_mvp_task_prio(p);
+ 
+ 	if (mvp_prio == WALT_NOT_MVP)
+ 		return;
+@@ -1638,7 +1702,9 @@ void marble_walt_sa_refresh(struct task_struct *p)
+ 	    !marble_sa_normal(p) || !wts->mvp_list.next)
+ 		goto out;
+ 	prio = walt_get_mvp_task_prio(p);
+-	if (prio == wts->mvp_prio || (prio != WALT_LL_MVP && wts->mvp_prio != WALT_LL_MVP))
++	if (prio == wts->mvp_prio ||
++	    (!walt_mvp_is_sa_ux(prio) && !walt_mvp_is_sa_ux(wts->mvp_prio) &&
++	     prio != WALT_DDL_MVP && wts->mvp_prio != WALT_DDL_MVP))
+ 		goto out;
+ 	if (!list_empty(&wts->mvp_list))
+ 		walt_cfs_deactivate_mvp_task(rq, p);
+@@ -1652,12 +1718,32 @@ out:
+ 	task_rq_unlock(rq, p, &rf);
+ }
+ EXPORT_SYMBOL_GPL(marble_walt_sa_refresh);
++
++void walt_cfs_promote_ddl_task(struct rq *rq, struct task_struct *p)
++{
++	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
++	struct walt_task_struct *wts = (struct walt_task_struct *)p->android_vendor_data1;
++
++	if (!walt_fair_task(p) || !wts->mvp_list.next)
++		return;
++	if (!list_empty(&wts->mvp_list))
++		walt_cfs_deactivate_mvp_task(rq, p);
++	if (!walt_cfs_mvp_admit(wts, WALT_DDL_MVP, p->se.sum_exec_runtime))
++		return;
++	wts->mvp_prio = WALT_DDL_MVP;
++	walt_cfs_insert_mvp_task(wrq, wts, true);
++	if (!wrq->skip_mvp && rq->cfs.h_nr_running > 1)
++		resched_curr(rq);
++}
+ #endif
+ 
+ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	marble_p1_ddl_dequeue(rq, p);
++#endif
+ 	if (!list_empty(&wts->mvp_list) && wts->mvp_list.next)
+ 		walt_cfs_deactivate_mvp_task(rq, p);
+ }
+@@ -1672,6 +1758,9 @@ void walt_cfs_tick(struct rq *rq)
+ 		return;
+ 
+ 	raw_spin_lock(&rq->__lock);
++#ifdef CONFIG_MARBLE_SA_CORE
++	marble_p1_ddl_check_rq(rq);
++#endif
+ 	running_mvp = !list_empty(&wts->mvp_list) && wts->mvp_list.next;
+ 	changed = walt_cfs_update_mvp_throttle(rq, running_mvp);
+ 	if (running_mvp)
+@@ -1706,6 +1795,9 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	marble_p1_ddl_check_rq(rq);
++#endif
+ 	p_is_mvp = !list_empty(&wts_p->mvp_list) && wts_p->mvp_list.next;
+ 	curr_is_mvp = !list_empty(&wts_c->mvp_list) && wts_c->mvp_list.next;
+ 
+diff --git a/kernel/sched/walt/walt_lb.c b/kernel/sched/walt/walt_lb.c
+index f58484c..885a112 100644
+--- a/kernel/sched/walt/walt_lb.c
++++ b/kernel/sched/walt/walt_lb.c
+@@ -761,6 +761,22 @@ void walt_lb_tick(struct rq *rq)
+ 
+ 	walt_cfs_tick(rq);
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	{
++		const struct marble_fbg_ops *fbg_ops;
++		const struct marble_overload_ops *ov_ops;
++
++		rcu_read_lock();
++		fbg_ops = rcu_dereference(walt_fbg_ops);
++		if (fbg_ops && fbg_ops->game_ed_tick)
++			fbg_ops->game_ed_tick(p);
++		ov_ops = rcu_dereference(walt_overload_ops);
++		if (ov_ops && ov_ops->test_overload)
++			ov_ops->test_overload(p);
++		rcu_read_unlock();
++	}
++#endif
++
+ 	if (!rq->misfit_task_load || storage_balance)
+ 		return;
+ 

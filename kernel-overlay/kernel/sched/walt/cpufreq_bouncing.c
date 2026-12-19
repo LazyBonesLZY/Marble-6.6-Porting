@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Marble P1 cpufreq_bouncing for SM7475 4+3+1 topology (Silver 0-3, Gold 4-6, Prime 7).
+ * Hooks cpufreq_walt.c via unload-safe walt_register_cb_ops().
+ * Applies hysteresis ceiling strictly BEFORE cpufreq_driver_resolve_freq(),
+ * preserving Xiaomi thermal, LMH DCVSH, and MI DCVS protections unconditionally.
+ */
+#include <linux/cpufreq.h>
+#include <linux/marble_sa.h>
+#include <linux/module.h>
+#include <linux/spinlock.h>
+
+#define CB_MAX_CLUSTERS		3
+#define CB_MAX_FREQS		48
+#define CB_DEFAULT_DOWN_NS	(50ULL * NSEC_PER_MSEC)
+#define CB_DEFAULT_UP_NS	(50ULL * NSEC_PER_MSEC)
+#define CB_DEFAULT_THRES_NS	(30ULL * NSEC_PER_MSEC)
+
+struct cb_cluster {
+	raw_spinlock_t lock;
+	bool enable;
+	bool bound;
+	unsigned int first_cpu;
+	unsigned int nr_freqs;
+	unsigned int freqs[CB_MAX_FREQS];
+	u64 resident_ns[CB_MAX_FREQS];
+	u64 last_ts;
+	u64 limit_since;
+	u64 down_limit_ns;
+	u64 up_limit_ns;
+	u64 limit_thres_ns;
+	unsigned int down_speed;
+	unsigned int up_speed;
+	unsigned int cur_idx;
+	unsigned int limit_idx;
+};
+
+static struct cb_cluster cb_clusters[CB_MAX_CLUSTERS];
+static bool cb_global_enable;
+static bool cb_debug;
+static atomic_t cb_free_ceiling = ATOMIC_INIT(0);
+
+static int cb_cluster_id(unsigned int cpu)
+{
+	/* Marble SM7475: Silver 0-3 -> 0, Gold 4-6 -> 1, Prime 7 -> 2 */
+	if (cpu <= 3)
+		return 0;
+	if (cpu <= 6)
+		return 1;
+	if (cpu == 7)
+		return 2;
+	return -1;
+}
+
+static unsigned int cb_find_idx(const struct cb_cluster *c, unsigned int freq)
+{
+	unsigned int i;
+
+	if (!c->nr_freqs)
+		return 0;
+	for (i = 0; i < c->nr_freqs; i++)
+		if (c->freqs[i] >= freq)
+			return i;
+	return c->nr_freqs - 1;
+}
+
+static void marble_cb_stuff_init(struct cpufreq_policy *policy)
+{
+	struct cpufreq_frequency_table *pos;
+	struct cb_cluster *c;
+	unsigned long flags;
+	int cid;
+
+	if (!policy || !policy->freq_table)
+		return;
+	cid = cb_cluster_id(policy->cpu);
+	if (cid < 0)
+		return;
+	c = &cb_clusters[cid];
+
+	raw_spin_lock_irqsave(&c->lock, flags);
+	c->first_cpu = policy->cpu;
+	c->nr_freqs = 0;
+	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
+		if (c->nr_freqs >= CB_MAX_FREQS)
+			break;
+		if (pos->flags & CPUFREQ_BOOST_FREQ)
+			continue;
+		c->freqs[c->nr_freqs++] = pos->frequency;
+	}
+	c->cur_idx = cb_find_idx(c, policy->cur);
+	c->limit_idx = c->nr_freqs ? c->nr_freqs - 1 : 0;
+	c->last_ts = ktime_get_ns();
+	c->bound = c->nr_freqs > 1;
+	memset(c->resident_ns, 0, sizeof(c->resident_ns));
+	raw_spin_unlock_irqrestore(&c->lock, flags);
+}
+
+static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
+{
+	struct cb_cluster *c;
+	unsigned long flags;
+	u64 delta;
+	int cid;
+	unsigned int idx, top_idx;
+
+	if (!READ_ONCE(cb_global_enable) || !policy)
+		return;
+	cid = cb_cluster_id(policy->cpu);
+	if (cid <= 0) /* Never bounce-cap Silver cluster 0 */
+		return;
+	c = &cb_clusters[cid];
+	if (!READ_ONCE(c->enable))
+		return;
+
+	raw_spin_lock_irqsave(&c->lock, flags);
+	if (!c->bound || c->nr_freqs < 2)
+		goto out;
+	if (!c->last_ts || now <= c->last_ts) {
+		c->last_ts = now;
+		goto out;
+	}
+	delta = min_t(u64, now - c->last_ts, 200ULL * NSEC_PER_MSEC);
+	c->last_ts = now;
+	idx = cb_find_idx(c, policy->cur);
+	c->cur_idx = idx;
+	c->resident_ns[idx] += delta;
+	top_idx = c->nr_freqs - 1;
+
+	if (atomic_read(&cb_free_ceiling) > 0) {
+		c->limit_idx = top_idx;
+		c->limit_since = 0;
+		goto out;
+	}
+	if (c->limit_idx < top_idx) {
+		if (now >= c->limit_since + c->up_limit_ns) {
+			unsigned int step = c->up_speed ?: 1;
+
+			c->limit_idx = min(c->limit_idx + step, top_idx);
+			c->limit_since = now;
+			c->resident_ns[top_idx] = 0;
+		}
+	} else if (idx == top_idx && c->resident_ns[top_idx] >= c->limit_thres_ns) {
+		unsigned int step = c->down_speed ?: 1;
+
+		c->limit_idx = top_idx > step ? top_idx - step : 0;
+		c->limit_since = now;
+		c->resident_ns[top_idx] = 0;
+		if (READ_ONCE(cb_debug))
+			pr_info_ratelimited("cpufreq_bouncing: c%d cap idx=%u (%u kHz)\n",
+					    cid, c->limit_idx, c->freqs[c->limit_idx]);
+	}
+out:
+	raw_spin_unlock_irqrestore(&c->lock, flags);
+}
+
+static unsigned int marble_cb_cap(struct cpufreq_policy *policy, unsigned int freq)
+{
+	struct cb_cluster *c;
+	unsigned long flags;
+	unsigned int cap = freq;
+	int cid;
+
+	if (!READ_ONCE(cb_global_enable) || atomic_read(&cb_free_ceiling) > 0 || !policy)
+		return freq;
+	cid = cb_cluster_id(policy->cpu);
+	if (cid <= 0)
+		return freq;
+	c = &cb_clusters[cid];
+	if (!READ_ONCE(c->enable))
+		return freq;
+
+	raw_spin_lock_irqsave(&c->lock, flags);
+	if (c->bound && c->limit_idx < c->nr_freqs && freq > c->freqs[c->limit_idx])
+		cap = c->freqs[c->limit_idx];
+	raw_spin_unlock_irqrestore(&c->lock, flags);
+	return cap;
+}
+
+static void marble_cb_ceiling_free(bool free)
+{
+	if (free)
+		atomic_inc(&cb_free_ceiling);
+	else if (atomic_read(&cb_free_ceiling) > 0)
+		atomic_dec(&cb_free_ceiling);
+}
+
+static const struct marble_cb_ops marble_cb_walt_ops = {
+	.cb_stuff_init = marble_cb_stuff_init,
+	.cb_update = marble_cb_update,
+	.cb_cap = marble_cb_cap,
+	.cb_ceiling_free = marble_cb_ceiling_free,
+};
+
+static int param_enable_set(const char *val, const struct kernel_param *kp)
+{
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	WRITE_ONCE(cb_global_enable, on);
+	WRITE_ONCE(cb_clusters[1].enable, on);
+	WRITE_ONCE(cb_clusters[2].enable, on);
+	return 0;
+}
+
+static int param_enable_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", READ_ONCE(cb_global_enable));
+}
+
+static const struct kernel_param_ops enable_ops = {
+	.set = param_enable_set,
+	.get = param_enable_get,
+};
+module_param_cb(enable, &enable_ops, NULL, 0644);
+module_param_named(debug, cb_debug, bool, 0644);
+
+static int param_config_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int cid, down_ms, up_ms, thres_ms, down_spd, up_spd;
+	unsigned long flags;
+	struct cb_cluster *c;
+
+	if (sscanf(val, "%u %u %u %u %u %u", &cid, &down_ms, &up_ms, &thres_ms,
+		   &down_spd, &up_spd) != 6)
+		return -EINVAL;
+	if (cid >= CB_MAX_CLUSTERS || down_ms > 5000 || up_ms > 5000 || thres_ms > 5000)
+		return -EINVAL;
+	c = &cb_clusters[cid];
+	raw_spin_lock_irqsave(&c->lock, flags);
+	c->down_limit_ns = (u64)down_ms * NSEC_PER_MSEC;
+	c->up_limit_ns = (u64)up_ms * NSEC_PER_MSEC;
+	c->limit_thres_ns = (u64)thres_ms * NSEC_PER_MSEC;
+	c->down_speed = min(down_spd, 8U);
+	c->up_speed = min(up_spd, 8U);
+	raw_spin_unlock_irqrestore(&c->lock, flags);
+	return 0;
+}
+
+static int param_config_get(char *buf, const struct kernel_param *kp)
+{
+	int i, len = 0;
+
+	for (i = 0; i < CB_MAX_CLUSTERS; i++) {
+		struct cb_cluster *c = &cb_clusters[i];
+		unsigned long flags;
+
+		raw_spin_lock_irqsave(&c->lock, flags);
+		len += sysfs_emit_at(buf, len, "c%d en=%d down=%llu up=%llu thres=%llu spd=%u/%u\n",
+				     i, c->enable,
+				     div64_u64(c->down_limit_ns, NSEC_PER_MSEC),
+				     div64_u64(c->up_limit_ns, NSEC_PER_MSEC),
+				     div64_u64(c->limit_thres_ns, NSEC_PER_MSEC),
+				     c->down_speed, c->up_speed);
+		raw_spin_unlock_irqrestore(&c->lock, flags);
+	}
+	return len;
+}
+
+static const struct kernel_param_ops config_ops = {
+	.set = param_config_set,
+	.get = param_config_get,
+};
+module_param_cb(config, &config_ops, NULL, 0644);
+
+static int __init marble_cb_init(void)
+{
+	int i, cpu, ret;
+
+	for (i = 0; i < CB_MAX_CLUSTERS; i++) {
+		raw_spin_lock_init(&cb_clusters[i].lock);
+		cb_clusters[i].down_limit_ns = CB_DEFAULT_DOWN_NS;
+		cb_clusters[i].up_limit_ns = CB_DEFAULT_UP_NS;
+		cb_clusters[i].limit_thres_ns = CB_DEFAULT_THRES_NS;
+	}
+	for_each_online_cpu(cpu) {
+		struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+
+		if (!pol)
+			continue;
+		if (cpu == cpumask_first(pol->cpus))
+			marble_cb_stuff_init(pol);
+		cpufreq_cpu_put(pol);
+	}
+	ret = walt_register_cb_ops(&marble_cb_walt_ops);
+	return ret;
+}
+
+static void __exit marble_cb_exit(void)
+{
+	walt_unregister_cb_ops(&marble_cb_walt_ops);
+}
+
+module_init(marble_cb_init);
+module_exit(marble_cb_exit);
+MODULE_SOFTDEP("pre: sched-walt");
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Marble SM7475 CPUFreq bouncing hysteresis limiter for WALT");

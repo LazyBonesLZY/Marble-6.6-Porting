@@ -19,13 +19,15 @@
 #include <trace/hooks/power.h>
 
 enum mgq_file {
-	MGQ_MIN, MGQ_MAX, MGQ_EDB_MIN, MGQ_EDB_MAX, MGQ_FST_MIN, MGQ_FST_MAX,
+	MGQ_MIN, MGQ_MAX, MGQ_CHTB_MIN, MGQ_CHTB_MAX,
+	MGQ_EDB_MIN, MGQ_EDB_MAX, MGQ_FST_MIN, MGQ_FST_MAX,
 	MGQ_FLT_MIN, MGQ_FLT_MAX, MGQ_DISABLE,
 	MFQM_THRESHOLD, MFQM_ENABLE, MFQM_DEBUG, MFQM_DUMP_ENABLE, MFQM_DUMP,
 };
 
 static const char * const mgq_names[] = {
 	[MGQ_MIN] = "cpu_min_freq", [MGQ_MAX] = "cpu_max_freq",
+	[MGQ_CHTB_MIN] = "chtb_cpu_min_freq", [MGQ_CHTB_MAX] = "chtb_cpu_max_freq",
 	[MGQ_EDB_MIN] = "edb_cpu_min_freq", [MGQ_EDB_MAX] = "edb_cpu_max_freq",
 	[MGQ_FST_MIN] = "fst_cpu_min_freq", [MGQ_FST_MAX] = "fst_cpu_max_freq",
 	[MGQ_FLT_MIN] = "flt_cpu_min_freq", [MGQ_FLT_MAX] = "flt_cpu_max_freq",
@@ -156,8 +158,9 @@ static int mgq_apply(unsigned int last)
 	cpumask_copy(&todo, cpu_online_mask);
 	cpumask_clear(&keep);
 	for_each_cpu(cpu, &todo) {
-		lo = mgq_khz[MGQ_MIN][cpu];
-		hi = mgq_khz[MGQ_MAX][cpu];
+		lo = max(mgq_khz[MGQ_MIN][cpu], mgq_khz[MGQ_CHTB_MIN][cpu]);
+		hi = min(mgq_khz[MGQ_MAX][cpu],
+			 mgq_khz[MGQ_CHTB_MAX][cpu] ?: FREQ_QOS_MAX_DEFAULT_VALUE);
 		/* ED may relax only the game's own MAX, never someone else's. */
 		for (i = MGQ_EDB_MIN; i <= last; i += 2) {
 			lo = max(lo, mgq_khz[i][cpu]);
@@ -744,8 +747,10 @@ static int __maybe_unused marble_game_qos_init(struct proc_dir_entry *game,
 	if (!game || !early)
 		return -EINVAL;
 	memset(mgq_khz, 0, sizeof(mgq_khz));
-	for_each_possible_cpu(cpu)
+	for_each_possible_cpu(cpu) {
 		mgq_khz[MGQ_MAX][cpu] = FREQ_QOS_MAX_DEFAULT_VALUE;
+		mgq_khz[MGQ_CHTB_MAX][cpu] = FREQ_QOS_MAX_DEFAULT_VALUE;
+	}
 	mgq_disabled = false;
 	mfqm_debug = false;
 	memset(mfqm_domains, 0, sizeof(mfqm_domains));
