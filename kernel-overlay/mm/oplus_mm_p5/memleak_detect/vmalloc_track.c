@@ -173,7 +173,8 @@ static ssize_t hash_cal_time_read(struct file *file,
 	unsigned long times = atomic64_read(&hash_cal_times);
 
 	len = scnprintf(kbuf, 127, "%lu %lu %lu %lu\n",
-			sum_us, times, sum_us / times, hash_cal_max_us);
+			sum_us, times, times ? (sum_us / times) : 0UL,
+			hash_cal_max_us);
 	if (kbuf[len - 1] != '\n')
 		kbuf[len++] = '\n';
 

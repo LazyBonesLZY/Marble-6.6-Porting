@@ -3,6 +3,8 @@
  * OPlus linkpower generic netlink transport ("linkpower").
  */
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/skbuff.h>
@@ -44,6 +46,10 @@ static int lp_nl_handle(struct sk_buff *skb, struct genl_info *info)
 
 	if (!info || !info->genlhdr || !info->snd_portid)
 		return -EINVAL;
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
 	nla = genlmsg_data(info->genlhdr);
 	rem = genlmsg_len(info->genlhdr);
 	if (!nla_ok(nla, rem))

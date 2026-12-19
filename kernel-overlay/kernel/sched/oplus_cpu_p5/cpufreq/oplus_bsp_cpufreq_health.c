@@ -15,7 +15,10 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/sysfs.h>
+#include <linux/tracepoint.h>
 #include <linux/units.h>
+#include <trace/events/power.h>
+#include <trace/hooks/cpufreq.h>
 
 #define OCH_MAX_CLUSTERS	3U
 #define OCH_MAX_OPPS		48U
@@ -47,7 +50,8 @@ static DEFINE_SPINLOCK(och_stat_lock);
 static struct kobject *och_root_kobj;
 static struct oplus_och_state *och_clusters[OCH_MAX_CLUSTERS];
 static unsigned int och_nr_clusters;
-static bool och_nb_registered;
+static bool och_fs_hooked;
+static bool och_lim_hooked;
 
 static struct oplus_och_state *och_find_by_cpu(int cpu)
 {
@@ -268,51 +272,71 @@ static const struct kobj_type och_ktype = {
 	.default_groups = och_groups,
 };
 
-static int och_trans_nb_fn(struct notifier_block *nb, unsigned long event, void *data)
+static void och_update_limits_locked(struct oplus_och_state *st,
+				     const struct cpufreq_policy *pol)
 {
-	struct cpufreq_freqs *freqs = data;
-	struct cpufreq_policy *pol;
+	if (pol->min != st->floor_limit) {
+		st->floor_limit = pol->min;
+		st->floor_count++;
+	}
+	if (pol->max != st->ceiling_limit) {
+		st->ceiling_limit = pol->max;
+		st->ceiling_count++;
+	}
+}
+
+static void och_fast_switch_cb(void *unused, struct cpufreq_policy *pol,
+			       unsigned int *target_freq,
+			       unsigned int old_target_freq)
+{
 	struct oplus_och_state *st;
 	unsigned long flags;
-	unsigned int i;
+	unsigned int freq, i;
 
-	if (!freqs || !freqs->policy || event != CPUFREQ_POSTCHANGE)
-		return NOTIFY_DONE;
-	pol = freqs->policy;
+	if (!pol || !target_freq)
+		return;
+	freq = *target_freq;
 	spin_lock_irqsave(&och_stat_lock, flags);
 	st = och_find_by_cpu(pol->cpu);
 	if (st) {
-		if (pol->min != st->floor_limit) {
-			st->floor_limit = pol->min;
-			st->floor_count++;
-		}
-		if (pol->max != st->ceiling_limit) {
-			st->ceiling_limit = pol->max;
-			st->ceiling_count++;
-		}
+		och_update_limits_locked(st, pol);
 		for (i = 0; i < st->nr_opps; i++) {
-			if (st->freq_khz[i] == freqs->new) {
+			if (st->freq_khz[i] == freq) {
 				st->hit_count[i]++;
 				break;
 			}
 		}
 	}
 	spin_unlock_irqrestore(&och_stat_lock, flags);
-	return NOTIFY_OK;
 }
 
-static struct notifier_block och_trans_nb = {
-	.notifier_call = och_trans_nb_fn,
-};
+static void och_freq_limits_cb(void *unused, struct cpufreq_policy *pol)
+{
+	struct oplus_och_state *st;
+	unsigned long flags;
+
+	if (!pol)
+		return;
+	spin_lock_irqsave(&och_stat_lock, flags);
+	st = och_find_by_cpu(pol->cpu);
+	if (st)
+		och_update_limits_locked(st, pol);
+	spin_unlock_irqrestore(&och_stat_lock, flags);
+}
 
 static void och_cleanup(void)
 {
 	unsigned int i;
 
-	if (och_nb_registered) {
-		cpufreq_unregister_notifier(&och_trans_nb, CPUFREQ_TRANSITION_NOTIFIER);
-		och_nb_registered = false;
+	if (och_lim_hooked) {
+		unregister_trace_cpu_frequency_limits(och_freq_limits_cb, NULL);
+		och_lim_hooked = false;
 	}
+	if (och_fs_hooked) {
+		unregister_trace_android_vh_cpufreq_fast_switch(och_fast_switch_cb, NULL);
+		och_fs_hooked = false;
+	}
+	tracepoint_synchronize_unregister();
 	mutex_lock(&och_lock);
 	for (i = 0; i < OCH_MAX_CLUSTERS; i++) {
 		struct oplus_och_state *st = och_clusters[i];
@@ -385,12 +409,18 @@ static int __init och_init(void)
 	}
 	mutex_unlock(&och_lock);
 
-	ret = cpufreq_register_notifier(&och_trans_nb, CPUFREQ_TRANSITION_NOTIFIER);
+	ret = register_trace_android_vh_cpufreq_fast_switch(och_fast_switch_cb, NULL);
 	if (ret) {
 		och_cleanup();
 		return ret;
 	}
-	och_nb_registered = true;
+	och_fs_hooked = true;
+	ret = register_trace_cpu_frequency_limits(och_freq_limits_cb, NULL);
+	if (ret) {
+		och_cleanup();
+		return ret;
+	}
+	och_lim_hooked = true;
 	return 0;
 }
 

@@ -77,6 +77,7 @@ void dump_userspace_backtrace(struct task_struct *task)
 
 	ubt_print_addr(task, mm, regs->pc, 0, pathbuf);
 	ubt_print_addr(task, mm, regs->regs[30], 1, pathbuf);
+	mmap_read_unlock(mm);
 
 	fp = regs->regs[29];
 	for (depth = 2; depth < OPLUS_BT_MAX_DEPTH; depth++) {
@@ -90,13 +91,15 @@ void dump_userspace_backtrace(struct task_struct *task)
 		lr = frame[1];
 		if (!lr)
 			break;
+		if (!mmap_read_trylock(mm))
+			break;
 		ubt_print_addr(task, mm, lr, depth, pathbuf);
+		mmap_read_unlock(mm);
 		if (next_fp <= fp)
 			break;
 		fp = next_fp;
 	}
 
-	mmap_read_unlock(mm);
 	kfree(pathbuf);
 	mmput(mm);
 }

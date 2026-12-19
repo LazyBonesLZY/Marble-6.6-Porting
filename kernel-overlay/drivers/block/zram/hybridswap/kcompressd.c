@@ -52,8 +52,9 @@ static struct kcomp_worker *kcomp_workers;
 static unsigned int kcomp_worker_cnt;
 static atomic_t kcomp_ready = ATOMIC_INIT(0);
 static atomic_t kcomp_pending = ATOMIC_INIT(0);
+static atomic_t kcomp_inflight = ATOMIC_INIT(0);
+static atomic_t kcomp_pause_cnt = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(kcomp_idle_wq);
-static bool kcomp_paused;
 static atomic_t kcomp_rr = ATOMIC_INIT(0);
 static atomic64_t kcomp_queued = ATOMIC64_INIT(0);
 static atomic64_t kcomp_done = ATOMIC64_INIT(0);
@@ -62,7 +63,7 @@ static struct proc_dir_entry *kcomp_stat_entry;
 
 int kcompressd_enabled(void)
 {
-	return atomic_read(&kcomp_ready) && !READ_ONCE(kcomp_paused) &&
+	return atomic_read(&kcomp_ready) && !atomic_read(&kcomp_pause_cnt) &&
 	       READ_ONCE(g_kcomp_enable) && READ_ONCE(kcomp_worker_cnt) > 0;
 }
 EXPORT_SYMBOL_GPL(kcompressd_enabled);
@@ -127,14 +128,24 @@ static int kcompressd_fn(void *data)
 
 int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb)
 {
-	unsigned int cnt = READ_ONCE(kcomp_worker_cnt);
+	unsigned int cnt;
 	unsigned int idx;
 	struct kcomp_worker *w;
 	struct kcomp_work item;
 	unsigned long flags;
+	int ret = 0;
 
-	if (!atomic_read(&kcomp_ready) || !cnt || !bio || !cb)
-		return -EAGAIN;
+	if (!bio || !cb)
+		return -EINVAL;
+
+	atomic_inc(&kcomp_inflight);
+	smp_mb__after_atomic();
+	cnt = READ_ONCE(kcomp_worker_cnt);
+	if (!atomic_read(&kcomp_ready) || atomic_read(&kcomp_pause_cnt) ||
+	    !cnt || !READ_ONCE(kcomp_workers)) {
+		ret = -EAGAIN;
+		goto out_inflight;
+	}
 
 	idx = (unsigned int)atomic_inc_return(&kcomp_rr) % cnt;
 	w = &kcomp_workers[idx];
@@ -144,12 +155,13 @@ int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb)
 	item.cb = cb;
 
 	spin_lock_irqsave(&w->lock, flags);
-	if (!atomic_read(&kcomp_ready) || READ_ONCE(kcomp_paused) ||
+	if (!atomic_read(&kcomp_ready) || atomic_read(&kcomp_pause_cnt) ||
 	    kfifo_in(&w->fifo, &item, sizeof(item)) != sizeof(item)) {
 		spin_unlock_irqrestore(&w->lock, flags);
 		bio_put(bio);
 		atomic64_inc(&kcomp_dropped);
-		return -ENOSPC;
+		ret = -ENOSPC;
+		goto out_inflight;
 	}
 	atomic_inc(&kcomp_pending);
 	atomic_set(&w->active, 1);
@@ -157,7 +169,11 @@ int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb)
 
 	atomic64_inc(&kcomp_queued);
 	wake_up_interruptible(&w->wq);
-	return 0;
+
+out_inflight:
+	if (atomic_dec_and_test(&kcomp_inflight))
+		wake_up(&kcomp_idle_wq);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(schedule_bio_write);
 
@@ -229,7 +245,8 @@ int kcompressd_init(void)
 
 	WRITE_ONCE(kcomp_worker_cnt, cnt);
 	atomic_set(&kcomp_pending, 0);
-	WRITE_ONCE(kcomp_paused, false);
+	atomic_set(&kcomp_inflight, 0);
+	atomic_set(&kcomp_pause_cnt, 0);
 	atomic_set(&kcomp_ready, 1);
 
 	if (oplus_mem_proc_dir)
@@ -251,7 +268,7 @@ err_alloc:
 	kfree(kcomp_workers);
 	kcomp_workers = NULL;
 	WRITE_ONCE(kcomp_worker_cnt, 0);
-	WRITE_ONCE(kcomp_paused, true);
+	atomic_set(&kcomp_pause_cnt, 1);
 out_unlock:
 	mutex_unlock(&kcomp_ctrl_lock);
 	return ret;
@@ -260,20 +277,22 @@ out_unlock:
 void kcompressd_quiesce(void)
 {
 	mutex_lock(&kcomp_ctrl_lock);
-	WRITE_ONCE(kcomp_paused, true);
+	atomic_inc(&kcomp_pause_cnt);
 	atomic_set(&kcomp_ready, 0);
+	smp_mb();
 	mutex_unlock(&kcomp_ctrl_lock);
-	wait_event(kcomp_idle_wq, atomic_read(&kcomp_pending) == 0);
+	wait_event(kcomp_idle_wq,
+		   atomic_read(&kcomp_inflight) == 0 &&
+		   atomic_read(&kcomp_pending) == 0);
 }
 EXPORT_SYMBOL_GPL(kcompressd_quiesce);
 
 void kcompressd_resume(void)
 {
 	mutex_lock(&kcomp_ctrl_lock);
-	if (READ_ONCE(kcomp_worker_cnt)) {
-		WRITE_ONCE(kcomp_paused, false);
+	if (atomic_dec_if_positive(&kcomp_pause_cnt) == 0 &&
+	    READ_ONCE(kcomp_worker_cnt))
 		atomic_set(&kcomp_ready, 1);
-	}
 	mutex_unlock(&kcomp_ctrl_lock);
 }
 EXPORT_SYMBOL_GPL(kcompressd_resume);
@@ -304,6 +323,6 @@ void kcompressd_exit(void)
 		kfree(kcomp_workers);
 		kcomp_workers = NULL;
 	}
-	WRITE_ONCE(kcomp_paused, true);
+	atomic_set(&kcomp_pause_cnt, 1);
 	mutex_unlock(&kcomp_ctrl_lock);
 }

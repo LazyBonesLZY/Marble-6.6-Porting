@@ -23,7 +23,7 @@
  *     a private UX sync txn table (never acquires pt->lock).
  *   - get_random_binder_task: when no binder thread is available, boosts up
  *     to desired running non-UX/non-RT binder threads via tracked inherit.
- *   - sched_debug: bitmask gating rate-limited logs and trace_printk markers.
+ *   - sched_debug: bitmask gating rate-limited debug logs.
  *
  * Honest config/telemetry-only toggles (required 6.6 hooks are unexported
  * under CONFIG_TRIM_UNUSED_KSYMS=y or owned by sa_binder_async.c):
@@ -193,7 +193,7 @@ static inline bool obs_hooks_active(void)
 static inline void obs_sched_trace(u64 mask, const char *tag, int a, int b)
 {
 	if (READ_ONCE(obs_sched_debug) & mask)
-		trace_printk("obs %s a=%d b=%d\n", tag, a, b);
+		pr_info_ratelimited("obs %s a=%d b=%d\n", tag, a, b);
 }
 
 static inline bool obs_proc_is_system_server(const struct binder_proc *proc)

@@ -286,7 +286,7 @@ static void game_on_sched_switch(void *unused, bool preempt, struct task_struct 
 
 	if (READ_ONCE(ctb_enable) && READ_ONCE(gcl_game_tgid) &&
 	    next->tgid == READ_ONCE(gcl_game_tgid)) {
-		u64 start, period, thresh;
+		u64 start, period, thresh, deadline = 0;
 
 		if (!now)
 			now = ktime_get_ns();
@@ -298,9 +298,16 @@ static void game_on_sched_switch(void *unused, bool preempt, struct task_struct 
 		     !strncmp(next->comm, ctb_names[1], TASK_COMM_LEN))) {
 			thresh = mult_frac(period, clamp(ctb_expire_pct, 10U, 100U), 100);
 			if (now > start + thresh && now < start + 2 * period)
-				marble_sa_game_hint(next, start + 2 * period, true);
+				deadline = start + 2 * period;
 		}
 		raw_spin_unlock_irqrestore(&ctb_lock, flags);
+		if (deadline && marble_sa_normal(next) && READ_ONCE(marble_sa.enabled)) {
+			/* Never call marble_sa_game_hint() under rq->__lock (ABBA deadlock). */
+			u64 until = (min_t(u64, deadline, now + 50ULL * NSEC_PER_MSEC) & ~1ULL) | 1ULL;
+
+			if (xchg(&marble_sa_wts(next)->sa_game_until, until) != until)
+				marble_walt_sa_refresh_deferred(next);
+		}
 	}
 }
 

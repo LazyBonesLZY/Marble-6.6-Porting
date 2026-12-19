@@ -40,7 +40,9 @@ static int ftp_set_inefficient(unsigned int cpu, unsigned long freq)
 
 	if (!pol)
 		return -EINVAL;
+	down_write(&pol->rwsem);
 	if (pol->freq_table_sorted == CPUFREQ_TABLE_UNSORTED || !pol->freq_table) {
+		up_write(&pol->rwsem);
 		cpufreq_cpu_put(pol);
 		return -EINVAL;
 	}
@@ -48,10 +50,12 @@ static int ftp_set_inefficient(unsigned int cpu, unsigned long freq)
 		if (pos->frequency == freq) {
 			pos->flags |= CPUFREQ_INEFFICIENT_FREQ;
 			pol->efficiencies_available = true;
+			up_write(&pol->rwsem);
 			cpufreq_cpu_put(pol);
 			return 0;
 		}
 	}
+	up_write(&pol->rwsem);
 	cpufreq_cpu_put(pol);
 	return -EINVAL;
 }

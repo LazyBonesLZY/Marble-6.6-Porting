@@ -10,6 +10,8 @@
  * - Uses timer_delete_sync() and synchronize_net() on module unload
  */
 #include <linux/bitops.h>
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/err.h>
 #include <linux/icmp.h>
 #include <linux/ip.h>
@@ -448,11 +450,10 @@ static int oplus_score_send_netlink_msg(int msg_type, const void *payload, int p
 	return ret;
 }
 
-static void oplus_score_uplink_stat(struct sk_buff *skb)
+static void oplus_score_uplink_stat(struct sk_buff *skb, struct sock *sk,
+				    u32 tcp_seq)
 {
-	struct sock *sk = skb_to_full_sk(skb);
 	struct tcp_sock *tp;
-	struct tcphdr *tcph = tcp_hdr(skb);
 	struct inet_connection_sock *icsk;
 	u32 link_index, srtt;
 	int i;
@@ -470,12 +471,12 @@ static void oplus_score_uplink_stat(struct sk_buff *skb)
 		return;
 	}
 	if (icsk->icsk_ca_state >= TCP_CA_Recovery && tp->high_seq != 0 &&
-	    before(ntohl(tcph->seq), tp->high_seq))
+	    before(tcp_seq, tp->high_seq))
 		uplink_score_info[i].uplink_retrans_packets++;
 	else
 		uplink_score_info[i].uplink_packets++;
 
-	uplink_score_info[i].seq = ntohl(tcph->seq);
+	uplink_score_info[i].seq = tcp_seq;
 	srtt = (tp->srtt_us >> 3) / 1000;
 	if (srtt > VALID_RTT_THRESH) {
 		uplink_score_info[i].uplink_rtt_num++;
@@ -505,11 +506,10 @@ static int is_downlink_retrans_pack(u32 skb_seq, struct sock *sk)
 	return OPLUS_FALSE;
 }
 
-static void oplus_score_downlink_stat(struct sk_buff *skb)
+static void oplus_score_downlink_stat(struct sk_buff *skb, struct sock *sk,
+				      u32 tcp_seq)
 {
-	struct sock *sk = skb_to_full_sk(skb);
 	struct tcp_sock *tp;
-	struct tcphdr *tcph = tcp_hdr(skb);
 	u32 link_index, srtt;
 	int i;
 
@@ -524,12 +524,12 @@ static void oplus_score_downlink_stat(struct sk_buff *skb)
 		spin_unlock_bh(&downlink_score_lock);
 		return;
 	}
-	if (sk->sk_state != TCP_SYN_SENT && is_downlink_retrans_pack(ntohl(tcph->seq), sk))
+	if (sk->sk_state != TCP_SYN_SENT && is_downlink_retrans_pack(tcp_seq, sk))
 		downlink_score_info[i].downlink_retrans_packets++;
 	else
 		downlink_score_info[i].downlink_packets++;
 
-	downlink_score_info[i].seq = ntohl(tcph->seq);
+	downlink_score_info[i].seq = tcp_seq;
 	srtt = (tp->rcv_rtt_est.rtt_us >> 3) / 1000;
 	if (srtt) {
 		downlink_score_info[i].downlink_rtt_num++;
@@ -551,75 +551,123 @@ static uid_t get_uid_from_sock(const struct sock *sk)
 	return __kuid_val(sk->sk_uid);
 }
 
-static inline int skb_v4_check(struct sk_buff *skb)
+static int skb_v4_check(struct sk_buff *skb, struct sock **sk_out, u32 *seq_out)
 {
-	struct iphdr *iph = ip_hdr(skb);
-	struct tcphdr *tcph = tcp_hdr(skb);
+	struct iphdr iph_buf;
+	struct tcphdr th_buf;
+	const struct iphdr *iph;
+	const struct tcphdr *tcph;
 	struct sock *sk;
 	uid_t sk_uid;
+	int nh_off;
 
-	if (skb->protocol != htons(ETH_P_IP) || !iph || iph->protocol != IPPROTO_TCP || !tcph)
+	if (skb->protocol != htons(ETH_P_IP) || !skb->dev)
+		return OPLUS_FALSE;
+	nh_off = skb_network_offset(skb);
+	if (nh_off < 0)
+		return OPLUS_FALSE;
+	iph = skb_header_pointer(skb, nh_off, sizeof(iph_buf), &iph_buf);
+	if (!iph || iph->ihl < 5 || iph->protocol != IPPROTO_TCP)
+		return OPLUS_FALSE;
+	tcph = skb_header_pointer(skb, nh_off + iph->ihl * 4,
+				  sizeof(th_buf), &th_buf);
+	if (!tcph)
 		return OPLUS_FALSE;
 	sk = skb_to_full_sk(skb);
-	if (!sk || sk->sk_state > TCP_SYN_SENT)
+	if (!sk || !sk_fullsock(sk) || sk->sk_type != SOCK_STREAM ||
+	    sk->sk_protocol != IPPROTO_TCP || sk->sk_state > TCP_SYN_SENT)
 		return OPLUS_FALSE;
 	if (ntohs(iph->tot_len) == (iph->ihl + tcph->doff) * 4 && (!tcph->syn || !tcph->fin))
 		return OPLUS_FALSE;
 	sk_uid = get_uid_from_sock(sk);
-	if (!sk_uid || !is_foreground_uid(sk_uid) || !skb->dev)
+	if (!sk_uid || !is_foreground_uid(sk_uid))
 		return OPLUS_FALSE;
+	*sk_out = sk;
+	*seq_out = ntohl(tcph->seq);
 	return OPLUS_TRUE;
 }
 
-static inline int skb_v6_check(struct sk_buff *skb)
+static int skb_v6_check(struct sk_buff *skb, struct sock **sk_out, u32 *seq_out)
 {
-	struct ipv6hdr *ipv6h = ipv6_hdr(skb);
-	struct tcphdr *tcph = tcp_hdr(skb);
+	struct ipv6hdr ip6h_buf;
+	struct tcphdr th_buf;
+	const struct ipv6hdr *ipv6h;
+	const struct tcphdr *tcph;
 	struct sock *sk;
 	uid_t sk_uid;
+	int nh_off;
 
-	if (skb->protocol != htons(ETH_P_IPV6) || !ipv6h || ipv6h->nexthdr != NEXTHDR_TCP || !tcph)
+	if (skb->protocol != htons(ETH_P_IPV6) || !skb->dev)
+		return OPLUS_FALSE;
+	nh_off = skb_network_offset(skb);
+	if (nh_off < 0)
+		return OPLUS_FALSE;
+	ipv6h = skb_header_pointer(skb, nh_off, sizeof(ip6h_buf), &ip6h_buf);
+	if (!ipv6h || ipv6h->nexthdr != NEXTHDR_TCP)
+		return OPLUS_FALSE;
+	tcph = skb_header_pointer(skb, nh_off + sizeof(*ipv6h),
+				  sizeof(th_buf), &th_buf);
+	if (!tcph)
 		return OPLUS_FALSE;
 	sk = skb_to_full_sk(skb);
-	if (!sk || sk->sk_state > TCP_SYN_SENT)
+	if (!sk || !sk_fullsock(sk) || sk->sk_type != SOCK_STREAM ||
+	    sk->sk_protocol != IPPROTO_TCP || sk->sk_state > TCP_SYN_SENT)
 		return OPLUS_FALSE;
 	if (ntohs(ipv6h->payload_len) == tcph->doff * 4 && (!tcph->syn || !tcph->fin))
 		return OPLUS_FALSE;
 	sk_uid = get_uid_from_sock(sk);
-	if (!sk_uid || !is_foreground_uid(sk_uid) || !skb->dev)
+	if (!sk_uid || !is_foreground_uid(sk_uid))
 		return OPLUS_FALSE;
+	*sk_out = sk;
+	*seq_out = ntohl(tcph->seq);
 	return OPLUS_TRUE;
 }
 
 static unsigned int oplus_score_postrouting_hook4(void *priv, struct sk_buff *skb,
 						  const struct nf_hook_state *state)
 {
-	if (READ_ONCE(oplus_score_enable_flag) && skb_v4_check(skb) == OPLUS_TRUE)
-		oplus_score_uplink_stat(skb);
+	struct sock *sk;
+	u32 seq;
+
+	if (READ_ONCE(oplus_score_enable_flag) &&
+	    skb_v4_check(skb, &sk, &seq) == OPLUS_TRUE)
+		oplus_score_uplink_stat(skb, sk, seq);
 	return NF_ACCEPT;
 }
 
 static unsigned int oplus_score_postrouting_hook6(void *priv, struct sk_buff *skb,
 						  const struct nf_hook_state *state)
 {
-	if (READ_ONCE(oplus_score_enable_flag) && skb_v6_check(skb) == OPLUS_TRUE)
-		oplus_score_uplink_stat(skb);
+	struct sock *sk;
+	u32 seq;
+
+	if (READ_ONCE(oplus_score_enable_flag) &&
+	    skb_v6_check(skb, &sk, &seq) == OPLUS_TRUE)
+		oplus_score_uplink_stat(skb, sk, seq);
 	return NF_ACCEPT;
 }
 
 static unsigned int oplus_score_input_hook4(void *priv, struct sk_buff *skb,
 					    const struct nf_hook_state *state)
 {
-	if (READ_ONCE(oplus_score_enable_flag) && skb_v4_check(skb) == OPLUS_TRUE)
-		oplus_score_downlink_stat(skb);
+	struct sock *sk;
+	u32 seq;
+
+	if (READ_ONCE(oplus_score_enable_flag) &&
+	    skb_v4_check(skb, &sk, &seq) == OPLUS_TRUE)
+		oplus_score_downlink_stat(skb, sk, seq);
 	return NF_ACCEPT;
 }
 
 static unsigned int oplus_score_input_hook6(void *priv, struct sk_buff *skb,
 					    const struct nf_hook_state *state)
 {
-	if (READ_ONCE(oplus_score_enable_flag) && skb_v6_check(skb) == OPLUS_TRUE)
-		oplus_score_downlink_stat(skb);
+	struct sock *sk;
+	u32 seq;
+
+	if (READ_ONCE(oplus_score_enable_flag) &&
+	    skb_v6_check(skb, &sk, &seq) == OPLUS_TRUE)
+		oplus_score_downlink_stat(skb, sk, seq);
 	return NF_ACCEPT;
 }
 
@@ -809,6 +857,11 @@ static int oplus_score_netlink_rcv_msg(struct sk_buff *skb, struct genl_info *in
 	struct genlmsghdr *genlhdr;
 	struct nlattr *nla;
 	int rem;
+
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !(info && ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN)))
+		return -EPERM;
 
 	if (nlmsg_len(nlhdr) < GENL_HDRLEN + NLA_HDRLEN)
 		return -EINVAL;

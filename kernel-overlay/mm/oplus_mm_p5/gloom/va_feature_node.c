@@ -34,6 +34,11 @@ static ssize_t proc_va_feature_debug_read(struct file *file, char __user *buf,
 	struct task_struct* tsk = NULL;
 	struct va_metadata *va_metadata_p = NULL;
 
+	pid_t tgid_val, pid_val;
+	int nr_val, feat_val;
+	unsigned long rnd_val;
+	bool found = false;
+
 	pid = pid_s;
 	rcu_read_lock();
 	tsk = find_task_by_vpid(pid);
@@ -42,15 +47,24 @@ static ssize_t proc_va_feature_debug_read(struct file *file, char __user *buf,
 		pr_err("gloom debug : can not find task of pid %d\n", pid);
 		goto fail;
 	}
-	rcu_read_unlock();
-
-	pr_info("gloom proc_va_feature_debug_read tsk->tgid:%d, tsk->pid:%d\n", tsk->tgid, tsk->pid);
-
+	tgid_val = tsk->tgid;
+	pid_val = tsk->pid;
 	va_metadata_p = oplus_gloom_va_feature_search_hash(pid);
 	if (va_metadata_p) {
-		ret = snprintf(buffer, sizeof(buffer), "%d:%d:%#lx\n", va_metadata_p->nr,
-				va_metadata_p->va_feature, va_metadata_p->va_feature_rnd);
-		pr_info("gloom proc_va_feature_debug_read %d:%d:%#lx, ret = %d\n", va_metadata_p->nr, va_metadata_p->va_feature, va_metadata_p->va_feature_rnd, ret);
+		nr_val = va_metadata_p->nr;
+		feat_val = va_metadata_p->va_feature;
+		rnd_val = va_metadata_p->va_feature_rnd;
+		found = true;
+	}
+	rcu_read_unlock();
+
+	pr_info("gloom proc_va_feature_debug_read tsk->tgid:%d, tsk->pid:%d\n", tgid_val, pid_val);
+
+	if (found) {
+		ret = scnprintf(buffer, sizeof(buffer), "%d:%d:%#lx\n",
+				nr_val, feat_val, rnd_val);
+		pr_info("gloom proc_va_feature_debug_read %d:%d:%#lx, ret = %d\n",
+			nr_val, feat_val, rnd_val, ret);
 		if (ret > 0) {
 			ret = simple_read_from_buffer(buf, count, ppos, buffer, ret);
 			pr_info("gloom proc_va_feature_debug_read [%s], ret = %d\n", buffer, ret);
@@ -111,15 +125,27 @@ static ssize_t proc_va_feature_read(struct file *file, char __user *buf,
 
 	pid = current->group_leader->pid;
 
+	int feat_val = 0;
+	unsigned int zheap_val = 0;
+	bool found = false;
+
 	/* search in the pid hash table to find metadata */
+	rcu_read_lock();
 	va_metadata_tmp = oplus_gloom_va_feature_search_hash(pid);
 	if (va_metadata_tmp) {
-		if (va_metadata_tmp->va_feature & ZYGOTE_HEAP)
-			heapsize = (va_metadata_tmp->zygoteheap_in_mb > ZYGOTE_HEAP_DEFAULT_SIZE) ? \
-						va_metadata_tmp->zygoteheap_in_mb : ZYGOTE_HEAP_DEFAULT_SIZE;
+		feat_val = va_metadata_tmp->va_feature;
+		zheap_val = va_metadata_tmp->zygoteheap_in_mb;
+		found = true;
+	}
+	rcu_read_unlock();
 
-		ret = snprintf(buffer, sizeof(buffer), "%#x",
-						(heapsize & HEAP_SIZE_MASK) + va_metadata_tmp->va_feature);
+	if (found) {
+		if (feat_val & ZYGOTE_HEAP)
+			heapsize = (zheap_val > ZYGOTE_HEAP_DEFAULT_SIZE) ?
+					zheap_val : ZYGOTE_HEAP_DEFAULT_SIZE;
+
+		ret = scnprintf(buffer, sizeof(buffer), "%#x",
+				(heapsize & HEAP_SIZE_MASK) + feat_val);
 		if (ret > 0)
 			ret = simple_read_from_buffer(buf, count, ppos, buffer, ret);
 	}

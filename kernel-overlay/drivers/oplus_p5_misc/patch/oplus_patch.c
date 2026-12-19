@@ -46,7 +46,7 @@ static void log_add(const char *func_name)
 
 	spin_lock_irqsave(&log_lock, flags);
 	entry = &log_buffer[log_index];
-	get_task_comm(entry->comm, current);
+	strscpy(entry->comm, current->comm, sizeof(entry->comm));
 	entry->pid = task_pid_nr(current);
 	strscpy(entry->func, func_name, sizeof(entry->func));
 	entry->duration_ns = 0;

@@ -1,0 +1,13 @@
+--- a/drivers/interconnect/debugfs-client.c	2026-12-20 03:29:21.472924628 +0800
++++ b/drivers/interconnect/debugfs-client.c	2026-12-20 03:29:21.474088622 +0800
+@@ -157,8 +157,8 @@
+ 
+ 	client_dir = debugfs_create_dir("test_client", icc_dir);
+ 
+-	debugfs_create_str("src_node", 0600, client_dir, &src_node);
+-	debugfs_create_str("dst_node", 0600, client_dir, &dst_node);
++	debugfs_create_str("src_node", 0400, client_dir, &src_node);
++	debugfs_create_str("dst_node", 0400, client_dir, &dst_node);
+ 	debugfs_create_file("get", 0200, client_dir, NULL, &icc_get_fops);
+ 	debugfs_create_u32("avg_bw", 0600, client_dir, &avg_bw);
+ 	debugfs_create_u32("peak_bw", 0600, client_dir, &peak_bw);

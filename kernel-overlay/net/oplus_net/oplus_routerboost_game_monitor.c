@@ -76,8 +76,10 @@ static void detect_game_stream_info(struct sk_buff *skb)
 	struct nf_conn *ct;
 	enum ip_conntrack_info ctinfo;
 	struct sock *sk;
-	struct iphdr *iph;
+	struct iphdr iph_buf;
+	const struct iphdr *iph;
 	const unsigned char *dstip, *srcip;
+	int nh_off;
 	u32 target_uid = READ_ONCE(detect_game_uid);
 	u32 uid;
 
@@ -96,15 +98,18 @@ static void detect_game_stream_info(struct sk_buff *skb)
 		return;
 
 	sk = skb_to_full_sk(skb);
-	if (!sk)
+	if (!sk || !sk_fullsock(sk))
 		return;
 
 	uid = __kuid_val(sock_i_uid(sk));
 	if (uid != target_uid)
 		return;
 
-	iph = ip_hdr(skb);
-	if (!iph || iph->protocol != IPPROTO_UDP)
+	nh_off = skb_network_offset(skb);
+	if (nh_off < 0)
+		return;
+	iph = skb_header_pointer(skb, nh_off, sizeof(iph_buf), &iph_buf);
+	if (!iph || iph->ihl < 5 || iph->protocol != IPPROTO_UDP)
 		return;
 
 	dstip = (const unsigned char *)&iph->daddr;

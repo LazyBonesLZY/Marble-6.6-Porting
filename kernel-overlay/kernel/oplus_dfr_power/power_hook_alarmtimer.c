@@ -139,7 +139,12 @@ static void alarm_fired_work_fn(struct work_struct *work)
 	exp_ms = fw->exp_ms;
 	func = fw->func;
 	from_timerfd = fw->from_timerfd;
+	spin_unlock_irqrestore(&alarm_lock, flags);
 
+	if (!from_timerfd)
+		from_timerfd = is_timerfd_alarmproc_fn(func);
+
+	spin_lock_irqsave(&alarm_lock, flags);
 	if (!from_timerfd) {
 		for (i = 0; i < NON_TIMERFD_ALARM_MAX; i++) {
 			if (ntf_ring[i].exp_ms == exp_ms && ntf_ring[i].func == func) {
@@ -176,7 +181,8 @@ static void alarm_fired_probe(void *unused, struct alarm *alarm, ktime_t now)
 	spin_lock_irqsave(&alarm_lock, flags);
 	fired_work.exp_ms = ktime_to_ms(alarm->node.expires);
 	fired_work.func = alarm->function;
-	fired_work.from_timerfd = is_timerfd_alarmproc_fn(alarm->function);
+	fired_work.from_timerfd = alarm->function &&
+		alarm->function == READ_ONCE(cached_timerfd_func);
 	spin_unlock_irqrestore(&alarm_lock, flags);
 
 	if (alarm_wq)

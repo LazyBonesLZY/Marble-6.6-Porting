@@ -4,6 +4,8 @@
  * bounds-checked wire-compatible protobuf codec for netlink_msg.proto.
  */
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/module.h>
@@ -763,6 +765,10 @@ static int comm_netlink_recv_msg(struct sk_buff *skb, struct genl_info *info)
 
 	if (!info || !info->genlhdr || !info->snd_portid)
 		return -EINVAL;
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
 	nla = genlmsg_data(info->genlhdr);
 	rem = genlmsg_len(info->genlhdr);
 	if (!nla_ok(nla, rem))
@@ -803,9 +809,23 @@ static struct genl_family comm_genl_family = {
 	.resv_start_op = COMM_NETLINK_CMD_MAX + 1,
 };
 
+static bool comm_genl_registered;
+
 int comm_netlink_module_init(void)
 {
-	return genl_register_family(&comm_genl_family);
+	int ret = genl_register_family(&comm_genl_family);
+
+	if (!ret)
+		comm_genl_registered = true;
+	return ret;
+}
+
+void comm_netlink_unregister_family(void)
+{
+	if (comm_genl_registered) {
+		genl_unregister_family(&comm_genl_family);
+		comm_genl_registered = false;
+	}
 }
 
 void comm_netlink_module_exit(void)
@@ -814,7 +834,7 @@ void comm_netlink_module_exit(void)
 	struct req_node *rpos;
 	struct hlist_node *next;
 
-	genl_unregister_family(&comm_genl_family);
+	comm_netlink_unregister_family();
 
 	spin_lock_bh(&notify_list_lock);
 	hlist_for_each_entry_safe(npos, next, &notify_list, node) {

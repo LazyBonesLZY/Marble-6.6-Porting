@@ -52,9 +52,12 @@ static unsigned int rec_count;
 static bool rec_enabled;
 static bool rec_tp_registered;
 static struct proc_dir_entry *rec_proc_storage;
-static struct proc_dir_entry *rec_storage_dir;
 static struct proc_dir_entry *rec_proc_legacy;
 static struct proc_dir_entry *rec_proc_enable;
+
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS)
+extern struct proc_dir_entry *oplus_storage_get_proc_dir(void);
+#endif
 
 static const char *const default_comms[] = {
 	"com.tencent.mm",
@@ -280,20 +283,27 @@ static int __init oplus_file_record_init(void)
 		proc_set_user(rec_proc_legacy, GLOBAL_ROOT_UID,
 			      KGIDT_INIT(1000));
 
-	rec_storage_dir = proc_mkdir("oplus_storage", NULL);
-	if (rec_storage_dir)
-		rec_proc_storage = proc_create("file_record", 0660, rec_storage_dir,
-				       &file_rec_ops);
-	if (rec_proc_storage)
-		proc_set_user(rec_proc_storage, GLOBAL_ROOT_UID,
-			      KGIDT_INIT(1000));
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS)
+	{
+		struct proc_dir_entry *storage_dir = oplus_storage_get_proc_dir();
 
-	if (rec_storage_dir)
-		rec_proc_enable = proc_create("file_record_enable", 0660,
-				      rec_storage_dir, &file_rec_ops);
-	if (rec_proc_enable)
-		proc_set_user(rec_proc_enable, GLOBAL_ROOT_UID,
-			      KGIDT_INIT(1000));
+		if (storage_dir) {
+			rec_proc_storage = proc_create("file_record", 0660,
+						       storage_dir,
+						       &file_rec_ops);
+			if (rec_proc_storage)
+				proc_set_user(rec_proc_storage, GLOBAL_ROOT_UID,
+					      KGIDT_INIT(1000));
+
+			rec_proc_enable = proc_create("file_record_enable", 0660,
+						      storage_dir,
+						      &file_rec_ops);
+			if (rec_proc_enable)
+				proc_set_user(rec_proc_enable, GLOBAL_ROOT_UID,
+					      KGIDT_INIT(1000));
+		}
+	}
+#endif
 
 	return 0;
 }

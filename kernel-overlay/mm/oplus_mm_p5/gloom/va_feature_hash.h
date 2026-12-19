@@ -14,6 +14,7 @@ struct va_metadata {
 	unsigned int zygoteheap_in_mb;
 	unsigned long va_feature_rnd;
 	struct hlist_node pid_chain;
+	struct rcu_head rcu;
 };
 
 extern int pid_va_feature_hash_init(void);

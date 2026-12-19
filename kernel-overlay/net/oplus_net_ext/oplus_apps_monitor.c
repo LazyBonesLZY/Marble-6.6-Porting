@@ -5,6 +5,8 @@
  * and generic netlink family "apps_monitor".
  */
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/kernel.h>
@@ -735,7 +737,8 @@ static unsigned int apps_nf_hook(struct sk_buff *skb, bool is_v6, bool is_out)
 	if (!skb || !extract_tcp_hdr(skb, is_v6, &th_buf, &th))
 		return NF_ACCEPT;
 	sk = skb_to_full_sk(skb);
-	if (!sk || !sk_fullsock(sk) || sk->sk_state > TCP_SYN_SENT)
+	if (!sk || !sk_fullsock(sk) || sk->sk_type != SOCK_STREAM ||
+	    sk->sk_protocol != IPPROTO_TCP || sk->sk_state > TCP_SYN_SENT)
 		return NF_ACCEPT;
 
 	tp = tcp_sk(sk);
@@ -813,6 +816,10 @@ static int apps_nl_handle(struct sk_buff *skb, struct genl_info *info)
 
 	if (!info || !info->genlhdr || !info->snd_portid)
 		return -EINVAL;
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
 	if (READ_ONCE(s_unloading))
 		return -ENODEV;
 	nla = genlmsg_data(info->genlhdr);

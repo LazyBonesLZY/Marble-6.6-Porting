@@ -470,7 +470,8 @@ int aizerofs_handle_drop_caches(unsigned long arg)
 		goto out_free_data;
 	}
 
-	return run_trim(data->cmd, data->bin_path, reap_pages);
+	ret = run_trim(data->cmd, data->bin_path, reap_pages);
+	goto out_free_data;
 
 out_free_data:
 	kfree(data);
@@ -555,8 +556,8 @@ static ssize_t drop_caches_store(struct kobject *kobj,
 	if (!buf)
 		return -ENOMEM;
 
-	path_len = len < AIZEROFS_PATH_MAX ? len : AIZEROFS_PATH_MAX;
-	path =  kvzalloc(path_len, GFP_KERNEL);
+	path_len = AIZEROFS_PATH_MAX;
+	path = kvzalloc(path_len, GFP_KERNEL);
 	if (!path) {
 		kvfree(buf);
 		return -ENOMEM;
@@ -574,7 +575,7 @@ static ssize_t drop_caches_store(struct kobject *kobj,
 		if (!*cur)
 			continue;
 
-		n = sscanf(cur, "%c %n %s %n %s %n",
+		n = sscanf(cur, "%c %n %255s %n %31s %n",
 			   &cmd, &end, path, &end,
 			   reap_size, &end);
 		if (n < 1 || cur[end]) {
@@ -582,7 +583,7 @@ static ssize_t drop_caches_store(struct kobject *kobj,
 			break;
 		} else if (n == 2) { /* eg: "1 16M" "1 /mnt/a.txt" */
 			if (isdigit(path[0])) {
-				memcpy(reap_size, path, 32);
+				strscpy(reap_size, path, sizeof(reap_size));
 				path[0] = '\0';
 			}
 		}

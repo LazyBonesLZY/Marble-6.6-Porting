@@ -219,7 +219,7 @@ static void hybs_remove_by_id(unsigned int id)
 static void vh_memcg_online(void *unused, struct cgroup_subsys_state *css,
 			    struct mem_cgroup *memcg)
 {
-	struct memcg_hybs *h = hybs_ensure(memcg, GFP_KERNEL);
+	struct memcg_hybs *h = hybs_ensure(memcg, GFP_NOWAIT);
 
 	if (h) {
 		hybs_score_insert(h);

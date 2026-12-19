@@ -273,12 +273,12 @@ static io_info_buffer *io_info_buffer_alloc(unsigned int max)
 
 static inline void io_info_buffer_free(io_info_buffer *buf)
 {
+	if (!buf)
+		return;
 	io_info_buffer_reset(buf);
-	if (buf) {
-		if (buf->r_buf)
-			vfree(buf->r_buf);
-		kfree(buf);
-	}
+	if (buf->r_buf)
+		vfree(buf->r_buf);
+	kfree(buf);
 }
 
 static inline bool io_info_buffer_check(io_info_buffer *buffer)
@@ -663,11 +663,15 @@ static void io_monitor_finish_handle(io_monitor *monitor)
 	monitor->status = IO_MONITOR_STATUS_FINISHED;
 }
 
+static DEFINE_MUTEX(frr_ctrl_mutex);
+
 static bool io_monitor_status_set(io_monitor_status status,
 	io_monitor_type type, int tgid)
 {
 	io_monitor *monitor = NULL;
 	bool ret = false;
+	bool do_reset = false;
+	bool do_finish = false;
 
 	if ((status < IO_MONITOR_STATUS_INIT  || status > IO_MONITOR_STATUS_FINISH)
 		&& status != IO_MONITOR_STATUS_RESET) {
@@ -679,6 +683,7 @@ static bool io_monitor_status_set(io_monitor_status status,
 	if (monitor == NULL)
 		return false;
 
+	mutex_lock(&frr_ctrl_mutex);
 	spin_lock(&monitor->m_lock);
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG
 	pr_info("tgid[%d, %d], monitor status will change, %d->%d, \n",
@@ -691,9 +696,9 @@ static bool io_monitor_status_set(io_monitor_status status,
 			monitor->status == IO_MONITOR_STATUS_FINISHED ||
 			monitor->status == IO_MONITOR_STATUS_STOP ||
 			monitor->status == IO_MONITOR_STATUS_UNKNOWN) {
-			io_monitor_reset(monitor);
+			monitor->status = IO_MONITOR_STATUS_UNKNOWN;
 			monitor->tgid = tgid;
-			monitor->status = status;
+			do_reset = true;
 			ret = true;
 		} else {
 			pr_err("monitor can not change to INIT status\n");
@@ -732,7 +737,7 @@ static bool io_monitor_status_set(io_monitor_status status,
 				break;
 			}
 			monitor->status = status;
-			io_monitor_finish_handle(monitor);
+			do_finish = true;
 			ret = true;
 		} else {
 			pr_err("monitor can not change to FINISH status\n");
@@ -740,14 +745,28 @@ static bool io_monitor_status_set(io_monitor_status status,
 		break;
 	case IO_MONITOR_STATUS_RESET:
 		pr_info("force monitor %d status switch to INIT\n", monitor->tgid);
-		io_monitor_reset(monitor);
 		monitor->status = IO_MONITOR_STATUS_UNKNOWN;
+		do_reset = true;
 		ret = true;
 		break;
 	default:
 		break;
 	}
 	spin_unlock(&monitor->m_lock);
+
+	/* Run d_path() / fput() outside monitor->m_lock; frr_ctrl_mutex serializes control. */
+	if (do_reset) {
+		io_monitor_reset(monitor);
+		if (status == IO_MONITOR_STATUS_INIT) {
+			spin_lock(&monitor->m_lock);
+			monitor->tgid = tgid;
+			monitor->status = IO_MONITOR_STATUS_INIT;
+			spin_unlock(&monitor->m_lock);
+		}
+	} else if (do_finish) {
+		io_monitor_finish_handle(monitor);
+	}
+	mutex_unlock(&frr_ctrl_mutex);
 	return ret;
 }
 
@@ -778,7 +797,7 @@ static void trace_android_vh_filemap_map_pages_hook(void *data, struct file *fil
 static void trace_android_vh_do_read_fault_hook(void *data,
 	struct vm_fault *vmf, unsigned long fault_around_bytes)
 {
-	if (!vmf)
+	if (!vmf || !vmf->vma)
 		return;
 
 	io_monitor_record(vmf->vma->vm_file, vmf->pgoff, 1, IO_MONITOR_TYPE_READ);
@@ -882,8 +901,10 @@ ssize_t oplus_frr_read(struct file *file, char __user *buf, size_t count, loff_t
 	ssize_t  len = 0;
 
 	monitor = get_io_monitor(IO_MONITOR_TYPE_READ);
+	if (!monitor)
+		return -FRR_EMONITOR_NOT_INIT;
 	spin_lock(&monitor->m_lock);
-	if (!monitor || monitor->format_buf == NULL ||
+	if (monitor->format_buf == NULL ||
 		monitor->status != IO_MONITOR_STATUS_FINISHED) {
 		pr_err("io monitor failed, status not ready\n");
 		spin_unlock(&monitor->m_lock);

@@ -5,6 +5,8 @@
  */
 
 #include <linux/atomic.h>
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/if.h>
 #include <linux/ip.h>
 #include <linux/kernel.h>
@@ -251,8 +253,11 @@ static bool dst_is_lan_ip(struct sk_buff *skb)
 	struct iphdr iph_buf;
 	const struct iphdr *iph;
 	const u8 *d;
+	int nh_off = skb_network_offset(skb);
 
-	iph = skb_header_pointer(skb, skb_network_offset(skb),
+	if (nh_off < 0)
+		return false;
+	iph = skb_header_pointer(skb, nh_off,
 				 sizeof(iph_buf), &iph_buf);
 	if (!iph)
 		return false;
@@ -269,6 +274,8 @@ static bool skb_is_dns(struct sk_buff *skb)
 	const __be16 *dport;
 	int nh_off = skb_network_offset(skb);
 
+	if (nh_off < 0)
+		return false;
 	iph = skb_header_pointer(skb, nh_off, sizeof(iph_buf), &iph_buf);
 	if (!iph || iph->ihl < 5)
 		return false;
@@ -393,13 +400,17 @@ static int mark_game_app_skb(struct nf_conn *ct, struct sk_buff *skb,
 	struct iphdr iph_buf;
 	const struct iphdr *iph;
 	u32 ct_mark, desired, gmark;
+	int nh_off;
 
 	if (app_type == 0 || app_type >= GAME_NUM)
 		return SLA_SKB_CONTINUE;
 	if (app_type != GAME_WZRY && app_type != GAME_CJZC)
 		return SLA_SKB_ACCEPT;
 
-	iph = skb_header_pointer(skb, skb_network_offset(skb),
+	nh_off = skb_network_offset(skb);
+	if (nh_off < 0)
+		return SLA_SKB_ACCEPT;
+	iph = skb_header_pointer(skb, nh_off,
 				 sizeof(iph_buf), &iph_buf);
 	if (!iph || (iph->protocol != IPPROTO_UDP &&
 		     iph->protocol != IPPROTO_TCP))
@@ -627,12 +638,15 @@ static unsigned int oplus_sla_input_hook(void *priv, struct sk_buff *skb,
 	if (!skb || !state || !state->net)
 		return NF_ACCEPT;
 	nh_off = skb_network_offset(skb);
+	if (nh_off < 0)
+		return NF_ACCEPT;
 	iph = skb_header_pointer(skb, nh_off, sizeof(iph_buf), &iph_buf);
 	if (!iph || iph->ihl < 5 || iph->protocol != IPPROTO_TCP)
 		return NF_ACCEPT;
 
 	sk = skb_to_full_sk(skb);
-	if (!sk || !sk_fullsock(sk) || sk->sk_state == TCP_TIME_WAIT ||
+	if (!sk || !sk_fullsock(sk) || sk->sk_type != SOCK_STREAM ||
+	    sk->sk_protocol != IPPROTO_TCP || sk->sk_state == TCP_TIME_WAIT ||
 	    sk->sk_state == TCP_NEW_SYN_RECV)
 		return NF_ACCEPT;
 
@@ -758,6 +772,10 @@ static int oplus_sla_genl_handle(struct sk_buff *skb, struct genl_info *info)
 
 	if (!info || !info->genlhdr || !info->snd_portid)
 		return -EINVAL;
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
 	nla = genlmsg_data(info->genlhdr);
 	rem = genlmsg_len(info->genlhdr);
 	if (!nla_ok(nla, rem))

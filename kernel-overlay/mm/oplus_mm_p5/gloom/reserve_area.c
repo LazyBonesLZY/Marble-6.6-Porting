@@ -39,6 +39,7 @@ void get_unmapped_area_from_fragment_pool_handler(void *data, struct mm_struct *
 	pid_t pid = current->group_leader->pid;
 
 	/* search in the pid hash table to find metadata */
+	rcu_read_lock();
 	va_metadata_tmp = oplus_gloom_va_feature_search_hash(pid);
 
 	if (va_metadata_tmp) {
@@ -58,6 +59,7 @@ void get_unmapped_area_from_fragment_pool_handler(void *data, struct mm_struct *
 				address = vm_unmapped_area(&info_b);
 				if (!offset_in_page(address)) {
 					*addr = address;
+					rcu_read_unlock();
 					return;
 				}
 				break;
@@ -68,6 +70,7 @@ void get_unmapped_area_from_fragment_pool_handler(void *data, struct mm_struct *
 		}
 	} else
 		*addr = 0;
+	rcu_read_unlock();
 }
 
 void get_unmapped_area_exclude_reserved_zone_handler(void *data, struct mm_struct *mm,
@@ -77,12 +80,14 @@ void get_unmapped_area_exclude_reserved_zone_handler(void *data, struct mm_struc
 	pid_t pid = current->group_leader->pid;
 
 	/* search in the pid hash table to find metadata */
+	rcu_read_lock();
 	va_metadata_tmp = oplus_gloom_va_feature_search_hash(pid);
 
 	if (va_metadata_tmp) {
 		if (va_metadata_tmp->va_feature & RESERVE_AREA)
 			info->low_limit = max_t(unsigned long, GET_UNMMAPED_AREA_FIRST_LOW_LIMIT, info->low_limit);
 	}
+	rcu_read_unlock();
 }
 
 void get_unmapped_area_include_reserved_zone_handler(void *data, struct mm_struct *mm,
@@ -92,6 +97,7 @@ void get_unmapped_area_include_reserved_zone_handler(void *data, struct mm_struc
 	pid_t pid = current->group_leader->pid;
 
 	/* search in the pid hash table to find metadata */
+	rcu_read_lock();
 	va_metadata_tmp = oplus_gloom_va_feature_search_hash(pid);
 
 	if (va_metadata_tmp) {
@@ -102,6 +108,7 @@ void get_unmapped_area_include_reserved_zone_handler(void *data, struct mm_struc
 			*addr = vm_unmapped_area(info);
 		}
 	}
+	rcu_read_unlock();
 }
 
 /* delete the hash item when process exit, add vendor hook in exit_mm() */
@@ -159,9 +166,7 @@ static ssize_t va_feature_read(struct file *file,
 	char kbuf[12] = {'0'};
 	int len;
 
-	len = snprintf(kbuf, 12, "%#x\n", va_feature);
-	if (kbuf[len] != '\n')
-		kbuf[len] = '\n';
+	len = scnprintf(kbuf, sizeof(kbuf), "%#x\n", va_feature);
 
 	if (len > *off)
 		len -= *off;
@@ -237,7 +242,7 @@ void trigger_svm_oom_event(struct va_metadata *data, struct mm_struct *mm,
 		change_stack = 1;
 
 	if (change_stack) {
-		len = snprintf(svm_oom_msg, 127,
+		len = scnprintf(svm_oom_msg, 128,
 				"{\"version\":1, \"size\":%ld, \"uid\":%u, \"type\":\"%s,%s,%s\"}",
 				(long)rlim->rlim_cur, uid,
 				(oom ? "oom" : "no_oom"),
@@ -253,12 +258,12 @@ void trigger_svm_oom_event(struct va_metadata *data, struct mm_struct *mm,
 
 	current_time_ns = ktime_to_ns(ktime_get_boottime());
 
-	if ((current_time_ns > current->start_boottime) ||
+	if ((current_time_ns > current->start_boottime) &&
 			(current_time_ns - current->start_boottime >= TRIGGER_TIME_NS))
 		over_time = 1;
 
 	if (oom || (!change_stack && !res && over_time)) {
-		len = snprintf(svm_oom_msg, 127,
+		len = scnprintf(svm_oom_msg, 128,
 				"{\"version\":1, \"size\":%lu, \"uid\":%u, \"type\":\"%s,%s,%s\"}",
 				0UL, uid,
 				(oom ? "oom" : "no_oom"),

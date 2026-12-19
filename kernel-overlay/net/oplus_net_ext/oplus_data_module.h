@@ -157,6 +157,7 @@ typedef void (*comm_nl_free_cb)(void *data);
 
 /* oplus_comm_netlink.c */
 int comm_netlink_module_init(void);
+void comm_netlink_unregister_family(void);
 void comm_netlink_module_exit(void);
 int comm_nl_register_request(u32 event_id, comm_nl_req_cb cb,
 			     comm_nl_free_cb free_cb);

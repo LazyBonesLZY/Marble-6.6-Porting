@@ -43,6 +43,7 @@ err_comm:
 
 static void __exit oplus_data_module_exit(void)
 {
+	comm_netlink_unregister_family();
 	oplus_dpi_apps_fini();
 	oplus_cls_dpi_exit();
 	oplus_dpi_module_fini();

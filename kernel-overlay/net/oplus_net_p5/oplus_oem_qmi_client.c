@@ -33,7 +33,7 @@
 
 struct qmi_oem_common_msg_v01 {
 	u32 cmd_type;
-	u32 data_len;
+	u16 data_len;
 	u8 data[OEM_COMMON_REQ_MAX_LEN_V01];
 };
 
@@ -48,11 +48,11 @@ struct qmi_oem_common_resp_v01 {
 };
 
 struct uim_power_up_req_v01 {
-	u32 slot;
+	u8 slot;
 	u8 ignore_hotswap_switch_valid;
 	u8 ignore_hotswap_switch;
 	u8 card_mode_valid;
-	u32 card_mode;
+	u8 card_mode;
 };
 
 struct uim_power_up_resp_v01 {
@@ -60,7 +60,7 @@ struct uim_power_up_resp_v01 {
 };
 
 struct uim_power_down_req_v01 {
-	u32 slot;
+	u8 slot;
 };
 
 struct uim_power_down_resp_v01 {

@@ -36,12 +36,15 @@ static size_t remove_len;
 static int g_unlink_switch;
 
 static struct proc_dir_entry *fmon_dir;
-static struct proc_dir_entry *fmon_storage_dir;
 static struct proc_dir_entry *fmon_filter;
 static struct proc_dir_entry *fmon_remove;
 static struct proc_dir_entry *fmon_switch;
 static struct tracepoint *tp_f2fs_unlink;
 static bool fmon_tp_registered;
+
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS)
+extern struct proc_dir_entry *oplus_storage_get_proc_dir(void);
+#endif
 
 static void cb_f2fs_unlink_enter(void *ignore, struct inode *dir,
 				 struct dentry *dentry)
@@ -253,9 +256,14 @@ static int __init oplus_fmonitor_init(void)
 
 	strscpy(pfilter_buf, "file_monitor", FMON_BUF_SIZE);
 
-	fmon_storage_dir = proc_mkdir("oplus_storage", NULL);
-	if (fmon_storage_dir)
-		fmon_dir = proc_mkdir("file_monitor", fmon_storage_dir);
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS)
+	{
+		struct proc_dir_entry *storage_dir = oplus_storage_get_proc_dir();
+
+		if (storage_dir)
+			fmon_dir = proc_mkdir("file_monitor", storage_dir);
+	}
+#endif
 	if (!fmon_dir) {
 		pr_warn("/proc/oplus_storage unavailable; creating /proc/oplus_file_monitor\n");
 		fmon_dir = proc_mkdir("oplus_file_monitor", NULL);
@@ -333,3 +341,6 @@ module_exit(oplus_fmonitor_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("OPlus storage file monitor (f2fs_unlink_enter) for Marble 6.6");
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS)
+MODULE_SOFTDEP("pre: oplus_bsp_storage_io_metrics");
+#endif

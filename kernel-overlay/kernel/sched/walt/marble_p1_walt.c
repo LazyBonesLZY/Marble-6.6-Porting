@@ -337,10 +337,11 @@ void marble_walt_sa_refresh_deferred(struct task_struct *p)
 	q = this_cpu_ptr(&msa_refresh_q);
 	raw_spin_lock(&q->lock);
 	if (q->head - q->tail < MSA_REFRESH_RING) {
-		get_task_struct(p);
-		q->ring[q->head % MSA_REFRESH_RING] = p;
-		q->head++;
-		queued = true;
+		if (refcount_inc_not_zero(&p->usage)) {
+			q->ring[q->head % MSA_REFRESH_RING] = p;
+			q->head++;
+			queued = true;
+		}
 	}
 	raw_spin_unlock(&q->lock);
 	if (queued)

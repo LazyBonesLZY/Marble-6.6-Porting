@@ -25,7 +25,7 @@ diff --git a/drivers/input/misc/aw8622x_haptic/aw8622x.c b/drivers/input/misc/aw
 index 33716e0..cc13c81 100644
 --- a/drivers/input/misc/aw8622x_haptic/aw8622x.c
 +++ b/drivers/input/misc/aw8622x_haptic/aw8622x.c
-@@ -4306,3 +4306,107 @@ void aw8622x_haptics_set_gain(struct input_dev *dev, u16 gain)
+@@ -4306,3 +4306,99 @@ void aw8622x_haptics_set_gain(struct input_dev *dev, u16 gain)
  	aw8622x->new_gain = gain;
  	queue_work(aw8622x->work_queue, &aw8622x->set_gain_work);
  }
@@ -48,17 +48,8 @@ index 33716e0..cc13c81 100644
 +		*val = reg;
 +		return 0;
 +	case MARBLE_HAPTIC_F0:
++		/* Return cached f0; never mutate regs or buzz motor on 0444 read. */
 +		mutex_lock(&aw8622x->lock);
-+		aw8622x_i2c_write_bits(aw8622x, AW8622X_REG_SYSCTRL7,
-+				       AW8622X_BIT_SYSCTRL7_D2S_GAIN_MASK,
-+				       AW8622X_BIT_SYSCTRL7_D2S_GAIN_40);
-+		aw8622x_i2c_read(aw8622x, AW8622X_REG_TRIMCFG3, &reg);
-+		aw8622x_haptic_upload_lra(aw8622x, AW8622X_WRITE_ZERO);
-+		aw8622x_haptic_cont_get_f0(aw8622x);
-+		aw8622x_i2c_write(aw8622x, AW8622X_REG_TRIMCFG3, reg);
-+		aw8622x_i2c_write_bits(aw8622x, AW8622X_REG_SYSCTRL7,
-+				       AW8622X_BIT_SYSCTRL7_D2S_GAIN_MASK,
-+				       aw8622x->dts_info.d2s_gain);
 +		*val = (int)aw8622x->f0;
 +		mutex_unlock(&aw8622x->lock);
 +		return 0;
@@ -74,8 +65,9 @@ index 33716e0..cc13c81 100644
 +		*val = aw8622x->activate_mode;
 +		return 0;
 +	case MARBLE_HAPTIC_LRA_RESISTANCE:
-+		aw8622x_haptic_get_lra_resistance(aw8622x);
++		mutex_lock(&aw8622x->lock);
 +		*val = (int)aw8622x->lra;
++		mutex_unlock(&aw8622x->lock);
 +		return 0;
 +	default:
 +		return -EINVAL;
@@ -153,7 +145,7 @@ diff --git a/drivers/input/misc/aw8622x_haptic/aw8624.c b/drivers/input/misc/aw8
 index 9aec223..486acef 100644
 --- a/drivers/input/misc/aw8622x_haptic/aw8624.c
 +++ b/drivers/input/misc/aw8622x_haptic/aw8624.c
-@@ -4264,3 +4264,98 @@ int aw8624_haptic_init(struct aw8624 *aw8624)
+@@ -4264,3 +4264,97 @@ int aw8624_haptic_init(struct aw8624 *aw8624)
  	mutex_unlock(&aw8624->lock);
  	return ret;
  }
@@ -176,9 +168,6 @@ index 9aec223..486acef 100644
 +		return 0;
 +	case MARBLE_HAPTIC_F0:
 +		mutex_lock(&aw8624->lock);
-+		aw8624->f0_cali_flag = AW8624_HAPTIC_LRA_F0;
-+		aw8624_haptic_upload_lra(aw8624, NORMAL_CALI);
-+		aw8624_haptic_get_f0(aw8624);
 +		*val = (int)aw8624->f0;
 +		mutex_unlock(&aw8624->lock);
 +		return 0;
@@ -194,7 +183,9 @@ index 9aec223..486acef 100644
 +		*val = aw8624->activate_mode;
 +		return 0;
 +	case MARBLE_HAPTIC_LRA_RESISTANCE:
-+		*val = (int)aw8624_lra_resistance_detector(aw8624);
++		mutex_lock(&aw8624->lock);
++		*val = (int)aw8624->lra;
++		mutex_unlock(&aw8624->lock);
 +		return 0;
 +	default:
 +		return -EINVAL;
@@ -343,7 +334,7 @@ diff --git a/drivers/input/misc/aw86927_haptic/aw86927.c b/drivers/input/misc/aw
 index a5e1546..a0fbf6e 100644
 --- a/drivers/input/misc/aw86927_haptic/aw86927.c
 +++ b/drivers/input/misc/aw86927_haptic/aw86927.c
-@@ -4630,3 +4630,99 @@ void aw86927_haptics_set_gain(struct input_dev *dev, u16 gain)
+@@ -4630,3 +4630,101 @@ void aw86927_haptics_set_gain(struct input_dev *dev, u16 gain)
  	aw86927->new_gain = gain;
  	queue_work(aw86927->work_queue, &aw86927->set_gain_work);
  }
@@ -366,8 +357,6 @@ index a5e1546..a0fbf6e 100644
 +		return 0;
 +	case MARBLE_HAPTIC_F0:
 +		mutex_lock(&aw86927->lock);
-+		aw86927_haptic_upload_lra(aw86927, AW86927_WRITE_ZERO);
-+		aw86927_haptic_cont_get_f0(aw86927);
 +		*val = (int)aw86927->f0;
 +		mutex_unlock(&aw86927->lock);
 +		return 0;
@@ -383,8 +372,9 @@ index a5e1546..a0fbf6e 100644
 +		*val = aw86927->activate_mode;
 +		return 0;
 +	case MARBLE_HAPTIC_LRA_RESISTANCE:
-+		aw86927_haptic_get_lra_resistance(aw86927);
++		mutex_lock(&aw86927->lock);
 +		*val = (int)aw86927->lra;
++		mutex_unlock(&aw86927->lock);
 +		return 0;
 +	default:
 +		return -EINVAL;
@@ -401,6 +391,9 @@ index a5e1546..a0fbf6e 100644
 +
 +	switch (param) {
 +	case MARBLE_HAPTIC_VMAX:
++		val = clamp_t(unsigned int, val,
++			      AW86927_BIT_PLAYCFG1_BST_VOUT_6V,
++			      AW86927_BIT_PLAYCFG1_BST_VOUT_10P5V);
 +		mutex_lock(&aw86927->lock);
 +		aw86927->vmax = (int)val;
 +		aw86927_haptic_set_bst_vol(aw86927, aw86927->vmax);
@@ -462,7 +455,7 @@ diff --git a/drivers/input/misc/aw86927_haptic/aw8697.c b/drivers/input/misc/aw8
 index 29ecb49..3b89922 100644
 --- a/drivers/input/misc/aw86927_haptic/aw8697.c
 +++ b/drivers/input/misc/aw86927_haptic/aw8697.c
-@@ -4559,3 +4559,108 @@ int aw8697_ram_init(struct aw8697 *aw8697)
+@@ -4559,3 +4559,99 @@ int aw8697_ram_init(struct aw8697 *aw8697)
  #endif
  	return 0;
  }
@@ -471,9 +464,6 @@ index 29ecb49..3b89922 100644
 +int aw8697_bridge_read_param(void *ctx, enum marble_haptic_param param, int *val)
 +{
 +	struct aw8697 *aw8697 = ctx;
-+	char *tmp;
-+	int ret;
-+
 +	if (!aw8697 || !val)
 +		return -EINVAL;
 +
@@ -486,8 +476,6 @@ index 29ecb49..3b89922 100644
 +		return 0;
 +	case MARBLE_HAPTIC_F0:
 +		mutex_lock(&aw8697->lock);
-+		aw8697_haptic_upload_lra(aw8697, AW8697_WRITE_ZERO);
-+		aw8697_haptic_get_f0(aw8697);
 +		*val = (int)aw8697->f0;
 +		mutex_unlock(&aw8697->lock);
 +		return 0;
@@ -501,16 +489,10 @@ index 29ecb49..3b89922 100644
 +		*val = aw8697->activate_mode;
 +		return 0;
 +	case MARBLE_HAPTIC_LRA_RESISTANCE:
-+		tmp = kmalloc(PAGE_SIZE, GFP_KERNEL);
-+		if (!tmp)
-+			return -ENOMEM;
-+		ret = (int)aw8697_lra_resistance_show(aw8697->dev, NULL, tmp);
-+		if (ret > 0 && !kstrtoint(strim(tmp), 10, val))
-+			ret = 0;
-+		else
-+			ret = -EIO;
-+		kfree(tmp);
-+		return ret;
++		mutex_lock(&aw8697->lock);
++		*val = (int)aw8697->lra;
++		mutex_unlock(&aw8697->lock);
++		return 0;
 +	default:
 +		return -EINVAL;
 +	}
@@ -526,6 +508,8 @@ index 29ecb49..3b89922 100644
 +
 +	switch (param) {
 +	case MARBLE_HAPTIC_VMAX:
++		if (val > 0x1f)
++			val = 0x1f;
 +		mutex_lock(&aw8697->lock);
 +		aw8697->vmax = (int)val;
 +		aw8697_haptic_set_bst_vol(aw8697, aw8697->vmax);

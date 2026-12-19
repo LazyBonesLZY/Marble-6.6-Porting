@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 #include <linux/init.h>
 #include <linux/rculist.h>
+#include <linux/rcupdate.h>
 #include <linux/hash.h>
 #include <linux/types.h>
 #include <linux/cache.h>
@@ -48,7 +49,25 @@ int pid_va_feature_hash_init(void)
 
 void pid_va_feature_hash_deinit(void)
 {
+	int i;
+	unsigned long flags;
+	struct va_metadata *data;
+	struct hlist_node *tmp;
+
+	if (!pid_va_feature_hash)
+		return;
+	spin_lock_irqsave(&pidhash_lock, flags);
+	for (i = 0; i < (1 << HASH_TABLE_SHIFT); i++) {
+		hlist_for_each_entry_safe(data, tmp, &pid_va_feature_hash[i],
+					  pid_chain) {
+			hlist_del_rcu(&data->pid_chain);
+			kfree_rcu(data, rcu);
+		}
+	}
+	spin_unlock_irqrestore(&pidhash_lock, flags);
+	rcu_barrier();
 	kfree(pid_va_feature_hash);
+	pid_va_feature_hash = NULL;
 	pr_info("gloom pid_va_feature_hash_deinit succeed!\n");
 }
 
@@ -91,9 +110,9 @@ void oplus_gloom_va_feature_delete_hash_and_trigger_event(pid_t pid, struct mm_s
 	}
 	spin_unlock_irq(&pidhash_lock);
 
-	if (1 == flag)
+	if (1 == flag) {
 		trigger_svm_oom_event(data, mm, false, false);
-
-	kfree(data);
+		kfree_rcu(data, rcu);
+	}
 	return;
 }

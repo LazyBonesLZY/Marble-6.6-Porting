@@ -392,12 +392,9 @@ static void obs_vh_trans_proc_txn_finish(void *unused, struct binder_proc *proc,
 	atomic64_inc(&stat_warning);
 	if (doing_bg > doing_fg) {
 		atomic64_inc(&stat_warning_cg_bg);
-		if (READ_ONCE(obs_debug_enable)) {
-			trace_printk("obs ss_warn pid=%d bg=%d fg=%d\n",
-				     proc->pid, doing_bg, doing_fg);
+		if (READ_ONCE(obs_debug_enable))
 			pr_info_ratelimited("system_server bg contention bg=%d fg=%d\n",
 					    doing_bg, doing_fg);
-		}
 	}
 }
 

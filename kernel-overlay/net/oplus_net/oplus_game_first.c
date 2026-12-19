@@ -8,6 +8,8 @@
  * - Properly unregisters netfilter hooks + synchronize_net() on module exit
  */
 #include <linux/bitops.h>
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/err.h>
 #include <linux/file.h>
 #include <linux/ip.h>
@@ -197,6 +199,11 @@ static int oplus_game_first_netlink_rcv_msg(struct sk_buff *skb, struct genl_inf
 	struct nlattr *nla;
 	int rem;
 
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !(info && ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN)))
+		return -EPERM;
+
 	if (nlmsg_len(nlhdr) < GENL_HDRLEN + NLA_HDRLEN)
 		return -EINVAL;
 
@@ -250,6 +257,8 @@ static bool oplus_game_first_match_sock(struct sock *sk)
 {
 	int game_uid = READ_ONCE(s_game_uid);
 
+	if (!sk_fullsock(sk))
+		return false;
 #ifdef CONFIG_ANDROID_VENDOR_OEM_DATA
 	if (sk->android_oem_data1 == DPI_ID_TMGP_SGAME_STREAM_GAME_DATA)
 		return true;

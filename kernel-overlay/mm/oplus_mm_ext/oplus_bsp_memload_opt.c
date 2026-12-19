@@ -286,7 +286,11 @@ static void vh_page_referenced_check_bypass(void *unused, struct folio *folio,
 {
 	unsigned int thr;
 
-	if (*bypass || !READ_ONCE(mapped_protect_enable) || !folio)
+	if (*bypass || lru_gen_enabled() || !READ_ONCE(mapped_protect_enable) ||
+	    !folio)
+		return;
+	if (!folio_evictable_safe(folio) || folio_test_unevictable(folio) ||
+	    folio_test_referenced(folio))
 		return;
 	thr = READ_ONCE(mapcount_threshold);
 	if (thr && folio_mapcount(folio) >= (int)thr && !mem_available_low()) {

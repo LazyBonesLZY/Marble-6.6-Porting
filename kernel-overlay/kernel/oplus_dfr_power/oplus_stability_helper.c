@@ -213,13 +213,17 @@ static bool is_surfaceflinger_task(struct task_struct *t)
 
 static bool is_key_target(struct task_struct *t)
 {
+	struct task_struct *leader, *parent;
 	const char *comm;
 	uid_t uid;
 
-	if (!t || !t->group_leader)
+	if (!t)
 		return false;
-	comm = t->group_leader->comm;
-	uid = task_uid(t->group_leader).val;
+	leader = READ_ONCE(t->group_leader);
+	if (!leader)
+		return false;
+	comm = leader->comm;
+	uid = task_uid(leader).val;
 
 	if (uid == SYSTEM_UID) {
 		return !strcmp(comm, "system_server") ||
@@ -229,9 +233,10 @@ static bool is_key_target(struct task_struct *t)
 		       !strncmp(comm, "composer", 8);
 	}
 	if (uid == ROOT_UID) {
+		parent = READ_ONCE(leader->parent);
 		return !strcmp(comm, "Binder:netd") ||
-		       (!strcmp(comm, "main") && t->group_leader->parent &&
-			!strcmp(t->group_leader->parent->comm, "init"));
+		       (!strcmp(comm, "main") && parent &&
+			!strcmp(parent->comm, "init"));
 	}
 	return false;
 }
@@ -277,8 +282,12 @@ static void send_signal_catcher_cb(void *ignore, int sig,
 	if (sig == 33 && src->tgid == dst->tgid)
 		return;
 
-	if ((sig == 33 || sig == SIGQUIT || sig == SIGKILL || sig == SIGABRT ||
-	     sig == SIGSEGV || sig == SIGTERM) && is_key_target(dst)) {
+	if (sig != 33 && sig != SIGQUIT && sig != SIGKILL && sig != SIGABRT &&
+	    sig != SIGSEGV && sig != SIGTERM)
+		return;
+
+	rcu_read_lock();
+	if (is_key_target(dst)) {
 		pr_info("sig=%d from %d:%s(uid=%u) to %d:%s\n",
 			sig, src->tgid, src->comm, task_uid(src).val,
 			dst->tgid, dst->comm);
@@ -289,6 +298,7 @@ static void send_signal_catcher_cb(void *ignore, int sig,
 					      msecs_to_jiffies(CHECK_HANG_DELAY_MS));
 		}
 	}
+	rcu_read_unlock();
 }
 
 static bool is_async_spam_exempt(void)
@@ -311,22 +321,12 @@ static size_t binder_buf_span(struct binder_alloc *alloc, struct binder_buffer *
 	return next->user_data - buf->user_data;
 }
 
-static struct task_struct *get_binder_target_task(int pid)
-{
-	struct task_struct *task;
-
-	rcu_read_lock();
-	task = get_pid_task(find_vpid(pid), PIDTYPE_PID);
-	rcu_read_unlock();
-	return task;
-}
-
 static void binder_buffer_watcher_cb(void *ignore, size_t size,
 				     size_t *free_async_space,
 				     int is_async, bool *should_fail)
 {
 	struct binder_alloc *alloc;
-	struct task_struct *task = NULL;
+	struct task_struct *task;
 
 	if (!free_async_space || !should_fail)
 		return;
@@ -340,7 +340,8 @@ static void binder_buffer_watcher_cb(void *ignore, size_t size,
 		if (is_async_spam_exempt() || is_surfaceflinger_task(current->group_leader))
 			return;
 
-		task = get_binder_target_task(alloc->pid);
+		rcu_read_lock();
+		task = pid_task(find_vpid(alloc->pid), PIDTYPE_PID);
 		if (task && is_system_server_task(task)) {
 			struct rb_node *n;
 			size_t total = 0;
@@ -355,8 +356,7 @@ static void binder_buffer_watcher_cb(void *ignore, size_t size,
 			if (total > alloc->buffer_size / 4)
 				*should_fail = true;
 		}
-		if (task)
-			put_task_struct(task);
+		rcu_read_unlock();
 	} else {
 		if (size < (SZ_1M + 2048))
 			return;
@@ -365,11 +365,11 @@ static void binder_buffer_watcher_cb(void *ignore, size_t size,
 		if (is_surfaceflinger_task(current->group_leader))
 			return;
 
-		task = get_binder_target_task(alloc->pid);
+		rcu_read_lock();
+		task = pid_task(find_vpid(alloc->pid), PIDTYPE_PID);
 		if (task && is_system_server_task(task))
 			*should_fail = true;
-		if (task)
-			put_task_struct(task);
+		rcu_read_unlock();
 	}
 }
 

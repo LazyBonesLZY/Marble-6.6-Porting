@@ -338,6 +338,8 @@ static struct dpi_result_node *find_add_result(u32 uid, u64 dpi_id,
 	return pos;
 }
 
+static void clear_result_node(struct dpi_result_node *rn);
+
 static int add_socket_to_tree(struct dpi_socket_node *sn, u64 now)
 {
 	u64 res = sn->data.dpi_result;
@@ -361,12 +363,16 @@ static int add_socket_to_tree(struct dpi_socket_node *sn, u64 now)
 		return -ENOMEM;
 	func = find_add_result(sn->data.uid, res & DPI_ID_FUNC_MASK,
 			       DPI_LEVEL_FUNC, &app->child_list, app, now);
-	if (!func)
+	if (!func) {
+		clear_result_node(app);
 		return -ENOMEM;
+	}
 	stream = find_add_result(sn->data.uid, res, DPI_LEVEL_STREAM,
 				 &func->child_list, func, now);
-	if (!stream)
+	if (!stream) {
+		clear_result_node(func);
 		return -ENOMEM;
+	}
 	hlist_add_head(&sn->tree_node, &stream->child_list);
 	sn->result = stream;
 	stream->child_count++;
@@ -585,6 +591,7 @@ static void dpi_handle_match(struct sk_buff *skb, int dir)
 		sn->data.tuple = tuple;
 		sn->data.if_idx = skb->dev->ifindex;
 		sn->data.uid = uid;
+		sn->data.update_time = now;
 		sn->data.state = DPI_MATCH_STATE_MATCHING;
 		hash_add(s_socket_map, &sn->list_node, tuple_hash(&tuple));
 		s_socket_count++;

@@ -66,6 +66,7 @@ static int __init oplus_gloom_init(void)
 	}
 	ret = register_gloom_vendor_hooks();
 	if (ret) {
+		pid_va_feature_hash_deinit();
 		oplus_gloom_proc_deinit();
 		return ret;
 	}
@@ -77,6 +78,7 @@ static void __exit oplus_gloom_exit(void)
 {
 	oplus_gloom_proc_deinit();
 	unregister_gloom_vendor_hooks();
+	pid_va_feature_hash_deinit();
 	pr_info("oplus_bsp_gloom exited cleanly\n");
 }
 

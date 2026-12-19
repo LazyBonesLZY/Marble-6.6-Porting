@@ -1,5 +1,4 @@
 diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
-index 98c847c..57a312a 100644
 --- a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
 +++ b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
 @@ -1,28 +1,37 @@
@@ -44,15 +43,21 @@ index 98c847c..57a312a 100644
  
  #define OPLUS_UFS_SLOT_NS	(100ULL * NSEC_PER_MSEC)
  #define OPLUS_UFS_SLOTS		100
-@@ -55,6 +64,7 @@ struct oplus_ufs_slot {
+@@ -55,6 +64,13 @@
  static struct oplus_ufs_total totals[OPLUS_UFS_DIRS];
  static struct oplus_ufs_slot slots[OPLUS_UFS_SLOTS];
  static struct proc_dir_entry *storage_dir;
 +static struct proc_dir_entry *io_mon_dir;
++
++struct proc_dir_entry *oplus_storage_get_proc_dir(void)
++{
++	return READ_ONCE(storage_dir);
++}
++EXPORT_SYMBOL_GPL(oplus_storage_get_proc_dir);
  
  static unsigned int oplus_ufs_band(u64 ns)
  {
-@@ -90,10 +100,6 @@ static void oplus_ufs_record(enum oplus_ufs_rw dir, u32 bytes,
+@@ -90,10 +106,6 @@
  	atomic64_inc(&total->count[band]);
  
  	raw_spin_lock_irqsave(&slot->lock, flags);
@@ -63,7 +68,7 @@ index 98c847c..57a312a 100644
  	if (unit >= slot->unit) {
  		if (unit != slot->unit) {
  			memset(slot->io, 0, sizeof(slot->io));
-@@ -130,16 +136,11 @@ static void oplus_ufs_complete(void *unused, struct ufs_hba *hba,
+@@ -130,16 +142,11 @@
  	default:
  		return;
  	}
@@ -80,7 +85,7 @@ index 98c847c..57a312a 100644
  static void oplus_ufs_snapshot(struct oplus_ufs_window *sum,
  			       unsigned int length, u64 now)
  {
-@@ -206,7 +207,6 @@ static void oplus_ufs_show_window(struct seq_file *seq,
+@@ -206,7 +213,6 @@
  	if (file->kind == OPLUS_UFS_WINDOW_READ) {
  		for (band = 0; band < OPLUS_UFS_WINDOW_BANDS; band++) {
  			seq_printf(seq, "%llu,", sum[OPLUS_UFS_READ].count[band]);
@@ -88,7 +93,7 @@ index 98c847c..57a312a 100644
  			mb += sum[OPLUS_UFS_READ].bytes[band] >> 20;
  		}
  		seq_printf(seq, "%llu\n", mb);
-@@ -261,17 +261,25 @@ static int oplus_ufs_add_files(struct proc_dir_entry *dir,
+@@ -261,17 +267,25 @@
  	return 0;
  }
  
@@ -119,7 +124,7 @@ index 98c847c..57a312a 100644
  #define OPLUS_BLOCK_BINS		5
  
  struct oplus_block_bin {
-@@ -279,13 +287,114 @@ struct oplus_block_bin {
+@@ -279,13 +293,114 @@
  	u64 bytes;
  };
  
@@ -197,7 +202,7 @@ index 98c847c..57a312a 100644
 +		}
 +		memset(e, 0, sizeof(*e));
 +		e->pid = pid;
-+		get_task_comm(e->comm, current);
++		strscpy(e->comm, current->comm, sizeof(e->comm));
 +	}
 +	if (dir == OPLUS_BLOCK_READ) {
 +		e->r_cnt++;
@@ -234,7 +239,7 @@ index 98c847c..57a312a 100644
  static unsigned int oplus_block_bin_index(u32 bytes)
  {
  	if (bytes >= SZ_512K)
-@@ -299,6 +408,15 @@ static unsigned int oplus_block_bin_index(u32 bytes)
+@@ -299,6 +414,15 @@
  	return 0;
  }
  
@@ -250,7 +255,7 @@ index 98c847c..57a312a 100644
  static void oplus_block_complete(void *unused, struct request *rq,
  				 blk_status_t status, unsigned int nr_bytes)
  {
-@@ -306,7 +424,9 @@ static void oplus_block_complete(void *unused, struct request *rq,
+@@ -306,7 +430,9 @@
  	struct oplus_block_bin *bin;
  	enum oplus_block_dir dir;
  	unsigned long flags;
@@ -260,7 +265,7 @@ index 98c847c..57a312a 100644
  
  	if (status != BLK_STS_OK || !nr_bytes)
  		return;
-@@ -323,11 +443,32 @@ static void oplus_block_complete(void *unused, struct request *rq,
+@@ -323,11 +449,32 @@
  	}
  
  	size = blk_rq_bytes(rq);
@@ -293,7 +298,7 @@ index 98c847c..57a312a 100644
  	raw_spin_unlock_irqrestore(&sample->lock, flags);
  	put_cpu_ptr(&block_samples);
  }
-@@ -336,64 +477,140 @@ enum oplus_block_report {
+@@ -336,64 +483,140 @@
  	OPLUS_BLOCK_COUNT,
  	OPLUS_BLOCK_AVG_SIZE,
  	OPLUS_BLOCK_SIZE_DIST,
@@ -362,11 +367,12 @@ index 98c847c..57a312a 100644
 -	/* A CPU that went offline still contributes its earlier completions. */
 -	for_each_possible_cpu(cpu) {
 -		struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
+-
+-		raw_spin_lock_irqsave(&sample->lock, flags);
 +	if (file->report <= OPLUS_BLOCK_SIZE_DIST) {
 +		struct oplus_block_bin sum[OPLUS_BLOCK_BINS] = {};
 +		u64 count = 0, bytes = 0;
- 
--		raw_spin_lock_irqsave(&sample->lock, flags);
++
 +		for_each_possible_cpu(cpu) {
 +			struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
 +
@@ -460,7 +466,7 @@ index 98c847c..57a312a 100644
  	return 0;
  }
  
-@@ -408,6 +625,490 @@ static int oplus_block_add_files(struct proc_dir_entry *dir)
+@@ -408,6 +631,490 @@
  	return 0;
  }
  
@@ -951,7 +957,7 @@ index 98c847c..57a312a 100644
  static int __init oplus_ufs_init(void)
  {
  	struct proc_dir_entry *metrics, *forever;
-@@ -422,9 +1123,15 @@ static int __init oplus_ufs_init(void)
+@@ -422,9 +1129,15 @@
  	ret = register_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
  	if (ret)
  		return ret;
@@ -968,7 +974,7 @@ index 98c847c..57a312a 100644
  
  	storage_dir = proc_mkdir("oplus_storage", NULL);
  	ret = -ENOMEM;
-@@ -438,13 +1145,22 @@ static int __init oplus_ufs_init(void)
+@@ -438,13 +1151,22 @@
  		goto err_proc;
  	if (oplus_ufs_add_files(forever, forever_files, ARRAY_SIZE(forever_files)) ||
  	    oplus_ufs_add_files(metrics, window_files, ARRAY_SIZE(window_files)) ||
@@ -992,7 +998,7 @@ index 98c847c..57a312a 100644
  err_ufs:
  	unregister_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
  	tracepoint_synchronize_unregister();
-@@ -453,13 +1169,18 @@ err_ufs:
+@@ -453,13 +1175,18 @@
  
  static void __exit oplus_ufs_exit(void)
  {

@@ -262,7 +262,8 @@ static struct page *ux_alloc_from_pool(unsigned int order, int migratetype)
 	int idx = order_to_idx(order);
 	struct page *page;
 
-	if (!READ_ONCE(ux_pool_enabled) || idx < 0 || migratetype >= POOL_MT_SIZE)
+	if (!READ_ONCE(ux_pool_enabled) || idx < 0 ||
+	    migratetype < 0 || migratetype >= POOL_MT_SIZE)
 		return NULL;
 	page = pool_remove_page_ex(pools[idx], migratetype, false, true);
 	if (page)
@@ -312,13 +313,14 @@ static void vh_free_unref_page_bypass(void *unused, struct page *page, int order
 	int idx;
 	long free_pages;
 
-	if (*bypass || !READ_ONCE(ux_pool_enabled) || migratetype >= POOL_MT_SIZE)
+	if (*bypass || !READ_ONCE(ux_pool_enabled) ||
+	    migratetype < 0 || migratetype >= POOL_MT_SIZE)
 		return;
 	idx = order_to_idx(order);
 	if (idx < 0)
 		return;
 	zone = page_zone(page);
-	if (zone_idx(zone) != ZONE_NORMAL)
+	if (zone_idx(zone) != ZONE_NORMAL || is_migrate_cma_page(page))
 		return;
 	free_pages = zone_page_state(zone, NR_FREE_PAGES) - zone->nr_reserved_highatomic;
 	if (free_pages <= (long)zone->_watermark[WMARK_LOW])
@@ -349,8 +351,11 @@ static void vh_should_alloc_pages_retry(void *unused, gfp_t gfp_mask, int order,
 					struct page **p_page, bool *should_retry)
 {
 	if (unlikely(marble_sa_task_ux(current)) && !in_interrupt() &&
+	    order >= 0 && order <= (int)UXMEM_POOL_MAX_ORDER &&
+	    (!p_page || !*p_page) &&
 	    preferred_zone->nr_reserved_highatomic >= (SZ_8M >> PAGE_SHIFT) &&
-	    !(*alloc_flags & ALLOC_RESERVES) && !(gfp_mask & __GFP_NORETRY)) {
+	    !(*alloc_flags & (ALLOC_RESERVES | ALLOC_NON_BLOCK)) &&
+	    !(gfp_mask & __GFP_NORETRY)) {
 		*alloc_flags |= ALLOC_NON_BLOCK;
 		*should_retry = true;
 	}
@@ -373,7 +378,8 @@ static void vh_rmqueue_bulk_bypass(void *unused, unsigned int order,
 	 * Runs under pcp->lock: never wake kthreads inline (lock inversion with
 	 * rq->lock), and restrict to order-0 exact migratetype ZONE_NORMAL pages.
 	 */
-	if (order != 0 || migratetype >= POOL_MT_SIZE || !READ_ONCE(ux_pool_enabled))
+	if (order != 0 || migratetype < 0 || migratetype >= POOL_MT_SIZE ||
+	    !READ_ONCE(ux_pool_enabled))
 		return;
 	if (!normal_pcp_base || pcp != this_cpu_ptr(normal_pcp_base))
 		return;

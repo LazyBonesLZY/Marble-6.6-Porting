@@ -19,6 +19,8 @@
 /* Bit 0 is reserved by Marble binder.c (BINDER_TXN_OEM_UI_INHERIT_RT). */
 #define MBUX_ASYNC_ENABLE	BIT_ULL(1)
 #define MBUX_INSERT_HEAD	BIT_ULL(2)
+#define MBUX_SYNC_INHERITED	BIT_ULL(3)
+#define MBUX_ASYNC_INHERITED	BIT_ULL(4)
 #define MBUX_PRIO_SHIFT		8U
 #define MBUX_PRIO_MASK		GENMASK_ULL(11, 8)
 #define MBUX_DEPTH_SHIFT	12U
@@ -107,24 +109,6 @@ static void sb_binder_special_task(void *unused, struct binder_transaction *t,
 	}
 }
 
-static void sb_binder_proc_txn_finish(void *unused, struct binder_proc *proc,
-				      struct binder_transaction *t,
-				      struct task_struct *binder_th_task,
-				      bool pending_async, bool sync)
-{
-	u64 oem;
-
-	if (sync || pending_async || !t || !binder_th_task ||
-	    !READ_ONCE(marble_sa.enabled) || !READ_ONCE(async_ux_enable))
-		return;
-	oem = t->android_oem_data1;
-	if (!(oem & MBUX_ASYNC_ENABLE))
-		return;
-	marble_sa_set_inherit_ux(binder_th_task, MSA_INH_BINDER_ASYNC,
-				 mbux_prio(oem), mbux_depth(oem));
-	atomic64_inc(&stat_async_inherited);
-}
-
 static void sb_binder_set_priority(void *unused, struct binder_transaction *t,
 				   struct task_struct *task)
 {
@@ -134,7 +118,7 @@ static void sb_binder_set_priority(void *unused, struct binder_transaction *t,
 
 	if (!t || !task || !READ_ONCE(marble_sa.enabled) || !READ_ONCE(sync_ux_enable))
 		return;
-	if (t->flags & TF_ONE_WAY)
+	if ((t->flags & TF_ONE_WAY) || (t->android_oem_data1 & MBUX_SYNC_INHERITED))
 		return;
 	if (!t->from || !t->from->task)
 		return;
@@ -145,6 +129,7 @@ static void sb_binder_set_priority(void *unused, struct binder_transaction *t,
 	depth = marble_sa_inherit_depth(from);
 	if (depth >= MSA_INH_DEPTH_MAX)
 		return;
+	t->android_oem_data1 |= MBUX_SYNC_INHERITED;
 	marble_sa_set_inherit_ux(task, MSA_INH_BINDER, (u8)prio, depth);
 	atomic64_inc(&stat_sync_inherited);
 }
@@ -152,10 +137,23 @@ static void sb_binder_set_priority(void *unused, struct binder_transaction *t,
 static void sb_binder_restore_priority(void *unused, struct binder_transaction *t,
 				       struct task_struct *task)
 {
+	u64 inh;
+
 	if (!task)
 		return;
-	if (marble_sa_is_inherited(task))
+	if (t) {
+		if (t->android_oem_data1 & MBUX_SYNC_INHERITED) {
+			t->android_oem_data1 &= ~MBUX_SYNC_INHERITED;
+			marble_sa_unset_inherit_ux(task, MSA_INH_BINDER);
+		}
+		return;
+	}
+	/* Idle return (binder.c:5058): clear any leftover binder UX inheritance. */
+	inh = marble_sa_inherit_word(task);
+	if (inh & MSA_INH_MASK(MSA_INH_BINDER))
 		marble_sa_unset_inherit_ux(task, MSA_INH_BINDER);
+	if (inh & MSA_INH_MASK(MSA_INH_BINDER_ASYNC))
+		marble_sa_unset_inherit_ux(task, MSA_INH_BINDER_ASYNC);
 }
 
 static void sb_binder_txn_received(void *unused, struct binder_transaction *t,
@@ -168,10 +166,12 @@ static void sb_binder_txn_received(void *unused, struct binder_transaction *t,
 	    !READ_ONCE(async_ux_enable))
 		return;
 	oem = t->android_oem_data1;
-	if (!(oem & MBUX_ASYNC_ENABLE))
+	if (!(oem & MBUX_ASYNC_ENABLE) || (oem & MBUX_ASYNC_INHERITED))
 		return;
+	t->android_oem_data1 |= MBUX_ASYNC_INHERITED;
 	marble_sa_set_inherit_ux(current, MSA_INH_BINDER_ASYNC,
 				 mbux_prio(oem), mbux_depth(oem));
+	atomic64_inc(&stat_async_inherited);
 }
 
 static void sb_binder_buffer_release(void *unused, struct binder_proc *proc,
@@ -180,7 +180,7 @@ static void sb_binder_buffer_release(void *unused, struct binder_proc *proc,
 {
 	if (!buffer || !buffer->async_transaction)
 		return;
-	if (marble_sa_is_inherited(current))
+	if (marble_sa_inherit_word(current) & MSA_INH_MASK(MSA_INH_BINDER_ASYNC))
 		marble_sa_unset_inherit_ux(current, MSA_INH_BINDER_ASYNC);
 }
 
@@ -277,9 +277,6 @@ int sa_binder_async_init(void)
 	ret = register_trace_android_vh_binder_special_task(sb_binder_special_task, NULL);
 	if (ret)
 		goto err_spec;
-	ret = register_trace_android_vh_binder_proc_transaction_finish(sb_binder_proc_txn_finish, NULL);
-	if (ret)
-		goto err_fin;
 	ret = register_trace_android_vh_binder_set_priority(sb_binder_set_priority, NULL);
 	if (ret)
 		goto err_setp;
@@ -301,8 +298,6 @@ err_recv:
 err_rest:
 	unregister_trace_android_vh_binder_set_priority(sb_binder_set_priority, NULL);
 err_setp:
-	unregister_trace_android_vh_binder_proc_transaction_finish(sb_binder_proc_txn_finish, NULL);
-err_fin:
 	unregister_trace_android_vh_binder_special_task(sb_binder_special_task, NULL);
 err_spec:
 	unregister_trace_android_vh_alloc_oem_binder_struct(sb_alloc_oem_binder_struct, NULL);
@@ -321,7 +316,6 @@ void sa_binder_async_exit(void)
 	unregister_trace_android_vh_binder_transaction_received(sb_binder_txn_received, NULL);
 	unregister_trace_android_vh_binder_restore_priority(sb_binder_restore_priority, NULL);
 	unregister_trace_android_vh_binder_set_priority(sb_binder_set_priority, NULL);
-	unregister_trace_android_vh_binder_proc_transaction_finish(sb_binder_proc_txn_finish, NULL);
 	unregister_trace_android_vh_binder_special_task(sb_binder_special_task, NULL);
 	unregister_trace_android_vh_alloc_oem_binder_struct(sb_alloc_oem_binder_struct, NULL);
 	tracepoint_synchronize_unregister();

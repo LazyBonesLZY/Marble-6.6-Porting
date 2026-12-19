@@ -248,18 +248,17 @@ int si_task_cpustats_init(void)
 	};
 	unsigned long i;
 
-	tcs_root_entry = proc_create_data("task_cpustats", 0440, NULL,
-					  &tcs_ops, (void *)TCS_DUMP);
-	if (!tcs_root_entry)
-		return -ENOMEM;
-	proc_set_user(tcs_root_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
-
-	/* Keep the supplemental sampler separate from sched-walt's native nodes. */
+	/* Keep the supplemental sampler separate from sched-walt's native /proc/task_cpustats. */
 	tcs_dir = proc_mkdir("oplus_task_cpustats", NULL);
-	if (!tcs_dir) {
+	if (!tcs_dir)
+		return -ENOMEM;
+	tcs_root_entry = proc_create_data("task_cpustats", 0440, tcs_dir,
+					  &tcs_ops, (void *)TCS_DUMP);
+	if (!tcs_root_entry) {
 		si_task_cpustats_exit();
 		return -ENOMEM;
 	}
+	proc_set_user(tcs_root_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		tcs_entries[i] = proc_create_data(names[i],
 						  i == TCS_ENABLE ? 0660 : 0440,
@@ -282,8 +281,8 @@ void si_task_cpustats_exit(void)
 		proc_remove(tcs_entries[i]);
 		tcs_entries[i] = NULL;
 	}
-	proc_remove(tcs_dir);
-	tcs_dir = NULL;
 	proc_remove(tcs_root_entry);
 	tcs_root_entry = NULL;
+	proc_remove(tcs_dir);
+	tcs_dir = NULL;
 }

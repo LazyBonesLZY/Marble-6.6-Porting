@@ -4,6 +4,8 @@
  * resolution with strict bounds checking and safe skb checksum handling.
  */
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/kernel.h>
@@ -432,6 +434,7 @@ static int dns_hook_process_output(struct sk_buff *skb,
 	if (!rsp)
 		return -1;
 
+	nf_reset_ct(rsp);
 	nf_ct_attach(rsp, skb);
 	if (skb->protocol == htons(ETH_P_IP)) {
 		if (ip_route_me_harder(state->net, state->sk, rsp, RTN_UNSPEC)) {
@@ -562,6 +565,10 @@ static int dns_genl_rcv(struct sk_buff *skb, struct genl_info *info)
 
 	if (!info || !info->genlhdr || !info->snd_portid)
 		return -EINVAL;
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
 	nla = genlmsg_data(info->genlhdr);
 	rem = genlmsg_len(info->genlhdr);
 	if (!nla_ok(nla, rem))

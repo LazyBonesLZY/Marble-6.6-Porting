@@ -9,6 +9,7 @@
 
 #include <linux/errno.h>
 #include <linux/proc_fs.h>
+#include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -42,7 +43,7 @@ struct obs_proc_spec {
 static const struct obs_proc_spec obs_specs[OBS_NODE_MAX] = {
 	{ "set_last_async_ux",		0660, OBS_NODE_SET_LAST_ASYNC_UX },
 	{ "set_async_ux_after_pending",	0660, OBS_NODE_SET_ASYNC_AFTER_PENDING },
-	{ "ux_flag",			0660, OBS_NODE_UX_FLAG },
+	{ "ux_flag",			0666, OBS_NODE_UX_FLAG },
 	{ "all_tasks_ux_sts",		0440, OBS_NODE_ALL_TASKS_UX_STS },
 	{ "sched_debug",		0660, OBS_NODE_SCHED_DEBUG },
 	{ "unset_ux_match_t",		0660, OBS_NODE_UNSET_UX_MATCH_T },
@@ -65,7 +66,7 @@ static int obs_proc_show(struct seq_file *m, void *unused)
 	struct obs_trans_stats ts;
 	struct obs_sched_stats ss;
 
-	if (!obs_privileged())
+	if (id != OBS_NODE_UX_FLAG && !obs_privileged())
 		return -EPERM;
 
 	switch (id) {
@@ -142,6 +143,28 @@ static int obs_proc_open(struct inode *inode, struct file *file)
 	return single_open(file, obs_proc_show, pde_data(inode));
 }
 
+static int obs_ux_flag_check_perm(pid_t pid)
+{
+	struct task_struct *task;
+	bool allowed;
+
+	if (pid <= 0 || pid > PID_MAX_LIMIT)
+		return -EINVAL;
+	if (obs_privileged())
+		return 0;
+
+	rcu_read_lock();
+	task = find_task_by_vpid(pid);
+	if (!task) {
+		rcu_read_unlock();
+		return -ESRCH;
+	}
+	allowed = same_thread_group(task, current) &&
+		  uid_eq(task_uid(task), current_uid());
+	rcu_read_unlock();
+	return allowed ? 0 : -EPERM;
+}
+
 static int obs_handle_ux_flag_write(char *str)
 {
 	char *tok;
@@ -163,6 +186,9 @@ static int obs_handle_ux_flag_write(char *str)
 		ret = kstrtoint(opt[1], 10, &pid);
 		if (ret)
 			return ret;
+		ret = obs_ux_flag_check_perm(pid);
+		if (ret)
+			return ret;
 		return obs_ux_flag_clear(pid);
 	}
 
@@ -171,6 +197,9 @@ static int obs_handle_ux_flag_write(char *str)
 		if (ret)
 			return ret;
 		ret = kstrtoint(opt[2], 10, &val);
+		if (ret)
+			return ret;
+		ret = obs_ux_flag_check_perm(pid);
 		if (ret)
 			return ret;
 		return obs_ux_flag_set(pid, val);
@@ -188,7 +217,7 @@ static ssize_t obs_proc_write(struct file *file, const char __user *buf,
 	u64 val64;
 	int ret;
 
-	if (!obs_privileged())
+	if (id != OBS_NODE_UX_FLAG && !obs_privileged())
 		return -EPERM;
 
 	if (id == OBS_NODE_ALL_TASKS_UX_STS ||
@@ -288,7 +317,8 @@ int oplus_binder_sysfs_init(struct proc_dir_entry *parent)
 				     (void *)(unsigned long)s->id);
 		if (!e)
 			goto err_unwind;
-		proc_set_user(e, GLOBAL_ROOT_UID, OBS_SYSTEM_GID);
+		if (s->id != OBS_NODE_UX_FLAG)
+			proc_set_user(e, GLOBAL_ROOT_UID, OBS_SYSTEM_GID);
 		obs_entries[i] = e;
 	}
 

@@ -3,6 +3,8 @@
  * Copyright (C), 2008-2020, OPLUS Mobile Comm Corp., Ltd
  * Marble Linux 6.6.165 port of oplus_connectivity_routerboost.
  */
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
@@ -33,6 +35,11 @@ static int routerboost_genl_nlmsg_handle(struct sk_buff *skb, struct genl_info *
 	struct genlmsghdr *genlhdr;
 	struct nlattr *nla;
 	int rem;
+
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !(info && ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN)))
+		return -EPERM;
 
 	if (nlmsg_len(nlhdr) < GENL_HDRLEN + NLA_HDRLEN)
 		return -EINVAL;

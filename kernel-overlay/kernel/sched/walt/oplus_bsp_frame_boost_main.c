@@ -624,8 +624,9 @@ static int ofb_app(unsigned int cmd, struct ofb_ctrl_data *d, u64 now)
 	int id = ofb_caller();
 	int stage = cmd == CMD_ID_END_FRAME ? FRAME_BOOST_END : d->stage;
 
-	/* Only sys_ctrl can enroll a process. A delegated VSYNC is the one
-	 * cross-process hint; it must come from the system dispatcher.
+	/* Only sys_ctrl can enroll a process. A delegated VSYNC or FPS update
+	 * from the system dispatcher may target an enrolled app; unenrolled
+	 * self-calls to CMD_ID_SET_FPS return 0 to match donor frame_ioctl.c.
 	 */
 	if (cmd == CMD_ID_BOOST_HIT && stage == BOOST_STAGE_VSYNC_TO_INPUT &&
 	    fb_system() && d->pid != task_tgid_vnr(current)) {
@@ -634,8 +635,27 @@ static int ofb_app(unsigned int cmd, struct ofb_ctrl_data *d, u64 now)
 				break;
 		if (id == MAX_NUM_FBG_ID)
 			return -ESRCH;
-	} else if (!id || d->pid != task_tgid_vnr(current) ||
-		   (d->pid != task_pid_vnr(current) && d->tid != task_pid_vnr(current))) {
+	} else if (cmd == CMD_ID_SET_FPS && fb_system() && d->pid != task_tgid_vnr(current)) {
+		if (d->vsyncNs < NSEC_PER_SEC / 144 || d->vsyncNs > NSEC_PER_SEC)
+			return -ERANGE;
+		for (id = MULTI_FBG_ID; id < MAX_NUM_FBG_ID; id++)
+			if (groups[id].ui && pid_vnr(groups[id].ui->pid) == d->pid)
+				break;
+		if (id == MAX_NUM_FBG_ID)
+			return 0;
+		groups[id].period = d->vsyncNs;
+		return 0;
+	} else if (d->pid != task_tgid_vnr(current)) {
+		return -EPERM;
+	} else if (!id) {
+		if (cmd == CMD_ID_SET_FPS) {
+			if (d->vsyncNs < NSEC_PER_SEC / 144 || d->vsyncNs > NSEC_PER_SEC)
+				return -ERANGE;
+			return 0;
+		}
+		return -EPERM;
+	} else if (cmd != CMD_ID_SET_FPS &&
+		   d->pid != task_pid_vnr(current) && d->tid != task_pid_vnr(current)) {
 		return -EPERM;
 	}
 	g = &groups[id];
