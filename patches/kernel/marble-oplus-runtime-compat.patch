@@ -1,0 +1,208 @@
+diff --git a/kernel/sched/walt/oplus_bsp_sched_assist.c b/kernel/sched/walt/oplus_bsp_sched_assist.c
+index 97c12c57f..3b2e2000e 100644
+--- a/kernel/sched/walt/oplus_bsp_sched_assist.c
++++ b/kernel/sched/walt/oplus_bsp_sched_assist.c
+@@ -16,7 +16,11 @@
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+ #include <linux/uaccess.h>
++#include <linux/seq_file.h>
++#include <trace/hooks/sched.h>
++#include <trace/events/block.h>
+ #include "marble_sa_abi.h"
++#include "walt.h"
+ 
+ #define CMD_UX_READ	_IOR(0x27, 0, int[2])
+ #define CMD_UX_WRITE	_IOW(0x27, 1, int[3])
+@@ -38,6 +42,17 @@ struct marble_frame_data {
+ static struct task_struct *msa_task(int tid);
+ static int msa_permission(struct task_struct *p, bool app);
+ static char *msa_token(char **str);
++extern bool marble_mglru_demand_readaround;
++
++struct msa_storage_event {
++	u64 ns;
++	u32 cpu, op, bytes;
++	char comm[TASK_COMM_LEN];
++};
++static DEFINE_RAW_SPINLOCK(msa_storage_lock);
++static struct msa_storage_event msa_storage_ring[128];
++static unsigned int msa_storage_head, msa_storage_count;
++static bool msa_storage_enabled = true;
+ 
+ 
+ enum msa_entry {
+@@ -45,7 +60,7 @@ enum msa_entry {
+ 	AUDIO_ENABLE, AUDIO_STATUS, AUDIO_THRESHOLD,
+ 	FRAME_CTRL, FRAME_INFO, GAME_OPT, GAME_ENABLE, GAME_TARGET_FPS, GAME_HTB_STRATEGY, GAME_HTB_ENABLE, GAME_FLT_ENABLE,
+ 	HMBIRD_ENABLE, HMBIRD_PROPERTY, CFBT_BOOST, FRAME_SYNC, FRAME_PRODUCE, FRAME_CONSUME, FRAME_TLPRED,
+-	FRAME_LOAD, FRAME_TRACKED, FRAME_WINDOW, CFBT_CX, CFBT_SELECT, CFBT_DEBUG, CFBT_ENABLE, CFBT_SUSPEND, CFBT_UTIL_DOWN, CFBT_RESCUE, CFBT_SCENE,
++	FRAME_LOAD, FRAME_TRACKED, FRAME_WINDOW, FAULT_AROUND, TASK_SCHED_INFO, TASK_CPUSTATS, TASK_LOAD_INFO, CPU_JANK_INFO, STORAGE_LOG, CFBT_CX, CFBT_SELECT, CFBT_DEBUG, CFBT_ENABLE, CFBT_SUSPEND, CFBT_UTIL_DOWN, CFBT_RESCUE, CFBT_SCENE,
+ };
+ 
+ static int msa_pid_value(int pid, u32 ux, u32 pipe, bool clear)
+@@ -333,6 +348,93 @@ static int msa_command(struct file *f, enum msa_entry entry, char *buf)
+ 	return ret;
+ }
+ 
++static void msa_block_complete(void *unused, struct request *rq,
++			       blk_status_t status, unsigned int nr_bytes)
++{
++	unsigned long flags;
++	struct msa_storage_event *e;
++
++	if (!READ_ONCE(msa_storage_enabled) || status != BLK_STS_OK || !nr_bytes)
++		return;
++	raw_spin_lock_irqsave(&msa_storage_lock, flags);
++	e = &msa_storage_ring[msa_storage_head++ & (ARRAY_SIZE(msa_storage_ring) - 1)];
++	e->ns = ktime_get_ns();
++	e->cpu = raw_smp_processor_id();
++	e->op = req_op(rq);
++	e->bytes = blk_rq_bytes(rq);
++	strscpy(e->comm, current->comm, sizeof(e->comm));
++	if (msa_storage_count < ARRAY_SIZE(msa_storage_ring))
++		msa_storage_count++;
++	raw_spin_unlock_irqrestore(&msa_storage_lock, flags);
++}
++
++static int msa_storage_show(struct seq_file *m, void *v)
++{
++	unsigned long flags;
++	unsigned int i, n, start;
++
++	raw_spin_lock_irqsave(&msa_storage_lock, flags);
++	n = msa_storage_count;
++	start = msa_storage_head - n;
++	for (i = 0; i < n; i++) {
++		struct msa_storage_event *e = &msa_storage_ring[(start + i) & (ARRAY_SIZE(msa_storage_ring) - 1)];
++		seq_printf(m, "%llu %u %u %u %s\\n", e->ns, e->cpu, e->op, e->bytes, e->comm);
++	}
++	raw_spin_unlock_irqrestore(&msa_storage_lock, flags);
++	return 0;
++}
++
++static int msa_storage_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, msa_storage_show, NULL);
++}
++
++static ssize_t msa_storage_write(struct file *file, const char __user *buf,
++				 size_t count, loff_t *ppos)
++{
++	char text[16];
++	int value;
++
++	if (!count || count >= sizeof(text) || copy_from_user(text, buf, count))
++		return -EINVAL;
++	text[count] = '\0';
++	if (!strncmp(text, "clear", 5)) {
++		unsigned long flags;
++		raw_spin_lock_irqsave(&msa_storage_lock, flags);
++		msa_storage_head = msa_storage_count = 0;
++		raw_spin_unlock_irqrestore(&msa_storage_lock, flags);
++		return count;
++	}
++	if (kstrtoint(strim(text), 0, &value) || (value != 0 && value != 1))
++		return -EINVAL;
++	WRITE_ONCE(msa_storage_enabled, value);
++	return count;
++}
++
++static const struct proc_ops msa_storage_ops = {
++	.proc_open = msa_storage_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++	.proc_write = msa_storage_write,
++};
++
++static void msa_put_task(void *unused, struct task_struct *p)
++{
++	struct walt_task_struct *wts = marble_sa_wts(p);
++
++	WRITE_ONCE(wts->sa_ux, 0);
++	WRITE_ONCE(wts->sa_app_ux, 0);
++	WRITE_ONCE(wts->sa_im, 0);
++	WRITE_ONCE(wts->sa_app_im, 0);
++	WRITE_ONCE(wts->sa_pipe, 0);
++	WRITE_ONCE(wts->sa_frame, 0);
++	if (READ_ONCE(marble_sa.frame_task_pid) == p->tgid) {
++		WRITE_ONCE(marble_sa.frame_task_pid, 0);
++		WRITE_ONCE(marble_sa.frame_active, 0);
++	}
++}
++
+ static ssize_t msa_read(struct file *f, char __user *ubuf, size_t count, loff_t *ppos)
+ {
+ 	enum msa_entry entry = msa_entry(f);
+@@ -364,6 +466,16 @@ static ssize_t msa_read(struct file *f, char __user *ubuf, size_t count, loff_t
+ 	case FRAME_LOAD: len = scnprintf(out, sizeof(out), "count=%llu last_ns=%llu overrun=%u enabled=%u\n", READ_ONCE(marble_sa.frame_count), READ_ONCE(marble_sa.frame_last_ns), READ_ONCE(marble_sa.frame_overrun), READ_ONCE(marble_sa.frame_load_enable)); break;
+ 	case FRAME_TRACKED: len = scnprintf(out, sizeof(out), "%d\n", READ_ONCE(marble_sa.frame_task_pid)); break;
+ 	case FRAME_WINDOW: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_sa.frame_window_ms)); break;
++	case FAULT_AROUND: len = scnprintf(out, sizeof(out), "%u\n", READ_ONCE(marble_mglru_demand_readaround)); break;
++	case TASK_SCHED_INFO:
++		len = scnprintf(out, sizeof(out), "pid=%d comm=%s cpu=%d demand=%lu low_latency=%u mvp=%d\n", current->pid, current->comm, task_cpu(current), task_util(current), walt_low_latency_task(current), marble_sa_wts(current)->mvp_prio); break;
++	case TASK_CPUSTATS:
++		len = scnprintf(out, sizeof(out), "pid=%d cpu=%d runtime_ns=%llu\n", current->pid, task_cpu(current), current->se.sum_exec_runtime); break;
++	case TASK_LOAD_INFO:
++		len = scnprintf(out, sizeof(out), "pid=%d demand_scaled=%u curr_window=%u prev_window=%u\n", current->pid, marble_sa_wts(current)->demand_scaled, marble_sa_wts(current)->curr_window, marble_sa_wts(current)->prev_window); break;
++	case CPU_JANK_INFO:
++		len = scnprintf(out, sizeof(out), "frame_count=%llu frame_last_ns=%llu frame_overrun=%u\n", READ_ONCE(marble_sa.frame_count), READ_ONCE(marble_sa.frame_last_ns), READ_ONCE(marble_sa.frame_overrun)); break;
++	case STORAGE_LOG: len = scnprintf(out, sizeof(out), "enabled=%u entries=%u\n", READ_ONCE(msa_storage_enabled), READ_ONCE(msa_storage_count)); break;
+ 	case UX: case UX_APP: case IM: case IM_APP: {
+ 		struct pid *sel = selected[entry == IM || entry == IM_APP];
+ 		if (entry == UX_APP || entry == IM_APP)
+@@ -508,7 +620,14 @@ static ssize_t msa_write(struct file *f, const char __user *ubuf, size_t count,
+ 	buf[count] = '\0';
+ 	s = strim(buf);
+ 	mutex_lock(&msa_lock);
+-	if (entry >= FRAME_CTRL) {
++	if (entry == FAULT_AROUND) {
++		if (kstrtoint(s, 0, &value) || (value != 0 && value != 1))
++			ret = -EINVAL;
++		else
++			WRITE_ONCE(marble_mglru_demand_readaround, value);
++	} else if (entry == STORAGE_LOG) {
++		ret = msa_storage_write(NULL, ubuf, count, ppos) < 0 ? -EINVAL : 0;
++	} else if (entry >= FRAME_CTRL) {
+ 		ret = msa_special_write(entry, s);
+ 	} else if (entry == ENABLE || entry == SCENE || entry >= AUDIO_ENABLE) {
+ 		if (kstrtoint(s, 0, &value))
+@@ -558,6 +677,19 @@ static int __init msa_init(void)
+ 	dir = proc_mkdir("sched_assist", root);
+ 	if (!dir)
+ 		return -ENOMEM;
++	{
++		struct proc_dir_entry *mem = proc_mkdir("oplus_mem", NULL);
++		struct proc_dir_entry *info = proc_mkdir("task_info", NULL);
++		struct proc_dir_entry *storage = proc_mkdir("storage", NULL);
++		if (!mem || !info || !storage ||
++		    !proc_create_data("fault_around", 0660, mem, &msa_ops, (void *)(unsigned long)FAULT_AROUND) ||
++		    !proc_create_data("task_sched_info", 0440, info, &msa_ops, (void *)(unsigned long)TASK_SCHED_INFO) ||
++		    !proc_create_data("task_cpustats", 0440, info, &msa_ops, (void *)(unsigned long)TASK_CPUSTATS) ||
++		    !proc_create_data("task_load_info", 0440, info, &msa_ops, (void *)(unsigned long)TASK_LOAD_INFO) ||
++		    !proc_create_data("cpu_jank_info", 0440, info, &msa_ops, (void *)(unsigned long)CPU_JANK_INFO) ||
++		    !proc_create_data("buf_log", 0660, storage, &msa_storage_ops, NULL))
++			return -ENOMEM;
++	}
+ 	for (i = 0; i < ARRAY_SIZE(names); i++) {
+ 		umode_t mode = (i == UX_APP || i == IM_APP) ? 0660 : 0666;
+ 		if (!proc_create_data(names[i], mode, dir, &msa_ops,
+@@ -608,8 +740,17 @@ static int __init msa_init(void)
+ 		    !proc_create_data("tracked_tasks", 0440, frame_load, &msa_ops, (void *)(unsigned long)FRAME_TRACKED) ||
+ 		    !proc_create_data("std_window_size", 0660, frame_load, &msa_ops, (void *)(unsigned long)FRAME_WINDOW)) return -ENOMEM;
+ 	}
++	register_trace_block_rq_complete(msa_block_complete, NULL);
++	register_trace_android_vh_put_task(msa_put_task, NULL);
+ 	return 0;
+ }
++
++static void __exit msa_exit(void)
++{
++	unregister_trace_android_vh_put_task(msa_put_task, NULL);
++	unregister_trace_block_rq_complete(msa_block_complete, NULL);
++}
+ module_init(msa_init);
++module_exit(msa_exit);
+ MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("Marble OPlus sched_assist compatibility control plane");

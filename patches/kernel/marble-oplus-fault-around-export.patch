@@ -1,0 +1,13 @@
+diff --git a/mm/readahead.c b/mm/readahead.c
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -208,7 +208,8 @@
+  * chain; filesystem readahead_control and its ABI are left unchanged.
+  */
+-static bool marble_mglru_demand_readaround __read_mostly;
++bool marble_mglru_demand_readaround __read_mostly;
+ core_param(marble_mglru_demand_readaround, marble_mglru_demand_readaround, bool, 0644);
++EXPORT_SYMBOL_GPL(marble_mglru_demand_readaround);
+ 
+ static inline bool readaround_auxiliary(pgoff_t index, unsigned long nr,
+ 		const pgoff_t *demand)

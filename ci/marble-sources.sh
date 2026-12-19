@@ -97,6 +97,8 @@ git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-02-alloc-adjust.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-03-kswapd.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-sched-assist.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-runtime-compat.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-fault-around-export.patch"
 cp "$repo/drivers/input/fingerprint/xiaomi_fingerprint.c" src/drivers/input/fingerprint/
 case "$VARIANT" in
 nova)
