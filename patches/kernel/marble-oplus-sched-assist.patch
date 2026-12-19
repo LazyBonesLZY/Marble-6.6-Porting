@@ -299,10 +299,10 @@ index 000000000..19e600dfa
 +#endif
 diff --git a/kernel/sched/walt/oplus_bsp_sched_assist.c b/kernel/sched/walt/oplus_bsp_sched_assist.c
 new file mode 100644
-index 000000000..d88ea4fff
+index 000000000..49d947f03
 --- /dev/null
 +++ b/kernel/sched/walt/oplus_bsp_sched_assist.c
-@@ -0,0 +1,450 @@
+@@ -0,0 +1,466 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Marble control plane for the OnePlus SM8850 sched_assist ABI.
@@ -578,6 +578,7 @@ index 000000000..d88ea4fff
 +	case AUDIO_ENABLE: len = scnprintf(out, sizeof(out), "enabled=%u\n", READ_ONCE(marble_sa.audio_enable)); break;
 +	case AUDIO_STATUS: len = scnprintf(out, sizeof(out), "status=%u\n", READ_ONCE(marble_sa.audio_status)); break;
 +	case AUDIO_THRESHOLD: len = scnprintf(out, sizeof(out), "threshold_util=%u\n", READ_ONCE(marble_sa.audio_threshold)); break;
++	case FRAME_INFO: len = scnprintf(out, sizeof(out), "enabled=%u scene=%u\n", READ_ONCE(marble_sa.enabled), READ_ONCE(marble_sa.scene)); break;
 +	case UX: case UX_APP: case IM: case IM_APP: {
 +		struct pid *sel = selected[entry == IM || entry == IM_APP];
 +		if (entry == UX_APP || entry == IM_APP)
@@ -737,13 +738,28 @@ index 000000000..d88ea4fff
 +	{
 +		struct proc_dir_entry *frame = proc_mkdir("oplus_frame_boost", NULL);
 +		struct proc_dir_entry *game = proc_mkdir("oplus_game", NULL);
++		struct proc_dir_entry *game_opt = proc_mkdir("game_opt", NULL);
 +		struct proc_dir_entry *hmbird = proc_mkdir("oplus_hmbird", NULL);
 +		struct proc_dir_entry *cfbt = proc_mkdir("oplus_cfb", NULL);
-+		if (!frame || !game || !hmbird || !cfbt) return -ENOMEM;
++		if (!frame || !game || !game_opt || !hmbird || !cfbt) return -ENOMEM;
 +		if (!proc_create_data("ctrl", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
++		    !proc_create_data("sys_ctrl", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
++		    !proc_create_data("stune_boost", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
 +		    !proc_create_data("info", 0444, frame, &msa_ops, (void *)(unsigned long)FRAME_INFO) ||
++		    !proc_create_data("game_ed_info", 0666, frame, &msa_ops, (void *)(unsigned long)FRAME_CTRL) ||
++		    !proc_create_data("cfbt_cx_opt_enable", 0666, frame, &msa_ops, (void *)(unsigned long)CFBT_BOOST) ||
++		    !proc_create_data("cfbt_select_opt_enable", 0666, frame, &msa_ops, (void *)(unsigned long)CFBT_BOOST) ||
++		    !proc_create_data("cfbt_debug", 0666, frame, &msa_ops, (void *)(unsigned long)CFBT_BOOST) ||
++		    !proc_create_data("cfbt_enable", 0666, frame, &msa_ops, (void *)(unsigned long)CFBT_BOOST) ||
++		    !proc_create_data("cfbt_suspend", 0666, frame, &msa_ops, (void *)(unsigned long)CFBT_BOOST) ||
++		    !proc_create_data("cfbt_util_down", 0666, frame, &msa_ops, (void *)(unsigned long)CFBT_BOOST) ||
++		    !proc_create_data("cfbt_rescue", 0666, frame, &msa_ops, (void *)(unsigned long)CFBT_BOOST) ||
++		    !proc_create_data("cfbt_scene", 0666, frame, &msa_ops, (void *)(unsigned long)SCENE) ||
 +		    !proc_create_data("game_opt", 0666, game, &msa_ops, (void *)(unsigned long)GAME_OPT) ||
 +		    !proc_create_data("enable", 0666, game, &msa_ops, (void *)(unsigned long)GAME_ENABLE) ||
++		    !proc_create_data("enable", 0666, game_opt, &msa_ops, (void *)(unsigned long)GAME_ENABLE) ||
++		    !proc_mkdir("task_boost", game_opt) || !proc_mkdir("frame_sync", game_opt) ||
++		    !proc_mkdir("frame_load_track", game_opt) ||
 +		    !proc_create_data("enable", 0666, hmbird, &msa_ops, (void *)(unsigned long)HMBIRD_ENABLE) ||
 +		    !proc_create_data("property", 0666, hmbird, &msa_ops, (void *)(unsigned long)HMBIRD_PROPERTY) ||
 +		    !proc_create_data("boost", 0666, cfbt, &msa_ops, (void *)(unsigned long)CFBT_BOOST)) return -ENOMEM;
