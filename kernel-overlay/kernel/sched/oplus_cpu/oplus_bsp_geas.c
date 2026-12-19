@@ -103,6 +103,8 @@ static void geas_probe_clusters_locked(void)
 	WRITE_ONCE(geas_cpu_inited, geas_nr_clusters > 0 ? 1 : 0);
 }
 
+unsigned int oplus_geas_get_target_freq(int cluster, unsigned long util);
+
 unsigned int oplus_geas_get_target_freq(int cluster, unsigned long util)
 {
 	struct geas_cluster_state *c;
@@ -158,6 +160,9 @@ unsigned int oplus_geas_get_target_freq(int cluster, unsigned long util)
 	c->max_khz = pol->max;
 	c->last_target_khz = target_khz;
 	c->last_dyn_power_uw = power;
+	if (READ_ONCE(geas_debug_mask) & BIT(cluster))
+		pr_info_ratelimited("geas: c%d util=%lu req=%lu target=%u max=%u power=%lu\n",
+				    cluster, util, req_util, target_khz, pol->max, power);
 	cpufreq_cpu_put(pol);
 	mutex_unlock(&geas_lock);
 	return target_khz;

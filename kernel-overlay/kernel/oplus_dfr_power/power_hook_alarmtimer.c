@@ -21,6 +21,7 @@
 
 #define NON_TIMERFD_ALARM_MAX	50
 #define ALARM_STAT_ARRAY_SIZE	50
+#define ALARM_FIRED_RING_SIZE	16
 
 struct oplus_alarm_info {
 	char comm[TASK_COMM_LEN];
@@ -35,8 +36,7 @@ struct oplus_alarm_stat {
 	unsigned int cnt;
 };
 
-struct oplus_fired_work {
-	struct work_struct work;
+struct oplus_fired_item {
 	s64 exp_ms;
 	void *func;
 	bool from_timerfd;
@@ -49,9 +49,12 @@ static struct oplus_alarm_info ntf_ring[NON_TIMERFD_ALARM_MAX];
 static unsigned int ntf_end;
 static struct oplus_alarm_stat alarm_stats[ALARM_STAT_ARRAY_SIZE];
 static unsigned int alarm_stats_cnt;
+static struct oplus_fired_item fired_ring[ALARM_FIRED_RING_SIZE];
+static unsigned int fired_head;
+static unsigned int fired_tail;
 
 static struct workqueue_struct *alarm_wq;
-static struct oplus_fired_work fired_work;
+static struct work_struct fired_drain_work;
 static struct tracepoint *tp_alarm_start;
 static struct tracepoint *tp_alarm_fired;
 static bool tp_registered;
@@ -105,11 +108,14 @@ static void alarm_start_probe(void *unused, struct alarm *alarm, ktime_t now)
 {
 	unsigned long flags;
 	struct oplus_alarm_info *slot;
+	void *cached;
 
 	if (!alarm || !alarm->function)
 		return;
 
-	if (is_timerfd_alarmproc_fn(alarm->function))
+	/* Never call sprint_symbol_no_offset() inside alarmtimer_start context. */
+	cached = READ_ONCE(cached_timerfd_func);
+	if (cached && alarm->function == cached)
 		return;
 
 	spin_lock_irqsave(&alarm_lock, flags);
@@ -124,69 +130,84 @@ static void alarm_start_probe(void *unused, struct alarm *alarm, ktime_t now)
 
 static void alarm_fired_work_fn(struct work_struct *work)
 {
-	struct oplus_fired_work *fw = container_of(work, struct oplus_fired_work, work);
 	unsigned long flags;
 	char comm[TASK_COMM_LEN];
 	char fallback[TASK_COMM_LEN];
-	pid_t pid = 0;
-	s64 exp_ms;
-	void *func;
-	bool from_timerfd;
-	bool found = false;
 	unsigned int i;
 
-	spin_lock_irqsave(&alarm_lock, flags);
-	exp_ms = fw->exp_ms;
-	func = fw->func;
-	from_timerfd = fw->from_timerfd;
-	spin_unlock_irqrestore(&alarm_lock, flags);
+	for (;;) {
+		struct oplus_fired_item item;
+		bool found = false;
+		bool from_timerfd;
+		pid_t pid = 0;
 
-	if (!from_timerfd)
-		from_timerfd = is_timerfd_alarmproc_fn(func);
+		spin_lock_irqsave(&alarm_lock, flags);
+		if (fired_tail == fired_head) {
+			spin_unlock_irqrestore(&alarm_lock, flags);
+			break;
+		}
+		item = fired_ring[fired_tail];
+		fired_tail = (fired_tail + 1) % ALARM_FIRED_RING_SIZE;
+		spin_unlock_irqrestore(&alarm_lock, flags);
 
-	spin_lock_irqsave(&alarm_lock, flags);
-	if (!from_timerfd) {
-		for (i = 0; i < NON_TIMERFD_ALARM_MAX; i++) {
-			if (ntf_ring[i].exp_ms == exp_ms && ntf_ring[i].func == func) {
-				strscpy(comm, ntf_ring[i].comm, sizeof(comm));
-				pid = ntf_ring[i].pid;
-				memset(&ntf_ring[i], 0, sizeof(ntf_ring[i]));
-				found = true;
-				break;
+		from_timerfd = item.from_timerfd;
+		if (!from_timerfd)
+			from_timerfd = is_timerfd_alarmproc_fn(item.func);
+
+		spin_lock_irqsave(&alarm_lock, flags);
+		if (!from_timerfd) {
+			for (i = 0; i < NON_TIMERFD_ALARM_MAX; i++) {
+				if (ntf_ring[i].exp_ms == item.exp_ms &&
+				    ntf_ring[i].func == item.func) {
+					strscpy(comm, ntf_ring[i].comm,
+						sizeof(comm));
+					pid = ntf_ring[i].pid;
+					memset(&ntf_ring[i], 0,
+					       sizeof(ntf_ring[i]));
+					found = true;
+					break;
+				}
 			}
 		}
-	}
 
-	if (found) {
-		alarm_stat_add_locked(pid, comm, "kernel_alarm");
-	} else {
-		strscpy(fallback, from_timerfd ? "timerfd" : "kernel_alarm",
-			sizeof(fallback));
-		comm[0] = '\0';
-		alarm_stat_add_locked(0, comm, fallback);
-	}
-	spin_unlock_irqrestore(&alarm_lock, flags);
+		if (found) {
+			alarm_stat_add_locked(pid, comm, "kernel_alarm");
+		} else {
+			strscpy(fallback,
+				from_timerfd ? "timerfd" : "kernel_alarm",
+				sizeof(fallback));
+			comm[0] = '\0';
+			alarm_stat_add_locked(0, comm, fallback);
+		}
+		spin_unlock_irqrestore(&alarm_lock, flags);
 
-	pr_info("fired alarm exp_ms=%lld func=%ps pid=%d comm=%s\n",
-		exp_ms, func, pid, found ? comm : (from_timerfd ? "timerfd" : "unknown"));
+		pr_info("fired alarm exp_ms=%lld func=%ps pid=%d comm=%s\n",
+			item.exp_ms, item.func, pid,
+			found ? comm : (from_timerfd ? "timerfd" : "unknown"));
+	}
 }
 
 static void alarm_fired_probe(void *unused, struct alarm *alarm, ktime_t now)
 {
 	unsigned long flags;
+	unsigned int next_head;
 
 	if (!alarm || pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
 		return;
 
 	spin_lock_irqsave(&alarm_lock, flags);
-	fired_work.exp_ms = ktime_to_ms(alarm->node.expires);
-	fired_work.func = alarm->function;
-	fired_work.from_timerfd = alarm->function &&
-		alarm->function == READ_ONCE(cached_timerfd_func);
+	next_head = (fired_head + 1) % ALARM_FIRED_RING_SIZE;
+	if (next_head != fired_tail) {
+		fired_ring[fired_head].exp_ms = ktime_to_ms(alarm->node.expires);
+		fired_ring[fired_head].func = alarm->function;
+		fired_ring[fired_head].from_timerfd = alarm->function &&
+			alarm->function == READ_ONCE(cached_timerfd_func);
+		fired_head = next_head;
+	}
 	spin_unlock_irqrestore(&alarm_lock, flags);
 
 	if (alarm_wq)
-		queue_work(alarm_wq, &fired_work.work);
+		queue_work(alarm_wq, &fired_drain_work);
 }
 
 static int alarm_tp_register(void)
@@ -346,7 +367,7 @@ int pm_alarmtimer_hook_init(void)
 	if (!alarm_wq)
 		return -ENOMEM;
 
-	INIT_WORK(&fired_work.work, alarm_fired_work_fn);
+	INIT_WORK(&fired_drain_work, alarm_fired_work_fn);
 
 	if (alarm_tp_register()) {
 		alarmtimer_hook_on = false;
@@ -375,7 +396,7 @@ void pm_alarmtimer_hook_exit(void)
 	mutex_unlock(&alarm_toggle_lock);
 
 	if (alarm_wq) {
-		cancel_work_sync(&fired_work.work);
+		cancel_work_sync(&fired_drain_work);
 		destroy_workqueue(alarm_wq);
 		alarm_wq = NULL;
 	}

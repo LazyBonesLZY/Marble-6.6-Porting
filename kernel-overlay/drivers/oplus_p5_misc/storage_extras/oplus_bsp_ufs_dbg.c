@@ -264,10 +264,14 @@ static void ufs_dbg_check_int_err_cb(void *data, struct ufs_hba *hba,
 	this_cpu_inc(ufs_dbg_stats.int_err_cnt);
 	if (!hba)
 		return;
-	if (hba->saved_err)
-		recordSignalerr(UFS_SIG_TYPE_INT_ERR, (int)hba->saved_err);
-	if (hba->saved_uic_err)
-		recordSignalerr(UFS_SIG_TYPE_UIC_ERR, (int)hba->saved_uic_err);
+	/*
+	 * Hook fires before ufshcd copies hba->errors/uic_error into sticky
+	 * saved_err/saved_uic_err, so read the live per-interrupt masks.
+	 */
+	if (hba->errors)
+		recordSignalerr(UFS_SIG_TYPE_INT_ERR, (int)hba->errors);
+	if (hba->uic_error)
+		recordSignalerr(UFS_SIG_TYPE_UIC_ERR, (int)hba->uic_error);
 }
 
 static void ufs_dbg_send_tm_cb(void *data, struct ufs_hba *hba, int tag,

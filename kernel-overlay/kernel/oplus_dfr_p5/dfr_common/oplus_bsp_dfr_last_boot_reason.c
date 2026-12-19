@@ -53,8 +53,9 @@ static int lbr_reboot_cb(struct notifier_block *nb, unsigned long action, void *
 	snprintf(lbr_buffer, sizeof(lbr_buffer), "KERNEL_SHD:%s:%s:%s",
 		 act, (const char *)(cmd ? cmd : "none"), current->comm);
 	mutex_unlock(&lbr_lock);
-	pr_info("recorded shutdown action=%s cmd=%s comm=%s\n",
-		act, (const char *)(cmd ? cmd : "none"), current->comm);
+	pr_info("recorded shutdown action=%s cmd=%s comm=%s dev=%s\n",
+		act, (const char *)(cmd ? cmd : "none"), current->comm,
+		READ_ONCE(ufs_flag) ? "ufs" : "mmc");
 	return NOTIFY_DONE;
 }
 

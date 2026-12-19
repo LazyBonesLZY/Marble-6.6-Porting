@@ -113,11 +113,7 @@ static int og_apply_limit_locked(bool is_max, char *text)
 		}
 		s = &og_qos[first];
 		clamped = is_max ? (val ? min(val, pol->cpuinfo.max_freq) : pol->cpuinfo.max_freq)
-				 : min(val, pol->max);
-		if (is_max)
-			s->max_khz = clamped;
-		else
-			s->min_khz = clamped;
+				 : min(val, s->max_khz ? min(pol->max, s->max_khz) : pol->max);
 		if (!s->pol) {
 			s->pol = pol;
 		} else {
@@ -133,6 +129,13 @@ static int og_apply_limit_locked(bool is_max, char *text)
 			if (qret < 0)
 				return qret;
 		}
+		if (is_max)
+			s->max_khz = clamped;
+		else
+			s->min_khz = clamped;
+		if (og_debug_enable)
+			pr_info_ratelimited("oplus_game: cpu%u %s=%u kHz\n",
+					    first, is_max ? "max" : "min", clamped);
 	}
 	return 0;
 }
@@ -202,7 +205,13 @@ static ssize_t og_write(struct file *f, const char __user *buf, size_t n, loff_t
 	mutex_lock(&og_lock);
 	switch (node) {
 	case OG_FRAME_PRODUCE:
-		og_frames++;
+		if (og_ed_enable) {
+			og_frames++;
+			if (og_debug_enable)
+				pr_info_ratelimited("oplus_game: frame=%llu fps=%u period_ns=%u\n",
+						    og_frames, og_target_fps,
+						    (u32)(NSEC_PER_SEC / og_target_fps));
+		}
 		break;
 	case OG_TARGET_FPS:
 		if (kstrtouint(strim(text), 10, &val) || val < 30 || val > 240)

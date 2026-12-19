@@ -212,6 +212,7 @@ int init_vmalloc_debug(void)
 	if (ret) {
 		unregister_trace_android_vh_save_vmalloc_stack(save_vmalloc_stack,
 					NULL);
+		tracepoint_synchronize_unregister();
 		ml_depot_destory();
 		pr_err("register_trace_android_vh_show_stack_hash failed\n");
 		return ret;

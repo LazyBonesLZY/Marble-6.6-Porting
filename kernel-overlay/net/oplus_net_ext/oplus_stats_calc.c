@@ -68,7 +68,6 @@ static const u8 s_upload_magic[8] = {
 static DEFINE_SPINLOCK(s_stats_lock);
 static DEFINE_HASHTABLE(s_stats_map, 8);
 static int s_debug;
-static u32 s_user_pid;
 static u32 s_stats_count;
 static int s_upload_size = UPLOAD_MAX_LEN;
 static int s_upload_min = UPLOAD_MIN_LEN;
@@ -276,7 +275,6 @@ static int stats_genl_rcv(struct sk_buff *skb, struct genl_info *info)
 	rem = genlmsg_len(info->genlhdr);
 	if (!nla_ok(nla, rem))
 		return -EINVAL;
-	WRITE_ONCE(s_user_pid, info->snd_portid);
 
 	if (nla_type(nla) == OPLUS_STATS_CALC_MSG_GET_ALL)
 		return send_all_stats(info->snd_portid);

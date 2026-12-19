@@ -452,16 +452,22 @@ static int mark_game_app_skb(struct nf_conn *ct, struct sk_buff *skb,
 
 static u32 get_skb_mark_by_weight_locked(void)
 {
-	u32 r = get_random_u32() & 0x7FFFFFFFU;
+	u64 total_w = 0, acc = 0;
+	u32 r;
 	int i;
 
 	for (i = 0; i < IFACE_NUM; i++) {
-		if (oplus_sla_info[i].if_up && oplus_sla_info[i].weight > 0) {
-			u32 threshold = (u32)min_t(u64, 0x7FFFFFFFULL,
-						   0x147AE15ULL *
-						   (u32)oplus_sla_info[i].weight);
+		if (oplus_sla_info[i].if_up && oplus_sla_info[i].weight > 0)
+			total_w += (u32)oplus_sla_info[i].weight;
+	}
+	if (!total_w)
+		return oplus_sla_info[MAIN_WLAN].mark;
 
-			if (r < threshold)
+	r = get_random_u32_below((u32)min_t(u64, total_w, U32_MAX));
+	for (i = 0; i < IFACE_NUM; i++) {
+		if (oplus_sla_info[i].if_up && oplus_sla_info[i].weight > 0) {
+			acc += (u32)oplus_sla_info[i].weight;
+			if (r < acc)
 				return oplus_sla_info[i].mark;
 		}
 	}

@@ -20,6 +20,7 @@
 struct ftp_entry {
 	unsigned int cpu;
 	unsigned long freq;
+	bool we_set;
 };
 
 static DEFINE_MUTEX(ftp_lock);
@@ -33,11 +34,12 @@ static bool ftp_privileged(void)
 	       uid_eq(current_uid(), KUIDT_INIT(1000));
 }
 
-static int ftp_set_inefficient(unsigned int cpu, unsigned long freq)
+static int ftp_set_inefficient(unsigned int cpu, unsigned long freq, bool *we_set)
 {
 	struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
 	struct cpufreq_frequency_table *pos;
 
+	*we_set = false;
 	if (!pol)
 		return -EINVAL;
 	down_write(&pol->rwsem);
@@ -48,7 +50,10 @@ static int ftp_set_inefficient(unsigned int cpu, unsigned long freq)
 	}
 	cpufreq_for_each_valid_entry(pos, pol->freq_table) {
 		if (pos->frequency == freq) {
-			pos->flags |= CPUFREQ_INEFFICIENT_FREQ;
+			if (!(pos->flags & CPUFREQ_INEFFICIENT_FREQ)) {
+				pos->flags |= CPUFREQ_INEFFICIENT_FREQ;
+				*we_set = true;
+			}
 			pol->efficiencies_available = true;
 			up_write(&pol->rwsem);
 			cpufreq_cpu_put(pol);
@@ -58,6 +63,39 @@ static int ftp_set_inefficient(unsigned int cpu, unsigned long freq)
 	up_write(&pol->rwsem);
 	cpufreq_cpu_put(pol);
 	return -EINVAL;
+}
+
+static void ftp_clear_inefficient(unsigned int cpu, unsigned long freq)
+{
+	struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+	struct cpufreq_frequency_table *pos;
+	bool any = false;
+
+	if (!pol)
+		return;
+	down_write(&pol->rwsem);
+	if (pol->freq_table_sorted != CPUFREQ_TABLE_UNSORTED && pol->freq_table) {
+		cpufreq_for_each_valid_entry(pos, pol->freq_table) {
+			if (pos->frequency == freq)
+				pos->flags &= ~CPUFREQ_INEFFICIENT_FREQ;
+			if (pos->flags & CPUFREQ_INEFFICIENT_FREQ)
+				any = true;
+		}
+		pol->efficiencies_available = any;
+	}
+	up_write(&pol->rwsem);
+	cpufreq_cpu_put(pol);
+}
+
+static void ftp_clear_all_locked(void)
+{
+	int i;
+
+	for (i = 0; i < ftp_num_entries; i++) {
+		if (ftp_entries[i].we_set)
+			ftp_clear_inefficient(ftp_entries[i].cpu, ftp_entries[i].freq);
+	}
+	ftp_num_entries = 0;
 }
 
 static ssize_t ftp_write(struct file *file, const char __user *buf,
@@ -105,13 +143,20 @@ static ssize_t ftp_write(struct file *file, const char __user *buf,
 	}
 
 	mutex_lock(&ftp_lock);
+	ftp_clear_all_locked();
 	for (i = 0; i < n; i++) {
-		if (ftp_set_inefficient(staged[i].cpu, staged[i].freq))
+		bool we_set = false;
+
+		if (ftp_set_inefficient(staged[i].cpu, staged[i].freq, &we_set)) {
 			pr_warn_ratelimited("freq_tune_policy: cpu%u freq=%lu not found\n",
 					    staged[i].cpu, staged[i].freq);
+			continue;
+		}
+		staged[i].we_set = we_set;
+		ftp_entries[ftp_num_entries++] = staged[i];
 	}
-	memcpy(ftp_entries, staged, (size_t)n * sizeof(*staged));
-	ftp_num_entries = n;
+	if (n && !ftp_num_entries)
+		ret = -EINVAL;
 	mutex_unlock(&ftp_lock);
 	return ret ? ret : (ssize_t)count;
 }
@@ -120,6 +165,8 @@ static int ftp_show(struct seq_file *m, void *v)
 {
 	int i;
 
+	if (!ftp_privileged())
+		return -EPERM;
 	mutex_lock(&ftp_lock);
 	for (i = 0; i < ftp_num_entries; i++) {
 		seq_printf(m, "%u:%lu%s", ftp_entries[i].cpu, ftp_entries[i].freq,
@@ -159,6 +206,9 @@ static void __exit ftp_exit(void)
 {
 	proc_remove(ftp_entry);
 	ftp_entry = NULL;
+	mutex_lock(&ftp_lock);
+	ftp_clear_all_locked();
+	mutex_unlock(&ftp_lock);
 }
 
 module_init(ftp_init);

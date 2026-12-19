@@ -121,7 +121,7 @@ static int aizerofs_io_task(void *data)
 
 static int aizerofs_open(struct inode *inode, struct file *file)
 {
-	if (!aizerofs_enabled()) {
+	if (!aizerofs_enabled() || READ_ONCE(rus_disable)) {
 		pr_err("ERROR!!! call %s when aizerofs is disable!\n", __func__);
 		return -EINVAL;
 	}
@@ -140,7 +140,7 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	struct aizerofs_dma_buf_cache *dbuf_cache;
 	unsigned long off;
 
-	if (!aizerofs_enabled()) {
+	if (!aizerofs_enabled() || READ_ONCE(rus_disable)) {
 		pr_err("ERROR!!! call %s when aizerofs is disable!\n", __func__);
 		return -EINVAL;
 	}
@@ -164,10 +164,10 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		return -EFAULT;
 	}
 
-	if (unlikely(strlen(buf.bin_path) >= AIZEROFS_PATH_MAX)) {
-		pr_err("aizerofs: WARNING: func:%s path:%s len:%ld >= %d \n",
-			__func__, buf.bin_path, strlen(buf.bin_path),
-			(unsigned int)AIZEROFS_PATH_MAX);
+	if (unlikely(strnlen(buf.bin_path, AIZEROFS_PATH_MAX) >=
+		     AIZEROFS_PATH_MAX)) {
+		pr_err("aizerofs: WARNING: func:%s unterminated path (>= %u)\n",
+			__func__, (unsigned int)AIZEROFS_PATH_MAX);
 		return -EINVAL;
 	}
 
@@ -450,12 +450,12 @@ int aizerofs_handle_drop_caches(unsigned long arg)
 		goto out_free_data;
 	}
 
-	if (unlikely(strlen(data->bin_path) >= AIZEROFS_PATH_MAX)) {
-		pr_err("aizerofs: WARNING: func:%s path:%s len:%ld >= %d \n",
-			__func__, data->bin_path, strlen(data->bin_path),
-			(unsigned int)AIZEROFS_PATH_MAX);
-			kfree(data);
-			return -EINVAL;
+	if (unlikely(strnlen(data->bin_path, AIZEROFS_PATH_MAX) >=
+		     AIZEROFS_PATH_MAX)) {
+		pr_err("aizerofs: WARNING: func:%s unterminated path (>= %u)\n",
+			__func__, (unsigned int)AIZEROFS_PATH_MAX);
+		kfree(data);
+		return -EINVAL;
 	}
 
 	if (!data->reap_size) {

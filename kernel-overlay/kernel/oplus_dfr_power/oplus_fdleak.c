@@ -231,10 +231,10 @@ int dfr_fdleak_init(void)
 
 void dfr_fdleak_exit(void)
 {
+	proc_remove(fdleak_proc);
+	fdleak_proc = NULL;
 	mutex_lock(&fdleak_lock);
 	fdleak_enable = 0;
 	mutex_unlock(&fdleak_lock);
 	cancel_delayed_work_sync(&fdleak_scan_work);
-	proc_remove(fdleak_proc);
-	fdleak_proc = NULL;
 }

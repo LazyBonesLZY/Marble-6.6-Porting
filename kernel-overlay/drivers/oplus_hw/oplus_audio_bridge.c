@@ -121,6 +121,24 @@ static u32 aud_nt_get_portid(const char *name)
 	return portid;
 }
 
+static void aud_nt_clear_portid(const char *name, u32 portid)
+{
+	unsigned long flags;
+	size_t i;
+
+	if (!name || !*name || !portid)
+		return;
+	spin_lock_irqsave(&aud_nt_lock, flags);
+	for (i = 0; i < AUDIO_MAX_MODULES; i++) {
+		if (aud_nt_modules[i].portid == portid &&
+		    !strcmp(aud_nt_modules[i].name, name)) {
+			aud_nt_modules[i].portid = 0;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&aud_nt_lock, flags);
+}
+
 static struct genl_family aud_nt_genl_family __ro_after_init;
 
 static int aud_nt_send_to_user(const char *mod_name, const char *data,
@@ -157,7 +175,10 @@ static int aud_nt_send_to_user(const char *mod_name, const char *data,
 	}
 
 	genlmsg_end(skb, hdr);
-	return genlmsg_unicast(&init_net, skb, portid);
+	ret = genlmsg_unicast(&init_net, skb, portid);
+	if (ret == -ECONNREFUSED)
+		aud_nt_clear_portid(mod_name, portid);
+	return ret;
 }
 
 static int aud_nt_cmd_send_module(struct sk_buff *skb, struct genl_info *info)

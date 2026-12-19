@@ -2491,6 +2491,7 @@ static inline void disable_kmalloc_debug(void)
 {
 	unregister_trace_android_vh_save_track_hash(save_track_hash_hook, NULL);
 	unregister_trace_android_vh_kmalloc_slab(kmalloc_slab_hook, NULL);
+	tracepoint_synchronize_unregister();
 }
 
 static int memleak_detect_thread(void *arg)

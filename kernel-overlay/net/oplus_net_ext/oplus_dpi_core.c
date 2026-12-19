@@ -721,6 +721,20 @@ static struct nf_hook_ops dpi_nf_ops[] __read_mostly = {
 	},
 };
 
+static int dpi_uid_tmgp_sgame_sysctl(struct ctl_table *table, int write,
+				     void *buffer, size_t *lenp, loff_t *ppos)
+{
+	u32 uid = READ_ONCE(oplus_tmgp_sgame_uid);
+	struct ctl_table tmp = *table;
+	int ret;
+
+	tmp.data = &uid;
+	ret = proc_douintvec(&tmp, write, buffer, lenp, ppos);
+	if (!ret && write)
+		ret = oplus_dpi_set_tmgp_sgame_uid(uid);
+	return ret;
+}
+
 static struct ctl_table dpi_sysctl_table[] = {
 	{
 		.procname = "debug",
@@ -755,7 +769,7 @@ static struct ctl_table dpi_sysctl_table[] = {
 		.data = &oplus_tmgp_sgame_uid,
 		.maxlen = sizeof(oplus_tmgp_sgame_uid),
 		.mode = 0644,
-		.proc_handler = proc_douintvec,
+		.proc_handler = dpi_uid_tmgp_sgame_sysctl,
 	},
 	{
 		.procname = "s_notify_count",

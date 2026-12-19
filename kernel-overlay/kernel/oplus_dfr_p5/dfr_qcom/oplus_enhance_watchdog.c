@@ -39,8 +39,6 @@ static DEFINE_RAW_SPINLOCK(wd_irq_lock);
 static struct oplus_irq_counter o_irq_counter;
 static int irqno_sort[IRQ_MAX_RECORD_NUM];
 
-static unsigned int smp_call_any_cpu;
-static unsigned long smp_call_many_cpumask;
 static atomic_t oplus_print_utc_cnt = ATOMIC_INIT(0);
 
 static void update_irq_counter_locked(void)
@@ -143,9 +141,7 @@ void oplus_dump_cpu_online_smp_call(void)
 	scnprintf(alive_mask_buf, sizeof(alive_mask_buf), "%*pb1",
 		  cpumask_pr_args(cpu_online_mask));
 	pr_info("cpu avail mask %s\n", alive_mask_buf);
-	pr_info("cpu of last smp_call_function_any: %u\n", smp_call_any_cpu);
-	pr_info("cpumask of last smp_call_function_many: 0x%lx\n",
-		smp_call_many_cpumask);
+	pr_info("last smp_call_function_{any,many}: unavailable (no 6.6 hook)\n");
 }
 EXPORT_SYMBOL(oplus_dump_cpu_online_smp_call);
 

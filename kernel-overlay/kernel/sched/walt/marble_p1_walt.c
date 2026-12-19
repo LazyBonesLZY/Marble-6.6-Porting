@@ -17,6 +17,9 @@
 #include <linux/workqueue.h>
 #include "walt.h"
 
+static_assert(sizeof(struct walt_task_struct) <=
+	      sizeof_field(struct task_struct, android_vendor_data1));
+
 const struct marble_fbg_ops __rcu *walt_fbg_ops;
 const struct marble_cb_ops __rcu *walt_cb_ops;
 const struct marble_overload_ops __rcu *walt_overload_ops;

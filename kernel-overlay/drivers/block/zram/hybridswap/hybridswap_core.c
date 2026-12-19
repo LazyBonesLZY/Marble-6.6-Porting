@@ -747,13 +747,15 @@ ssize_t hybridswap_psi_stat_show(struct device *dev, struct device_attribute *at
 
 ssize_t hybridswap_stat_snap_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct zram *zram = READ_ONCE(g_hybs_zram);
+	struct zram *zram;
 	u64 bd_cnt = 0, bd_rd = 0, bd_wr = 0;
 	long long rin = atomic64_read(&hybs_reclaim_in);
 	long long rout = atomic64_read(&hybs_reclaim_out);
 	long long fin = atomic64_read(&hybs_fault_in);
 	long long q_used = atomic64_read(&hybs_quota_used);
 
+	mutex_lock(&hybs_zram_lock);
+	zram = READ_ONCE(g_hybs_zram);
 #ifdef CONFIG_ZRAM_WRITEBACK
 	if (zram) {
 		bd_cnt = atomic64_read(&zram->stats.bd_count);
@@ -761,6 +763,7 @@ ssize_t hybridswap_stat_snap_show(struct device *dev, struct device_attribute *a
 		bd_wr = atomic64_read(&zram->stats.bd_writes);
 	}
 #endif
+	mutex_unlock(&hybs_zram_lock);
 	return sysfs_emit(buf,
 			  "%-32s %12lld\n"
 			  "%-32s %12lld KB\n"
@@ -819,21 +822,26 @@ ssize_t hybridswap_report_show(struct device *dev, struct device_attribute *attr
 
 ssize_t hybridswap_meminfo_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct zram *zram = READ_ONCE(g_hybs_zram);
-	unsigned long used = hybs_zram_used_pages(zram);
-	unsigned long stored = zram ? (unsigned long)atomic64_read(&zram->stats.pages_stored) : 0;
-	unsigned long zram_total_kb = zram ? (unsigned long)(zram->disksize >> 10) : 0;
-	unsigned long zram_compr_kb = zram ?
-		(unsigned long)(atomic64_read(&zram->stats.compr_data_size) >> 10) : 0;
+	struct zram *zram;
+	unsigned long used, stored = 0, zram_total_kb = 0, zram_compr_kb = 0;
 	unsigned long eswap_total_kb = 0, eswap_used_kb = 0;
 
+	mutex_lock(&hybs_zram_lock);
+	zram = READ_ONCE(g_hybs_zram);
+	used = hybs_zram_used_pages(zram);
+	if (zram) {
+		stored = (unsigned long)atomic64_read(&zram->stats.pages_stored);
+		zram_total_kb = (unsigned long)(zram->disksize >> 10);
+		zram_compr_kb = (unsigned long)(atomic64_read(&zram->stats.compr_data_size) >> 10);
 #ifdef CONFIG_ZRAM_WRITEBACK
-	if (zram && zram->backing_dev) {
-		eswap_total_kb = zram->nr_pages << (PAGE_SHIFT - 10);
-		eswap_used_kb = (unsigned long)atomic64_read(&zram->stats.bd_count) <<
-				(PAGE_SHIFT - 10);
-	}
+		if (zram->backing_dev) {
+			eswap_total_kb = zram->nr_pages << (PAGE_SHIFT - 10);
+			eswap_used_kb = (unsigned long)atomic64_read(&zram->stats.bd_count) <<
+					(PAGE_SHIFT - 10);
+		}
 #endif
+	}
+	mutex_unlock(&hybs_zram_lock);
 	return sysfs_emit(buf,
 			  "%-32s %12lu KB\n"
 			  "%-32s %12lu KB\n"
@@ -914,13 +922,18 @@ static const struct proc_ops ns_rw_ops = {
 
 static int ns_stat_show(struct seq_file *m, void *v)
 {
-	struct zram *zram = READ_ONCE(g_hybs_zram);
+	struct zram *zram;
+	unsigned long used;
 	u64 bd_cnt = 0;
 
+	mutex_lock(&hybs_zram_lock);
+	zram = READ_ONCE(g_hybs_zram);
+	used = hybs_zram_used_pages(zram);
 #ifdef CONFIG_ZRAM_WRITEBACK
 	if (zram)
 		bd_cnt = atomic64_read(&zram->stats.bd_count);
 #endif
+	mutex_unlock(&hybs_zram_lock);
 	seq_printf(m,
 		   "enable: %d\ncore_enable: %d\nfn_enable: %d\n"
 		   "zram_used_pages: %lu\nbd_stored_pages: %llu\n"
@@ -929,7 +942,7 @@ static int ns_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&hybs_enable),
 		   atomic_read(&hybs_core_enable),
 		   atomic_read(&hybs_fn_enable),
-		   hybs_zram_used_pages(zram),
+		   used,
 		   bd_cnt,
 		   atomic64_read(&hybs_tracked_slots),
 		   atomic64_read(&hybs_quota_day),

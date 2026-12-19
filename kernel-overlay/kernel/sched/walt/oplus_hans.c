@@ -157,24 +157,27 @@ static void hans_report(u32 portid, int type, struct task_struct *from,
 	hans_queue(portid, &msg);
 }
 
+static bool hans_task_frozen_flags(struct task_struct *task)
+{
+	return cgroup_task_frozen(task) ||
+	       (READ_ONCE(task->jobctl) & JOBCTL_TRAP_FREEZE) ||
+	       (READ_ONCE(task->__state) & TASK_FROZEN) ||
+	       freezing(task);
+}
+
 static bool hans_frozen(struct task_struct *task)
 {
 	struct task_struct *leader;
 	bool frozen;
 
 	/* Unified hierarchy, transition to frozen, and legacy freezer. */
-	if (cgroup_task_frozen(task) ||
-	    (READ_ONCE(task->jobctl) & JOBCTL_TRAP_FREEZE) ||
-	    (READ_ONCE(task->__state) & TASK_FROZEN) || freezing(task))
+	if (hans_task_frozen_flags(task))
 		return true;
 
 	/* Match donor is_frozen_tg(): check the thread-group leader as well. */
 	rcu_read_lock();
 	leader = READ_ONCE(task->group_leader);
-	frozen = !leader ||
-		 (leader != task &&
-		  ((READ_ONCE(leader->__state) & TASK_FROZEN) ||
-		   freezing(leader)));
+	frozen = !leader || (leader != task && hans_task_frozen_flags(leader));
 	rcu_read_unlock();
 	return frozen;
 }

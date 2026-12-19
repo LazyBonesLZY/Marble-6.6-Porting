@@ -7,6 +7,7 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/kernel.h>
+#include <linux/mutex.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
@@ -183,6 +184,11 @@ static void wzry_delay_timer_cb(struct timer_list *t)
 	s_wzry_down_calc = 0;
 	spin_unlock_bh(&s_wzry_lock);
 
+	if (READ_ONCE(s_wzry_debug))
+		pr_info_ratelimited("tmgp_sgame: flush up=%u down=%u rx_gap=%llu tx_gap=%llu\n",
+				    it->up_packets, it->down_packets,
+				    it->rx_ip_delay, it->tx_sched_delay);
+
 	if (!READ_ONCE(s_wzry_unloading) && READ_ONCE(s_wzry_active))
 		mod_timer(&s_wzry_timer, jiffies + intvl * HZ);
 }
@@ -190,6 +196,10 @@ static void wzry_delay_timer_cb(struct timer_list *t)
 static int wzry_action_event(u64 dpi_id, int start_stop)
 {
 	int intvl = clamp_t(int, READ_ONCE(s_wzry_delay_intvl), 1, 60);
+
+	if (READ_ONCE(s_wzry_debug))
+		pr_info_ratelimited("tmgp_sgame: dpi_id=0x%llx start_stop=%d intvl=%ds\n",
+				    dpi_id, start_stop, intvl);
 
 	if (start_stop && !READ_ONCE(s_wzry_unloading)) {
 		WRITE_ONCE(s_wzry_active, true);
@@ -398,18 +408,33 @@ out_app:
 	return 0;
 }
 
+static DEFINE_MUTEX(s_uid_match_lock);
+
 static int update_uid_matcher(u32 *slot, u32 new_uid, dpi_match_fn fn)
 {
-	u32 old_uid = *slot;
+	u32 old_uid;
 	int ret = 0;
 
-	if (old_uid == new_uid)
+	mutex_lock(&s_uid_match_lock);
+	old_uid = *slot;
+	if (old_uid == new_uid) {
+		mutex_unlock(&s_uid_match_lock);
 		return 0;
+	}
 	if (old_uid)
 		ret |= oplus_dpi_unregister_app_match(old_uid);
-	if (new_uid)
-		ret |= oplus_dpi_register_app_match(new_uid, fn);
-	*slot = new_uid;
+	if (new_uid) {
+		int r = oplus_dpi_register_app_match(new_uid, fn);
+
+		if (r) {
+			ret |= r;
+			WRITE_ONCE(*slot, 0);
+			mutex_unlock(&s_uid_match_lock);
+			return ret;
+		}
+	}
+	WRITE_ONCE(*slot, new_uid);
+	mutex_unlock(&s_uid_match_lock);
 	return ret;
 }
 

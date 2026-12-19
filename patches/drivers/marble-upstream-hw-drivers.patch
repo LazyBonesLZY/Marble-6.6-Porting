@@ -164,7 +164,7 @@
  }
 --- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
 +++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
-@@ -478,6 +478,101 @@
+@@ -478,6 +478,107 @@
  	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
  }
  
@@ -179,16 +179,22 @@
 +	u32 fps = 0;
 +	bool bound;
 +
-+	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	mutex_lock(&oplus_display_lifecycle);
 +	bound = oplus_primary != NULL;
-+	if (bound) {
-+		panel = READ_ONCE(oplus_primary->panel);
-+		if (panel && panel->cur_mode)
-+			fps = READ_ONCE(panel->cur_mode->timing.refresh_rate);
-+		if (!fps && oplus_primary_timing.valid)
-+			fps = oplus_primary_timing.rate;
++	if (bound && oplus_primary->panel) {
++		panel = oplus_primary->panel;
++		mutex_lock(&panel->panel_lock);
++		if (panel->cur_mode)
++			fps = panel->cur_mode->timing.refresh_rate;
++		mutex_unlock(&panel->panel_lock);
 +	}
-+	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	if (bound && !fps) {
++		spin_lock_irqsave(&oplus_display_state_lock, flags);
++		if (oplus_primary_timing.valid)
++			fps = oplus_primary_timing.rate;
++		spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	}
++	mutex_unlock(&oplus_display_lifecycle);
 +
 +	if (!bound)
 +		return -ENODEV;

@@ -527,6 +527,8 @@ err_out:
 void ml_depot_destory(void)
 {
 	unsigned long flags;
+	void **slabs;
+	struct ml_stack_record **table;
 	int i;
 
 	mutex_lock(&ml_depot_init_mutex);
@@ -538,19 +540,22 @@ void ml_depot_destory(void)
 
 	spin_lock_irqsave(&ml_depot_lock, flags);
 	atomic_set(&ml_stack_depot_inited, 0);
-	for (i = 0; i < STACK_ALLOC_MAX_SLABS; i++) {
-		if (ml_stack_slabs[i]) {
-			free_pages((unsigned long)ml_stack_slabs[i], STACK_ALLOC_ORDER);
-			ml_stack_slabs[i] = NULL;
-		}
-	}
-
-	vfree(ml_stack_slabs);
+	slabs = ml_stack_slabs;
 	ml_stack_slabs = NULL;
-
-	vfree(ml_stack_table);
+	table = ml_stack_table;
 	ml_stack_table = NULL;
 	spin_unlock_irqrestore(&ml_depot_lock, flags);
+
+	if (slabs) {
+		for (i = 0; i < STACK_ALLOC_MAX_SLABS; i++) {
+			if (slabs[i]) {
+				free_pages((unsigned long)slabs[i], STACK_ALLOC_ORDER);
+				slabs[i] = NULL;
+			}
+		}
+		vfree(slabs);
+	}
+	vfree(table);
 
 	proc_remove(hpentry);
 	mutex_unlock(&ml_depot_init_mutex);

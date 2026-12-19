@@ -328,6 +328,13 @@ static ssize_t extension_dump_monitor_show(struct kobject *kobj,
 					   struct kobj_attribute *attr,
 					   char *buf)
 {
+	bool enabled;
+
+	mutex_lock(&cam_bridge_lock);
+	enabled = cam_enable_dump;
+	mutex_unlock(&cam_bridge_lock);
+	if (!enabled)
+		return sysfs_emit(buf, "dump disabled\n");
 	return cam_format_monitor(buf, PAGE_SIZE);
 }
 static struct kobj_attribute extension_dump_monitor_attr =

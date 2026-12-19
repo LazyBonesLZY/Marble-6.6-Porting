@@ -128,7 +128,7 @@ int aizerofs_handle_get_param_idx(unsigned long arg)
 
 	in_size = sizeof(struct aizerofs_param_data);
 
-	param_data = kmalloc(in_size, GFP_KERNEL | __GFP_NOFAIL);
+	param_data = kmalloc(in_size, GFP_KERNEL);
 	if (!param_data)
 		return -ENOMEM;
 
@@ -137,17 +137,17 @@ int aizerofs_handle_get_param_idx(unsigned long arg)
 		goto out_free_param_data;
 	}
 
-	if (unlikely(strlen(param_data->bin_path) >= AIZEROFS_PATH_MAX)) {
-		pr_err("aizerofs: WARNING: func:%s path:%s len:%ld >= %d \n",
-			__func__, param_data->bin_path, strlen(param_data->bin_path),
-			(unsigned int)AIZEROFS_PATH_MAX);
+	if (unlikely(strnlen(param_data->bin_path, AIZEROFS_PATH_MAX) >=
+		     AIZEROFS_PATH_MAX)) {
+		pr_err("aizerofs: WARNING: func:%s unterminated path (>= %u)\n",
+			__func__, (unsigned int)AIZEROFS_PATH_MAX);
 		kfree(param_data);
 		return -EINVAL;
 	}
 
 	/* get param_idx */
 	mutex_lock(&dbuf_cache_param_idr_mutex);
-	param_data->idx = idr_alloc(&dbuf_cache_param_idr, param_data, 0, 0, GFP_KERNEL | __GFP_NOFAIL);
+	param_data->idx = idr_alloc(&dbuf_cache_param_idr, param_data, 0, 0, GFP_KERNEL);
 	if (param_data->idx < 0) {
 		mutex_unlock(&dbuf_cache_param_idr_mutex);
 		ret = param_data->idx;
@@ -165,7 +165,9 @@ int aizerofs_handle_get_param_idx(unsigned long arg)
 	return 0;
 
 out_free_idr:
+	mutex_lock(&dbuf_cache_param_idr_mutex);
 	idr_remove(&dbuf_cache_param_idr, param_data->idx);
+	mutex_unlock(&dbuf_cache_param_idr_mutex);
 out_free_param_data:
 	kfree(param_data);
 
@@ -179,6 +181,7 @@ static inline struct aizerofs_param_data *find_param_data_by_idx(int param_idx, 
 	mutex_lock(&dbuf_cache_param_idr_mutex);
 	param_data = (struct aizerofs_param_data *)idr_find(&dbuf_cache_param_idr, param_idx);
 	if (!param_data) {
+		mutex_unlock(&dbuf_cache_param_idr_mutex);
 		pr_err("@ %s Warning: param_data(%d) dont exist! @\n", __func__, param_idx);
 		return NULL;
 	}
@@ -1464,4 +1467,5 @@ void dmabuf_cache_exit(void)
 		g_dbuf_shrinker_registered = false;
 	}
 	dmabuf_caches_destroy_all();
+	flush_work(&deferred_remove_marks);
 }
