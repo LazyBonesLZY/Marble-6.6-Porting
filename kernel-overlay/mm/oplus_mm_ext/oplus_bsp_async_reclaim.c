@@ -201,13 +201,11 @@ static void vh_do_folio_trylock(void *unused, struct folio *folio,
 				bool *got_lock, bool *skip)
 {
 	*skip = false;
-	if (!atomic_read(&lruvecd_ready) || !READ_ONCE(enable_lruvecd))
+	if (!sem || !atomic_read(&lruvecd_ready) || !READ_ONCE(enable_lruvecd))
 		return;
 
 	if (ar_test_clear_nolockdelay(folio)) {
 		*skip = true;
-		if (!sem)
-			return;
 		if (down_read_trylock(sem)) {
 			*got_lock = true;
 		} else {
@@ -357,13 +355,11 @@ static void vh_shrink_slab_bypass(void *unused, gfp_t gfp_mask, int nid,
 	/* Never defer urgent/OOM-adjacent passes or NULL memcg with MEMCG active. */
 	if (!memcg || priority <= 2 || !gfpflags_allow_blocking(gfp_mask))
 		return;
-	if (!mutex_trylock(&slabd_mutex)) {
-		*bypass = true;
+	/* If slabd is busy or contended, fall back to synchronous slab reclaim. */
+	if (!mutex_trylock(&slabd_mutex))
 		return;
-	}
 	if (slabd_req.runnable) {
 		mutex_unlock(&slabd_mutex);
-		*bypass = true;
 		return;
 	}
 

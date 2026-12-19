@@ -8,12 +8,12 @@
 bool si_privileged(void);
 
 /* si_task_cpustats.c */
-int si_task_cpustats_init(struct proc_dir_entry *task_info_dir);
+int si_task_cpustats_init(void);
 void si_task_cpustats_exit(void);
 void si_task_cpustats_on_runtime(struct task_struct *tsk, u64 runtime);
 
 /* si_task_load.c */
-int si_task_load_init(struct proc_dir_entry *task_info_dir);
+int si_task_load_init(void);
 void si_task_load_exit(void);
 void si_task_load_on_runtime(struct task_struct *tsk, u64 runtime);
 

@@ -507,7 +507,7 @@ static ssize_t msa_write(struct file *file, const char __user *buf, size_t count
 	enum msa_entry e = msa_entry(file);
 	char text[256], *s;
 	u32 val;
-	int ret = 0;
+	int sval, ret = 0;
 
 	if (e == UX_TIMELINE || e == IM_FLAG_STATS)
 		return -EPERM;
@@ -530,15 +530,18 @@ static ssize_t msa_write(struct file *file, const char __user *buf, size_t count
 		ret = msa_pipeline_command(s);
 	else if (e == UX || e == IM || e == IM_APP || e == IMPORTANT)
 		ret = msa_command(file, e, s);
-	else if (kstrtou32(s, 10, &val) || val > (e == SCENE ? 255 : e == AUDIO_THRESHOLD ? 1024 : 1))
+	else if (e == SCENE) {
+		if (kstrtoint(s, 0, &sval))
+			ret = -EINVAL;
+		else
+			WRITE_ONCE(marble_sa.scene,
+				   msa_scene_change(marble_sa.scene, (u32)sval));
+	} else if (kstrtou32(s, 10, &val) || val > (e == AUDIO_THRESHOLD ? 1024 : 1))
 		ret = -EINVAL;
 	else {
 		switch (e) {
 		case ENABLE:
 			WRITE_ONCE(marble_sa.enabled, val);
-			break;
-		case SCENE:
-			WRITE_ONCE(marble_sa.scene, msa_scene_change(marble_sa.scene, val));
 			break;
 		case AUDIO_ENABLE:
 			WRITE_ONCE(marble_sa.audio_enable, val);

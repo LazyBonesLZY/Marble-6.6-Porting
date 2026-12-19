@@ -239,7 +239,7 @@ static const struct proc_ops tcs_ops = {
 	.proc_release = single_release,
 };
 
-int si_task_cpustats_init(struct proc_dir_entry *task_info_dir)
+int si_task_cpustats_init(void)
 {
 	static const char * const names[3] = {
 		[TCS_ENABLE] = "task_cpustats_enable",
@@ -254,7 +254,8 @@ int si_task_cpustats_init(struct proc_dir_entry *task_info_dir)
 		return -ENOMEM;
 	proc_set_user(tcs_root_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
-	tcs_dir = proc_mkdir("task_cpustats", task_info_dir);
+	/* Mount under /proc/task_info owned by sched-walt.ko (MODULE_SOFTDEP). */
+	tcs_dir = proc_mkdir("task_info/task_cpustats", NULL);
 	if (!tcs_dir) {
 		si_task_cpustats_exit();
 		return -ENOMEM;

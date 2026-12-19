@@ -42,9 +42,70 @@ def fetch(url, rev, dest):
         raise ValueError(f"{url}: {got} != {rev}")
 
 
+def patch_kpimg_paging_trampoline(src: Path):
+    """Make _paging_init's stack frame compiler-independent (fixed 96B asm).
+
+    Upstream KernelPatch base/start.c hardcodes `add sp, x10, #0x280` and
+    `ldp x25, x26, [x10, #64]` assuming GCC 13's 0x290 frame for _paging_init().
+    GCC 15 compiles _paging_init() with a 0x2a0 frame and deferred x25/x26
+    spills, corrupting SP by 16 bytes on return to setup_arch() and hanging at
+    the bootloader logo. Wrapping _paging_init in a fixed 96-byte assembly
+    trampoline in base/map1.S makes the tail-return exact across all compilers.
+    """
+    map1_s = src / "kernel/base/map1.S"
+    map_c = src / "kernel/base/map.c"
+    start_c = src / "kernel/base/start.c"
+
+    map1_s.write_text(
+        '/* SPDX-License-Identifier: GPL-2.0-or-later */\n'
+        '.section .text\n'
+        '.align 2\n'
+        '.global _paging_init\n'
+        '.type _paging_init, %function\n'
+        '_paging_init:\n'
+        '    hint #34 /* bti c */\n'
+        '    stp x29, x30, [sp, #-96]!\n'
+        '    mov x29, sp\n'
+        '    stp x19, x20, [sp, #16]\n'
+        '    stp x21, x22, [sp, #32]\n'
+        '    stp x23, x24, [sp, #48]\n'
+        '    stp x25, x26, [sp, #64]\n'
+        '    stp x27, x28, [sp, #80]\n'
+        '    sub sp, sp, #32\n'
+        '    mov x0, sp\n'
+        '    bl _paging_init_c\n'
+        '    ldp x0, x1, [sp]\n'
+        '    ldr x2, [sp, #16]\n'
+        '    add sp, sp, #32\n'
+        '    blr x2\n'
+        '    brk #0\n'
+    )
+
+    mc = map_c.read_text()
+    old_sig = "void __noinline _paging_init()"
+    new_sig = "void __noinline _paging_init_c(uint64_t out[3])"
+    old_call = "((start_f)start_va)(data->kimage_voffset, data->linear_voffset);"
+    new_call = (
+        "out[0] = data->kimage_voffset;\n"
+        "    out[1] = data->linear_voffset;\n"
+        "    out[2] = start_va;"
+    )
+    if old_sig not in mc or old_call not in mc:
+        raise ValueError("Unexpected base/map.c layout for _paging_init trampoline")
+    map_c.write_text(mc.replace(old_sig, new_sig, 1).replace(old_call, new_call, 1))
+
+    sc = start_c.read_text()
+    old_sp = '"add sp, x10, #0x280\\n"'
+    new_sp = '"add sp, x10, #0x60\\n"'
+    if old_sp not in sc:
+        raise ValueError("Unexpected base/start.c tail-return sp offset")
+    start_c.write_text(sc.replace(old_sp, new_sp, 1))
+
+
 def main():
     src = work / "src"
     fetch(lock["url"], lock["revision"], src)
+    patch_kpimg_paging_trampoline(src)
     kpimg = src / "kernel/kpimg"
     # Cross-build kpimg with the distro AArch64 toolchain. The plain gcc driver
     # emits a PIE/GOT object that the kernel image loader cannot patch in.
@@ -56,6 +117,13 @@ def main():
         env={**os.environ, "SOURCE_DATE_EPOCH": os.environ.get("SOURCE_DATE_EPOCH", "1795089600")})
     if not kpimg.is_file():
         raise ValueError("kpimg build produced no output")
+    disasm = subprocess.check_output(
+        ["aarch64-linux-gnu-objdump", "-d", "--disassemble=_paging_init",
+         str(src / "kernel/kpimg.elf")],
+        text=True,
+    )
+    if "stp\tx29, x30, [sp, #-96]!" not in disasm or "blr\tx2" not in disasm:
+        raise ValueError(f"Unexpected _paging_init trampoline disassembly:\n{disasm}")
 
     tools = work / "kptools"
     run("cmake", "-S", str(src / "tools"), "-B", str(tools), "-DCMAKE_BUILD_TYPE=Release")

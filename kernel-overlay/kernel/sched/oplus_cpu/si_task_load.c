@@ -171,7 +171,7 @@ static const struct proc_ops tl_ops = {
 	.proc_release = single_release,
 };
 
-int si_task_load_init(struct proc_dir_entry *task_info_dir)
+int si_task_load_init(void)
 {
 	static const char * const names[7] = {
 		[TL_STATUS] = "monitor_status",
@@ -184,7 +184,8 @@ int si_task_load_init(struct proc_dir_entry *task_info_dir)
 	};
 	unsigned long i;
 
-	tl_dir = proc_mkdir("task_load_info", task_info_dir);
+	/* Mount under /proc/task_info owned by sched-walt.ko (MODULE_SOFTDEP). */
+	tl_dir = proc_mkdir("task_info/task_load_info", NULL);
 	if (!tl_dir)
 		return -ENOMEM;
 	for (i = 0; i < ARRAY_SIZE(names); i++) {

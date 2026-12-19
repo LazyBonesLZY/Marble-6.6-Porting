@@ -62,7 +62,7 @@ static unsigned int sf_mb = 32;
 module_param(sf_mb, uint, 0644);
 static unsigned int camera_mb;
 module_param(camera_mb, uint, 0644);
-static bool cma_cache_enable = true;
+static bool cma_cache_enable;
 module_param(cma_cache_enable, bool, 0644);
 static unsigned int cma_pool_max_mb = 16;
 module_param(cma_pool_max_mb, uint, 0644);
@@ -461,6 +461,36 @@ static void vh_dma_heap_buffer_alloc_end(void *unused, const char *name,
 	atomic64_dec(&dmabuf_alloc_inflight);
 }
 
+static void bp_drain_cma_for(struct cma *target)
+{
+	LIST_HEAD(free_list);
+	struct bp_cma_entry *entry, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&cma_cache_lock, flags);
+	list_for_each_entry_safe(entry, tmp, &cma_cache_list, list) {
+		if (entry->cma != target)
+			continue;
+		list_move_tail(&entry->list, &free_list);
+		if (cma_cached_pages >= entry->count)
+			cma_cached_pages -= entry->count;
+		else
+			cma_cached_pages = 0;
+	}
+	spin_unlock_irqrestore(&cma_cache_lock, flags);
+
+	if (list_empty(&free_list))
+		return;
+
+	atomic_inc(&cma_releasing_bypass);
+	list_for_each_entry_safe(entry, tmp, &free_list, list) {
+		list_del(&entry->list);
+		cma_release(entry->cma, entry->pages, entry->count);
+		kfree(entry);
+	}
+	atomic_dec(&cma_releasing_bypass);
+}
+
 static void vh_cma_alloc_bypass(void *unused, struct cma *cma,
 				unsigned long count, unsigned int align,
 				gfp_t gfp_mask, struct page **page,
@@ -502,6 +532,9 @@ static void vh_cma_alloc_bypass(void *unused, struct cma *cma,
 		}
 	}
 	spin_unlock_irqrestore(&cma_cache_lock, flags);
+	/* Release cached blocks of this CMA heap on miss so cma_alloc never starves. */
+	if (READ_ONCE(cma_cached_pages))
+		bp_drain_cma_for(cma);
 	atomic64_inc(&cma_cache_misses);
 }
 

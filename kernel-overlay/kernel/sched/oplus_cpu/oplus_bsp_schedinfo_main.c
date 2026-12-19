@@ -40,7 +40,6 @@ static struct si_hot_entry si_hot[SI_HOT_SLOTS];
 static bool si_enabled = true;
 static bool si_hooked;
 static struct proc_dir_entry *si_dir;
-static struct proc_dir_entry *si_task_info_dir;
 static struct proc_dir_entry *si_entries[5];
 
 enum si_node {
@@ -226,8 +225,6 @@ static void schedinfo_cleanup(void)
 		proc_remove(si_entries[i]);
 		si_entries[i] = NULL;
 	}
-	proc_remove(si_task_info_dir);
-	si_task_info_dir = NULL;
 	proc_remove(si_dir);
 	si_dir = NULL;
 	WRITE_ONCE(si_enabled, false);
@@ -254,11 +251,6 @@ static int __init schedinfo_init(void)
 	si_dir = proc_mkdir("oplus_sched_info", NULL);
 	if (!si_dir)
 		return -ENOMEM;
-	si_task_info_dir = proc_mkdir("task_info", NULL);
-	if (!si_task_info_dir) {
-		ret = -ENOMEM;
-		goto fail;
-	}
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		si_entries[i] = proc_create_data(names[i],
 						 i == SI_ENABLE ? 0660 : 0440,
@@ -269,10 +261,10 @@ static int __init schedinfo_init(void)
 		}
 		proc_set_user(si_entries[i], GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	}
-	ret = si_task_cpustats_init(si_task_info_dir);
+	ret = si_task_cpustats_init();
 	if (ret)
 		goto fail;
-	ret = si_task_load_init(si_task_info_dir);
+	ret = si_task_load_init();
 	if (ret)
 		goto fail;
 	ret = si_waker_identify_init();

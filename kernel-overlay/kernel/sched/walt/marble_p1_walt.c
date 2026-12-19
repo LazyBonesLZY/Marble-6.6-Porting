@@ -11,8 +11,10 @@
 #include <linux/irq_work.h>
 #include <linux/marble_sa.h>
 #include <linux/rcupdate.h>
+#include <linux/refcount.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/workqueue.h>
 #include "walt.h"
 
 const struct marble_fbg_ops __rcu *walt_fbg_ops;
@@ -245,6 +247,7 @@ void marble_p1_stune_dequeue(struct rq *rq, struct task_struct *p)
  * hooks never take rq->__lock while holding wait_lock / hb->lock / proc->lock.
  */
 #define MSA_REFRESH_RING 32
+#define MSA_PUT_RING 512
 struct msa_refresh_cpu {
 	raw_spinlock_t lock;
 	struct irq_work work;
@@ -252,6 +255,52 @@ struct msa_refresh_cpu {
 	unsigned int head, tail;
 };
 static DEFINE_PER_CPU(struct msa_refresh_cpu, msa_refresh_q);
+
+static DEFINE_RAW_SPINLOCK(msa_put_lock);
+static struct task_struct *msa_put_ring[MSA_PUT_RING];
+static unsigned int msa_put_head, msa_put_tail;
+
+static void msa_put_work_fn(struct work_struct *work)
+{
+	unsigned long flags;
+	struct task_struct *p;
+
+	for (;;) {
+		raw_spin_lock_irqsave(&msa_put_lock, flags);
+		if (msa_put_head == msa_put_tail) {
+			raw_spin_unlock_irqrestore(&msa_put_lock, flags);
+			break;
+		}
+		p = msa_put_ring[msa_put_tail % MSA_PUT_RING];
+		msa_put_ring[msa_put_tail % MSA_PUT_RING] = NULL;
+		msa_put_tail++;
+		raw_spin_unlock_irqrestore(&msa_put_lock, flags);
+		if (p)
+			put_task_struct(p);
+	}
+}
+static DECLARE_WORK(msa_put_work, msa_put_work_fn);
+
+static void msa_put_task_from_irq(struct task_struct *p)
+{
+	unsigned long flags;
+	bool queued = false;
+
+	/* Fast path: task still has >= 2 references, safe to drop in irq_work. */
+	if (refcount_dec_not_one(&p->usage))
+		return;
+	raw_spin_lock_irqsave(&msa_put_lock, flags);
+	if (msa_put_head - msa_put_tail < MSA_PUT_RING) {
+		msa_put_ring[msa_put_head % MSA_PUT_RING] = p;
+		msa_put_head++;
+		queued = true;
+	}
+	raw_spin_unlock_irqrestore(&msa_put_lock, flags);
+	if (queued)
+		schedule_work(&msa_put_work);
+	else
+		WARN_ON_ONCE(1);
+}
 
 static void msa_refresh_irq_fn(struct irq_work *work)
 {
@@ -271,7 +320,7 @@ static void msa_refresh_irq_fn(struct irq_work *work)
 		raw_spin_unlock_irqrestore(&q->lock, flags);
 		if (p) {
 			marble_walt_sa_refresh(p);
-			put_task_struct(p);
+			msa_put_task_from_irq(p);
 		}
 	}
 }

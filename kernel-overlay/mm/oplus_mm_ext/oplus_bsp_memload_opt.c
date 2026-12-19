@@ -473,6 +473,15 @@ static void vh_folio_add_lru_folio_activate(void *unused, struct folio *folio,
 	atomic64_inc(&mglru_add_lru_bypass);
 }
 
+/*
+ * Called from android_vh_filemap_fault_pre_folio_locked (outside PTE lock and
+ * RCU read lock), so folio_activate() is safe here. Never register this on
+ * android_vh_filemap_folio_mapped (runs under vmf->ptl + rcu_read_lock) or
+ * deactivate_file_folio() on android_vh_folio_remove_rmap_ptes (runs under
+ * PTE spinlock): taking lruvec->lru_lock or calling folio_put() inside ptl
+ * causes ABBA lock inversion with vmscan/try_to_unmap. Cold-file cooling on
+ * unmap is handled safely outside ptl by patches/kernel/oplus-mglru-cool-unmap.patch.
+ */
 static void vh_filemap_fault_folio_activate(void *unused, struct folio *folio)
 {
 	if (!READ_ONCE(mglru_opt_enable) || !lru_gen_enabled() || !folio)
@@ -490,20 +499,21 @@ static void vh_filemap_fault_folio_activate(void *unused, struct folio *folio)
 	atomic64_inc(&mglru_activate_ok);
 }
 
-static void vh_folio_remove_rmap_ptes(void *unused, struct folio *folio)
+static void vh_filemap_folio_mapped_lockless(void *unused, struct folio *folio)
 {
-	if (!READ_ONCE(mglru_opt_enable) || !READ_ONCE(mglru_cool_unmap_enable))
+	if (!READ_ONCE(mglru_opt_enable) || !lru_gen_enabled() || !folio)
 		return;
-	if (!lru_gen_enabled() || !folio)
+	if (!lru_gen_in_fault() || (current->flags & PF_MEMALLOC))
 		return;
-	if (folio_test_anon(folio) || folio_mapped(folio) ||
-	    folio_test_unevictable(folio) || !folio_test_lru(folio))
+	if (folio_test_active(folio) || folio_test_unevictable(folio)) {
+		atomic64_inc(&mglru_activate_skip);
 		return;
-	if (!folio_try_get(folio))
-		return;
-	deactivate_file_folio(folio);
-	folio_put(folio);
-	atomic64_inc(&mglru_cool_unmap);
+	}
+	/* Under vmf->ptl + rcu_read_lock: only touch local fbatch, never lru_lock. */
+	if (!folio_test_lru(folio)) {
+		__lru_cache_activate_folio(folio);
+		atomic64_inc(&mglru_activate_ok);
+	}
 }
 
 /* ---------------- procfs interfaces ---------------- */
@@ -670,13 +680,9 @@ static int __init oplus_memload_opt_init(void)
 	if (ret)
 		goto err_mg1;
 	ret = register_trace_android_vh_filemap_folio_mapped(
-		vh_filemap_fault_folio_activate, NULL);
+		vh_filemap_folio_mapped_lockless, NULL);
 	if (ret)
 		goto err_mg2;
-	ret = register_trace_android_vh_folio_remove_rmap_ptes(
-		vh_folio_remove_rmap_ptes, NULL);
-	if (ret)
-		goto err_mg3;
 
 	if (!lru_gen_enabled()) {
 		do {
@@ -712,9 +718,6 @@ static int __init oplus_memload_opt_init(void)
 		look_around_enable, mapped_protect_enable);
 	return 0;
 
-err_mg3:
-	unregister_trace_android_vh_filemap_folio_mapped(
-		vh_filemap_fault_folio_activate, NULL);
 err_mg2:
 	unregister_trace_android_vh_filemap_fault_pre_folio_locked(
 		vh_filemap_fault_folio_activate, NULL);
@@ -771,10 +774,8 @@ static void __exit oplus_memload_opt_exit(void)
 
 	atomic_set(&mapcount_protect_ready, 0);
 
-	unregister_trace_android_vh_folio_remove_rmap_ptes(
-		vh_folio_remove_rmap_ptes, NULL);
 	unregister_trace_android_vh_filemap_folio_mapped(
-		vh_filemap_fault_folio_activate, NULL);
+		vh_filemap_folio_mapped_lockless, NULL);
 	unregister_trace_android_vh_filemap_fault_pre_folio_locked(
 		vh_filemap_fault_folio_activate, NULL);
 	unregister_trace_android_vh_folio_add_lru_folio_activate(

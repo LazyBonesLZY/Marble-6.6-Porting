@@ -78,7 +78,9 @@ enum ofb_stage {
 	BOOST_INSETS_ANIMATION_TIMEOUT, BOOST_TRAVERSAL_TIMEOUT,
 	BOOST_COMMIT_TIMEOUT, FRAME_BOOST_END, BOOST_FRAME_TIMEOUT,
 	BOOST_SET_RENDER_THREAD, BOOST_ADD_FRAME_TASK,
-	BOOST_MSG_TRANS_START = 214, BOOST_SF_EXECUTE = 216,
+	BOOST_MSG_TRANS_START = 214, BOOST_CLIENT_COMPOSITION = 215,
+	BOOST_SF_EXECUTE = 216, BOOST_RT_QBUF_END = 218,
+	BOOST_TD_APP_NOTIFY = 219,
 	BOOST_MOVE_FG_IMS = 400, BOOST_ADD_FRAME_TASK_IMS, BOOST_INPUT_START,
 	BOOST_STAGE_VSYNC_TO_INPUT = 501, BOOST_STAGE_INPUT,
 	BOOST_STAGE_ANIMATION, BOOST_STAGE_TRAVERSAL, BOOST_STAGE_DO_FRAME_END,
@@ -583,17 +585,25 @@ static int ofb_sf(struct ofb_ctrl_data *d, u64 now)
 	if (!fb_system() && d->pid != task_tgid_vnr(current) &&
 	    !(d->stage == BOOST_MSG_TRANS_START && g->ui && g->ui->pid == task_tgid(current)))
 		return -EPERM;
-	if (d->stage == BOOST_SF_EXECUTE && d->pid == d->tid) {
-		ret = ofb_bind(SF_FRAME_GROUP_ID, d->pid, 0);
-		return ret < 0 ? ret : 0;
-	}
-	if (!g->ui || (d->pid && pid_vnr(g->ui->pid) != d->pid))
-		return -ESRCH;
-	if (d->stage == BOOST_SF_EXECUTE)
+	if (d->stage == BOOST_SF_EXECUTE) {
+		if (d->pid == d->tid) {
+			ret = ofb_bind(SF_FRAME_GROUP_ID, d->pid, 0);
+			return ret < 0 ? ret : 0;
+		}
+		if (!g->ui || (d->pid && pid_vnr(g->ui->pid) != d->pid))
+			return -ESRCH;
 		return ofb_render(SF_FRAME_GROUP_ID, d->tid);
-	if (d->stage != BOOST_MSG_TRANS_START)
-		return -EOPNOTSUPP;
-	ofb_start(SF_FRAME_GROUP_ID, now);
+	}
+	if (d->stage == BOOST_MSG_TRANS_START) {
+		if (g->ui && (!d->pid || pid_vnr(g->ui->pid) == d->pid))
+			ofb_start(SF_FRAME_GROUP_ID, now);
+		return 0;
+	}
+	/*
+	 * Match donor frame_ioctl.c: non-execution SF telemetry stages
+	 * (BOOST_CLIENT_COMPOSITION, BOOST_RT_QBUF_END, BOOST_TD_APP_NOTIFY,
+	 * etc.) succeed as no-ops instead of failing SurfaceFlinger ioctls.
+	 */
 	return 0;
 }
 

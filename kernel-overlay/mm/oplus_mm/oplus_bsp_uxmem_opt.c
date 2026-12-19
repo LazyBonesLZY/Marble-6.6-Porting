@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/gfp.h>
 #include <linux/highmem.h>
+#include <linux/irq_work.h>
 #include <linux/kthread.h>
 #include <linux/marble_mm_osvelte.h>
 #include <linux/marble_sa.h>
@@ -30,6 +31,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmstat.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 #include <trace/hooks/mm.h>
 #include "../internal.h"
 
@@ -71,7 +73,7 @@ static atomic_long_t ux_alloc_hits = ATOMIC_LONG_INIT(0);
 static atomic_long_t ux_alloc_fails = ATOMIC_LONG_INIT(0);
 static bool ux_pool_enabled;
 static bool fillthread_enabled = true;
-static struct per_cpu_pages __percpu *dma32_pcp_base;
+static struct per_cpu_pages __percpu *normal_pcp_base;
 static struct proc_dir_entry *ux_proc_entry;
 
 static bool enable = true;
@@ -113,8 +115,29 @@ static void wakeup_fillthread(void)
 {
 	if (!READ_ONCE(ux_pool_enabled) || !READ_ONCE(fillthread_enabled))
 		return;
-	atomic_set(&fill_flag, 1);
-	wake_up_interruptible(&fill_wq);
+	if (atomic_xchg(&fill_flag, 1) == 0)
+		wake_up_interruptible(&fill_wq);
+}
+
+static void ux_wake_work_fn(struct work_struct *work)
+{
+	wakeup_fillthread();
+}
+static DECLARE_WORK(ux_wake_work, ux_wake_work_fn);
+
+static void ux_wake_irq_fn(struct irq_work *work)
+{
+	if (READ_ONCE(ux_pool_enabled) && READ_ONCE(fillthread_enabled))
+		schedule_work(&ux_wake_work);
+}
+static DEFINE_IRQ_WORK(ux_wake_irq, ux_wake_irq_fn);
+
+static void wakeup_fillthread_deferred(void)
+{
+	if (!READ_ONCE(ux_pool_enabled) || !READ_ONCE(fillthread_enabled))
+		return;
+	if (atomic_read(&fill_flag) == 0)
+		irq_work_queue(&ux_wake_irq);
 }
 
 static void pool_add_page(struct ux_page_pool *pool, struct page *page, int mt)
@@ -127,7 +150,8 @@ static void pool_add_page(struct ux_page_pool *pool, struct page *page, int mt)
 	spin_unlock_irqrestore(&pool->lock, flags);
 }
 
-static struct page *pool_remove_page(struct ux_page_pool *pool, int mt)
+static struct page *pool_remove_page_ex(struct ux_page_pool *pool, int mt,
+					bool allow_fallback, bool defer_wake)
 {
 	struct page *page;
 	unsigned long flags;
@@ -135,7 +159,7 @@ static struct page *pool_remove_page(struct ux_page_pool *pool, int mt)
 
 	spin_lock_irqsave(&pool->lock, flags);
 	page = list_first_entry_or_null(&pool->items[mt], struct page, lru);
-	if (!page) {
+	if (!page && allow_fallback) {
 		mt = (mt + 1) % POOL_MT_SIZE;
 		page = list_first_entry_or_null(&pool->items[mt], struct page, lru);
 	}
@@ -147,9 +171,18 @@ static struct page *pool_remove_page(struct ux_page_pool *pool, int mt)
 		need_wake = true;
 	spin_unlock_irqrestore(&pool->lock, flags);
 
-	if (need_wake)
-		wakeup_fillthread();
+	if (need_wake) {
+		if (defer_wake)
+			wakeup_fillthread_deferred();
+		else
+			wakeup_fillthread();
+	}
 	return page;
+}
+
+static struct page *pool_remove_page(struct ux_page_pool *pool, int mt)
+{
+	return pool_remove_page_ex(pool, mt, true, false);
 }
 
 static int pool_fill_one(struct ux_page_pool *pool, int mt)
@@ -159,6 +192,12 @@ static int pool_fill_one(struct ux_page_pool *pool, int mt)
 	page = alloc_pages(pool->gfp_mask, pool->order);
 	if (!page)
 		return -ENOMEM;
+	/* Never cache non-ZONE_NORMAL (e.g. DMA32) or CMA pages. */
+	if (zone_idx(page_zone(page)) != ZONE_NORMAL ||
+	    is_migrate_cma_page(page)) {
+		__free_pages(page, pool->order);
+		return -ENOMEM;
+	}
 	pool_add_page(pool, page, mt);
 	return 0;
 }
@@ -225,7 +264,7 @@ static struct page *ux_alloc_from_pool(unsigned int order, int migratetype)
 
 	if (!READ_ONCE(ux_pool_enabled) || idx < 0 || migratetype >= POOL_MT_SIZE)
 		return NULL;
-	page = pool_remove_page(pools[idx], migratetype);
+	page = pool_remove_page_ex(pools[idx], migratetype, false, true);
 	if (page)
 		atomic_long_inc(&ux_alloc_hits);
 	else
@@ -239,7 +278,8 @@ static void vh_alloc_pages_reclaim_bypass(void *unused, gfp_t gfp_mask, int orde
 {
 	struct page *page;
 
-	if (*p_page || (gfp_mask & __GFP_DMA32) || order < 0 || order > (int)UXMEM_POOL_MAX_ORDER)
+	if (*p_page || (gfp_mask & (__GFP_DMA | __GFP_DMA32)) ||
+	    order < 0 || order > (int)UXMEM_POOL_MAX_ORDER)
 		return;
 	if (!current_is_key_task())
 		return;
@@ -329,17 +369,24 @@ static void vh_rmqueue_bulk_bypass(void *unused, unsigned int order,
 {
 	struct page *page;
 
-	if (order > UXMEM_POOL_MAX_ORDER || migratetype >= POOL_MT_SIZE)
+	/*
+	 * Runs under pcp->lock: never wake kthreads inline (lock inversion with
+	 * rq->lock), and restrict to order-0 exact migratetype ZONE_NORMAL pages.
+	 */
+	if (order != 0 || migratetype >= POOL_MT_SIZE || !READ_ONCE(ux_pool_enabled))
 		return;
-	if (dma32_pcp_base && pcp == this_cpu_ptr(dma32_pcp_base))
+	if (!normal_pcp_base || pcp != this_cpu_ptr(normal_pcp_base))
 		return;
 	if (!current_is_key_task())
 		return;
-	page = ux_alloc_from_pool(order, migratetype);
+	page = pool_remove_page_ex(pools[0], migratetype, false, true);
 	if (page) {
+		atomic_long_inc(&ux_alloc_hits);
 		set_page_count(page, 0);
 		list_add_tail(&page->pcp_list, list);
-		pcp->count += 1 << order;
+		pcp->count += 1;
+	} else {
+		atomic_long_inc(&ux_alloc_fails);
 	}
 }
 
@@ -472,8 +519,8 @@ static int __init marble_uxmem_init(void)
 	if (!enable)
 		return 0;
 
-	if (pgdat && populated_zone(&pgdat->node_zones[ZONE_DMA32]))
-		dma32_pcp_base = pgdat->node_zones[ZONE_DMA32].per_cpu_pageset;
+	if (pgdat && populated_zone(&pgdat->node_zones[ZONE_NORMAL]))
+		normal_pcp_base = pgdat->node_zones[ZONE_NORMAL].per_cpu_pageset;
 
 	for (i = 0; i < NUM_ORDERS; i++) {
 		pools[i] = kzalloc(sizeof(*pools[i]), GFP_KERNEL);
@@ -483,8 +530,9 @@ static int __init marble_uxmem_init(void)
 		}
 		spin_lock_init(&pools[i]->lock);
 		pools[i]->order = pool_orders[i];
-		pools[i]->gfp_mask = (GFP_HIGHUSER_MOVABLE | __GFP_NOWARN | __GFP_NORETRY) &
-				     ~__GFP_DIRECT_RECLAIM;
+		/* Match donor SM8850: GFP_HIGHUSER (non-MOVABLE) never touches CMA. */
+		pools[i]->gfp_mask = (GFP_HIGHUSER | __GFP_ZERO | __GFP_NOWARN |
+				      __GFP_NORETRY) & ~__GFP_RECLAIM;
 		for (j = 0; j < POOL_MT_SIZE; j++) {
 			INIT_LIST_HEAD(&pools[i]->items[j]);
 			pools[i]->high[j] = (pool_nr_pages[i] / POOL_MT_SIZE) >> pool_orders[i];
@@ -580,6 +628,8 @@ static void __exit marble_uxmem_exit(void)
 	unregister_trace_android_vh_free_unref_page_bypass(vh_free_unref_page_bypass, NULL);
 	unregister_trace_android_vh_alloc_pages_reclaim_bypass(vh_alloc_pages_reclaim_bypass, NULL);
 	tracepoint_synchronize_unregister();
+	irq_work_sync(&ux_wake_irq);
+	cancel_work_sync(&ux_wake_work);
 	if (fill_tsk) {
 		kthread_stop(fill_tsk);
 		fill_tsk = NULL;
