@@ -90,16 +90,37 @@ if (( ! offline_rootless )); then
         git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-dsi.patch"
         git -C modules apply "$repo/patches/drivers/marble-coloros-oplus-display-esd-status.patch"
         git -C modules apply "$repo/patches/drivers/marble-oplus-touch-game.patch"
+        git -C modules apply "$repo/patches/drivers/marble-devinfo-providers.patch"
     fi
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-02-alloc-adjust.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-03-kswapd.patch"
-git -C src apply "$repo/patches/kernel/marble-oplus-sched-assist.patch"
-git -C src apply "$repo/patches/kernel/marble-oplus-runtime-compat.patch"
-git -C src apply "$repo/patches/kernel/marble-oplus-fault-around-export.patch"
 cp "$repo/drivers/input/fingerprint/xiaomi_fingerprint.c" src/drivers/input/fingerprint/
+
+# WALT/UX are shared by both variants. Apply their prerequisites exactly once.
+git -C src apply "$repo/patches/kernel/oplus-walt-mvp-runnable-budget.patch"
+git -C src apply "$repo/patches/kernel/marble-walt-mvp-cooldown.patch"
+git -C src apply "$repo/patches/kernel/oplus-walt-sync-binder-ux.patch"
+git -C src apply "$repo/patches/kernel/oplus-marble-walt-binder-idle-legacy-ux.patch"
+git -C src apply "$repo/patches/kernel/oplus-marble-walt-cgroup-per-destination.patch"
+git -C src apply "$repo/patches/kernel/oplus-walt-newidle-mvp-tiebreak.patch"
+git -C src apply "$repo/patches/kernel/marble-walt-newidle-rt-source-retry.patch"
+git -C src apply "$repo/patches/kernel/marble-walt-pipeline-admission.patch"
+git -C src apply "$repo/patches/kernel/marble-walt-binder-late-sync-ux.patch"
+git -C src apply "$repo/patches/kernel/marble-walt-oplus-pipeline-retry.patch"
+git -C src apply "$repo/patches/kernel/marble-walt-manual-pipeline-eligible-slot.patch"
+git -C src apply "$repo/patches/kernel/marble-walt-mvp-empty-budget-epoch.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-net-wcc-channels.patch"
+git -C src apply "$repo/patches/kernel/marble-walt-binder-epoch-prime-vote.patch"
+git -C src apply "$repo/patches/kernel/marble-oplus-sched-assist.patch"
+# Overlay only new sources. Never overwrite a file from a changed base.
+while IFS= read -r -d '' path; do
+    target="src/${path#"$repo/kernel-overlay/"}"
+    [[ ! -e "$target" && ! -L "$target" ]] || fail "Overlay collision: $target"
+    install -D -m 0644 "$path" "$target"
+done < <(find "$repo/kernel-overlay" -type f -print0)
 case "$VARIANT" in
 nova)
     # The Nova variant builds the builtin-new branch. It is a single-unit
@@ -122,20 +143,11 @@ nova)
     test -f src/fs/susfs.c
     ;;
 rootless)
-    git -C src apply "$repo/patches/kernel/oplus-walt-mvp-runnable-budget.patch"
-    git -C src apply "$repo/patches/kernel/marble-walt-mvp-cooldown.patch"
-    git -C src apply "$repo/patches/kernel/oplus-walt-sync-binder-ux.patch"
-    git -C src apply "$repo/patches/kernel/oplus-marble-walt-binder-idle-legacy-ux.patch"
-    git -C src apply "$repo/patches/kernel/oplus-marble-walt-cgroup-per-destination.patch"
     git -C src apply "$repo/patches/kernel/oplus-marble-direct-slab-after-goal.patch"
     git -C src apply "$repo/patches/kernel/marble-oplus-madvise-pte-latency.patch"
     git -C src apply "$repo/patches/kernel/marble-oplus-psi-state-mask.patch"
     git -C src apply "$repo/patches/kernel/marble-oplus-swap-cache-reuse-folio.patch"
     git -C src apply "$repo/patches/kernel/marble-oplus-folio-read-completion.patch"
-    git -C src apply "$repo/patches/kernel/oplus-walt-newidle-mvp-tiebreak.patch"
-    git -C src apply "$repo/patches/kernel/marble-walt-newidle-rt-source-retry.patch"
-    git -C src apply "$repo/patches/kernel/marble-walt-pipeline-admission.patch"
-    git -C src apply "$repo/patches/kernel/marble-walt-binder-late-sync-ux.patch"
     git -C src apply "$repo/patches/kernel/marble-erofs-zstd-read.patch"
     git -C src apply "$repo/patches/kernel/marble-oplus-f2fs-small-dic.patch"
     git -C src apply "$repo/patches/kernel/marble-oplus-blkcg-ioprio-no-queue-data.patch"
@@ -149,12 +161,9 @@ rootless)
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-storage-block.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-telemetry.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-fcc.patch"
-    git -C src apply "$repo/patches/kernel/marble-walt-oplus-pipeline-retry.patch"
-    git -C src apply "$repo/patches/kernel/marble-walt-manual-pipeline-eligible-slot.patch"
     git -C src apply "$repo/patches/kernel/marble-mm-swap-out-skip-shadow.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-usb-cc-orientation.patch"
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-battery-gauge-voltage.patch"
-    git -C src apply "$repo/patches/kernel/marble-walt-mvp-empty-budget-epoch.patch"
     git -C src apply "$repo/patches/kernel/marble-f2fs-plain-casefold-exact-match.patch"
     git -C src apply "$repo/patches/kernel/marble-f2fs-last-readahead-bio-vector.patch"
     git -C src apply "$repo/patches/kernel/marble-vmstat-reuse-failed-cas.patch"
@@ -165,18 +174,22 @@ rootless)
     git -C src apply "$repo/patches/kernel/marble-coloros-oplus-healthinfo-cpu-info.patch"
     git -C src apply "$repo/patches/kernel/marble-och-cpu-voltage.patch"
     git -C src apply "$repo/patches/kernel/marble-mm-validate-compaction-fast-min-target.patch"
-git -C src apply "$repo/patches/kernel/marble-oplus-net-gro-linear-head.patch"
-git -C src apply "$repo/patches/kernel/marble-oplus-net-tcp-rcvq.patch"
-git -C src apply "$repo/patches/kernel/marble-oplus-net-wcc-channels.patch"
-git -C src apply "$repo/patches/kernel/marble-oplus-fgio-01-bio-bfq.patch"
-git -C src apply "$repo/patches/kernel/marble-oplus-fgio-02-verity-workqueues.patch"
-git -C src apply "$repo/patches/kernel/marble-oplus-fgio-03-loop-reads.patch"
-git -C src apply "$repo/patches/kernel/marble-oplus-chg-wired-event.patch"
-    git -C src apply "$repo/patches/kernel/marble-walt-binder-epoch-prime-vote.patch"
+    git -C src apply "$repo/patches/kernel/marble-oplus-net-gro-linear-head.patch"
+    git -C src apply "$repo/patches/kernel/marble-oplus-net-tcp-rcvq.patch"
+    git -C src apply "$repo/patches/kernel/marble-oplus-fgio-01-bio-bfq.patch"
+    git -C src apply "$repo/patches/kernel/marble-oplus-fgio-02-verity-workqueues.patch"
+    git -C src apply "$repo/patches/kernel/marble-oplus-fgio-03-loop-reads.patch"
+    git -C src apply "$repo/patches/kernel/marble-oplus-chg-wired-event.patch"
+    git -C src apply "$repo/patches/kernel/marble-devinfo-providers.patch"
     ;;
 *) exit 2 ;;
 esac
+git -C src apply "$repo/patches/kernel/marble-mm-fault-control.patch"
+git -C src apply "$repo/patches/kernel/marble-hans-hooks.patch"
 cp "$repo/config/kernels/abi_symbollist.raw" src/
+if [ "$VARIANT" = rootless ]; then
+    cat "$repo/config/kernels/marble-devinfo-providers.symbols" >> src/abi_symbollist.raw
+fi
 mkdir out
 fragments=("$repo/config/kernels/$VARIANT.config" "$repo/config/kernels/marble66-thin.fragment")
 if [ "$VARIANT" = nova ]; then

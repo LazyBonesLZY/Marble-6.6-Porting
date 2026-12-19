@@ -1,0 +1,73 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Included only by WALT, after its native admission and topology helpers. */
+#ifdef CONFIG_MARBLE_SA_CORE
+static bool msa_group(struct task_struct *p, struct pid __rcu **slot)
+{
+	struct pid *id;
+	bool match;
+
+	rcu_read_lock();
+	id = rcu_dereference(*slot);
+	match = id && id == task_tgid(p);
+	rcu_read_unlock();
+	return match;
+}
+
+static bool msa_wake_idle(struct task_struct *p)
+{
+	struct walt_task_struct *wts = marble_sa_wts(p);
+	u32 scene, ux, im;
+	bool top;
+
+	if (!READ_ONCE(marble_sa.enabled) || !marble_sa_normal(p))
+		return false;
+	if (!marble_sa_current(wts))
+		return marble_sa_timed_ux(wts) != 0;
+	im = READ_ONCE(wts->sa_im);
+	ux = marble_sa_system_ux(wts);
+	if (!ux && !im && !READ_ONCE(wts->sa_app_ux) && !READ_ONCE(wts->sa_app_im))
+		return false;
+	scene = READ_ONCE(marble_sa.scene);
+	top = task_in_related_thread_group(p) || msa_group(p, &marble_sa.top);
+	/* App hints are local to foreground/audio groups and never create MVP. */
+	if (READ_ONCE(marble_sa.audio_enable) &&
+	    task_util(p) <= READ_ONCE(marble_sa.audio_threshold) &&
+	    ((im & MSA_AUDIO) || ((READ_ONCE(wts->sa_app_im) & MSA_AUDIO) &&
+	     (top || msa_group(p, &marble_sa.audio)))))
+		return true;
+	if (top && (READ_ONCE(wts->sa_app_ux) & MSA_TYPES))
+		return true;
+	if ((scene & MSA_CAMERA) && ((ux & MSA_LISTPICK) || (im & BIT(5))))
+		return true;
+	if ((scene & (MSA_ANIM | MSA_ANIM_START | MSA_SLIDE | MSA_LAUNCHER_SI)) &&
+	    (im & (BIT(1) | BIT(3) | BIT(8) | BIT(18))))
+		return true;
+	if (top && (scene & (MSA_LAUNCH | MSA_INPUT)) &&
+	    ((ux & (MSA_HEAVY | MSA_ANIMATOR)) || (im & (BIT(4) | BIT(18)))))
+		return true;
+	return (ux & (MSA_LIGHT | MSA_ANIMATOR)) ||
+	       ((ux & MSA_TYPES) && (ux >> 24) >= 5);
+}
+
+/* A preference, never an affinity change or an unconditional migration. */
+static int msa_pipeline_idle_cpu(struct task_struct *p, struct find_best_target_env *env)
+{
+	struct walt_task_struct *wts = marble_sa_wts(p);
+	int cpu;
+
+	if (!READ_ONCE(marble_sa.enabled) || !marble_sa_current(wts) || !READ_ONCE(wts->sa_pipe))
+		return -1;
+	cpu = ((READ_ONCE(wts->sa_pipe) >> 8) & 0xff) - 1;
+	if (cpu < 0 || cpu >= nr_cpu_ids || cpu >= WALT_NR_CPUS ||
+	    !marble_sa_normal(p) || is_migration_disabled(p) ||
+	    walt_pipeline_low_latency_task(p) || env->strict_max ||
+	    !cpumask_test_cpu(cpu, p->cpus_ptr) || !cpu_online(cpu) ||
+	    cpu_partial_halted(cpu) || !available_idle_cpu(cpu) ||
+	    capacity_orig_of(cpu) < capacity_orig_of(env->start_cpu) ||
+	    !task_fits_max(p, cpu) || __cpu_overutilized(cpu, uclamp_task_util(p)) ||
+	    walt_should_reject_fbt_cpu(&per_cpu(walt_rq, cpu), p, cpu,
+				       env->order_index, env))
+		return -1;
+	return cpu;
+}
+#endif

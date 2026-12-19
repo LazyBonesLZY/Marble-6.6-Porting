@@ -1,47 +1,31 @@
-# Marble OPlus sched_assist / game / frame 控制层
+# Marble 6.6：ColorOS 调度与帧控
 
-本批把 SM8850 sched_assist 的用户态控制 ABI 接到 Marble 原生 WALT，而不是再引入一套调度器。
-原生 WALT 继续负责 CPU 选择、MVP 时间片、Binder、热暂停、亲和性和 RT/DL；OPlus 控制层只负责
-给任务设置受权限保护的 UX / pipeline intent，最终仍经过 WALT 的现有候选校验。
+`kernel-overlay/` 存放新增源码；`marble-oplus-sched-assist.patch` 只在 WALT 内接线。
+两个变体均保留原生 WALT、CPU 亲和性和热限制。不提供 HMBird，旧版本用于占位的
+`oplus_hmbird`、`oplus_cfb`、`oplus_game` 别名已撤下。
 
-## 接口
+## 装载与控制
 
-- `/proc/oplus_scheduler/sched_assist/`
-  - `sched_assist_enabled`
-  - `sched_assist_scene`
-  - `ux_task` / `ux_task_app`
-  - `im_flag` / `im_flag_app`
-  - `sched_impt_task`
-  - `pipeline_pids_cpus`
-- `/proc/oplus_frame_boost/ctrl`
-- `/proc/oplus_frame_boost/info`
-- `/proc/oplus_game/game_opt`
-- `/proc/oplus_game/enable`
-- `/proc/oplus_hmbird/enable`
-- `/proc/oplus_hmbird/property`
-- `/proc/oplus_cfb/boost`
+编译和 early 归档不等于加载。制作 vendor_boot 时保留原加载顺序，在 sched-walt.ko
+之后按依赖加载 oplus_bsp_sched_assist.ko，再加载 oplus_bsp_frame_boost.ko 和
+oplus_bsp_game_opt.ko。storage_log.ko、oplus_hans.ko 独立加载。需实际底包的
+modules.load、depmod 和 SELinux 规则配合；不要和原底包同名模块重复加载。
 
-系统控制入口要求 root/system；`*_app` 只允许应用操作自己的线程组。无效 PID、内核线程、跨 UID
-和越过 Marble CPU 数量的 pipeline 请求都会失败。
+- `/proc/oplus_scheduler/sched_assist`：UX、IM、场景、重要进程、audio 子目录和六槽
+  pipeline。系统标签可申请 WALT MVP，应用请求限自身线程组，不赋予前台 I/O 身份。
+- `/proc/oplus_cpu/ua_ctrl`、`/proc/oplus_frame_boost/{ctrl,sys_ctrl,info}`：UAD、帧组和
+  CFBT 事件。和游戏模块分开计时、撤销。仅实现源码中的命令子集。
+- `/proc/game_opt`：系统先设置 `game_pid`（进程组长），可用 `rt_info` 指定同组单个
+  渲染线程。`frame_sync/sync_ctrl` 用 0xdf ioctl 传帧事件，`produce/consume/tl_pred`
+  读最近的对应事件。`frame_load_track/flt_enable` 打开后以线程 CPU 时间差计算忙时和
+  归一化负载，`std_window_size` 为纳秒。只统计选中线程，不假装覆盖整组或每个簇。
+- `task_boost/htb_enable` 与 `early_detect/ed_enable` 默认关闭，`htb_strategy` 为 0
+  时逐帧申请、1 时仅迟帧。QoS 以 CPU:kHz 配置，受真实 OPP、当前上限和短时租约限制，
+  未配置不投票。清除 game_pid、匹配消费或超时会撤销。`/proc/oplus_freqreq_monitor`
+  监测实际 QoS 请求。`/proc/task_info`、`/proc/oplus_locking` 由 WALT 提供。
+- `/proc/storage/buf_log` 仅记录采样时刻、CPU、操作和完成字节数；默认关闭，写 1/0 或
+  clear。HANS 仅上报事件，冻结决策由用户态负责。
+- `/proc/oplus_mem/fault_around` 控制文件缺页邻页映射，与 MGLRU 预读分开；0 单页，
+  1 继承内核设置，其他有效值是二次幂页数，上限 256 KiB。默认继承。
 
-## 行为边界
-
-- UX 状态进入 WALT 的现有低延迟/MVP admission，不直接改 `cpus_allowed`、频率、RT 优先级或 thermal mask。
-- pipeline / game 目标必须经过 affinity、online、partial-halt、capacity、overutilized 和已有 WALT
-  候选检查；无合法候选时回到原生 WALT。
-- frame/CFBT 将任务映射为已有 WALT UX 等级，并由原有 MVP 预算限制执行时长。
-- HMBird 接口在 Marble 上复用 WALT 的有界 pipeline intent；没有伪造 SM8850 专用 SCHED_CLASS_EXT、
-  BPF scheduler class 或 HMBird 专用硬件参数。
-
-## 构建
-
-`CONFIG_OPLUS_FEATURE_SCHED_ASSIST=m` 由 `marble-cos.fragment` 打开，模块名为
-`oplus_bsp_sched_assist.ko`。内核和模块共享 `CONFIG_MARBLE_SA_CORE` 的小型 ABI，前台 I/O、
-frame/game 控制不会依赖未加载模块的符号。
-
-## 限制
-
-SM8850 的完整 sched_assist 还包含和其 Android common 绑定的 OPlus CFS timeline、HMBird
-SCHED_CLASS_EXT 和 proprietary frame service。Marble 6.6 没有这些宿主 ABI，因此本批移植的是
-真实节点、权限和可由 WALT 证明的行为，不复制 donor 的 kprobe 偏移、CPU 编号、功耗参数或第二套
-调度器。完整 Image、模块签名和真机写节点验收仍需 CI/设备回归。
+此处的 6.6 代码未在运行 5.10 的设备上验证。不要从对象编译结果推断已加载或帧率收益。

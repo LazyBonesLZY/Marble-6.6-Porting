@@ -86,6 +86,9 @@ if variant == "rootless":
     if ufs_module in required:
         raise ValueError("Unexpected duplicate UFS metrics module")
     required.add(ufs_module)
+controls = ["oplus_bsp_sched_assist.ko", "oplus_bsp_frame_boost.ko",
+            "oplus_bsp_game_opt.ko", "storage_log.ko", "oplus_hans.ko"]
+required.update(controls)
 names = set()
 modules = []
 rows = []
@@ -96,6 +99,8 @@ for group, folder in [("kernel", out), ("external", root / "modules")]:
             raise ValueError(mod)
         if mod.name in names:
             raise ValueError(f"Duplicated module name: {mod.name}")
+        if mod.name in controls and mod != out / "kernel/sched/walt" / mod.name:
+            raise ValueError(f"Expected in-tree ColorOS module: {mod}")
         if mod.name == ufs_module and mod != out / "drivers/ufs/core" / ufs_module:
             raise ValueError(f"UFS metrics must be the in-tree module: {mod}")
         names.add(mod.name)
@@ -147,6 +152,7 @@ if len(set(early)) != 86 or len(early) != 86:
     raise ValueError("Invalid historical early module manifest")
 if variant == "rootless":
     early.append(f"lib/modules/{ufs_module}")
+early.extend(f"lib/modules/{name}" for name in controls)
 wifi = by_name["qca_cld3_qca6490.ko"]
 print("Signed Wi-Fi bytes:", wifi.stat().st_size)
 if not 10_000_000 < wifi.stat().st_size < 20_000_000:

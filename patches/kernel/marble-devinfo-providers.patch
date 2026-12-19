@@ -1,0 +1,480 @@
+diff --git a/drivers/misc/hwid/hwid.c b/drivers/misc/hwid/hwid.c
+index ff085f3..e24299c 100644
+--- a/drivers/misc/hwid/hwid.c
++++ b/drivers/misc/hwid/hwid.c
+@@ -5,7 +5,9 @@
+  * SPDX-License-Identifier: GPL-2.0
+  */
+ 
++#include <linux/marble_devinfo.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ 
+ #include "hwid.h"
+ 
+@@ -60,5 +62,49 @@ uint32_t get_hw_version_build(void)
+ }
+ EXPORT_SYMBOL(get_hw_version_build);
+ 
++#ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
++static struct proc_dir_entry *mainboard_entry;
++static char board_version[80];
++
++static int marble_mainboard_show(struct seq_file *m, void *unused)
++{
++	marble_devinfo_print(m, board_version, NULL, NULL);
++	return 0;
++}
++
++static int __init marble_hwid_init(void)
++{
++	u32 board[2];
++
++	/* Neither module parameter is guaranteed on a stock boot. The selected
++	 * overlay has its own board ID, not a substitute for the HW revision.
++	 */
++	if (project && hwid_value)
++		scnprintf(board_version, sizeof(board_version), "project=%u hwid=0x%08x",
++			  project, hwid_value);
++	else if (!of_property_read_u32_array(of_root, "xiaomi,miboard-id", board, 2) &&
++		 board[0])
++		scnprintf(board_version, sizeof(board_version), "miboard-id=0x%x 0x%x",
++			  board[0], board[1]);
++	else if (project)
++		scnprintf(board_version, sizeof(board_version), "project=%u", project);
++	else if (hwid_value)
++		scnprintf(board_version, sizeof(board_version), "hwid=0x%08x", hwid_value);
++	else
++		return 0;
++
++	mainboard_entry = marble_devinfo_register(MARBLE_DEVINFO_MAINBOARD,
++						  marble_mainboard_show, NULL);
++	return 0;
++}
++module_init(marble_hwid_init);
++
++static void __exit marble_hwid_exit(void)
++{
++	marble_devinfo_unregister(mainboard_entry);
++}
++module_exit(marble_hwid_exit);
++#endif
++
+ MODULE_AUTHOR("weixiaotian1@xiaomi.com");
+ MODULE_LICENSE("GPL v2");
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+index e9354a5..92301eb 100644
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -10,6 +10,7 @@
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/firmware.h>
++#include <linux/marble_devinfo.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+@@ -498,6 +499,10 @@ static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
+ 		return;
+ 	}
+ 	atomic_set(&bcdev->state, state);
++#ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
++	if (state == PMIC_GLINK_STATE_DOWN)
++		bcdev->devinfo_model[0] = '\0';
++#endif
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+ 	if (state == PMIC_GLINK_STATE_DOWN) {
+ 		bcdev->oplus_wired_seen = 0;
+@@ -643,6 +648,48 @@ static bool validate_message(struct battery_chg_dev *bcdev,
+ }
+ 
+ #define MODEL_DEBUG_BOARD	"Debug_Board"
++#ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
++/* Observe the same GLINK reply as POWER_SUPPLY_PROP_MODEL_NAME. Never
++ * initiate a transfer from procfs or mistake the gauge ID for a cell OEM.
++ */
++static void marble_battery_model(struct battery_chg_dev *bcdev,
++				 const struct battery_model_resp_msg *resp)
++{
++	const char *model = resp->model;
++	size_t len = strnlen(model, sizeof(resp->model));
++	size_t i;
++
++	if (resp->property_id != BATT_MODEL_NAME)
++		return;
++	for (i = 0; i < len; i++)
++		if (model[i] < ' ' || model[i] > '~')
++			break;
++
++	down_write(&bcdev->state_sem);
++	bcdev->devinfo_model[0] = '\0';
++	if (bcdev->initialized && atomic_read(&bcdev->state) == PMIC_GLINK_STATE_UP &&
++	    len && len < sizeof(resp->model) && i == len &&
++	    strcmp(model, MODEL_DEBUG_BOARD) && strcasecmp(model, "unknown") &&
++	    memchr_inv(model, ' ', len))
++		memcpy(bcdev->devinfo_model, model, len + 1);
++	up_write(&bcdev->state_sem);
++}
++
++static int marble_battery_show(struct seq_file *m, void *unused)
++{
++	struct battery_chg_dev *bcdev = m->private;
++	int ret = -ENODATA;
++
++	down_read(&bcdev->state_sem);
++	if (bcdev->devinfo_model[0]) {
++		marble_devinfo_print(m, bcdev->devinfo_model, NULL, NULL);
++		ret = 0;
++	}
++	up_read(&bcdev->state_sem);
++	return ret;
++}
++#endif
++
+ static void handle_message(struct battery_chg_dev *bcdev, void *data,
+ 				size_t len)
+ {
+@@ -665,7 +712,10 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
+ 
+ 		/* Handle model response uniquely as it's a string */
+ 		if (pst->model && len == sizeof(*model_resp_msg)) {
+-			memcpy(pst->model, model_resp_msg->model, MAX_STR_LEN);
++#ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
++			marble_battery_model(bcdev, model_resp_msg);
++#endif
++			strscpy(pst->model, model_resp_msg->model, MAX_STR_LEN);
+ 			ack_set = true;
+ 			bcdev->debug_battery_detected = !strcmp(pst->model,
+ 					MODEL_DEBUG_BOARD);
+@@ -3779,6 +3829,10 @@ static int battery_chg_probe(struct platform_device *pdev)
+ #endif /* !CONFIG_MI_CHARGER_M81 */
+ 
+ 	oplus_battery_register(bcdev);
++#ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
++	bcdev->model_entry = marble_devinfo_register(MARBLE_DEVINFO_BATTERY,
++						     marble_battery_show, bcdev);
++#endif
+ 	return 0;
+ error:
+ 	down_write(&bcdev->state_sem);
+@@ -3804,6 +3858,9 @@ static int battery_chg_remove(struct platform_device *pdev)
+ {
+ 	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
+ 
++#ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
++	marble_devinfo_unregister(bcdev->model_entry);
++#endif
+ 	oplus_battery_unregister(bcdev);
+ 	down_write(&bcdev->state_sem);
+ 	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
+diff --git a/drivers/power/supply/qti_battery_charger.h b/drivers/power/supply/qti_battery_charger.h
+index 75e9a6a..f0c9cc0 100644
+--- a/drivers/power/supply/qti_battery_charger.h
++++ b/drivers/power/supply/qti_battery_charger.h
+@@ -584,6 +584,10 @@ struct battery_chg_match_data {
+ };
+ 
+ struct battery_chg_dev {
++#ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
++	struct proc_dir_entry		*model_entry;
++	char				devinfo_model[MAX_STR_LEN]; /* state_sem */
++#endif
+ 	struct device			*dev;
+ 	struct class			battery_class;
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+diff --git a/drivers/ufs/core/Kconfig b/drivers/ufs/core/Kconfig
+index 410f63f..95ce3fd 100644
+--- a/drivers/ufs/core/Kconfig
++++ b/drivers/ufs/core/Kconfig
+@@ -61,9 +61,11 @@ config OPLUS_FEATURE_STORAGE_IO_METRICS
+ 	  debugging, writable controls or dump functionality.
+ 
+ config MARBLE_OPLUS_UFS_DEVINFO
+-	bool "Marble ColorOS UFS identity compatibility"
++	bool "Marble ColorOS device identity compatibility"
+ 	depends on SCSI_UFSHCD=y && PROC_FS
+ 	help
+ 	  Provide the ColorOS read-only /proc/devinfo/ufs and ufs_version
+ 	  identity files from the already-probed UFS SCSI INQUIRY fields.
+-	  No device command, serial number, or control is added.
++	  Also share that directory with the Marble display, touch, battery
++	  and board providers while bound. No device command, serial number
++	  or control is added.
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 9475178..eef96fc 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -21,8 +21,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
+ #ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
+-#include <linux/proc_fs.h>
+-#include <linux/seq_file.h>
++#include <linux/marble_devinfo.h>
+ #endif
+ #include <linux/regulator/consumer.h>
+ #include <linux/sched/clock.h>
+@@ -5252,7 +5251,7 @@ struct oplus_ufs_devinfo {
+ static DEFINE_MUTEX(oplus_ufs_identity_lock);
+ static DEFINE_MUTEX(oplus_ufs_proc_lock);
+ static LIST_HEAD(oplus_ufs_identities);
+-static struct proc_dir_entry *oplus_ufs_devinfo_parent;
++static struct proc_dir_entry *oplus_ufs_model, *oplus_ufs_revision;
+ 
+ static int oplus_ufs_devinfo_show(struct seq_file *m, bool firmware)
+ {
+@@ -5282,8 +5281,7 @@ static int oplus_ufs_devinfo_show(struct seq_file *m, bool firmware)
+ 	memcpy(vendor, first->vendor, sizeof(vendor));
+ 	mutex_unlock(&oplus_ufs_identity_lock);
+ 
+-	seq_printf(m, "Device version:\t\t%s\n", value);
+-	seq_printf(m, "Device manufacture:\t\t%s\n", vendor);
++	marble_devinfo_print(m, value, vendor, NULL);
+ 	return 0;
+ }
+ 
+@@ -5297,27 +5295,27 @@ static int oplus_ufs_devinfo_revision(struct seq_file *m, void *unused)
+ 	return oplus_ufs_devinfo_show(m, true);
+ }
+ 
++/* Serialize first/last LUN separately from readers: proc_remove waits for
++ * show, which takes only oplus_ufs_identity_lock.
++ */
+ static bool oplus_ufs_devinfo_prepare(void)
+ {
+-	struct proc_dir_entry *parent;
+-	bool ready;
++	lockdep_assert_held(&oplus_ufs_proc_lock);
++	if (oplus_ufs_model)
++		return true;
+ 
+-	mutex_lock(&oplus_ufs_proc_lock);
+-	if (!oplus_ufs_devinfo_parent) {
+-		parent = proc_mkdir("devinfo", NULL);
+-		if (parent) {
+-			if (proc_create_single("ufs", 0444, parent,
+-					       oplus_ufs_devinfo_model) &&
+-			    proc_create_single("ufs_version", 0444, parent,
+-					       oplus_ufs_devinfo_revision))
+-				oplus_ufs_devinfo_parent = parent;
+-			else
+-				proc_remove(parent);
+-		}
++	oplus_ufs_model = marble_devinfo_register(MARBLE_DEVINFO_UFS,
++						  oplus_ufs_devinfo_model, NULL);
++	if (!oplus_ufs_model)
++		return false;
++	oplus_ufs_revision = marble_devinfo_register(MARBLE_DEVINFO_UFS_VERSION,
++						     oplus_ufs_devinfo_revision, NULL);
++	if (!oplus_ufs_revision) {
++		marble_devinfo_unregister(oplus_ufs_model);
++		oplus_ufs_model = NULL;
++		return false;
+ 	}
+-	ready = !!oplus_ufs_devinfo_parent;
+-	mutex_unlock(&oplus_ufs_proc_lock);
+-	return ready;
++	return true;
+ }
+ 
+ /* Invoke only after the SCSI layer has installed sanitized INQUIRY strings. */
+@@ -5335,7 +5333,9 @@ static void oplus_ufs_devinfo_note(struct scsi_device *sdev)
+ 	id = kzalloc(sizeof(*id), GFP_KERNEL | __GFP_NOWARN);
+ 	if (!id)
+ 		return;
++	mutex_lock(&oplus_ufs_proc_lock);
+ 	if (!oplus_ufs_devinfo_prepare()) {
++		mutex_unlock(&oplus_ufs_proc_lock);
+ 		kfree(id);
+ 		return;
+ 	}
+@@ -5351,28 +5351,39 @@ static void oplus_ufs_devinfo_note(struct scsi_device *sdev)
+ 		if (old->sdev == sdev) {
+ 			list_replace(&old->node, &id->node);
+ 			mutex_unlock(&oplus_ufs_identity_lock);
++			mutex_unlock(&oplus_ufs_proc_lock);
+ 			kfree(old);
+ 			return;
+ 		}
+ 	}
+ 	list_add_tail(&id->node, &oplus_ufs_identities);
+ 	mutex_unlock(&oplus_ufs_identity_lock);
++	mutex_unlock(&oplus_ufs_proc_lock);
+ }
+ 
+ static void oplus_ufs_devinfo_forget(struct scsi_device *sdev)
+ {
+ 	struct oplus_ufs_devinfo *id;
++	bool empty;
+ 
++	mutex_lock(&oplus_ufs_proc_lock);
+ 	mutex_lock(&oplus_ufs_identity_lock);
+ 	list_for_each_entry(id, &oplus_ufs_identities, node) {
+ 		if (id->sdev == sdev) {
+ 			list_del(&id->node);
+-			mutex_unlock(&oplus_ufs_identity_lock);
+ 			kfree(id);
+-			return;
++			break;
+ 		}
+ 	}
++	empty = list_empty(&oplus_ufs_identities);
+ 	mutex_unlock(&oplus_ufs_identity_lock);
++	if (empty && oplus_ufs_model) {
++		marble_devinfo_unregister(oplus_ufs_revision);
++		marble_devinfo_unregister(oplus_ufs_model);
++		oplus_ufs_revision = NULL;
++		oplus_ufs_model = NULL;
++	}
++	mutex_unlock(&oplus_ufs_proc_lock);
+ }
+ #else
+ static inline void oplus_ufs_devinfo_note(struct scsi_device *sdev) { }
+diff --git a/fs/proc/Makefile b/fs/proc/Makefile
+index bd08616..9fba22e 100644
+--- a/fs/proc/Makefile
++++ b/fs/proc/Makefile
+@@ -34,3 +34,4 @@ proc-$(CONFIG_PROC_VMCORE)	+= vmcore.o
+ proc-$(CONFIG_PRINTK)	+= kmsg.o
+ proc-$(CONFIG_PROC_PAGE_MONITOR)	+= page.o
+ proc-$(CONFIG_BOOT_CONFIG)	+= bootconfig.o
++proc-$(CONFIG_MARBLE_OPLUS_UFS_DEVINFO)	+= marble_devinfo.o
+diff --git a/fs/proc/marble_devinfo.c b/fs/proc/marble_devinfo.c
+new file mode 100644
+index 0000000..fec5bbd
+--- /dev/null
++++ b/fs/proc/marble_devinfo.c
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Single owner for the read-only ColorOS /proc/devinfo namespace. */
++#include <linux/export.h>
++#include <linux/marble_devinfo.h>
++#include <linux/mutex.h>
++#include <linux/proc_fs.h>
++
++static const char * const devinfo_names[] = {
++	[MARBLE_DEVINFO_UFS] = "ufs",
++	[MARBLE_DEVINFO_UFS_VERSION] = "ufs_version",
++	[MARBLE_DEVINFO_LCD] = "lcd",
++	[MARBLE_DEVINFO_TP] = "tp",
++	[MARBLE_DEVINFO_BATTERY] = "battery",
++	[MARBLE_DEVINFO_MAINBOARD] = "mainboard",
++	[MARBLE_DEVINFO_AUDIO_MAINBOARD] = "audio_mainboard",
++};
++static struct proc_dir_entry *devinfo_entries[ARRAY_SIZE(devinfo_names)];
++static struct proc_dir_entry *devinfo_root;
++static unsigned int devinfo_users;
++/* Namespace changes only. A show callback never takes this lock. */
++static DEFINE_MUTEX(devinfo_lock);
++
++static void devinfo_drop_empty_root(void)
++{
++	if (!devinfo_users) {
++		proc_remove(devinfo_root);
++		devinfo_root = NULL;
++	}
++}
++
++struct proc_dir_entry *marble_devinfo_register(enum marble_devinfo_id id,
++		int (*show)(struct seq_file *, void *), void *data)
++{
++	struct proc_dir_entry *entry = NULL;
++
++	if ((unsigned int)id >= ARRAY_SIZE(devinfo_names) || !show)
++		return NULL;
++
++	mutex_lock(&devinfo_lock);
++	if (devinfo_entries[id])
++		goto out;
++	if (!devinfo_root) {
++		devinfo_root = proc_mkdir("devinfo", NULL);
++		if (!devinfo_root)
++			goto out;
++	}
++	entry = proc_create_single_data(devinfo_names[id], 0444, devinfo_root, show, data);
++	if (entry) {
++		devinfo_entries[id] = entry;
++		devinfo_users++;
++	} else {
++		devinfo_drop_empty_root();
++	}
++out:
++	mutex_unlock(&devinfo_lock);
++	return entry;
++}
++EXPORT_SYMBOL_GPL(marble_devinfo_register);
++
++void marble_devinfo_unregister(struct proc_dir_entry *entry)
++{
++	unsigned int i;
++
++	if (!entry)
++		return;
++
++	mutex_lock(&devinfo_lock);
++	for (i = 0; i < ARRAY_SIZE(devinfo_entries); i++) {
++		if (devinfo_entries[i] != entry)
++			continue;
++		/* Non-permanent single_open: drain callbacks before module exit. */
++		proc_remove(entry);
++		devinfo_entries[i] = NULL;
++		devinfo_users--;
++		devinfo_drop_empty_root();
++		break;
++	}
++	mutex_unlock(&devinfo_lock);
++}
++EXPORT_SYMBOL_GPL(marble_devinfo_unregister);
+diff --git a/include/linux/marble_devinfo.h b/include/linux/marble_devinfo.h
+new file mode 100644
+index 0000000..edbdb99
+--- /dev/null
++++ b/include/linux/marble_devinfo.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_MARBLE_DEVINFO_H
++#define _LINUX_MARBLE_DEVINFO_H
++
++#include <linux/seq_file.h>
++
++struct proc_dir_entry;
++
++enum marble_devinfo_id {
++	MARBLE_DEVINFO_UFS,
++	MARBLE_DEVINFO_UFS_VERSION,
++	MARBLE_DEVINFO_LCD,
++	MARBLE_DEVINFO_TP,
++	MARBLE_DEVINFO_BATTERY,
++	MARBLE_DEVINFO_MAINBOARD,
++	MARBLE_DEVINFO_AUDIO_MAINBOARD,
++};
++
++/* Optional metadata only. NULL means unpublished; never fail native probe.
++ * Keep data and show alive until unregister returns. Never hold a lock
++ * needed by show across register/unregister (including rollback).
++ */
++#ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
++struct proc_dir_entry *marble_devinfo_register(enum marble_devinfo_id id,
++		int (*show)(struct seq_file *, void *), void *data);
++void marble_devinfo_unregister(struct proc_dir_entry *entry);
++#else
++static inline struct proc_dir_entry *marble_devinfo_register(enum marble_devinfo_id id,
++		int (*show)(struct seq_file *, void *), void *data)
++{
++	return NULL;
++}
++static inline void marble_devinfo_unregister(struct proc_dir_entry *entry) { }
++#endif
++
++/* The donor omits fields which the provider cannot identify. */
++static inline void marble_devinfo_print(struct seq_file *m, const char *version,
++					const char *manufacture, const char *fw_path)
++{
++	if (version && *version)
++		seq_printf(m, "Device version:\t\t%s\n", version);
++	if (manufacture && *manufacture)
++		seq_printf(m, "Device manufacture:\t\t%s\n", manufacture);
++	if (fw_path && *fw_path)
++		seq_printf(m, "Device fw_path:\t\t%s\n", fw_path);
++}
++#endif

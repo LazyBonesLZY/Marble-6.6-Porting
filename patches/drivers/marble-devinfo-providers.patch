@@ -1,0 +1,251 @@
+diff --git a/qcom/opensource/audio-kernel/asoc/waipio.c b/qcom/opensource/audio-kernel/asoc/waipio.c
+index 3050670..d928101 100644
+--- a/qcom/opensource/audio-kernel/asoc/waipio.c
++++ b/qcom/opensource/audio-kernel/asoc/waipio.c
+@@ -11,6 +11,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ #include <linux/io.h>
++#include <linux/marble_devinfo.h>
+ #include <linux/module.h>
+ #include <linux/input.h>
+ #include <linux/of_device.h>
+@@ -82,6 +83,7 @@
+ #define MAX_NAME_LEN	40
+ 
+ struct msm_asoc_mach_data {
++	struct proc_dir_entry *audio_mainboard;
+ 	struct snd_info_entry *codec_root;
+ 	struct msm_common_pdata *common_pdata;
+ 	int usbc_en2_gpio; /* used by gpio driver API */
+@@ -2348,6 +2350,13 @@ parse:
+ 	return ret;
+ }
+ 
++static int marble_audio_mainboard_show(struct seq_file *m, void *unused)
++{
++	/* Report the selected machine, not an unmeasured OPlus RF match. */
++	marble_devinfo_print(m, m->private, NULL, NULL);
++	return 0;
++}
++
+ static int msm_asoc_machine_probe(struct platform_device *pdev)
+ {
+ 	struct snd_soc_card *card = NULL;
+@@ -2504,6 +2513,10 @@ static int msm_asoc_machine_probe(struct platform_device *pdev)
+ 	dev_info(&pdev->dev, "%s: setting snd_card to ONLINE\n", __func__);
+ 	snd_card_set_card_status(SND_CARD_STATUS_ONLINE);
+ 
++	if (card->name && *card->name && card == &snd_soc_card_waipio_msm)
++		pdata->audio_mainboard = marble_devinfo_register(MARBLE_DEVINFO_AUDIO_MAINBOARD,
++								  marble_audio_mainboard_show,
++								  (void *)card->name);
+ 	return 0;
+ err:
+ 	devm_kfree(&pdev->dev, pdata);
+@@ -2534,8 +2547,10 @@ static int msm_asoc_machine_remove(struct platform_device *pdev)
+ 	if (card)
+ 		pdata = snd_soc_card_get_drvdata(card);
+ 
+-	if (pdata)
++	if (pdata) {
++		marble_devinfo_unregister(pdata->audio_mainboard);
+ 		common_pdata = pdata->common_pdata;
++	}
+ 
+ 	msm_common_snd_deinit(common_pdata);
+ 	snd_event_master_deregister(&pdev->dev);
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+index 0ccd010..82f10ac 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+@@ -3,6 +3,7 @@
+  * Read-only ColorOS display metadata on the existing Marble DSI provider.
+  */
+ #include <linux/kobject.h>
++#include <linux/marble_devinfo.h>
+ #include <linux/mutex.h>
+ #include <linux/spinlock.h>
+ #include <linux/sysfs.h>
+@@ -27,6 +28,7 @@ struct marble_oplus_timing {
+ static DEFINE_MUTEX(oplus_display_lifecycle);
+ static DEFINE_SPINLOCK(oplus_display_state_lock);
+ static struct kobject *oplus_display_kobj;
++static struct proc_dir_entry *oplus_lcd_entry;
+ static struct dsi_display *oplus_primary;
+ static struct dsi_display *oplus_secondary;
+ /* Identity only: neither the read path nor teardown dereferences it. */
+@@ -156,10 +158,22 @@ static const struct attribute_group oplus_display_group = {
+ 	.attrs = oplus_display_attrs,
+ };
+ 
++/* Use the boot-selected DT node just like Xiaomi panel_info, not the
++ * fallback panel label. No DSI I/O or display locks during proc reads.
++ */
++static int marble_lcd_show(struct seq_file *m, void *unused)
++{
++	const char *name = m->private;
++
++	marble_devinfo_print(m, name, NULL, NULL);
++	return 0;
++}
++
+ void marble_oplus_display_bind(struct dsi_display *display)
+ {
+ 	unsigned long flags;
+ 	struct kobject *kobj;
++	const char *name;
+ 	bool primary;
+ 	int ret;
+ 
+@@ -196,6 +210,14 @@ void marble_oplus_display_bind(struct dsi_display *display)
+ 	oplus_primary = display;
+ 	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
+ 	oplus_display_kobj = kobj;
++
++	if (!display->fw && !display->panel->host_config.ext_bridge_mode) {
++		name = strrchr(display->panel_node->name, ',');
++		name = name ? name + 1 : display->panel_node->name;
++		if (*name)
++			oplus_lcd_entry = marble_devinfo_register(MARBLE_DEVINFO_LCD,
++								  marble_lcd_show, (void *)name);
++	}
+ done:
+ 	mutex_unlock(&oplus_display_lifecycle);
+ }
+@@ -219,6 +241,8 @@ void marble_oplus_display_unbind(struct dsi_display *display)
+ 	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
+ 
+ 	if (kobj) {
++		marble_devinfo_unregister(oplus_lcd_entry);
++		oplus_lcd_entry = NULL;
+ 		sysfs_remove_group(kobj, &oplus_display_group);
+ 		kobject_put(kobj);
+ 	}
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+index 6cc0769..e6ba26d 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -15,6 +15,7 @@
+   * General Public License for more details.
+   *
+   */
++#include <linux/marble_devinfo.h>
+ #include <linux/version.h>
+ #include <linux/fs.h>
+ #include <linux/proc_fs.h>
+@@ -360,6 +361,54 @@ static ssize_t chip_info_show(struct device  *dev,
+ 	return cnt;
+ }
+ 
++/* Never wake the controller for identity reads. Firmware update notifiers
++ * replace the last checksum-verified snapshot, or invalidate it on error.
++ */
++static int goodix_devinfo_show(struct seq_file *m, void *unused)
++{
++	struct goodix_ts_core *cd = m->private;
++	struct goodix_fw_version fw;
++	char version[sizeof(fw.patch_pid) + 1 + 2 * sizeof(fw.patch_vid) + 1];
++	const char *path = cd->board_data.fw_name;
++	size_t len, i;
++
++	mutex_lock(&cd->game.lock);
++	if (cd->game.updating) {
++		mutex_unlock(&cd->game.lock);
++		return -EAGAIN;
++	}
++	fw = cd->tp_version;
++	mutex_unlock(&cd->game.lock);
++
++	len = strnlen(fw.patch_pid, sizeof(fw.patch_pid));
++	if (!len || !memcmp(fw.patch_pid, "NOCODE", 6))
++		return -ENODATA;
++	for (i = 0; i < len; i++)
++		if (fw.patch_pid[i] < '!' || fw.patch_pid[i] > '~')
++			return -ENODATA;
++
++	scnprintf(version, sizeof(version), "%.*s_%*phN", (int)len, fw.patch_pid,
++		  (int)sizeof(fw.patch_vid), fw.patch_vid);
++	/* Do not advertise the driver's generic fallback request as DT data. */
++	if (!strcmp(path, TS_DEFAULT_FIRMWARE))
++		path = NULL;
++	marble_devinfo_print(m, version, "Goodix", path);
++	return 0;
++}
++
++static void goodix_devinfo_init(struct goodix_ts_core *cd)
++{
++	struct device_node *np = cd->bus->dev->of_node;
++
++	if (!IS_ENABLED(CONFIG_ARCH_QTI_VM) && !cd->qts_en &&
++	    cd->bus->bus_type == GOODIX_BUS_TYPE_SPI &&
++	    of_node_name_eq(np, "m16t-touch") &&
++	    of_device_is_compatible(np, "goodix,gt9916S") &&
++	    goodix_get_touch_type(np) == PRIMARY_TOUCH_IDX)
++		cd->tp_entry = marble_devinfo_register(MARBLE_DEVINFO_TP,
++						       goodix_devinfo_show, cd);
++}
++
+ /* Marble's GT9916 uses the Xiaomi game packet, not OPlus GT9916 opcode 0xc2.
+  * Pzqqt 5.10 goodix_set_game_work(): threshold 3, tolerance 2, stability 2,
+  * aim 2 and edge filter 2. Normal mode forces the second data byte to 0x80.
+@@ -2442,6 +2491,7 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
+ 	struct goodix_ts_core *cd = container_of(self,
+ 			struct goodix_ts_core, ts_notifier);
+ 	const struct goodix_ts_hw_ops *hw_ops = cd->hw_ops;
++	int ret;
+ 
+ 	if (cd->init_stage < CORE_INIT_STAGE2)
+ 		return 0;
+@@ -2456,10 +2506,15 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
+ 		break;
+ 	case NOTIFY_FWUPDATE_SUCCESS:
+ 	case NOTIFY_FWUPDATE_FAILED:
+-		if (hw_ops->read_version(cd, &cd->fw_version))
++		ret = hw_ops->read_version(cd, &cd->fw_version);
++		if (ret)
+ 			ts_info("failed read fw version info[ignore]");
+ 		hw_ops->irq_enable(cd, 1);
+ 		mutex_lock(&cd->game.lock);
++		if (ret)
++			memset(&cd->tp_version, 0, sizeof(cd->tp_version));
++		else
++			cd->tp_version = cd->fw_version;
+ 		cd->game.updating = false;
+ 		if (action == NOTIFY_FWUPDATE_SUCCESS)
+ 			goodix_game_restore(cd);
+@@ -2670,11 +2725,13 @@ skip_to_stage2_init:
+ 		ts_err("stage2 init failed");
+ 		goto uninit_fw;
+ 	}
++	cd->tp_version = cd->fw_version;
+ 	cd->init_stage = CORE_INIT_STAGE2;
+ 	if (cd->board_data.support_thp_fw) {
+ 		cd->hw_ops->set_coor_mode(cd);
+ 	}
+ 
++	goodix_devinfo_init(cd);
+ 	goodix_game_init(cd);
+ 	mutex_unlock(&goodix_later_init_tmutex);
+ 	complete(&cd->init_done);
+@@ -3123,6 +3180,7 @@ static int goodix_ts_remove(struct platform_device *pdev)
+ 
+ 	/* Don't race the asynchronous stage-2 publication or an open writer. */
+ 	wait_for_completion(&core_data->init_done);
++	marble_devinfo_unregister(core_data->tp_entry);
+ 	goodix_game_exit(core_data);
+ 	xiaomi_touch_deinit(core_data);
+ 	goodix_ts_unregister_notifier(&core_data->ts_notifier);
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+index ca9be75..8af8754 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+@@ -593,6 +593,8 @@ struct goodix_ts_core {
+ 	struct completion init_done;
+ 	struct mutex cmd_lock;
+ 	struct goodix_game_state game;
++	struct proc_dir_entry *tp_entry;
++	struct goodix_fw_version tp_version; /* game.lock, not live bus data */
+ };
+ 
+ /*

@@ -1,0 +1,692 @@
+diff --git a/mm/filemap.c b/mm/filemap.c
+index e2a6101..dc8ff06 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -54,6 +54,7 @@
+ #include <asm/pgalloc.h>
+ #include <asm/tlbflush.h>
+ #include "internal.h"
++#include "oplus_reclaim.h"
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/filemap.h>
+@@ -3369,6 +3370,7 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+ 	fpin = maybe_unlock_mmap_for_io(vmf, fpin);
+ 	{
+ 		unsigned int window = ra->ra_pages;
++		unsigned int limit = oplus_ra_limit();
+ 		pgoff_t offset = vmf->pgoff;
+ 
+ 		if (READ_ONCE(marble_pressure_readaround) && window > 1 &&
+@@ -3376,6 +3378,11 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
+ 		    global_zone_page_state(NR_FREE_PAGES) <
+ 		    READ_ONCE(totalreserve_pages))
+ 			window /= 2;
++		/* vmf->vma may be stale after dropping mmap_lock. */
++		if (limit && !(vm_flags & VM_HUGEPAGE) &&
++		    S_ISREG(file_inode(file)->i_mode) && !mapping_large_folio_support(mapping) &&
++		    !trace_android_vh_tune_mmap_readaround_enabled())
++			window = min(window, limit);
+ 		ra->start = offset - min_t(pgoff_t, offset, window / 2);
+ 		ra->size = window;
+ 		ra->async_size = window / 4;
+diff --git a/mm/madvise.c b/mm/madvise.c
+index 48fc73d..4fd3088 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -38,6 +38,7 @@
+ #include <asm/tlb.h>
+ 
+ #include "internal.h"
++#include "oplus_reclaim.h"
+ #include "swap.h"
+ 
+ #include <trace/hooks/madvise.h>
+@@ -1798,6 +1799,17 @@ SYSCALL_DEFINE5(process_madvise, int, pidfd, const struct iovec __user *, vec,
+ 		trace_android_vh_process_madvise_iter(task, behavior, &ret);
+ 		if (ret < 0)
+ 			break;
++#if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++		/* Recheck at each remote extent: an app can return to the foreground. */
++		if (mm != current->mm && (behavior == MADV_COLD || behavior == MADV_PAGEOUT)) {
++			unsigned int adj = READ_ONCE(oplus_process_reclaim_min_adj);
++
++			if (adj && (READ_ONCE(task->mm) != mm || !oplus_background_task(task, adj))) {
++				ret = -EAGAIN;
++				break;
++			}
++		}
++#endif
+ 		ret = do_madvise(mm, (unsigned long)iter_iov_addr(&iter),
+ 					iter_iov_len(&iter), behavior);
+ 		if (ret < 0)
+diff --git a/mm/memory.c b/mm/memory.c
+index 7ed9732..b6a1504 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -43,6 +43,7 @@
+ #include <linux/mm.h>
+ #include <linux/mm_inline.h>
+ #include <linux/sched/mm.h>
++#include <linux/sched/deadline.h>
+ #include <linux/sched/coredump.h>
+ #include <linux/sched/numa_balancing.h>
+ #include <linux/sched/task.h>
+@@ -98,6 +99,7 @@
+ 
+ #include "pgalloc-track.h"
+ #include "internal.h"
++#include "oplus_reclaim.h"
+ #include "swap.h"
+ 
+ #if defined(LAST_CPUPID_NOT_IN_PAGE_FLAGS) && !defined(CONFIG_COMPILE_TEST)
+@@ -5133,7 +5135,7 @@ static unsigned long fault_around_pages __read_mostly =
+ #ifdef CONFIG_DEBUG_FS
+ static int fault_around_bytes_get(void *data, u64 *val)
+ {
+-	*val = fault_around_pages << PAGE_SHIFT;
++	*val = READ_ONCE(fault_around_pages) << PAGE_SHIFT;
+ 	return 0;
+ }
+ 
+@@ -5150,7 +5152,8 @@ static int fault_around_bytes_set(void *data, u64 val)
+ 	 * The minimum value is 1 page, however this results in no fault-around
+ 	 * at all. See should_fault_around().
+ 	 */
+-	fault_around_pages = max(rounddown_pow_of_two(val) >> PAGE_SHIFT, 1UL);
++	val = max_t(u64, val >> PAGE_SHIFT, 1);
++	WRITE_ONCE(fault_around_pages, rounddown_pow_of_two(val));
+ 
+ 	return 0;
+ }
+@@ -5166,6 +5169,33 @@ static int __init fault_around_debugfs(void)
+ late_initcall(fault_around_debugfs);
+ #endif
+ 
++/* Keep the debugfs setting and vendor-owned window independent of proc writes. */
++static inline pgoff_t read_fault_around_pages(struct vm_fault *vmf)
++{
++	pgoff_t pages = READ_ONCE(fault_around_pages);
++#if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++	unsigned int override = READ_ONCE(oplus_fault_around);
++	struct vm_area_struct *vma = vmf->vma;
++	struct file *file = vma->vm_file;
++
++	if (likely(override == 1) || pages <= 1 || !file ||
++	    vma->vm_ops->map_pages != filemap_map_pages ||
++	    !S_ISREG(file_inode(file)->i_mode) || is_vm_hugetlb_page(vma) ||
++	    (vma->vm_flags & (VM_HUGEPAGE | VM_PFNMAP | VM_MIXEDMAP)) ||
++	    mapping_large_folio_support(file->f_mapping) ||
++	    rt_task(current) || dl_task(current) ||
++	    trace_android_rvh_do_read_fault_enabled() ||
++	    trace_android_vh_should_fault_around_enabled() ||
++	    trace_android_vh_do_fault_around_enabled())
++		return pages;
++
++	/* The native single-page path skips map_pages entirely. */
++	return override ?: 1;
++#else
++	return pages;
++#endif
++}
++
+ /*
+  * do_fault_around() tries to map few pages around the fault address. The hope
+  * is that the pages will be needed soon and this will lower the number of
+@@ -5186,9 +5216,8 @@ late_initcall(fault_around_debugfs);
+  * (and therefore to page order).  This way it's easier to guarantee
+  * that we don't cross page table boundaries.
+  */
+-static vm_fault_t do_fault_around(struct vm_fault *vmf)
++static vm_fault_t do_fault_around(struct vm_fault *vmf, pgoff_t nr_pages)
+ {
+-	pgoff_t nr_pages = READ_ONCE(fault_around_pages);
+ 	pgoff_t pte_off = pte_index(vmf->address);
+ 	/* The page offset of vmf->address within the VMA. */
+ 	pgoff_t vma_off = vmf->pgoff - vmf->vma->vm_pgoff;
+@@ -5204,6 +5233,9 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
+ 		return 0;
+ 
+ 	trace_android_vh_do_fault_around(vmf, &nr_pages);
++	/* ALIGN_DOWN requires a valid order, including after vendor tuning. */
++	if (unlikely(!is_power_of_2(nr_pages) || nr_pages > PTRS_PER_PTE))
++		return 0;
+ 
+ 	/* The PTE offset of the start address, clamped to the VMA. */
+ 	from_pte = max(ALIGN_DOWN(pte_off, nr_pages),
+@@ -5229,7 +5261,7 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
+ }
+ 
+ /* Return true if we should do read fault-around, false otherwise */
+-static inline bool should_fault_around(struct vm_fault *vmf)
++static inline bool should_fault_around(struct vm_fault *vmf, pgoff_t nr_pages)
+ {
+ 	bool should_around = true;
+ 	/* No ->map_pages?  No way to fault around... */
+@@ -5244,27 +5276,29 @@ static inline bool should_fault_around(struct vm_fault *vmf)
+ 		return false;
+ 
+ 	/* A single page implies no faulting 'around' at all. */
+-	return fault_around_pages > 1;
++	return nr_pages > 1;
+ }
+ 
+ static vm_fault_t do_read_fault(struct vm_fault *vmf)
+ {
+ 	vm_fault_t ret = 0;
+ 	struct folio *folio;
++	pgoff_t nr_pages;
+ 
+ 	trace_android_rvh_do_read_fault(vmf, &fault_around_pages);
++	nr_pages = read_fault_around_pages(vmf);
+ 
+ 	/*
+ 	 * Let's call ->map_pages() first and use ->fault() as fallback
+ 	 * if page by the offset is not ready to be mapped (cold cache or
+ 	 * something).
+ 	 */
+-	if (should_fault_around(vmf)) {
+-		ret = do_fault_around(vmf);
++	if (should_fault_around(vmf, nr_pages)) {
++		ret = do_fault_around(vmf, nr_pages);
+ 		if (ret)
+ 			return ret;
+ 	} else {
+-		trace_android_vh_do_read_fault(vmf, fault_around_pages);
++		trace_android_vh_do_read_fault(vmf, nr_pages);
+ 	}
+ 
+ 	ret = vmf_can_call_fault(vmf);
+diff --git a/mm/oplus_reclaim.c b/mm/oplus_reclaim.c
+index 84c9f43..7d53b87 100644
+--- a/mm/oplus_reclaim.c
++++ b/mm/oplus_reclaim.c
+@@ -4,17 +4,114 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/mm.h>
++#include <linux/memcontrol.h>
+ #include <linux/memory_hotplug.h>
++#include <linux/oom.h>
+ #include <linux/proc_fs.h>
++#include <linux/sched/cputime.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
+ #include <linux/security.h>
+ #include <linux/seq_file.h>
+ #include <linux/seqlock.h>
++#include <linux/sizes.h>
+ #include <linux/swap.h>
+ #include <linux/uaccess.h>
+ #include <linux/vmstat.h>
+ 
+ #include "oplus_reclaim.h"
+ 
++/* Do not add pressure to a protected subtree, even on a memory.low retry. */
++bool oplus_memcg_protected(struct mem_cgroup *memcg)
++{
++#ifdef CONFIG_MEMCG
++	if (mem_cgroup_disabled())
++		return false;
++	for (; memcg && !mem_cgroup_is_root(memcg); memcg = parent_mem_cgroup(memcg)) {
++		unsigned long min, low;
++
++		mem_cgroup_protection(NULL, memcg, &min, &low);
++		if (min || low || READ_ONCE(memcg->memory.min) || READ_ONCE(memcg->memory.low))
++			return true;
++	}
++#endif
++	return false;
++}
++
++bool oplus_background_task(struct task_struct *task, unsigned int min_adj)
++{
++	bool protected = false;
++
++	if ((READ_ONCE(task->flags) & (PF_KTHREAD | PF_USER_WORKER | PF_EXITING)) ||
++	    rt_task(task) || task_is_realtime(task) ||
++	    READ_ONCE(task->signal->oom_score_adj) < (int)min_adj)
++		return false;
++#ifdef CONFIG_MEMCG
++	rcu_read_lock();
++	protected = oplus_memcg_protected(mem_cgroup_from_task(task));
++	rcu_read_unlock();
++#endif
++	return !protected;
++}
++
++/* 0 disables speculative PTEs; 1 inherits the native/debugfs window. */
++unsigned int oplus_fault_around __read_mostly = 1;
++
++static int fault_around_show(struct seq_file *m, void *v)
++{
++	seq_printf(m, "%u\n", READ_ONCE(oplus_fault_around));
++	return 0;
++}
++
++static int fault_around_set(char *str)
++{
++	unsigned int pages;
++
++	if (kstrtouint(str, 10, &pages) || pages > PTRS_PER_PTE ||
++	    pages > SZ_256K / PAGE_SIZE || (pages && !is_power_of_2(pages)))
++		return -EINVAL;
++	WRITE_ONCE(oplus_fault_around, pages);
++	return 0;
++}
++
++unsigned int oplus_background_ra_pages __read_mostly;
++
++static int background_ra_show(struct seq_file *m, void *v)
++{
++	seq_printf(m, "%u\n", READ_ONCE(oplus_background_ra_pages));
++	return 0;
++}
++
++static int background_ra_set(char *str)
++{
++	unsigned int pages;
++
++	if (kstrtouint(str, 10, &pages) || pages > SZ_1M / PAGE_SIZE)
++		return -EINVAL;
++	WRITE_ONCE(oplus_background_ra_pages, pages);
++	return 0;
++}
++
++#ifdef CONFIG_ADVISE_SYSCALLS
++unsigned int oplus_process_reclaim_min_adj __read_mostly;
++
++static int reclaim_adj_show(struct seq_file *m, void *v)
++{
++	seq_printf(m, "%u\n", READ_ONCE(oplus_process_reclaim_min_adj));
++	return 0;
++}
++
++static int reclaim_adj_set(char *str)
++{
++	unsigned int adj;
++
++	if (kstrtouint(str, 10, &adj) || adj > OOM_SCORE_ADJ_MAX)
++		return -EINVAL;
++	WRITE_ONCE(oplus_process_reclaim_min_adj, adj);
++	return 0;
++}
++#endif
++
+ struct swap_tiers {
+ 	unsigned int weight[2];
+ 	unsigned int mib[2];
+@@ -107,7 +204,7 @@ static int para_set(char *str)
+ 	if (!str || kstrtouint(str, 0, &val) || val > MAX_SWAPPINESS)
+ 		return -EINVAL;
+ 	if (!strcmp(key, "vm_swappiness"))
+-		WRITE_ONCE(vm_swappiness, val);
++		WRITE_ONCE(sysctl_marble_kswapd_swappiness, val);
+ 	else if (!strcmp(key, "direct_swappiness"))
+ 		WRITE_ONCE(oplus_direct_swappiness, val);
+ 	else if (!strcmp(key, "swapd_swappiness"))
+@@ -133,13 +230,41 @@ static int alloc_adjust_set(char *str)
+ 	return 0;
+ }
+ 
++/* Count completed allocator slow paths eligible to wake kswapd, not wakes. */
++bool oplus_kswapd_debug __read_mostly;
++atomic64_t oplus_alloc_stats[NR_PAGE_ORDERS];
++
++static int debug_show(struct seq_file *m, void *v)
++{
++	int i;
++
++	if (!READ_ONCE(oplus_kswapd_debug)) {
++		seq_puts(m, "0\n");
++		return 0;
++	}
++	seq_puts(m, "order\t count\n");
++	for (i = 0; i < NR_PAGE_ORDERS; i++)
++		seq_printf(m, "%d\t %lld\n", i, atomic64_read(&oplus_alloc_stats[i]));
++	return 0;
++}
++
++static int debug_set(char *str)
++{
++	unsigned int val;
++
++	if (kstrtouint(str, 10, &val) || val > 1)
++		return -EINVAL;
++	WRITE_ONCE(oplus_kswapd_debug, !!val);
++	return 0;
++}
++
+ /* Keep a local start per invocation, never a shared start slot per order. */
+ atomic_t oplus_load_epoch = ATOMIC_INIT(0);
+ static atomic64_t order_ns[NR_PAGE_ORDERS];
+ 
+ void oplus_account_kswapd(unsigned int order, int epoch, u64 start)
+ {
+-	u64 end = READ_ONCE(current->stime);
++	u64 end = task_sched_runtime(current);
+ 
+ 	if (order < NR_PAGE_ORDERS && end > start &&
+ 	    epoch == atomic_read(&oplus_load_epoch))
+@@ -175,52 +300,68 @@ static int load_set(char *str)
+ 	return 0;
+ }
+ 
+-/* Marble is non-NUMA. Use the real node-0 task, not a comm or a cached PID. */
++/* Pin the actual node-0 thread, never a PID. kswapd_stop() can replace it. */
++static struct task_struct *get_kswapd_task(void)
++{
++	struct task_struct *task = NULL;
++	pg_data_t *pgdat;
++
++	get_online_mems();
++	if (node_state(0, N_MEMORY)) {
++		pgdat = NODE_DATA(0);
++		pgdat_kswapd_lock(pgdat);
++		if (pgdat->kswapd)
++			task = get_task_struct(pgdat->kswapd);
++		pgdat_kswapd_unlock(pgdat);
++	}
++	put_online_mems();
++	return task;
++}
++
+ static int kswapd_nice_show(struct seq_file *m, void *v)
+ {
+-	pg_data_t *pgdat = NODE_DATA(0);
+-
+-	if (!pgdat)
+-		return -ENODEV;
+-	pgdat_kswapd_lock(pgdat);
+-	if (pgdat->kswapd)
+-		seq_printf(m, "pid=%d nice=%d \n", task_pid_vnr(pgdat->kswapd),
+-			   task_nice(pgdat->kswapd));
+-	else
++	struct task_struct *task = get_kswapd_task();
++
++	if (!task) {
+ 		seq_puts(m, "pid=-1 nice=0 \n");
+-	pgdat_kswapd_unlock(pgdat);
++		return 0;
++	}
++	seq_printf(m, "pid=%d nice=%d \n", task_pid_vnr(task), task_nice(task));
++	put_task_struct(task);
+ 	return 0;
+ }
+ 
+ static int kswapd_nice_set(char *str)
+ {
+-	pg_data_t *pgdat = NODE_DATA(0);
+ 	struct task_struct *task;
+ 	int nice, ret;
+ 
+-	if (!capable(CAP_SYS_NICE))
+-		return -EPERM;
+ 	if (kstrtoint(str, 10, &nice) || nice < -3 || nice > 3)
+ 		return -EINVAL;
+-	if (!pgdat)
+-		return -ENODEV;
++	task = get_kswapd_task();
++	if (!task)
++		return -ESRCH;
+ 
+-	pgdat_kswapd_lock(pgdat);
+-	task = pgdat->kswapd;
+-	if (!task) {
++	/* No pgdat mutex across LSM or scheduler callbacks. */
++	ret = security_task_setnice(task, nice);
++	if (ret)
++		goto out;
++
++	/* kswapd_stop() requires the hotplug write lock. Recheck after the LSM. */
++	get_online_mems();
++	if (!(READ_ONCE(task->flags) & PF_KSWAPD) || !pid_alive(task)) {
+ 		ret = -ESRCH;
+-	} else if (READ_ONCE(task->policy) != SCHED_NORMAL ||
++	} else if (READ_ONCE(task->policy) != SCHED_NORMAL || rt_task(task) ||
+ 		   task_nice(task) < -3 || task_nice(task) > 3) {
+ 		ret = -EBUSY;
+ 	} else {
+-		ret = security_task_setnice(task, nice);
+-		if (!ret) {
+-			set_user_nice(task, nice);
+-			if (task_nice(task) != nice)
+-				ret = -EAGAIN;
+-		}
++		set_user_nice(task, nice);
++		if (task_nice(task) != nice)
++			ret = -EAGAIN;
+ 	}
+-	pgdat_kswapd_unlock(pgdat);
++	put_online_mems();
++out:
++	put_task_struct(task);
+ 	return ret;
+ }
+ 
+@@ -229,14 +370,22 @@ struct reclaim_control {
+ 	umode_t mode;
+ 	int (*show)(struct seq_file *m, void *v);
+ 	int (*set)(char *str);
++	int write_cap;
+ };
+ 
+ static struct reclaim_control controls[] = {
+-	{ "kswapd_nice", 0660, kswapd_nice_show, kswapd_nice_set },
+-	{ "kswapd_load_stat", 0660, load_show, load_set },
+-	{ "alloc_adjust_ctrl", 0660, alloc_adjust_show, alloc_adjust_set },
+-	{ "swappiness_para", 0644, para_show, para_set },
+-	{ "dynamic_swappiness", 0644, dynamic_show, dynamic_set },
++	{ "fault_around", 0660, fault_around_show, fault_around_set, CAP_SYS_ADMIN },
++	{ "background_ra_pages", 0644, background_ra_show, background_ra_set, CAP_SYS_ADMIN },
++#ifdef CONFIG_ADVISE_SYSCALLS
++	{ "process_reclaim_min_adj", 0644, reclaim_adj_show, reclaim_adj_set, CAP_SYS_ADMIN },
++#endif
++	{ "kswapd_nice", 0660, kswapd_nice_show, kswapd_nice_set, CAP_SYS_NICE },
++	{ "kswapd_debug", 0660, debug_show, debug_set, CAP_SYS_ADMIN },
++	{ "swappiness_para", 0644, para_show, para_set, CAP_SYS_ADMIN },
++	{ "dynamic_swappiness", 0644, dynamic_show, dynamic_set, CAP_SYS_ADMIN },
++	/* Android init delegates just these two nodes to the system group. */
++	{ "kswapd_load_stat", 0660, load_show, load_set, -1 },
++	{ "alloc_adjust_ctrl", 0660, alloc_adjust_show, alloc_adjust_set, -1 },
+ };
+ 
+ static int control_open(struct inode *inode, struct file *file)
+@@ -253,6 +402,15 @@ static ssize_t control_write(struct file *file, const char __user *buf,
+ 	char text[128];
+ 	int ret;
+ 
++	if (ctl->write_cap >= 0) {
++		if (!capable(ctl->write_cap))
++			return -EPERM;
++	} else {
++		/* Recheck delegated access even on inherited or passed fds. */
++		ret = inode_permission(&nop_mnt_idmap, file_inode(file), MAY_WRITE);
++		if (ret)
++			return ret;
++	}
+ 	if (!count || count >= sizeof(text))
+ 		return -EINVAL;
+ 	if (copy_from_user(text, buf, count))
+diff --git a/mm/oplus_reclaim.h b/mm/oplus_reclaim.h
+index 2aa8f6f..24a8867 100644
+--- a/mm/oplus_reclaim.h
++++ b/mm/oplus_reclaim.h
+@@ -2,17 +2,45 @@
+ #ifndef _MM_OPLUS_RECLAIM_H
+ #define _MM_OPLUS_RECLAIM_H
+ 
++#include <linux/sched/rt.h>
++
+ extern int sysctl_marble_kswapd_swappiness;
+ extern int oplus_direct_swappiness;
+ 
+ #if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++extern unsigned int oplus_fault_around;
++extern unsigned int oplus_background_ra_pages;
++extern unsigned int oplus_process_reclaim_min_adj;
++extern bool oplus_kswapd_debug;
++extern atomic64_t oplus_alloc_stats[NR_PAGE_ORDERS];
++bool oplus_memcg_protected(struct mem_cgroup *memcg);
++bool oplus_background_task(struct task_struct *task, unsigned int min_adj);
+ extern atomic_t oplus_load_epoch;
+ void oplus_account_kswapd(unsigned int order, int epoch, u64 start);
+ int oplus_kswapd_swappiness(int base);
+ #else
++static inline bool oplus_memcg_protected(struct mem_cgroup *memcg)
++{
++	return false;
++}
++
+ static inline int oplus_kswapd_swappiness(int base)
+ {
+ 	return base;
+ }
+ #endif
++
++/* Restrict speculative I/O only for cached apps, not all non-RT tasks. */
++static inline unsigned int oplus_ra_limit(void)
++{
++#if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++	unsigned int pages = READ_ONCE(oplus_background_ra_pages);
++
++	if (unlikely(pages) && current->mm && task_nice(current) >= 0 &&
++	    !(current->flags & (PF_MEMALLOC | PF_MEMALLOC_NOFS | PF_MEMALLOC_NOIO)) &&
++	    oplus_background_task(current, 900))
++		return pages;
++#endif
++	return 0;
++}
+ #endif
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 9785d6a..eec6cec 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -61,6 +61,7 @@
+ 
+ #include <asm/div64.h>
+ #include "internal.h"
++#include "oplus_reclaim.h"
+ #include "shuffle.h"
+ #include "page_reporting.h"
+ #include <trace/hooks/mm.h>
+@@ -4880,6 +4881,11 @@ got_pg:
+ 		page = NULL;
+ 		goto restart;
+ 	}
++#if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++	if (unlikely(READ_ONCE(oplus_kswapd_debug)) &&
++	    (gfp_mask & __GFP_KSWAPD_RECLAIM) && order < NR_PAGE_ORDERS)
++		atomic64_inc(&oplus_alloc_stats[order]);
++#endif
+ 	trace_android_vh_alloc_pages_slowpath(gfp_mask, order, alloc_start);
+ 	trace_android_vh_alloc_pages_slowpath_end(&gfp_mask, order, alloc_start,
+ 			stime, did_some_progress, pages_reclaimed, retry_loop_count);
+diff --git a/mm/readahead.c b/mm/readahead.c
+index a7441af..07382a6 100644
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -136,6 +136,7 @@
+ #include <trace/hooks/mm.h>
+ 
+ #include "internal.h"
++#include "oplus_reclaim.h"
+ 
+ /*
+  * Initialise a struct file's readahead state.  Assumes that the caller has
+@@ -707,6 +708,16 @@ static void ondemand_readahead(struct readahead_control *ractl,
+ 	if (limit_interleaved && trace_android_vh_ra_tuning_max_page_enabled())
+ 		limit_interleaved = false;
+ 	trace_android_vh_ra_tuning_max_page(ractl, &max_pages);
++	/* Limit speculative buffered growth, never the demand or a vendor window. */
++	if (buffered && !order && stock_max_pages == max_pages &&
++	    !trace_android_vh_ra_tuning_max_page_enabled()) {
++		unsigned long limit = oplus_ra_limit();
++
++		if (limit && ractl->file && S_ISREG(file_inode(ractl->file)->i_mode) &&
++		    !mapping_large_folio_support(ractl->mapping) &&
++		    IOPRIO_PRIO_CLASS(get_current_ioprio()) != IOPRIO_CLASS_RT)
++			max_pages = min(max_pages, max(req_size, limit));
++	}
+ 
+ 	/*
+ 	 * start of file
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 957c0ef..e82cf04 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -65,6 +65,7 @@
+ #include <linux/swapops.h>
+ #include <linux/balloon_compaction.h>
+ #include <linux/sched/sysctl.h>
++#include <linux/sched/cputime.h>
+ 
+ #include "internal.h"
+ #include "swap.h"
+@@ -130,6 +131,9 @@ struct scan_control {
+ 	/* Proactive reclaim invoked by userspace through memory.reclaim */
+ 	unsigned int proactive:1;
+ 
++	/* Set only by try_to_free_pages(), not memcg or manual reclaim. */
++	unsigned int direct_swap_weight:8;
++
+ 	/*
+ 	 * Cgroup memory below memory.low is protected as long as we
+ 	 * don't threaten to OOM. If any cgroup is reclaimed at
+@@ -551,13 +555,15 @@ static int sc_swappiness(struct scan_control *sc, struct mem_cgroup *memcg)
+ static int direct_swap_weight(struct scan_control *sc, int original)
+ {
+ 	const gfp_t required = __GFP_DIRECT_RECLAIM | __GFP_IO | __GFP_FS;
+-	int weight = READ_ONCE(oplus_direct_swappiness);
++	int weight = sc->direct_swap_weight;
+ 
+ 	if (likely(!weight) || weight >= original || sc->order ||
+ 	    sc->priority != DEF_PRIORITY || sc->nr_to_reclaim != SWAP_CLUSTER_MAX ||
+ 	    sc->hibernation_mode || sc->memcg_full_walk || sc->memcg_low_reclaim ||
+-	    sc->force_deactivate || sc->file_is_tiny || !sc->may_unmap ||
+-	    !sc->may_writepage || (sc->gfp_mask & required) != required ||
++	    sc->force_deactivate || sc->file_is_tiny || sc->nr.dirty ||
++	    sc->nr.writeback || sc->nr.congested || sc->compaction_ready ||
++	    (sc->gfp_mask & required) != required || (sc->gfp_mask & __GFP_NOFAIL) ||
++	    rt_task(current) || task_is_realtime(current) ||
+ 	    (current->flags & (PF_KTHREAD | PF_USER_WORKER | PF_EXITING)))
+ 		return 0;
+ 	return weight;
+@@ -576,7 +582,8 @@ static int tune_reclaim_swappiness(struct scan_control *sc,
+ 
+ 	trace_android_vh_tune_swappiness(&swappiness);
+ 	if (likely(!weight) || vendor_tuned || swappiness != original ||
+-	    !swappiness || !sc->may_swap ||
++	    !swappiness || !sc->may_swap || !sc->may_unmap || !sc->may_writepage ||
++	    sc->memcg_low_reclaim || sc->hibernation_mode ||
+ 	    sc->proactive || cgroup_reclaim(sc) || sc->priority <= 0 ||
+ 	    !(sc->gfp_mask & __GFP_IO))
+ 		return swappiness;
+@@ -594,6 +601,10 @@ static int tune_reclaim_swappiness(struct scan_control *sc,
+ 		return swappiness;
+ #endif
+ 
++	/* Do not push more anon into a pressured swap pool or bias protected LRUs. */
++	if ((weight > swappiness && vm_swap_full()) || oplus_memcg_protected(memcg))
++		return swappiness;
++
+ 	/* A demotion-only path or a configured zram module is not available swap. */
+ 	usable_swap = memcg ? mem_cgroup_get_nr_swap_pages(memcg) : get_nr_swap_pages();
+ 	return usable_swap >= min_swap_pages ? weight : swappiness;
+@@ -7618,6 +7629,7 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
+ 	unsigned long nr_reclaimed;
+ 	struct scan_control sc = {
+ 		.nr_to_reclaim = SWAP_CLUSTER_MAX,
++		.direct_swap_weight = READ_ONCE(oplus_direct_swappiness),
+ 		.gfp_mask = current_gfp_context(gfp_mask),
+ 		.reclaim_idx = gfp_order_zone(gfp_mask, order),
+ 		.order = order,
+@@ -8400,7 +8412,7 @@ kswapd_try_sleep:
+ #if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
+ 		epoch = atomic_read(&oplus_load_epoch);
+ 		if (epoch & 1)
+-			start = READ_ONCE(current->stime);
++			start = task_sched_runtime(current);
+ #endif
+ 		reclaim_order = balance_pgdat(pgdat, alloc_order,
+ 						highest_zoneidx);
