@@ -1,6 +1,6 @@
 diff --git a/include/linux/marble_sa.h b/include/linux/marble_sa.h
 new file mode 100644
-index 000000000..d574616cd
+index 000000000..2d1c4e47a
 --- /dev/null
 +++ b/include/linux/marble_sa.h
 @@ -0,0 +1,76 @@
@@ -36,7 +36,7 @@ index 000000000..d574616cd
 +	u32 cfbt_cx_opt_enable, cfbt_select_opt_enable, cfbt_debug;
 +	u32 cfbt_enable, cfbt_suspend, cfbt_util_down, cfbt_rescue, cfbt_scene;
 +	u32 frame_load_enable, frame_window_ms, frame_active, frame_task_pid;
-+	u32 frame_overrun;
++	u32 frame_overrun, frame_buffer;
 +	u64 frame_start_ns, frame_last_ns, frame_count;
 +	struct pid __rcu *top, *audio;
 +};
@@ -316,10 +316,10 @@ index 000000000..4c7247c16
 +#endif
 diff --git a/kernel/sched/walt/oplus_bsp_sched_assist.c b/kernel/sched/walt/oplus_bsp_sched_assist.c
 new file mode 100644
-index 000000000..fb09f0850
+index 000000000..97c12c57f
 --- /dev/null
 +++ b/kernel/sched/walt/oplus_bsp_sched_assist.c
-@@ -0,0 +1,578 @@
+@@ -0,0 +1,615 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Marble control plane for the OnePlus SM8850 sched_assist ABI.
@@ -343,6 +343,19 @@ index 000000000..fb09f0850
 +#define CMD_UX_READ	_IOR(0x27, 0, int[2])
 +#define CMD_UX_WRITE	_IOW(0x27, 1, int[3])
 +#define MSA_SYSTEM	KUIDT_INIT(1000)
++
++#define GAMEOPT_EPOLL_MAGIC 0xDF
++#define FRAME_NOTIFY_PRODUCE 0
++#define FRAME_NOTIFY_CONSUME 1
++#define FRAME_NOTIFY_TLPRED 2
++struct marble_frame_data {
++	int mode;
++	int bufferN;
++	long timeStamp1;
++	long timeStamp2;
++	char reserved[128];
++};
++#define CMD_GAME_FRAME(_n) _IOWR(GAMEOPT_EPOLL_MAGIC, (_n), struct marble_frame_data)
 +
 +static struct task_struct *msa_task(int tid);
 +static int msa_permission(struct task_struct *p, bool app);
@@ -505,6 +518,30 @@ index 000000000..fb09f0850
 +static long msa_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 +{
 +	enum msa_entry entry = msa_entry(f);
++	if (entry == FRAME_SYNC && _IOC_TYPE(cmd) == GAMEOPT_EPOLL_MAGIC &&
++	    _IOC_NR(cmd) <= FRAME_NOTIFY_TLPRED &&
++	    _IOC_SIZE(cmd) == sizeof(struct marble_frame_data)) {
++		struct marble_frame_data data;
++		if (copy_from_user(&data, (void __user *)arg, sizeof(data)))
++			return -EFAULT;
++		data.mode = _IOC_NR(cmd);
++		if (_IOC_NR(cmd) == FRAME_NOTIFY_PRODUCE || _IOC_NR(cmd) == FRAME_NOTIFY_TLPRED) {
++			data.timeStamp1 = ktime_get_ns();
++			WRITE_ONCE(marble_sa.frame_buffer, data.bufferN);
++			WRITE_ONCE(marble_sa.frame_task_pid, current->tgid);
++			WRITE_ONCE(marble_sa.frame_start_ns, data.timeStamp1);
++			WRITE_ONCE(marble_sa.frame_active, 1);
++		} else {
++			data.timeStamp2 = ktime_get_ns();
++			if (READ_ONCE(marble_sa.frame_start_ns))
++				WRITE_ONCE(marble_sa.frame_last_ns, data.timeStamp2 - READ_ONCE(marble_sa.frame_start_ns));
++			WRITE_ONCE(marble_sa.frame_count, READ_ONCE(marble_sa.frame_count) + 1);
++			WRITE_ONCE(marble_sa.frame_active, 0);
++		}
++		if (copy_to_user((void __user *)arg, &data, sizeof(data)))
++			return -EFAULT;
++		return 0;
++	}
 +	struct task_struct *p;
 +	int args[3], ret;
 +
