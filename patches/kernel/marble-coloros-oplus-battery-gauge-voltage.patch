@@ -1,0 +1,42 @@
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -188,6 +188,7 @@
+ 		return 0;
+ 
+ 	switch (property) {
++	case BATT_VOLT_NOW:
+ 	case BATT_SOH:
+ 	case BATT_CYCLE_COUNT:
+ 	case BATT_CHG_FULL:
+@@ -1587,6 +1588,9 @@
+ 	case BATT_CHG_FULL_DESIGN:
+ 		/* Native charge values use uAh; OPlus exports integer mAh. */
+ 		return raw >= 1000 && raw <= INT_MAX ? (int)(raw / 1000) : -ENODATA;
++	case BATT_VOLT_NOW:
++		/* Marble has one cell: native microvolts are reported as mV. */
++		return raw >= 1000 && raw <= INT_MAX ? (int)(raw / 1000) : -ENODATA;
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -1637,12 +1641,20 @@
+ 	return oplus_battery_metric(dev, BATT_CHG_FULL_DESIGN, buf);
+ }
+ static DEVICE_ATTR_RO(design_capacity);
++
++static ssize_t gauge_vbat_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	return oplus_battery_metric(dev, BATT_VOLT_NOW, buf);
++}
++static DEVICE_ATTR_RO(gauge_vbat);
+ 
+ static struct attribute *oplus_battery_attrs[] = {
+ 	&dev_attr_battery_soh.attr,
+ 	&dev_attr_battery_cc.attr,
+ 	&dev_attr_battery_fcc.attr,
+ 	&dev_attr_design_capacity.attr,
++	&dev_attr_gauge_vbat.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(oplus_battery);

@@ -185,19 +185,21 @@ early 归档不是 vendor_boot 镜像；目标底包的加载表、SELinux 路�
 
 Rootless 的 **CONFIG_OPLUS_BATTERY_TELEMETRY=y** 在已有的
 **qti_battery_charger_main.ko** 中接入 **/sys/class/oplus_chg/battery/**。
-只增加下列三个只读属性，不加载独立的 OPlus 充电控制驱动：
+提供下列只读属性，不加载独立的 OPlus 充电控制驱动：
 
 | 原名 | Marble 的真实来源 | 返回 |
 | --- | --- | --- |
 | battery_soh | QTI BATT_SOH，原生 state_of_health 使用同一项 | 1–100 的健康百分比 |
 | battery_cc | QTI BATT_CYCLE_COUNT，原生 power_supply 的循环数 | 非负生命周期循环次数，含真实的 0 |
-| design_capacity | QTI BATT_CHG_FULL_DESIGN，原生 CHARGE_FULL_DESIGN | 将 Linux 的微安时换算为整数毫安时 |
+| battery_fcc | QTI BATT_CHG_FULL，原生 CHARGE_FULL | 真实学习满充量，由微安时转换为整数毫安时 |
+| design_capacity | QTI BATT_CHG_FULL_DESIGN，原生 CHARGE_FULL_DESIGN | 设计容量，由微安时转换为整数毫安时 |
+| gauge_vbat | QTI BATT_VOLT_NOW，原生 VOLTAGE_NOW | 当前单电芯表计读数，由微伏截取为整数毫伏 |
 
 [OnePlus SM8850 原版的节点实现](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/oplus_configfs.c#L723-L781)、
 [相同 class 与 battery 目录](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/oplus_configfs.c#L4909-L4934)、
 [实际 Qualcomm 充电产品选项](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/bazel/defconfig/oplus_canoe_perf_config.bzl)
 和 [Linux power-supply 单位](https://docs.kernel.org/6.6/power/power_supply_class.html)
-是名称、语义和单位依据。Marble 用已存在、在 QTI 设备范围内的三个属性，
+是名称、语义和单位依据。Marble 用已存在、在 QTI 设备范围内的属性，
 不复制 OPlus 多电芯权重、SOH/FCC 系数，不从百分比或别的供应商计数反推。
 
 读数沿用 QTI 的串行 PMIC GLINK 读事务，必须收到同属性的正常响应才显示，
@@ -205,12 +207,14 @@ Rootless 的 **CONFIG_OPLUS_BATTERY_TELEMETRY=y** 在已有的
 100% 或缺省容量。已有原生接口的断连缓存行为不变；新入口不在 probe
 时额外查询硬件。兼容目录注册失败不阻止原生充电，卸载时先撤掉并等待
 读者再拆原生 provider。未改限流、充电协议、充电认证、温控、快速充电
-或固件。未代替 oplus_charger_present 启动字符串，没有增加
-battery_fcc、battery_rm 或可写控制节点。保留 Nova 原配置。
+或固件。未代替 oplus_charger_present 启动字符串；没有增加
+battery_rm、充电认证或可写控制节点。保留 Nova 原配置。
 
 主机用实际本批代码核对事务返回、数据单位和注册清理；ARM64 编译结果
 见 [验证记录](../verification/coloros-oplus-battery-telemetry-build.json)。
 目标底包的 SELinux 路径、Health HAL 读取及物理电池数值未上机验收。
+
+[OnePlus 原版 gauge_vbat](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/oplus_configfs.c#L1206-L1213) 取真实电量计的 mV，不是电池限压或 USB/充电泵电压。在 [小米已明确的单电芯目标](https://www.mi.com/redmi-note-12-turbo/specs) 上，复用 [Marble 已有毫伏口径](https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/drivers/power/supply/qti_battery_charger.c#L727-L736)。不复制供体失败时的默认电压，无合格响应就返回错误。见 [gauge_vbat 的局部验证](../verification/coloros-oplus-battery-gauge-voltage.json)；不是新增充电策略或完整充电模块。
 
 
 ## ColorOS：DSI 显示的原名只读查询

@@ -10,7 +10,7 @@ def grab(pattern,source=src):
     hit=re.search(pattern,source,re.M|re.S)
     assert hit,pattern
     return hit.group()
-for node in ('battery_fcc','typec_cc_orientation'):
+for node in ('battery_fcc','typec_cc_orientation','gauge_vbat'):
     assert 'static DEVICE_ATTR_RO(%s);' % node in src
     assert '&dev_attr_%s.attr,' % node in src
 for op in ('BC_BATTERY_STATUS_GET','BC_XM_STATUS_GET'):
@@ -317,14 +317,64 @@ int main(void)
 	assert(oplus_battery_metric(&battery_child,BATT_SOH,out)==3 && !strcmp(out,"97\n"));
 	mode=OK;
 
+	/* Only a battery status reading for the actual single-cell voltage is accepted. */
+	const u32 uv_edges[]={1000,1999,1000000,3349999,3350000,3870999,3999999,
+			      4450000,INT_MAX,INT_MAX+1U,UINT32_MAX};
+	for (u32 uv=0; uv<8192; ++uv)
+		assert(oplus_battery_decode(BATT_VOLT_NOW,uv)==(uv<1000?-ENODATA:(int)(uv/1000)));
+	for (unsigned i=0; i<sizeof(uv_edges)/sizeof(uv_edges[0]); ++i) {
+		u32 uv=uv_edges[i];
+		int n;
+		char expected[32];
+		response_value=uv;
+		before=txs;
+		memset(out,0x55,sizeof(out));
+		n=gauge_vbat_show(&battery_child,NULL,out);
+		assert(txs==before+1 && sent_opcode==BC_BATTERY_STATUS_GET && sent_property==BATT_VOLT_NOW);
+		if (uv>INT_MAX) {
+			assert(n==-ENODATA && out[0]==0x55);
+		} else {
+			assert(n==snprintf(expected,sizeof(expected),"%d\n",(int)(uv/1000)));
+			assert(!strcmp(out,expected));
+		}
+	}
+	for (mode=WRONG_PROPERTY; mode<=REMOTE_ERROR; ++mode) {
+		/* The previous reading is not used as a fallback. */
+		atomic_store(&provider.oplus_battery_reply,((u64)(BATT_VOLT_NOW+1)<<32)|3849000);
+		memset(out,0x55,sizeof(out));
+		assert(gauge_vbat_show(&battery_child,NULL,out)==errors[mode-1] && out[0]==0x55);
+		assert(!provider.rw_lock && !provider.state_sem);
+	}
+	mode=OK;
+	response_value=0;
+	memset(out,0x55,sizeof(out));
+	assert(gauge_vbat_show(&battery_child,NULL,out)==-ENODATA && out[0]==0x55);
+	response_value=999;
+	assert(gauge_vbat_show(&battery_child,NULL,out)==-ENODATA && out[0]==0x55);
+	before=txs;
+	provider.state=0;
+	assert(gauge_vbat_show(&battery_child,NULL,out)==-ENOTCONN && txs==before);
+	provider.state=1; provider.initialized=false;
+	assert(gauge_vbat_show(&battery_child,NULL,out)==-ENOTCONN && txs==before);
+	provider.initialized=true; provider.debug_battery_detected=provider.block_tx=true;
+	assert(gauge_vbat_show(&battery_child,NULL,out)==-EAGAIN && txs==before);
+	provider.debug_battery_detected=provider.block_tx=false;
+	b->prop_count=BATT_VOLT_NOW;
+	assert(gauge_vbat_show(&battery_child,NULL,out)==-EOPNOTSUPP && txs==before);
+	b->prop_count=BATT_PROP_MAX;
+	mode=FOLLOWED_BY_OTHER_OPCODE;
+	response_value=3885999;
+	assert(gauge_vbat_show(&battery_child,NULL,out)==5 && !strcmp(out,"3885\n"));
+	mode=OK;
+
 	oplus_battery_unregister(&provider);
 	assert(!object.live && live_devices==0 && unbind_count==2 && unbound[0] && !unbound[1]);
-	puts("PASS: 18 live-read/error cases, isolated cross-opcode replies, USB-only failure and unregister order; four battery metrics, all frozen error/limit checks and 8195 FCC conversion checks preserved");
+	puts("PASS: 18 live-read/error cases, isolated cross-opcode replies, USB-only failure and unregister order; four battery metrics, all frozen error/limit checks and 8195 FCC conversion checks preserved; gauge_vbat 8192 conversion and 24 ordinary read/error checks");
 	return 0;
 }
 '''
 order=("oplus_chg_reply_key","oplus_chg_reply_slot","oplus_chg_capture_reply","battery_chg_xfer","battery_read_property",
-       "read_property_id","oplus_battery_decode","oplus_battery_metric","battery_fcc_show",
+       "read_property_id","oplus_battery_decode","oplus_battery_metric","battery_fcc_show","gauge_vbat_show",
        "typec_cc_orientation_show","oplus_battery_register","oplus_battery_unregister")
 func=lambda name: grab(r'^[^\n]+\b'+name+r'\([^;{}]*?\n\{.*?^\}')
 with tempfile.TemporaryDirectory(prefix="oplus-cc-orientation-") as tmp:

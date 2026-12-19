@@ -1,0 +1,64 @@
+{
+  "base_recipe": "132bc20f1a31626c74dda344c3a1c2b8ced05c12",
+  "interface": "/sys/class/oplus_chg/battery/gauge_vbat",
+  "permissions": "0444 (same original read-only ABI, existing Marble class owner)",
+  "source_evidence": "The pinned Qualcomm DDK selects oplus_chg_v2. Its gauge_vbat uses GAUGE_ITEM_GAUGE_VBAT then OPLUS_IC_FUNC_GAUGE_GET_BATT_MAX with a typed int *vol_mv. This is gauge voltage, not a charge-pump-adjusted aggregate or an advertised charging limit.",
+  "board_evidence": "Xiaomi explicitly describes Redmi Note 12 Turbo as one cell; the separate POCO F5 FAQ lists a 4.45 V battery-pack charge limit and the 23049PCD8G declaration identifies BP4K for both approved suppliers. The POCO 23049PCD8G device product is marble as recorded by the Android port maintainer. The pinned Marble SM7475 DT chooses the same QTI charger node with a 3350 mV threshold which the native driver uses against BATT_VOLT_NOW / 1000. Only this device recipe selects the existing telemetry path.",
+  "unit_and_bounds": "The native battery-status property BATT_VOLT_NOW is uV. A positive representable QTI reading is converted to integral mV without rounding (a discarded fractional mV). Do not return a false 0, cast an unsigned wire error into a positive voltage, apply any battery threshold, or guess a default.",
+  "transaction": "Only an ordinary successful battery GET (BC_BATTERY_STATUS_GET, BATT_VOLT_NOW) through the existing QTI read helper and type/length/status validation is used; the GET uses the existing serialization and resets the typed reply slot. AP-side stale cache, a wrong property/channel, missing/offline/busy response and nonrepresentable readings never become a reported voltage. Diagnostic/default values and donor cached publish behavior are intentionally not cloned; no extra probe-time I/O, writer, changes to charging or security policy, and no new KMI surface.",
+  "references": {
+    "oneplus_product": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/kernel_platform/oplus/bazel/oplus_modules.bzl#L22-L26",
+    "oneplus_cast": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/hal/oplus_virtual_gauge.c#L560-L590",
+    "oneplus_node": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/oplus_configfs.c#L1206-L1213",
+    "oneplus_battery_group": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/oplus_configfs.c#L2631-L2646",
+    "oneplus_battery_name": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/oplus_configfs.c#L4627-L4643",
+    "oneplus_class_name": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/oplus_configfs.c#L5798-L5808",
+    "oneplus_cached_source": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/oplus_configfs.c#L5038-L5046",
+    "oneplus_original_gauge_not_cp": "https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8850/blob/4c03af1d6d462b9573a7a9f85b983c6bae49497a/vendor/oplus/kernel/charger/v2/mms/oplus_mms_gauge.c#L3704-L3732",
+    "marble_dt_actual_overlay": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-devicetrees-6.6/blob/5d1f51925eacddb7425daa2b87f2724ae6abb473/qcom/marble-sm7475-pm8008-overlay.dts#L8-L20",
+    "marble_dt_cell_scale": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-devicetrees-6.6/blob/5d1f51925eacddb7425daa2b87f2724ae6abb473/qcom/marble-sm7475.dtsi#L514-L521",
+    "marble_native_charge_units": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/drivers/power/supply/qti_battery_charger.c#L727-L736",
+    "marble_native_property": "https://github.com/tgiraud2007/android_kernel_xiaomi_sm8450-6.6/blob/828187e31c110a2b29df6927cf7e07aaaf287242/drivers/power/supply/qti_battery_charger.c#L65-L75",
+    "xiaomi_redmi_cn": "https://www.mi.com/redmi-note-12-turbo/specs",
+    "xiaomi_poco_global": "https://www.mi.com/global/support/faq/details/KA-13661/",
+    "same_native_target_model_maintainer": "https://github.com/LineageOS/android_device_xiaomi_marble/blob/lineage-23.2/lineage_marble.mk#L10-L20",
+    "xiaomi_poco_eu_declaration": "https://device.report/m/0f0abb8aedbf3faf45a1f2fef899e4b46c508e492c1e897d653ec558ad182e6b.pdf#page=1"
+  },
+  "host_results": "PASS: 18 live-read/error cases, isolated cross-opcode replies, USB-only failure and unregister order; four battery metrics, all frozen error/limit checks and 8195 FCC conversion checks preserved; gauge_vbat 8192 conversion and 24 ordinary read/error checks",
+  "native_before_sha256": "d5672a69ee176e694bbc8cd699e399ed293d6079b0458c43db7e6e6661f36db3",
+  "native_after_sha256": "802c8d8cd40b088423ba7fab5400763ce7f4f4fa09adcd2d092fb5c53b856353",
+  "native_patch_sha256": "3b046136989714de204dab694496a8b68b5105f1e18c5b1191a9783640553cb3",
+  "arm64_compiler": "Android (11368308, +pgo, +bolt, +lto, +mlgo, based on r510928) clang version 18.0.0 (https://android.googlesource.com/toolchain/llvm-project 477610d4d0d988e69dbc3fae4fe86bff3f07f2b5)",
+  "arm64_reference_config_sha256": "7a852992d82ecd28aad7bbb2b5fa0d7ac36bccef8eea3683c12bdf50dd9720fd",
+  "arm64_linked_compounds": {
+    "baseline": "59e36359f0c910cd3522f1332c95081f615c1214a542c48119c62ffc49df88f4",
+    "candidate": "0fe4f46e59804434ee2b0ad7b563b77e53e34203d64bd81df7aeb3f0bbbad9a1",
+    "baseline-disabled": "a8005b697363ddff2a2e262ed783651e1b6d7817a9ad6333c0b3fab592b8c309",
+    "candidate-disabled": "47a8654304748fc36ab369a62a4e539268b241814910795ce47a7d129152bf79"
+  },
+  "arm64_imports_per_configuration": {
+    "enabled": 103,
+    "disabled": 98,
+    "unchanged": "exact import names and symbol types"
+  },
+  "arm64_pre_modpost_exports": [
+    "charger_notifier",
+    "charger_notifier_call_cnain",
+    "charger_reg_notifier",
+    "charger_unreg_notifier",
+    "current_battery_level_notifier_register_client",
+    "current_battery_level_notifier_unregister_client",
+    "pen_charge_state_notifier_register_client",
+    "pen_charge_state_notifier_unregister_client",
+    "qti_battery_charger_get_prop",
+    "qti_battery_charger_set_prop",
+    "register_hboost_event_notifier",
+    "unregister_hboost_event_notifier"
+  ],
+  "arm64_scope": "Both production QTI and Xiaomi source units compiled and linked into a relocatable compound with pinned r510928 ARM64 ThinLTO/KCFI for before/after with telemetry on and off. Untrimmed ELF export markers, actual imported names, and nonhashed global definitions unchanged. No final modpost, final .ko, full Image or BTF validation claimed.",
+  "not_validated": [
+    "actual POCO or Redmi gauge readings",
+    "target ColorOS picker/health HAL/SELinux, startup and physical device acceptance",
+    "new full Image and BTF; #50 remains frozen and separately verified"
+  ]
+}
