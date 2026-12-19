@@ -1,2 +1,4 @@
 marble_devinfo_register
 marble_devinfo_unregister
+marble_osvelte_register_gpu_ops
+marble_osvelte_unregister_gpu_ops

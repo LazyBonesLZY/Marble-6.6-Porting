@@ -301,8 +301,10 @@ void walt_unregister_yield_ops(const struct marble_yield_ops *ops);
 
 int walt_register_eas_ops(const struct marble_eas_ops *ops);
 void walt_unregister_eas_ops(const struct marble_eas_ops *ops);
+bool marble_sa_task_in_cpugrp(struct task_struct *p);
 #else
 static inline bool marble_sa_task_ux(struct task_struct *p) { return false; }
 static inline int marble_sa_ux_prio(struct task_struct *p) { return -1; }
+static inline bool marble_sa_task_in_cpugrp(struct task_struct *p) { return false; }
 #endif
 #endif

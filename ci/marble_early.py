@@ -190,6 +190,8 @@ def create_early_archive(workspace, output, paths, verified, release, system_map
         ("oplus_bsp_sched_assist.ko", "oplus_bsp_game_opt.ko"),
         ("oplus_bsp_sched_assist.ko", "oplus_bsp_task_overload.ko"),
         ("oplus_bsp_sched_assist.ko", "oplus_bsp_eas_opt.ko"),
+        ("oplus_bsp_sched_assist.ko", "oplus_bsp_uxmem_opt.ko"),
+        ("oplus_bsp_mm_osvelte.ko", "oplus_bsp_uxmem_opt.ko"),
     ):
         if before in idx and after in idx and idx[before] >= idx[after]:
             raise ValueError(f"Invalid early load order: {before} must precede {after}")

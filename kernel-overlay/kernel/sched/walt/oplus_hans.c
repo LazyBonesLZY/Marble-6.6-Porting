@@ -12,6 +12,7 @@
 #include <linux/freezer.h>
 #include <linux/hashtable.h>
 #include <linux/kfifo.h>
+#include <linux/marble_sa.h>
 #include <linux/module.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
@@ -36,6 +37,7 @@
 #define CHECK_KERN_SUPPORT_CGRPV2 (-8000)
 #define HANS_USE_CGRPV2		(-99)
 #define HANS_APP_UID		10000
+#define HANS_SYSTEM_UID		1000
 #define HANS_SYSTEM_MAX		2000
 #define HANS_RPC_SIZE		140
 #define HANS_MAX_WATCHES	1024
@@ -163,6 +165,33 @@ static bool hans_frozen(struct task_struct *task)
 		(READ_ONCE(task->__state) & TASK_FROZEN) || freezing(task);
 }
 
+static const char *hans_protected_reason(struct task_struct *task)
+{
+	struct walt_task_struct *wts;
+	struct pid *tgid, *top, *aud;
+	const char *reason = NULL;
+
+	if (!task)
+		return NULL;
+	tgid = task_tgid(task);
+	rcu_read_lock();
+	top = rcu_dereference(marble_sa.top);
+	if (top && tgid == top) {
+		reason = "FROZEN_TRANS_FG_PROTECT";
+	} else if (READ_ONCE(marble_sa.audio_status)) {
+		aud = rcu_dereference(marble_sa.audio);
+		if (aud && tgid == aud)
+			reason = "FROZEN_TRANS_AUDIO_PROTECT";
+	}
+	rcu_read_unlock();
+	if (reason)
+		return reason;
+	wts = marble_sa_wts(task);
+	if (marble_sa_current(wts) && (READ_ONCE(wts->sa_im) & MSA_AUDIO))
+		return "FROZEN_TRANS_AUDIO_PROTECT";
+	return NULL;
+}
+
 /*
  * Parcel::writeInterfaceToken puts a String16 length at byte 12 and its
  * contents at byte 16. This is an untrusted, best-effort label, not the
@@ -205,13 +234,24 @@ static void hans_transaction(void *unused, struct task_struct *from,
 	char name[HANS_RPC_SIZE] = {};
 	uid_t uid;
 
-	if (!portid || from == to)
+	if (!portid || !from || !to || from == to)
 		return;
+	uid = __kuid_val(task_uid(to));
+	/*
+	 * CFS bandwidth CPUCTL wakeup must run BEFORE the frozen early-return,
+	 * because CPU-throttled apps are not in a frozen cgroup.
+	 */
+	if (IS_ENABLED(CONFIG_CFS_BANDWIDTH) && !reply && !(tr->flags & TF_ONE_WAY) &&
+	    (uid >= HANS_APP_UID || uid == HANS_SYSTEM_UID) &&
+	    __kuid_val(task_uid(from)) != uid &&
+	    marble_sa_task_in_cpugrp(to)) {
+		hans_report(portid, SYNC_BINDER_CPUCTL, from, to,
+			    "SYNC_BINDER_CPUCTL", -1);
+	}
 	/* Also support ROMs that freeze the cgroup without BINDER_FREEZE. */
 	if (result != BR_FROZEN_REPLY && result != BR_TRANSACTION_PENDING_FROZEN &&
 	    !hans_frozen(to))
 		return;
-	uid = __kuid_val(task_uid(to));
 	if (reply) {
 		if (uid >= HANS_APP_UID && __kuid_val(task_uid(from)) <= HANS_SYSTEM_MAX)
 			hans_report(portid, SYNC_BINDER, from, to, "SYNC_BINDER_REPLY", -1);
@@ -246,10 +286,18 @@ static void hans_signal(void *unused, int sig, struct task_struct *from,
 			struct task_struct *to)
 {
 	u32 portid = READ_ONCE(hans_portid);
+	bool common_sig;
 
-	if (!portid || (sig != SIGKILL && sig != SIGTERM && sig != SIGABRT && sig != SIGQUIT))
+	if (!portid || !from || !to)
 		return;
-	if (hans_frozen(to))
+	common_sig = (sig == SIGKILL || sig == SIGTERM || sig == SIGABRT || sig == SIGQUIT);
+	if (common_sig && hans_frozen(to)) {
+		hans_report(portid, SIGNAL, from, to, "signal", sig);
+		return;
+	}
+	/* Donor HANS uses type=SIGNAL for CPUCTL wakeup signals too (incl. SIGIO). */
+	if (IS_ENABLED(CONFIG_CFS_BANDWIDTH) && (common_sig || sig == SIGIO) &&
+	    marble_sa_task_in_cpugrp(to))
 		hans_report(portid, SIGNAL, from, to, "signal", sig);
 }
 
@@ -356,9 +404,14 @@ static int hans_check(const struct hans_message *req)
 		if (__kuid_val(task_uid(proc->tsk)) != req->target_uid)
 			continue;
 		msg = hans_msg(req->type, req->target_uid, "", 1);
-		spin_lock(&proc->inner_lock);
-		name = hans_pending(proc, &msg, req->persistent == 2);
-		spin_unlock(&proc->inner_lock);
+		name = hans_protected_reason(proc->tsk);
+		if (!name) {
+			spin_lock(&proc->inner_lock);
+			name = hans_pending(proc, &msg, req->persistent == 2);
+			spin_unlock(&proc->inner_lock);
+		} else {
+			msg.target_pid = proc->pid;
+		}
 		if (name) {
 			strscpy(msg.rpc_name, name, sizeof(msg.rpc_name));
 			ret = hans_queue(hans_portid, &msg);

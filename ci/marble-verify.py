@@ -89,7 +89,10 @@ controls = ["oplus_bsp_sched_assist.ko", "oplus_bsp_frame_boost.ko",
             "oplus_bsp_game_opt.ko", "storage_log.ko", "oplus_hans.ko",
             "cpufreq_bouncing.ko", "oplus_bsp_task_overload.ko",
             "oplus_bsp_eas_opt.ko"]
+mm_modules = ["oplus_bsp_mm_osvelte.ko", "oplus_bsp_uxmem_opt.ko",
+              "oplus_bsp_proactive_compact.ko"]
 required.update(controls)
+required.update(mm_modules)
 names = set()
 modules = []
 rows = []
@@ -102,6 +105,8 @@ for group, folder in [("kernel", out), ("external", root / "modules")]:
             raise ValueError(f"Duplicated module name: {mod.name}")
         if mod.name in controls and mod != out / "kernel/sched/walt" / mod.name:
             raise ValueError(f"Expected in-tree ColorOS module: {mod}")
+        if mod.name in mm_modules and mod != out / "mm/oplus_mm" / mod.name:
+            raise ValueError(f"Expected in-tree ColorOS MM module: {mod}")
         if mod.name == ufs_module and mod != out / "drivers/ufs/core" / ufs_module:
             raise ValueError(f"UFS metrics must be the in-tree module: {mod}")
         names.add(mod.name)
@@ -153,6 +158,7 @@ if len(set(early)) != 86 or len(early) != 86:
     raise ValueError("Invalid historical early module manifest")
 early.append(f"lib/modules/{ufs_module}")
 early.extend(f"lib/modules/{name}" for name in controls)
+early.extend(f"lib/modules/{name}" for name in mm_modules)
 wifi = by_name["qca_cld3_qca6490.ko"]
 print("Signed Wi-Fi bytes:", wifi.stat().st_size)
 if not 10_000_000 < wifi.stat().st_size < 20_000_000:

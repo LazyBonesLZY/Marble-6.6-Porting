@@ -1,0 +1,1192 @@
+diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
+index 98c847c..57a312a 100644
+--- a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
++++ b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
+@@ -1,28 +1,37 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Read-only UFS and block subsets of the OPlus storage metrics ABI.
++ * OPlus UFS, block latency, F2FS metrics, and opt-in I/O monitor ABI for Marble 6.6.
+  *
+- * Observe the native UFS completion hook. Count the expected transfer size
+- * of each completed READ/WRITE command, not successful bytes, filesystem
+- * bytes or /proc/diskstats I/O. Do not involve the host controller's policy.
++ * Observe native UFS, blk-mq, and F2FS completion hooks without altering I/O policy.
+  */
+ #include <linux/atomic.h>
+ #include <linux/blk-mq.h>
+ #include <linux/cache.h>
++#include <linux/cred.h>
+ #include <linux/errno.h>
+ #include <linux/ktime.h>
+ #include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/percpu.h>
+ #include <linux/proc_fs.h>
++#include <linux/sched.h>
+ #include <linux/seq_file.h>
+ #include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/sort.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
++#include <linux/uaccess.h>
+ #include <scsi/scsi_cmnd.h>
+ #include <ufs/ufshcd.h>
+ #include <trace/events/block.h>
+ #include <trace/hooks/ufshcd.h>
++#if IS_ENABLED(CONFIG_F2FS_FS)
++#include <linux/f2fs_fs.h>
++#include "../../../fs/f2fs/f2fs.h"
++#include "../../../fs/f2fs/segment.h"
++#include <trace/events/f2fs.h>
++#endif
+ 
+ #define OPLUS_UFS_SLOT_NS	(100ULL * NSEC_PER_MSEC)
+ #define OPLUS_UFS_SLOTS		100
+@@ -55,6 +64,7 @@ struct oplus_ufs_slot {
+ static struct oplus_ufs_total totals[OPLUS_UFS_DIRS];
+ static struct oplus_ufs_slot slots[OPLUS_UFS_SLOTS];
+ static struct proc_dir_entry *storage_dir;
++static struct proc_dir_entry *io_mon_dir;
+ 
+ static unsigned int oplus_ufs_band(u64 ns)
+ {
+@@ -90,10 +100,6 @@ static void oplus_ufs_record(enum oplus_ufs_rw dir, u32 bytes,
+ 	atomic64_inc(&total->count[band]);
+ 
+ 	raw_spin_lock_irqsave(&slot->lock, flags);
+-	/*
+-	 * Do not let a delayed callback overwrite a newer generation in this
+-	 * slot. Publish the generation and its counters under the same lock.
+-	 */
+ 	if (unit >= slot->unit) {
+ 		if (unit != slot->unit) {
+ 			memset(slot->io, 0, sizeof(slot->io));
+@@ -130,16 +136,11 @@ static void oplus_ufs_complete(void *unused, struct ufs_hba *hba,
+ 	default:
+ 		return;
+ 	}
+-	/* UFS core invokes the hook before releasing the command or UPIU. */
+ 	bytes = be32_to_cpu(lrb->ucd_req_ptr->sc.exp_data_transfer_len);
+ 	oplus_ufs_record(dir, bytes, ktime_to_ns(ktime_sub(done, start)),
+ 			 ktime_to_ns(done));
+ }
+ 
+-/*
+- * Match the original current-inclusive 100 ms slots, but use the same
+- * monotonic clock as the UFS completion writer (not MONOTONIC_RAW).
+- */
+ static void oplus_ufs_snapshot(struct oplus_ufs_window *sum,
+ 			       unsigned int length, u64 now)
+ {
+@@ -206,7 +207,6 @@ static void oplus_ufs_show_window(struct seq_file *seq,
+ 	if (file->kind == OPLUS_UFS_WINDOW_READ) {
+ 		for (band = 0; band < OPLUS_UFS_WINDOW_BANDS; band++) {
+ 			seq_printf(seq, "%llu,", sum[OPLUS_UFS_READ].count[band]);
+-			/* The upstream ABI rounds each bin down before summing. */
+ 			mb += sum[OPLUS_UFS_READ].bytes[band] >> 20;
+ 		}
+ 		seq_printf(seq, "%llu\n", mb);
+@@ -261,17 +261,25 @@ static int oplus_ufs_add_files(struct proc_dir_entry *dir,
+ 	return 0;
+ }
+ 
+-/*
+- * Match the OPlus bio_* completion count/size ABI. Despite their names,
+- * these reports observe requests, not individual bio objects. A successful
+- * partial completion samples the request length before blk-mq advances it.
+- */
++/* ---------------- Block Size & Latency Bucket Metrics ---------------- */
+ enum oplus_block_dir {
+ 	OPLUS_BLOCK_READ,
+ 	OPLUS_BLOCK_WRITE,
+ 	OPLUS_BLOCK_DIRS,
+ };
+ 
++enum oplus_block_sz_bucket {
++	OPLUS_BLK_SZ_4K,
++	OPLUS_BLK_SZ_512K,
++	OPLUS_BLK_SZ_BUCKETS,
++};
++
++enum oplus_block_stage {
++	OPLUS_BLK_STAGE_BLK,
++	OPLUS_BLK_STAGE_DRV,
++	OPLUS_BLK_STAGES,
++};
++
+ #define OPLUS_BLOCK_BINS		5
+ 
+ struct oplus_block_bin {
+@@ -279,13 +287,114 @@ struct oplus_block_bin {
+ 	u64 bytes;
+ };
+ 
++struct oplus_block_lat {
++	u64 count;
++	u64 total_ns;
++	u64 max_ns;
++	u64 band[OPLUS_UFS_BANDS];
++};
++
+ struct oplus_block_cpu {
+ 	raw_spinlock_t lock;
+ 	struct oplus_block_bin io[OPLUS_BLOCK_DIRS][OPLUS_BLOCK_BINS];
++	u64 lat_cnt[OPLUS_BLOCK_DIRS];
++	u64 lat_ns[OPLUS_BLOCK_DIRS];
++	u64 lat_max_ns[OPLUS_BLOCK_DIRS];
++	struct oplus_block_lat bucket[OPLUS_BLOCK_DIRS][OPLUS_BLK_SZ_BUCKETS][OPLUS_BLK_STAGES];
+ } ____cacheline_aligned;
+ 
+ static DEFINE_PER_CPU(struct oplus_block_cpu, block_samples);
+ 
++/* ---------------- Opt-in /proc/oplus_io_monitor/ ---------------- */
++#define IO_MON_SLOTS		64
++
++struct io_mon_entry {
++	pid_t pid;
++	char comm[TASK_COMM_LEN];
++	u64 r_cnt;
++	u64 r_bytes;
++	u64 w_cnt;
++	u64 w_bytes;
++	u64 max_lat_ns;
++};
++
++static atomic_t io_mon_enabled = ATOMIC_INIT(0);
++static unsigned int io_mon_output_rows = 32;
++static DEFINE_SPINLOCK(io_mon_lock);
++static struct io_mon_entry io_mon_table[IO_MON_SLOTS];
++static unsigned int io_mon_count;
++
++static void io_mon_record_issue(enum oplus_block_dir dir, u32 bytes)
++{
++	pid_t pid;
++	unsigned long flags;
++	unsigned int i;
++	struct io_mon_entry *e = NULL;
++
++	if (!in_task())
++		return;
++	pid = task_tgid_nr(current);
++	spin_lock_irqsave(&io_mon_lock, flags);
++	for (i = 0; i < io_mon_count; i++) {
++		if (io_mon_table[i].pid == pid) {
++			e = &io_mon_table[i];
++			break;
++		}
++	}
++	if (!e) {
++		if (io_mon_count < IO_MON_SLOTS) {
++			e = &io_mon_table[io_mon_count++];
++		} else {
++			/* Evict lowest total bytes entry */
++			unsigned int min_idx = 0;
++			u64 min_bytes = io_mon_table[0].r_bytes + io_mon_table[0].w_bytes;
++
++			for (i = 1; i < IO_MON_SLOTS; i++) {
++				u64 b = io_mon_table[i].r_bytes + io_mon_table[i].w_bytes;
++
++				if (b < min_bytes) {
++					min_bytes = b;
++					min_idx = i;
++				}
++			}
++			e = &io_mon_table[min_idx];
++		}
++		memset(e, 0, sizeof(*e));
++		e->pid = pid;
++		get_task_comm(e->comm, current);
++	}
++	if (dir == OPLUS_BLOCK_READ) {
++		e->r_cnt++;
++		e->r_bytes += bytes;
++	} else {
++		e->w_cnt++;
++		e->w_bytes += bytes;
++	}
++	spin_unlock_irqrestore(&io_mon_lock, flags);
++}
++
++static void oplus_block_issue(void *unused, struct request *rq)
++{
++	enum oplus_block_dir dir;
++	u32 size;
++
++	if (likely(!atomic_read(&io_mon_enabled)))
++		return;
++	switch (req_op(rq)) {
++	case REQ_OP_READ:
++		dir = OPLUS_BLOCK_READ;
++		break;
++	case REQ_OP_WRITE:
++		dir = OPLUS_BLOCK_WRITE;
++		break;
++	default:
++		return;
++	}
++	size = blk_rq_bytes(rq);
++	if (size)
++		io_mon_record_issue(dir, size);
++}
++
+ static unsigned int oplus_block_bin_index(u32 bytes)
+ {
+ 	if (bytes >= SZ_512K)
+@@ -299,6 +408,15 @@ static unsigned int oplus_block_bin_index(u32 bytes)
+ 	return 0;
+ }
+ 
++static inline void oplus_lat_add(struct oplus_block_lat *lat, u64 ns)
++{
++	lat->count++;
++	lat->total_ns += ns;
++	if (ns > lat->max_ns)
++		lat->max_ns = ns;
++	lat->band[oplus_ufs_band(ns)]++;
++}
++
+ static void oplus_block_complete(void *unused, struct request *rq,
+ 				 blk_status_t status, unsigned int nr_bytes)
+ {
+@@ -306,7 +424,9 @@ static void oplus_block_complete(void *unused, struct request *rq,
+ 	struct oplus_block_bin *bin;
+ 	enum oplus_block_dir dir;
+ 	unsigned long flags;
++	u64 now, blk_lat = 0, drv_lat = 0;
+ 	u32 size;
++	int sz_bkt = -1;
+ 
+ 	if (status != BLK_STS_OK || !nr_bytes)
+ 		return;
+@@ -323,11 +443,32 @@ static void oplus_block_complete(void *unused, struct request *rq,
+ 	}
+ 
+ 	size = blk_rq_bytes(rq);
++	if (size == SZ_4K)
++		sz_bkt = OPLUS_BLK_SZ_4K;
++	else if (size >= SZ_512K)
++		sz_bkt = OPLUS_BLK_SZ_512K;
++
++	now = ktime_get_ns();
++	if (rq->start_time_ns && now > rq->start_time_ns)
++		blk_lat = now - rq->start_time_ns;
++	if (rq->io_start_time_ns && now > rq->io_start_time_ns)
++		drv_lat = now - rq->io_start_time_ns;
++
+ 	sample = get_cpu_ptr(&block_samples);
+ 	bin = &sample->io[dir][oplus_block_bin_index(size)];
+ 	raw_spin_lock_irqsave(&sample->lock, flags);
+ 	bin->count++;
+ 	bin->bytes += size;
++	if (blk_lat) {
++		sample->lat_cnt[dir]++;
++		sample->lat_ns[dir] += blk_lat;
++		if (blk_lat > sample->lat_max_ns[dir])
++			sample->lat_max_ns[dir] = blk_lat;
++		if (sz_bkt >= 0)
++			oplus_lat_add(&sample->bucket[dir][sz_bkt][OPLUS_BLK_STAGE_BLK], blk_lat);
++	}
++	if (drv_lat && sz_bkt >= 0)
++		oplus_lat_add(&sample->bucket[dir][sz_bkt][OPLUS_BLK_STAGE_DRV], drv_lat);
+ 	raw_spin_unlock_irqrestore(&sample->lock, flags);
+ 	put_cpu_ptr(&block_samples);
+ }
+@@ -336,64 +477,140 @@ enum oplus_block_report {
+ 	OPLUS_BLOCK_COUNT,
+ 	OPLUS_BLOCK_AVG_SIZE,
+ 	OPLUS_BLOCK_SIZE_DIST,
++	OPLUS_BLOCK_AVG_TIME,
++	OPLUS_BLOCK_MAX_TIME,
++	OPLUS_BLOCK_BKT_AVG_TIME,
++	OPLUS_BLOCK_BKT_MAX_TIME,
++	OPLUS_BLOCK_BKT_LAT_DIST,
+ };
+ 
+ struct oplus_block_file {
+ 	const char *name;
+ 	enum oplus_block_dir dir;
+ 	enum oplus_block_report report;
++	enum oplus_block_sz_bucket sz_bkt;
++	enum oplus_block_stage stage;
+ };
+ 
+ static const struct oplus_block_file block_files[] = {
+ 	{ "bio_read_cnt", OPLUS_BLOCK_READ, OPLUS_BLOCK_COUNT },
+ 	{ "bio_read_avg_size", OPLUS_BLOCK_READ, OPLUS_BLOCK_AVG_SIZE },
+ 	{ "bio_read_size_dist", OPLUS_BLOCK_READ, OPLUS_BLOCK_SIZE_DIST },
++	{ "bio_read_avg_time", OPLUS_BLOCK_READ, OPLUS_BLOCK_AVG_TIME },
++	{ "bio_read_max_time", OPLUS_BLOCK_READ, OPLUS_BLOCK_MAX_TIME },
++	{ "bio_read_4k_blk_avg_time", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_AVG_TIME, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_read_4k_blk_max_time", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_MAX_TIME, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_read_4k_blk_lat_dist", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_LAT_DIST, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_read_4k_drv_avg_time", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_AVG_TIME, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_DRV },
++	{ "bio_read_4k_drv_max_time", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_MAX_TIME, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_DRV },
++	{ "bio_read_4k_drv_lat_dist", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_LAT_DIST, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_DRV },
++	{ "bio_read_512k_blk_avg_time", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_AVG_TIME, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_read_512k_blk_max_time", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_MAX_TIME, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_read_512k_blk_lat_dist", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_LAT_DIST, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_read_512k_drv_avg_time", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_AVG_TIME, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_DRV },
++	{ "bio_read_512k_drv_max_time", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_MAX_TIME, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_DRV },
++	{ "bio_read_512k_drv_lat_dist", OPLUS_BLOCK_READ, OPLUS_BLOCK_BKT_LAT_DIST, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_DRV },
++
+ 	{ "bio_write_cnt", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_COUNT },
+ 	{ "bio_write_avg_size", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_AVG_SIZE },
+ 	{ "bio_write_size_dist", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_SIZE_DIST },
++	{ "bio_write_avg_time", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_AVG_TIME },
++	{ "bio_write_max_time", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_MAX_TIME },
++	{ "bio_write_4k_blk_avg_time", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_AVG_TIME, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_write_4k_blk_max_time", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_MAX_TIME, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_write_4k_blk_lat_dist", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_LAT_DIST, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_write_4k_drv_avg_time", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_AVG_TIME, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_DRV },
++	{ "bio_write_4k_drv_max_time", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_MAX_TIME, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_DRV },
++	{ "bio_write_4k_drv_lat_dist", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_LAT_DIST, OPLUS_BLK_SZ_4K, OPLUS_BLK_STAGE_DRV },
++	{ "bio_write_512k_blk_avg_time", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_AVG_TIME, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_write_512k_blk_max_time", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_MAX_TIME, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_write_512k_blk_lat_dist", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_LAT_DIST, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_BLK },
++	{ "bio_write_512k_drv_avg_time", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_AVG_TIME, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_DRV },
++	{ "bio_write_512k_drv_max_time", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_MAX_TIME, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_DRV },
++	{ "bio_write_512k_drv_lat_dist", OPLUS_BLOCK_WRITE, OPLUS_BLOCK_BKT_LAT_DIST, OPLUS_BLK_SZ_512K, OPLUS_BLK_STAGE_DRV },
+ };
+ 
+-static void oplus_block_snapshot(enum oplus_block_dir dir,
+-				 struct oplus_block_bin sum[OPLUS_BLOCK_BINS])
++static int oplus_block_show(struct seq_file *seq, void *unused)
+ {
++	const struct oplus_block_file *file = seq->private;
+ 	unsigned long flags;
+ 	int cpu;
+ 	unsigned int i;
+ 
+-	/* A CPU that went offline still contributes its earlier completions. */
+-	for_each_possible_cpu(cpu) {
+-		struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
++	if (file->report <= OPLUS_BLOCK_SIZE_DIST) {
++		struct oplus_block_bin sum[OPLUS_BLOCK_BINS] = {};
++		u64 count = 0, bytes = 0;
+ 
+-		raw_spin_lock_irqsave(&sample->lock, flags);
++		for_each_possible_cpu(cpu) {
++			struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
++
++			raw_spin_lock_irqsave(&sample->lock, flags);
++			for (i = 0; i < OPLUS_BLOCK_BINS; i++) {
++				sum[i].count += sample->io[file->dir][i].count;
++				sum[i].bytes += sample->io[file->dir][i].bytes;
++			}
++			raw_spin_unlock_irqrestore(&sample->lock, flags);
++		}
++		if (file->report == OPLUS_BLOCK_SIZE_DIST) {
++			for (i = 0; i < OPLUS_BLOCK_BINS; i++)
++				seq_printf(seq, "%llu,", sum[i].count);
++			seq_putc(seq, '\n');
++			return 0;
++		}
+ 		for (i = 0; i < OPLUS_BLOCK_BINS; i++) {
+-			sum[i].count += sample->io[dir][i].count;
+-			sum[i].bytes += sample->io[dir][i].bytes;
++			count += sum[i].count;
++			bytes += sum[i].bytes;
+ 		}
+-		raw_spin_unlock_irqrestore(&sample->lock, flags);
++		seq_printf(seq, "%llu\n", file->report == OPLUS_BLOCK_COUNT ? count :
++			   (count ? div64_u64(bytes, count) : 0));
++		return 0;
+ 	}
+-}
+ 
+-static int oplus_block_show(struct seq_file *seq, void *unused)
+-{
+-	const struct oplus_block_file *file = seq->private;
+-	struct oplus_block_bin sum[OPLUS_BLOCK_BINS] = {};
+-	u64 count = 0, bytes = 0;
+-	unsigned int i;
++	if (file->report == OPLUS_BLOCK_AVG_TIME || file->report == OPLUS_BLOCK_MAX_TIME) {
++		u64 cnt = 0, ns = 0, max_ns = 0;
+ 
+-	oplus_block_snapshot(file->dir, sum);
+-	if (file->report == OPLUS_BLOCK_SIZE_DIST) {
+-		for (i = 0; i < OPLUS_BLOCK_BINS; i++)
+-			seq_printf(seq, "%llu,", sum[i].count);
+-		seq_putc(seq, '\n');
++		for_each_possible_cpu(cpu) {
++			struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
++
++			raw_spin_lock_irqsave(&sample->lock, flags);
++			cnt += sample->lat_cnt[file->dir];
++			ns += sample->lat_ns[file->dir];
++			if (sample->lat_max_ns[file->dir] > max_ns)
++				max_ns = sample->lat_max_ns[file->dir];
++			raw_spin_unlock_irqrestore(&sample->lock, flags);
++		}
++		seq_printf(seq, "%llu\n", file->report == OPLUS_BLOCK_MAX_TIME ? max_ns :
++			   (cnt ? div64_u64(ns, cnt) : 0));
+ 		return 0;
+ 	}
+ 
+-	for (i = 0; i < OPLUS_BLOCK_BINS; i++) {
+-		count += sum[i].count;
+-		bytes += sum[i].bytes;
++	{
++		struct oplus_block_lat sum = {};
++
++		for_each_possible_cpu(cpu) {
++			struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
++			const struct oplus_block_lat *src;
++
++			raw_spin_lock_irqsave(&sample->lock, flags);
++			src = &sample->bucket[file->dir][file->sz_bkt][file->stage];
++			sum.count += src->count;
++			sum.total_ns += src->total_ns;
++			if (src->max_ns > sum.max_ns)
++				sum.max_ns = src->max_ns;
++			for (i = 0; i < OPLUS_UFS_BANDS; i++)
++				sum.band[i] += src->band[i];
++			raw_spin_unlock_irqrestore(&sample->lock, flags);
++		}
++		if (file->report == OPLUS_BLOCK_BKT_LAT_DIST) {
++			for (i = 0; i < OPLUS_UFS_BANDS; i++)
++				seq_printf(seq, "%llu,", sum.band[i]);
++			seq_putc(seq, '\n');
++		} else if (file->report == OPLUS_BLOCK_BKT_MAX_TIME) {
++			seq_printf(seq, "%llu\n", sum.max_ns);
++		} else {
++			seq_printf(seq, "%llu\n", sum.count ? div64_u64(sum.total_ns, sum.count) : 0);
++		}
+ 	}
+-	seq_printf(seq, "%llu\n", file->report == OPLUS_BLOCK_COUNT ? count :
+-		   (count ? div64_u64(bytes, count) : 0));
+ 	return 0;
+ }
+ 
+@@ -408,6 +625,490 @@ static int oplus_block_add_files(struct proc_dir_entry *dir)
+ 	return 0;
+ }
+ 
++/* ---------------- F2FS Metrics (13 Nodes, Donor Bugs Fixed) ---------------- */
++#if IS_ENABLED(CONFIG_F2FS_FS)
++#define F2FS_SB_SLOTS		8
++
++struct f2fs_sb_state {
++	dev_t dev;
++	bool gc_active;
++	bool gc_is_fg;
++	u64 gc_start_ns;
++	bool cp_active;
++	u64 cp_start_ns;
++	u32 last_ipu;
++};
++
++static DEFINE_SPINLOCK(f2fs_state_lock);
++static struct f2fs_sb_state f2fs_sb_states[F2FS_SB_SLOTS];
++
++static atomic64_t f2fs_fg_gc_cnt;
++static atomic64_t f2fs_bg_gc_cnt;
++static atomic64_t f2fs_fg_gc_seg_cnt;
++static atomic64_t f2fs_bg_gc_seg_cnt;
++static atomic64_t f2fs_fg_gc_ns;
++static atomic64_t f2fs_bg_gc_ns;
++static atomic64_t f2fs_cp_cnt;
++static atomic64_t f2fs_cp_ns;
++static atomic64_t f2fs_cp_max_ns;
++static atomic64_t f2fs_discard_cnt;
++static atomic64_t f2fs_discard_len;
++static atomic64_t f2fs_ipu_cnt;
++static atomic64_t f2fs_fsync_cnt;
++
++static struct f2fs_sb_state *f2fs_slot_locked(dev_t dev)
++{
++	unsigned int i, free_idx = F2FS_SB_SLOTS;
++
++	for (i = 0; i < F2FS_SB_SLOTS; i++) {
++		if (f2fs_sb_states[i].dev == dev)
++			return &f2fs_sb_states[i];
++		if (!f2fs_sb_states[i].dev && free_idx == F2FS_SB_SLOTS)
++			free_idx = i;
++	}
++	if (free_idx < F2FS_SB_SLOTS) {
++		f2fs_sb_states[free_idx].dev = dev;
++		return &f2fs_sb_states[free_idx];
++	}
++	return &f2fs_sb_states[0];
++}
++
++static void cb_f2fs_gc_begin(void *unused, struct super_block *sb, int gc_type,
++			     bool no_bg_gc, unsigned int nr_free_secs,
++			     long long dirty_nodes, long long dirty_dents,
++			     long long dirty_imeta, unsigned int free_sec,
++			     unsigned int free_seg, int reserved_seg,
++			     unsigned int prefree_seg)
++{
++	bool is_fg = (gc_type == FG_GC);
++	struct f2fs_sb_state *st;
++	unsigned long flags;
++
++	if (!sb)
++		return;
++	if (is_fg)
++		atomic64_inc(&f2fs_fg_gc_cnt);
++	else
++		atomic64_inc(&f2fs_bg_gc_cnt);
++
++	spin_lock_irqsave(&f2fs_state_lock, flags);
++	st = f2fs_slot_locked(sb->s_dev);
++	st->gc_active = true;
++	st->gc_is_fg = is_fg;
++	st->gc_start_ns = ktime_get_ns();
++	spin_unlock_irqrestore(&f2fs_state_lock, flags);
++}
++
++static void cb_f2fs_gc_end(void *unused, struct super_block *sb, int ret,
++			   int seg_freed, int sec_freed,
++			   long long dirty_nodes, long long dirty_dents,
++			   long long dirty_imeta, unsigned int free_sec,
++			   unsigned int free_seg, int reserved_seg,
++			   unsigned int prefree_seg)
++{
++	struct f2fs_sb_state *st;
++	unsigned long flags;
++	bool was_active = false, is_fg = false;
++	u64 start_ns = 0, delta_ns = 0;
++
++	if (!sb)
++		return;
++	spin_lock_irqsave(&f2fs_state_lock, flags);
++	st = f2fs_slot_locked(sb->s_dev);
++	if (st->gc_active) {
++		was_active = true;
++		is_fg = st->gc_is_fg;
++		start_ns = st->gc_start_ns;
++		st->gc_active = false;
++	}
++	spin_unlock_irqrestore(&f2fs_state_lock, flags);
++
++	if (!was_active)
++		return;
++	{
++		u64 now = ktime_get_ns();
++
++		if (now > start_ns)
++			delta_ns = now - start_ns;
++	}
++	if (is_fg) {
++		if (seg_freed > 0)
++			atomic64_add(seg_freed, &f2fs_fg_gc_seg_cnt);
++		atomic64_add(delta_ns, &f2fs_fg_gc_ns);
++	} else {
++		if (seg_freed > 0)
++			atomic64_add(seg_freed, &f2fs_bg_gc_seg_cnt);
++		atomic64_add(delta_ns, &f2fs_bg_gc_ns);
++	}
++}
++
++static void cb_f2fs_write_checkpoint(void *unused, struct super_block *sb,
++				     int reason, const char *msg)
++{
++	struct f2fs_sb_state *st;
++	unsigned long flags;
++
++	if (!sb || !msg)
++		return;
++	if (strcmp(msg, "start block_ops") == 0) {
++		spin_lock_irqsave(&f2fs_state_lock, flags);
++		st = f2fs_slot_locked(sb->s_dev);
++		st->cp_active = true;
++		st->cp_start_ns = ktime_get_ns();
++		spin_unlock_irqrestore(&f2fs_state_lock, flags);
++		return;
++	}
++	if (strcmp(msg, "finish checkpoint") == 0) {
++		u64 start_ns = 0, now = ktime_get_ns(), delta_ns = 0;
++		bool active = false;
++		u32 cur_ipu = 0, ipu_delta = 0;
++		struct f2fs_sb_info *sbi = F2FS_SB(sb);
++
++		if (sbi)
++			cur_ipu = (u32)atomic_read(&sbi->inplace_count);
++
++		spin_lock_irqsave(&f2fs_state_lock, flags);
++		st = f2fs_slot_locked(sb->s_dev);
++		if (st->cp_active) {
++			active = true;
++			start_ns = st->cp_start_ns;
++			st->cp_active = false;
++		}
++		if (cur_ipu >= st->last_ipu)
++			ipu_delta = cur_ipu - st->last_ipu;
++		st->last_ipu = cur_ipu;
++		spin_unlock_irqrestore(&f2fs_state_lock, flags);
++
++		if (ipu_delta)
++			atomic64_add(ipu_delta, &f2fs_ipu_cnt);
++		atomic64_inc(&f2fs_cp_cnt);
++		if (active && now > start_ns) {
++			s64 prev;
++
++			delta_ns = now - start_ns;
++			atomic64_add(delta_ns, &f2fs_cp_ns);
++			prev = atomic64_read(&f2fs_cp_max_ns);
++			while ((s64)delta_ns > prev &&
++			       !atomic64_try_cmpxchg(&f2fs_cp_max_ns, &prev, (s64)delta_ns))
++				cpu_relax();
++		}
++	}
++}
++
++static void cb_f2fs_issue_discard(void *unused, struct block_device *dev,
++				  block_t blkstart, block_t blklen)
++{
++	atomic64_inc(&f2fs_discard_cnt);
++	atomic64_add(blklen, &f2fs_discard_len);
++}
++
++static void cb_f2fs_sync_file_enter(void *unused, struct inode *inode)
++{
++	atomic64_inc(&f2fs_fsync_cnt);
++}
++
++enum f2fs_metric_id {
++	F2FS_FG_GC_CNT,
++	F2FS_BG_GC_CNT,
++	F2FS_FG_GC_SEG_CNT,
++	F2FS_BG_GC_SEG_CNT,
++	F2FS_FG_GC_AVG_TIME,
++	F2FS_BG_GC_AVG_TIME,
++	F2FS_CP_CNT,
++	F2FS_CP_AVG_TIME,
++	F2FS_CP_MAX_TIME,
++	F2FS_DISCARD_CNT,
++	F2FS_DISCARD_LEN,
++	F2FS_IPU_CNT,
++	F2FS_FSYNC_CNT,
++};
++
++struct oplus_f2fs_file {
++	const char *name;
++	enum f2fs_metric_id id;
++};
++
++static const struct oplus_f2fs_file f2fs_files[] = {
++	{ "f2fs_fg_gc_cnt", F2FS_FG_GC_CNT },
++	{ "f2fs_bg_gc_cnt", F2FS_BG_GC_CNT },
++	{ "f2fs_fg_gc_seg_cnt", F2FS_FG_GC_SEG_CNT },
++	{ "f2fs_bg_gc_seg_cnt", F2FS_BG_GC_SEG_CNT },
++	{ "f2fs_fg_gc_avg_time", F2FS_FG_GC_AVG_TIME },
++	{ "f2fs_bg_gc_avg_time", F2FS_BG_GC_AVG_TIME },
++	{ "f2fs_cp_cnt", F2FS_CP_CNT },
++	{ "f2fs_cp_avg_time", F2FS_CP_AVG_TIME },
++	{ "f2fs_cp_max_time", F2FS_CP_MAX_TIME },
++	{ "f2fs_discard_cnt", F2FS_DISCARD_CNT },
++	{ "f2fs_discard_len", F2FS_DISCARD_LEN },
++	{ "f2fs_ipu_cnt", F2FS_IPU_CNT },
++	{ "f2fs_fsync_cnt", F2FS_FSYNC_CNT },
++};
++
++static int oplus_f2fs_show(struct seq_file *seq, void *unused)
++{
++	const struct oplus_f2fs_file *f = seq->private;
++	u64 val = 0, cnt;
++
++	switch (f->id) {
++	case F2FS_FG_GC_CNT:
++		val = atomic64_read(&f2fs_fg_gc_cnt);
++		break;
++	case F2FS_BG_GC_CNT:
++		val = atomic64_read(&f2fs_bg_gc_cnt);
++		break;
++	case F2FS_FG_GC_SEG_CNT:
++		val = atomic64_read(&f2fs_fg_gc_seg_cnt);
++		break;
++	case F2FS_BG_GC_SEG_CNT:
++		val = atomic64_read(&f2fs_bg_gc_seg_cnt);
++		break;
++	case F2FS_FG_GC_AVG_TIME:
++		cnt = atomic64_read(&f2fs_fg_gc_cnt);
++		val = cnt ? div64_u64(atomic64_read(&f2fs_fg_gc_ns), cnt) : 0;
++		break;
++	case F2FS_BG_GC_AVG_TIME:
++		cnt = atomic64_read(&f2fs_bg_gc_cnt);
++		val = cnt ? div64_u64(atomic64_read(&f2fs_bg_gc_ns), cnt) : 0;
++		break;
++	case F2FS_CP_CNT:
++		val = atomic64_read(&f2fs_cp_cnt);
++		break;
++	case F2FS_CP_AVG_TIME:
++		cnt = atomic64_read(&f2fs_cp_cnt);
++		val = cnt ? div64_u64(atomic64_read(&f2fs_cp_ns), cnt) : 0;
++		break;
++	case F2FS_CP_MAX_TIME:
++		val = atomic64_read(&f2fs_cp_max_ns);
++		break;
++	case F2FS_DISCARD_CNT:
++		val = atomic64_read(&f2fs_discard_cnt);
++		break;
++	case F2FS_DISCARD_LEN:
++		val = atomic64_read(&f2fs_discard_len);
++		break;
++	case F2FS_IPU_CNT:
++		val = atomic64_read(&f2fs_ipu_cnt);
++		break;
++	case F2FS_FSYNC_CNT:
++		val = atomic64_read(&f2fs_fsync_cnt);
++		break;
++	}
++	seq_printf(seq, "%llu\n", val);
++	return 0;
++}
++
++static int oplus_f2fs_add_files(struct proc_dir_entry *dir)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(f2fs_files); i++)
++		if (!proc_create_single_data(f2fs_files[i].name, 0444, dir,
++					     oplus_f2fs_show, (void *)&f2fs_files[i]))
++			return -ENOMEM;
++	return 0;
++}
++
++static int oplus_f2fs_register(void)
++{
++	int ret;
++
++	ret = register_trace_f2fs_gc_begin(cb_f2fs_gc_begin, NULL);
++	if (ret)
++		return ret;
++	ret = register_trace_f2fs_gc_end(cb_f2fs_gc_end, NULL);
++	if (ret)
++		goto err_gc_begin;
++	ret = register_trace_f2fs_write_checkpoint(cb_f2fs_write_checkpoint, NULL);
++	if (ret)
++		goto err_gc_end;
++	ret = register_trace_f2fs_issue_discard(cb_f2fs_issue_discard, NULL);
++	if (ret)
++		goto err_cp;
++	ret = register_trace_f2fs_sync_file_enter(cb_f2fs_sync_file_enter, NULL);
++	if (ret)
++		goto err_discard;
++	return 0;
++
++err_discard:
++	unregister_trace_f2fs_issue_discard(cb_f2fs_issue_discard, NULL);
++err_cp:
++	unregister_trace_f2fs_write_checkpoint(cb_f2fs_write_checkpoint, NULL);
++err_gc_end:
++	unregister_trace_f2fs_gc_end(cb_f2fs_gc_end, NULL);
++err_gc_begin:
++	unregister_trace_f2fs_gc_begin(cb_f2fs_gc_begin, NULL);
++	return ret;
++}
++
++static void oplus_f2fs_unregister(void)
++{
++	unregister_trace_f2fs_sync_file_enter(cb_f2fs_sync_file_enter, NULL);
++	unregister_trace_f2fs_issue_discard(cb_f2fs_issue_discard, NULL);
++	unregister_trace_f2fs_write_checkpoint(cb_f2fs_write_checkpoint, NULL);
++	unregister_trace_f2fs_gc_end(cb_f2fs_gc_end, NULL);
++	unregister_trace_f2fs_gc_begin(cb_f2fs_gc_begin, NULL);
++}
++#else
++static int oplus_f2fs_add_files(struct proc_dir_entry *dir) { return 0; }
++static int oplus_f2fs_register(void) { return 0; }
++static void oplus_f2fs_unregister(void) { }
++#endif
++
++/* ---------------- /proc/oplus_io_monitor/ Proc Handlers ---------------- */
++static bool io_mon_privileged(void)
++{
++	return uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
++	       uid_eq(current_uid(), KUIDT_INIT(1000));
++}
++
++static int io_mon_enable_show(struct seq_file *m, void *unused)
++{
++	seq_printf(m, "%d\n", atomic_read(&io_mon_enabled));
++	return 0;
++}
++
++static int io_mon_enable_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, io_mon_enable_show, NULL);
++}
++
++static ssize_t io_mon_enable_write(struct file *file, const char __user *buf,
++				   size_t count, loff_t *pos)
++{
++	char text[16];
++	bool en;
++	unsigned long flags;
++
++	if (!io_mon_privileged())
++		return -EPERM;
++	if (!count || count >= sizeof(text))
++		return -EINVAL;
++	if (copy_from_user(text, buf, count))
++		return -EFAULT;
++	if (memchr(text, '\0', count))
++		return -EINVAL;
++	text[count] = '\0';
++	if (kstrtobool(strim(text), &en))
++		return -EINVAL;
++	atomic_set(&io_mon_enabled, en ? 1 : 0);
++	if (!en) {
++		spin_lock_irqsave(&io_mon_lock, flags);
++		io_mon_count = 0;
++		spin_unlock_irqrestore(&io_mon_lock, flags);
++	}
++	return count;
++}
++
++static const struct proc_ops io_mon_enable_ops = {
++	.proc_open = io_mon_enable_open,
++	.proc_read = seq_read,
++	.proc_write = io_mon_enable_write,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int io_mon_rows_show(struct seq_file *m, void *unused)
++{
++	seq_printf(m, "%u\n", READ_ONCE(io_mon_output_rows));
++	return 0;
++}
++
++static int io_mon_rows_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, io_mon_rows_show, NULL);
++}
++
++static ssize_t io_mon_rows_write(struct file *file, const char __user *buf,
++				 size_t count, loff_t *pos)
++{
++	char text[16];
++	unsigned int rows;
++
++	if (!io_mon_privileged())
++		return -EPERM;
++	if (!count || count >= sizeof(text))
++		return -EINVAL;
++	if (copy_from_user(text, buf, count))
++		return -EFAULT;
++	if (memchr(text, '\0', count))
++		return -EINVAL;
++	text[count] = '\0';
++	if (kstrtouint(strim(text), 10, &rows))
++		return -EINVAL;
++	WRITE_ONCE(io_mon_output_rows, clamp(rows, 1U, 256U));
++	return count;
++}
++
++static const struct proc_ops io_mon_rows_ops = {
++	.proc_open = io_mon_rows_open,
++	.proc_read = seq_read,
++	.proc_write = io_mon_rows_write,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int io_mon_cmp(const void *a, const void *b)
++{
++	const struct io_mon_entry *x = a, *y = b;
++	u64 bx = x->r_bytes + x->w_bytes;
++	u64 by = y->r_bytes + y->w_bytes;
++
++	if (bx == by)
++		return 0;
++	return bx < by ? 1 : -1;
++}
++
++static int io_mon_stat_show(struct seq_file *m, void *unused)
++{
++	struct io_mon_entry *snap;
++	unsigned long flags;
++	unsigned int n, i, limit;
++
++	snap = kcalloc(IO_MON_SLOTS, sizeof(*snap), GFP_KERNEL);
++	if (!snap)
++		return -ENOMEM;
++
++	spin_lock_irqsave(&io_mon_lock, flags);
++	n = io_mon_count;
++	memcpy(snap, io_mon_table, n * sizeof(*snap));
++	spin_unlock_irqrestore(&io_mon_lock, flags);
++
++	sort(snap, n, sizeof(*snap), io_mon_cmp, NULL);
++	limit = min(n, READ_ONCE(io_mon_output_rows));
++	seq_puts(m, "pid comm r_cnt r_bytes w_cnt w_bytes\n");
++	for (i = 0; i < limit; i++)
++		seq_printf(m, "%d %s %llu %llu %llu %llu\n",
++			   snap[i].pid, snap[i].comm,
++			   snap[i].r_cnt, snap[i].r_bytes,
++			   snap[i].w_cnt, snap[i].w_bytes);
++	kfree(snap);
++	return 0;
++}
++
++static int oplus_io_mon_create_proc(void)
++{
++	struct proc_dir_entry *e;
++
++	io_mon_dir = proc_mkdir("oplus_io_monitor", NULL);
++	if (!io_mon_dir)
++		return -ENOMEM;
++	e = proc_create("enable", 0660, io_mon_dir, &io_mon_enable_ops);
++	if (!e)
++		return -ENOMEM;
++	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
++
++	e = proc_create("output_rows", 0660, io_mon_dir, &io_mon_rows_ops);
++	if (!e)
++		return -ENOMEM;
++	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
++
++	e = proc_create_single("io_stat", 0440, io_mon_dir, io_mon_stat_show);
++	if (!e)
++		return -ENOMEM;
++	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
++	return 0;
++}
++
+ static int __init oplus_ufs_init(void)
+ {
+ 	struct proc_dir_entry *metrics, *forever;
+@@ -422,9 +1123,15 @@ static int __init oplus_ufs_init(void)
+ 	ret = register_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
+ 	if (ret)
+ 		return ret;
+-	ret = register_trace_block_rq_complete(oplus_block_complete, NULL);
++	ret = register_trace_block_rq_issue(oplus_block_issue, NULL);
+ 	if (ret)
+ 		goto err_ufs;
++	ret = register_trace_block_rq_complete(oplus_block_complete, NULL);
++	if (ret)
++		goto err_issue;
++	ret = oplus_f2fs_register();
++	if (ret)
++		goto err_complete;
+ 
+ 	storage_dir = proc_mkdir("oplus_storage", NULL);
+ 	ret = -ENOMEM;
+@@ -438,13 +1145,22 @@ static int __init oplus_ufs_init(void)
+ 		goto err_proc;
+ 	if (oplus_ufs_add_files(forever, forever_files, ARRAY_SIZE(forever_files)) ||
+ 	    oplus_ufs_add_files(metrics, window_files, ARRAY_SIZE(window_files)) ||
+-	    oplus_block_add_files(forever))
++	    oplus_block_add_files(forever) ||
++	    oplus_f2fs_add_files(forever) ||
++	    oplus_io_mon_create_proc())
+ 		goto err_proc;
+ 	return 0;
+ 
+ err_proc:
++	proc_remove(io_mon_dir);
++	io_mon_dir = NULL;
+ 	proc_remove(storage_dir);
++	storage_dir = NULL;
++	oplus_f2fs_unregister();
++err_complete:
+ 	unregister_trace_block_rq_complete(oplus_block_complete, NULL);
++err_issue:
++	unregister_trace_block_rq_issue(oplus_block_issue, NULL);
+ err_ufs:
+ 	unregister_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
+ 	tracepoint_synchronize_unregister();
+@@ -453,13 +1169,18 @@ err_ufs:
+ 
+ static void __exit oplus_ufs_exit(void)
+ {
++	proc_remove(io_mon_dir);
++	io_mon_dir = NULL;
+ 	proc_remove(storage_dir);
++	storage_dir = NULL;
++	oplus_f2fs_unregister();
+ 	unregister_trace_block_rq_complete(oplus_block_complete, NULL);
++	unregister_trace_block_rq_issue(oplus_block_issue, NULL);
+ 	unregister_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
+ 	tracepoint_synchronize_unregister();
+ }
+ 
+ module_init(oplus_ufs_init);
+ module_exit(oplus_ufs_exit);
+-MODULE_DESCRIPTION("OPlus read-only UFS and block I/O metrics ABI for Marble");
++MODULE_DESCRIPTION("OPlus UFS, block latency, F2FS metrics and I/O monitor ABI for Marble");
+ MODULE_LICENSE("GPL");
+diff --git a/fs/f2fs/segment.c b/fs/f2fs/segment.c
+index b597551..20ddd34 100644
+--- a/fs/f2fs/segment.c
++++ b/fs/f2fs/segment.c
+@@ -25,6 +25,8 @@
+ #include "iostat.h"
+ #include <trace/events/f2fs.h>
+ 
++EXPORT_TRACEPOINT_SYMBOL_GPL(f2fs_issue_discard);
++
+ #define __reverse_ffz(x) __reverse_ffs(~(x))
+ 
+ static struct kmem_cache *discard_entry_slab;
+diff --git a/mm/Kconfig b/mm/Kconfig
+index c9d236b..f10c335 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1365,4 +1365,25 @@ config LOCK_MM_AND_FIND_VMA
+ 
+ source "mm/damon/Kconfig"
+ 
++config OPLUS_FEATURE_MM_OSVELTE
++	tristate "Marble ColorOS mm_osvelte memory diagnostics and scene bridge"
++	depends on PROC_FS && SYSFS
++	help
++	  Provides /dev/osvelte, /proc/osvelte/, and /sys/kernel/oplus_mm/osvelte/
++	  using native Linux 6.6 exports (zero kallsyms).
++
++config OPLUS_FEATURE_UXMEM_OPT
++	tristate "Marble ColorOS UX reserved page pool"
++	depends on ANDROID_VENDOR_HOOKS && OPLUS_FEATURE_MM_OSVELTE
++	help
++	  Maintains order-0/1 reserved page pools for UX, RT, top-app, and camera
++	  allocations using native 6.6 prep_new_page/prep_compound_page exports.
++
++config OPLUS_FEATURE_PROACTIVE_COMPACT
++	tristate "Marble ColorOS proactive compaction index and watermark hook"
++	depends on COMPACTION && ANDROID_VENDOR_HOOKS
++	help
++	  Exposes /proc/oplus_mem/fragmentation_index and dynamically tunes
++	  proactive compaction watermarks via vendor hooks.
++
+ endmenu
+diff --git a/mm/Makefile b/mm/Makefile
+index e77966b..467dc79 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -148,3 +148,4 @@ obj-$(CONFIG_IO_MAPPING) += io-mapping.o
+ obj-$(CONFIG_HAVE_BOOTMEM_INFO_NODE) += bootmem_info.o
+ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
++obj-y += oplus_mm/
+diff --git a/mm/oplus_reclaim.c b/mm/oplus_reclaim.c
+index 7d53b87..d897cff 100644
+--- a/mm/oplus_reclaim.c
++++ b/mm/oplus_reclaim.c
+@@ -3,11 +3,14 @@
+ #include <linux/gfp.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
++#include <linux/marble_mm_osvelte.h>
+ #include <linux/mm.h>
+ #include <linux/memcontrol.h>
+ #include <linux/memory_hotplug.h>
++#include <linux/mutex.h>
+ #include <linux/oom.h>
+ #include <linux/proc_fs.h>
++#include <linux/rcupdate.h>
+ #include <linux/sched/cputime.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+@@ -432,6 +435,71 @@ static const struct proc_ops control_ops = {
+ 	.proc_write = control_write,
+ };
+ 
++struct proc_dir_entry *oplus_mem_proc_dir;
++EXPORT_SYMBOL_GPL(oplus_mem_proc_dir);
++
++unsigned long marble_osvelte_scene_mask;
++EXPORT_SYMBOL_GPL(marble_osvelte_scene_mask);
++
++static DEFINE_MUTEX(osvelte_gpu_lock);
++static const struct marble_osvelte_gpu_ops __rcu *osvelte_gpu_ops;
++
++int marble_osvelte_register_gpu_ops(const struct marble_osvelte_gpu_ops *ops)
++{
++	int ret = 0;
++
++	if (!ops)
++		return -EINVAL;
++	mutex_lock(&osvelte_gpu_lock);
++	if (rcu_dereference_protected(osvelte_gpu_ops, lockdep_is_held(&osvelte_gpu_lock)))
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(osvelte_gpu_ops, ops);
++	mutex_unlock(&osvelte_gpu_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(marble_osvelte_register_gpu_ops);
++
++void marble_osvelte_unregister_gpu_ops(const struct marble_osvelte_gpu_ops *ops)
++{
++	mutex_lock(&osvelte_gpu_lock);
++	if (rcu_dereference_protected(osvelte_gpu_ops, lockdep_is_held(&osvelte_gpu_lock)) == ops)
++		RCU_INIT_POINTER(osvelte_gpu_ops, NULL);
++	mutex_unlock(&osvelte_gpu_lock);
++	synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(marble_osvelte_unregister_gpu_ops);
++
++u64 marble_osvelte_gpu_pid_bytes(pid_t pid)
++{
++	const struct marble_osvelte_gpu_ops *ops;
++	u64 bytes = 0;
++
++	rcu_read_lock();
++	ops = rcu_dereference(osvelte_gpu_ops);
++	if (ops && ops->get_pid_bytes)
++		bytes = ops->get_pid_bytes(pid);
++	rcu_read_unlock();
++	return bytes;
++}
++EXPORT_SYMBOL_GPL(marble_osvelte_gpu_pid_bytes);
++
++int marble_osvelte_gpu_show(struct seq_file *m)
++{
++	const struct marble_osvelte_gpu_ops *ops;
++	int ret = 0;
++
++	rcu_read_lock();
++	ops = rcu_dereference(osvelte_gpu_ops);
++	if (ops && ops->show_procinfo)
++		ret = ops->show_procinfo(m);
++	else
++		seq_puts(m, "kgsl not registered\n");
++	rcu_read_unlock();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(marble_osvelte_gpu_show);
++
+ static int __init oplus_reclaim_init(void)
+ {
+ 	struct proc_dir_entry *dir = proc_mkdir("oplus_mem", NULL);
+@@ -447,6 +515,7 @@ static int __init oplus_reclaim_init(void)
+ 			return -ENOMEM;
+ 		}
+ 	}
++	oplus_mem_proc_dir = dir;
+ 	return 0;
+ }
+ fs_initcall(oplus_reclaim_init);
+diff --git a/mm/slab_common.c b/mm/slab_common.c
+index 59ae933..4082590 100644
+--- a/mm/slab_common.c
++++ b/mm/slab_common.c
+@@ -38,7 +38,9 @@
+ 
+ enum slab_state slab_state;
+ LIST_HEAD(slab_caches);
++EXPORT_SYMBOL_NS_GPL(slab_caches, MINIDUMP);
+ DEFINE_MUTEX(slab_mutex);
++EXPORT_SYMBOL_NS_GPL(slab_mutex, MINIDUMP);
+ struct kmem_cache *kmem_cache;
+ 
+ static LIST_HEAD(slab_caches_to_rcu_destroy);
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index e82cf04..40f1b96 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -84,6 +84,8 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(mm_vmscan_direct_reclaim_begin);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(mm_vmscan_direct_reclaim_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(mm_vmscan_kswapd_wake);
++EXPORT_TRACEPOINT_SYMBOL_GPL(mm_vmscan_wakeup_kswapd);
++EXPORT_TRACEPOINT_SYMBOL_GPL(mm_vmscan_lru_shrink_inactive);
+ 
+ struct scan_control {
+ 	/* How many pages shrink_list() should reclaim */

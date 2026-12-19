@@ -1,0 +1,62 @@
+diff --git a/qcom/opensource/graphics-kernel/kgsl.c b/qcom/opensource/graphics-kernel/kgsl.c
+index 3f58b24..dfa8832 100644
+--- a/qcom/opensource/graphics-kernel/kgsl.c
++++ b/qcom/opensource/graphics-kernel/kgsl.c
+@@ -13,6 +13,7 @@
+ #include <linux/dma-map-ops.h>
+ #include <linux/fdtable.h>
+ #include <linux/io.h>
++#include <linux/marble_mm_osvelte.h>
+ #include <linux/mem-buf.h>
+ #include <linux/mman.h>
+ #include <linux/mm_types.h>
+@@ -3221,6 +3222,33 @@ u64 kgsl_get_stats(pid_t pid)
+ 	return ret;
+ }
+ 
++static int kgsl_osvelte_show_procinfo(struct seq_file *m)
++{
++	struct kgsl_process_private *p;
++
++	seq_printf(m, "total_kb: %llu pool_kb: %llu\n",
++		   (u64)atomic_long_read(&kgsl_driver.stats.page_alloc) >> 10,
++		   (u64)kgsl_pool_size_total() << (PAGE_SHIFT - 10));
++	seq_puts(m, "pid    comm             kernel_kb user_kb  ion_kb   mapped_kb\n");
++	read_lock(&kgsl_driver.proclist_lock);
++	list_for_each_entry(p, &kgsl_driver.process_list, list) {
++		seq_printf(m, "%-6d %-16s %-8llu %-8llu %-8llu %-8llu\n",
++			   p->pid ? pid_nr(p->pid) : 0,
++			   p->comm,
++			   (u64)atomic64_read(&p->stats[KGSL_MEM_ENTRY_KERNEL].cur) >> 10,
++			   (u64)atomic64_read(&p->stats[KGSL_MEM_ENTRY_USER].cur) >> 10,
++			   (u64)atomic64_read(&p->stats[KGSL_MEM_ENTRY_ION].cur) >> 10,
++			   (u64)atomic64_read(&p->gpumem_mapped) >> 10);
++	}
++	read_unlock(&kgsl_driver.proclist_lock);
++	return 0;
++}
++
++static const struct marble_osvelte_gpu_ops kgsl_osvelte_gpu_ops = {
++	.get_pid_bytes = kgsl_get_stats,
++	.show_procinfo = kgsl_osvelte_show_procinfo,
++};
++
+ long kgsl_ioctl_gpuobj_import(struct kgsl_device_private *dev_priv,
+ 		unsigned int cmd, void *data)
+ {
+@@ -5287,6 +5315,7 @@ void kgsl_device_platform_remove(struct kgsl_device *device)
+ 
+ void kgsl_core_exit(void)
+ {
++	marble_osvelte_unregister_gpu_ops(&kgsl_osvelte_gpu_ops);
+ 	kgsl_exit_page_pools();
+ 	kgsl_eventlog_exit();
+ 
+@@ -5450,6 +5479,7 @@ int __init kgsl_core_init(void)
+ 		GFP_KERNEL);
+ 
+ 	sysstats_register_kgsl_stats_cb(kgsl_get_stats);
++	marble_osvelte_register_gpu_ops(&kgsl_osvelte_gpu_ops);
+ 
+ 	KGSL_BOOT_MARKER("KGSL Ready");
+ 
