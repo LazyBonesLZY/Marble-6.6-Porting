@@ -1,0 +1,16 @@
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -1525,6 +1525,12 @@
+ 	limit = walt_cfs_mvp_task_limit(curr);
+ 	if (wts->total_exec >= limit) {
+ 		walt_cfs_deactivate_mvp_task(rq, curr);
++		/*
++		 * The last exhausted task can stay on CPU as plain CFS.
++		 * A later MVP wake may arrive before an empty fair pick.
++		 */
++		if (!wrq->num_mvp_tasks)
++			wrq->mvp_arrival_time = 0;
+ 		trace_walt_cfs_deactivate_mvp_task(curr, wts, limit);
+ 		return;
+ 	}
