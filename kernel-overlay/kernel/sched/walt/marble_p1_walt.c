@@ -21,6 +21,7 @@ const struct marble_overload_ops __rcu *walt_overload_ops;
 const struct marble_ddl_ops __rcu *walt_ddl_ops;
 const struct marble_yield_ops __rcu *walt_yield_ops;
 const struct marble_eas_ops __rcu *walt_eas_ops;
+const struct marble_stune_ops __rcu *walt_stune_ops;
 
 static DEFINE_MUTEX(walt_ops_reg_lock);
 
@@ -190,6 +191,54 @@ void walt_unregister_eas_ops(const struct marble_eas_ops *ops)
 	synchronize_rcu();
 }
 EXPORT_SYMBOL_GPL(walt_unregister_eas_ops);
+
+int walt_register_stune_ops(const struct marble_stune_ops *ops)
+{
+	int ret = 0;
+
+	if (!ops)
+		return -EINVAL;
+	mutex_lock(&walt_ops_reg_lock);
+	if (rcu_dereference_protected(walt_stune_ops, lockdep_is_held(&walt_ops_reg_lock)))
+		ret = -EBUSY;
+	else
+		rcu_assign_pointer(walt_stune_ops, ops);
+	mutex_unlock(&walt_ops_reg_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(walt_register_stune_ops);
+
+void walt_unregister_stune_ops(const struct marble_stune_ops *ops)
+{
+	mutex_lock(&walt_ops_reg_lock);
+	if (rcu_dereference_protected(walt_stune_ops, lockdep_is_held(&walt_ops_reg_lock)) == ops)
+		RCU_INIT_POINTER(walt_stune_ops, NULL);
+	mutex_unlock(&walt_ops_reg_lock);
+	synchronize_rcu();
+}
+EXPORT_SYMBOL_GPL(walt_unregister_stune_ops);
+
+void marble_p1_stune_enqueue(struct rq *rq, struct task_struct *p)
+{
+	const struct marble_stune_ops *ops;
+
+	rcu_read_lock();
+	ops = rcu_dereference(walt_stune_ops);
+	if (ops && ops->on_enqueue)
+		ops->on_enqueue(p, cpu_of(rq));
+	rcu_read_unlock();
+}
+
+void marble_p1_stune_dequeue(struct rq *rq, struct task_struct *p)
+{
+	const struct marble_stune_ops *ops;
+
+	rcu_read_lock();
+	ops = rcu_dereference(walt_stune_ops);
+	if (ops && ops->on_dequeue)
+		ops->on_dequeue(p, cpu_of(rq));
+	rcu_read_unlock();
+}
 
 /*
  * Deferred MVP refresh ring via per-CPU irq_work so mutex/rwsem/futex/binder

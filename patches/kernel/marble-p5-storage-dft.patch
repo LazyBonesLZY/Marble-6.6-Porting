@@ -1,0 +1,39 @@
+--- a/fs/Kconfig	2026-12-20 00:47:19.932851906 +0800
++++ b/fs/Kconfig	2026-12-20 00:47:19.960112668 +0800
+@@ -135,6 +135,7 @@
+ source "fs/autofs/Kconfig"
+ source "fs/fuse/Kconfig"
+ source "fs/overlayfs/Kconfig"
++source "fs/oplus_overlayfs/Kconfig"
+ source "fs/incfs/Kconfig"
+ 
+ menu "Caches"
+--- a/fs/Makefile	2026-12-20 00:47:19.933817570 +0800
++++ b/fs/Makefile	2026-12-20 00:47:19.960210097 +0800
+@@ -109,6 +109,7 @@
+ obj-$(CONFIG_ADFS_FS)		+= adfs/
+ obj-$(CONFIG_FUSE_FS)		+= fuse/
+ obj-$(CONFIG_OVERLAY_FS)	+= overlayfs/
++obj-$(CONFIG_OPLUS_OVERLAY_FS)	+= oplus_overlayfs/
+ obj-$(CONFIG_ORANGEFS_FS)       += orangefs/
+ obj-$(CONFIG_INCREMENTAL_FS)	+= incfs/
+ obj-$(CONFIG_UDF_FS)		+= udf/
+--- a/drivers/Kconfig	2026-12-20 00:47:19.934974872 +0800
++++ b/drivers/Kconfig	2026-12-20 00:47:19.960253408 +0800
+@@ -247,6 +247,8 @@
+ 
+ source "drivers/oplus_hw/Kconfig"
+ 
++source "drivers/oplus_p5_misc/Kconfig"
++
+ source "drivers/kernelsu/Kconfig"
+ 
+ endmenu
+--- a/drivers/Makefile	2026-12-20 00:47:19.936257260 +0800
++++ b/drivers/Makefile	2026-12-20 00:47:19.960290774 +0800
+@@ -202,4 +202,5 @@
+ 
+ obj-$(CONFIG_MI_DCVS_ARBI)	+= mihw/
+ obj-y				+= oplus_hw/
++obj-y				+= oplus_p5_misc/
+ obj-$(CONFIG_KSU)		+= kernelsu/

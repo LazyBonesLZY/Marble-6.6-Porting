@@ -419,6 +419,12 @@ fail:
 	return -ENOMEM;
 }
 
+struct proc_dir_entry *oplus_uad_proc_dir(void)
+{
+	return READ_ONCE(uad_dir);
+}
+EXPORT_SYMBOL_GPL(oplus_uad_proc_dir);
+
 module_init(uad_init);
 module_exit(uad_cleanup);
 MODULE_SOFTDEP("pre: sched-walt oplus_bsp_sched_assist oplus_bsp_frame_boost");

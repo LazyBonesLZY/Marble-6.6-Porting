@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Copyright (C) 2020-2022 Oplus. All rights reserved.
+ * Marble 6.6 port: opt-in rwsem OSQ spin-budget tuning, UX-waiter spin
+ * deferral, and read-trylock-failed contention telemetry.
+ *
+ * Coexistence notes:
+ *  - oplus_bsp_sched_assist (sa_locking.c) owns alter_rwsem_list_add and
+ *    RWSEM UX inheritance.
+ *  - sched-walt (marble_task_info.c) already enforces a 15/40us OSQ budget.
+ *  - Never undoes a veto from sched-walt, never mutates *cnt, and never
+ *    touches task_struct or rw_semaphore android_oem_data1.
+ */
+
+#include <linux/kernel.h>
+#include <linux/marble_sa.h>
+#include <linux/module.h>
+#include <linux/percpu.h>
+#include <linux/sched/clock.h>
+#include <linux/sched/rt.h>
+#include <trace/hooks/dtask.h>
+#include <trace/hooks/rwsem.h>
+
+#include "kern_lock_stat.h"
+#include "locking_main.h"
+#include "rwsem.h"
+
+static unsigned int rwsem_opt_spin_time_threshold = 15U * NSEC_PER_USEC;
+static unsigned int rwsem_ux_opt_spin_time_threshold = 40U * NSEC_PER_USEC;
+
+module_param(rwsem_opt_spin_time_threshold, uint, 0660);
+MODULE_PARM_DESC(rwsem_opt_spin_time_threshold,
+		 "Opt-in non-UX rwsem OSQ spin budget in ns (1000..5000000)");
+module_param(rwsem_ux_opt_spin_time_threshold, uint, 0660);
+MODULE_PARM_DESC(rwsem_ux_opt_spin_time_threshold,
+		 "Opt-in UX rwsem OSQ spin budget in ns (1000..5000000)");
+
+struct lk_rwsem_trylock_cpu {
+	u64 ux_fail;
+	u64 rt_fail;
+	u64 ot_fail;
+};
+
+static DEFINE_PER_CPU(struct lk_rwsem_osq_state, rwsem_osq_cpu);
+static DEFINE_PER_CPU(struct lk_rwsem_trylock_cpu, rwsem_trylock_cpu);
+
+static void lk_rwsem_opt_spin_start(void *unused, struct rw_semaphore *sem,
+				    bool *time_out, int *cnt, bool chk_only)
+{
+	struct lk_rwsem_osq_state *s = this_cpu_ptr(&rwsem_osq_cpu);
+	unsigned int budget;
+	u64 now;
+
+	(void)sem;
+	(void)cnt;
+
+	if (!time_out || *time_out)
+		return;
+	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE))
+		return;
+
+	if (!s->budget_ns) {
+		if (chk_only)
+			return;
+		budget = marble_sa_task_ux(current) ?
+			 READ_ONCE(rwsem_ux_opt_spin_time_threshold) :
+			 READ_ONCE(rwsem_opt_spin_time_threshold);
+		s->budget_ns = clamp_t(unsigned int, budget,
+				       LK_OSQ_BUDGET_MIN_NS,
+				       LK_OSQ_BUDGET_MAX_NS);
+		s->start_ns = sched_clock();
+		s->loops = 0;
+		s->expired = false;
+		s->attempts++;
+		return;
+	}
+
+	if (s->expired) {
+		*time_out = true;
+		return;
+	}
+
+	if (++s->loops & 15U)
+		return;
+
+	now = sched_clock();
+	if (now >= s->start_ns && now - s->start_ns >= s->budget_ns) {
+		s->timeouts++;
+		s->expired = true;
+		*time_out = true;
+	}
+}
+
+static void lk_rwsem_opt_spin_finish(void *unused, struct rw_semaphore *sem,
+				     bool taken)
+{
+	struct lk_rwsem_osq_state *s = this_cpu_ptr(&rwsem_osq_cpu);
+	u64 now, delta;
+
+	(void)sem;
+
+	if (!s->budget_ns)
+		return;
+
+	now = sched_clock();
+	delta = now >= s->start_ns ? now - s->start_ns : 0;
+	if (taken)
+		s->taken++;
+	s->budget_ns = 0;
+	s->expired = false;
+
+	if (locking_opt_ready() && locking_opt_enable(LK_MONITOR_ENABLE))
+		handle_wait_stats(LK_STAT_OSQ_RWSEM_WRITE, delta);
+}
+
+static void lk_rwsem_can_spin_on_owner(void *unused, struct rw_semaphore *sem,
+				       bool *ret)
+{
+	struct lk_rwsem_osq_state *s = this_cpu_ptr(&rwsem_osq_cpu);
+
+	if (!sem || !ret || !*ret)
+		return;
+	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE))
+		return;
+	if (rt_task(current) || marble_sa_task_ux(current))
+		return;
+
+	if (lk_osq_veto_non_ux() || lk_has_ux_waiter(sem)) {
+		s->deferred++;
+		*ret = false;
+	}
+}
+
+static void lk_rwsem_read_trylock_failed(void *unused, struct rw_semaphore *sem,
+					 long *cntp, int *ret)
+{
+	struct lk_rwsem_trylock_cpu *s;
+
+	(void)sem;
+	(void)cntp;
+	(void)ret;
+
+	if (!locking_opt_ready() ||
+	    !locking_opt_enable(LK_MONITOR_ENABLE | LK_RWSEM_ENABLE))
+		return;
+
+	s = this_cpu_ptr(&rwsem_trylock_cpu);
+	if (rt_task(current))
+		s->rt_fail++;
+	else if (marble_sa_task_ux(current))
+		s->ux_fail++;
+	else
+		s->ot_fail++;
+}
+
+void rwsem_osq_get_stats(u64 *attempts, u64 *taken, u64 *timeouts,
+			 u64 *deferred)
+{
+	u64 a = 0, t = 0, to = 0, d = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct lk_rwsem_osq_state *s = &per_cpu(rwsem_osq_cpu, cpu);
+
+		a += READ_ONCE(s->attempts);
+		t += READ_ONCE(s->taken);
+		to += READ_ONCE(s->timeouts);
+		d += READ_ONCE(s->deferred);
+	}
+	*attempts = a;
+	*taken = t;
+	*timeouts = to;
+	*deferred = d;
+}
+
+void rwsem_osq_get_cfg(unsigned int *non_ux_ns, unsigned int *ux_ns)
+{
+	*non_ux_ns = READ_ONCE(rwsem_opt_spin_time_threshold);
+	*ux_ns = READ_ONCE(rwsem_ux_opt_spin_time_threshold);
+}
+
+int rwsem_osq_set_cfg(unsigned int non_ux_ns, unsigned int ux_ns)
+{
+	if (non_ux_ns < LK_OSQ_BUDGET_MIN_NS ||
+	    non_ux_ns > LK_OSQ_BUDGET_MAX_NS ||
+	    ux_ns < LK_OSQ_BUDGET_MIN_NS ||
+	    ux_ns > LK_OSQ_BUDGET_MAX_NS)
+		return -ERANGE;
+
+	WRITE_ONCE(rwsem_opt_spin_time_threshold, non_ux_ns);
+	WRITE_ONCE(rwsem_ux_opt_spin_time_threshold, ux_ns);
+	return 0;
+}
+
+void rwsem_get_trylock_fail_stats(u64 *ux_fail, u64 *rt_fail, u64 *ot_fail)
+{
+	u64 u = 0, r = 0, o = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct lk_rwsem_trylock_cpu *s =
+			&per_cpu(rwsem_trylock_cpu, cpu);
+
+		u += READ_ONCE(s->ux_fail);
+		r += READ_ONCE(s->rt_fail);
+		o += READ_ONCE(s->ot_fail);
+	}
+	*ux_fail = u;
+	*rt_fail = r;
+	*ot_fail = o;
+}
+
+int register_rwsem_vendor_hooks(void)
+{
+	int ret;
+
+	ret = register_trace_android_vh_rwsem_opt_spin_start(
+		lk_rwsem_opt_spin_start, NULL);
+	if (ret)
+		return ret;
+
+	ret = register_trace_android_vh_rwsem_opt_spin_finish(
+		lk_rwsem_opt_spin_finish, NULL);
+	if (ret)
+		goto err_start;
+
+	ret = register_trace_android_vh_rwsem_can_spin_on_owner(
+		lk_rwsem_can_spin_on_owner, NULL);
+	if (ret)
+		goto err_finish;
+
+	ret = register_trace_android_vh_rwsem_read_trylock_failed(
+		lk_rwsem_read_trylock_failed, NULL);
+	if (ret)
+		goto err_can_spin;
+
+	return 0;
+
+err_can_spin:
+	unregister_trace_android_vh_rwsem_can_spin_on_owner(
+		lk_rwsem_can_spin_on_owner, NULL);
+err_finish:
+	unregister_trace_android_vh_rwsem_opt_spin_finish(
+		lk_rwsem_opt_spin_finish, NULL);
+err_start:
+	unregister_trace_android_vh_rwsem_opt_spin_start(
+		lk_rwsem_opt_spin_start, NULL);
+	return ret;
+}
+
+void unregister_rwsem_vendor_hooks(void)
+{
+	unregister_trace_android_vh_rwsem_read_trylock_failed(
+		lk_rwsem_read_trylock_failed, NULL);
+	unregister_trace_android_vh_rwsem_can_spin_on_owner(
+		lk_rwsem_can_spin_on_owner, NULL);
+	unregister_trace_android_vh_rwsem_opt_spin_finish(
+		lk_rwsem_opt_spin_finish, NULL);
+	unregister_trace_android_vh_rwsem_opt_spin_start(
+		lk_rwsem_opt_spin_start, NULL);
+}

@@ -1,0 +1,18 @@
+--- a/kernel/Kconfig.freezer
++++ b/kernel/Kconfig.freezer
+@@ -35,3 +35,5 @@
+ 	help
+ 	  Provides /proc/oplus_storage/file_monitor/{path_filter,remove_event,
+ 	  unlink_switch} backed by the native f2fs_unlink_enter tracepoint.
++
++source "kernel/oplus_dfr_p5/Kconfig"
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -50,6 +50,7 @@
+ obj-y += locking/
+ obj-y += power/
+ obj-y += oplus_dfr_power/
++obj-y += oplus_dfr_p5/
+ obj-y += printk/
+ obj-y += irq/
+ obj-y += rcu/

@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-$(CONFIG_OPLUS_FEATURE_LZ4K) += oplus_bsp_lz4k.o
+oplus_bsp_lz4k-y := lz4k.o lz4k_compress.o lz4k_decompress.o

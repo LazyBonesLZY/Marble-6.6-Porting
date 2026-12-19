@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# OPlus P5 boot modules for Marble (Linux 6.6)
+#
+
+config OPLUS_BSP_BOOT_PROJECTINFO
+	tristate "OPlus boot project info, cmdline parser and boot mode"
+	depends on PROC_FS && OF
+	depends on QCOM_SMEM || !QCOM_SMEM
+	help
+	  Provides /proc/oplusVersion/*, /proc/oplus_bootmode, and
+	  /sys/systeminfo/{ftmmode,sku} parsed from DT bootargs, module
+	  parameters, and optional QCOM SMEM project metadata, with safe
+	  Marble (SM7475) defaults when OPlus SMEM OCDT is absent.
+
+config OPLUS_BSP_BOOTLOADER_LOG
+	tristate "OPlus bootloader log proc interface"
+	depends on PROC_FS && OF
+	help
+	  Exposes /proc/bootloader_log from a DT reserved-memory region
+	  mapped read-only via memremap. Reports unavailable gracefully
+	  when no bootloader log reservation is present in the DT.
+
+config OPLUS_BSP_OPLUS_CUSTOM
+	tristate "OPlus custom config read-only fallback"
+	depends on PROC_FS
+	help
+	  Provides read-only in-memory /proc/oplus_custom/* entries (with
+	  /proc/oplusCustom symlink compatibility). Never opens or writes
+	  any block device or partition.
+
+config OPLUS_BSP_BOOT_HTB
+	tristate "OPlus Tango32 32-bit binary translator support"
+	depends on ARM64 && COMPAT
+	help
+	  Provides /dev/tango32 ioctl interface for 32-bit syscall support
+	  used by the Tango binary translator. Registers no /proc entries.

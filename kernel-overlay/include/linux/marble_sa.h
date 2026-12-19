@@ -282,6 +282,11 @@ struct marble_eas_ops {
 	void (*update_cpu_capacity)(int cpu, unsigned long *capacity);
 };
 
+struct marble_stune_ops {
+	void (*on_enqueue)(struct task_struct *p, int cpu);
+	void (*on_dequeue)(struct task_struct *p, int cpu);
+};
+
 bool marble_walt_sa_ready(void);
 void marble_walt_sa_refresh(struct task_struct *p);
 void marble_walt_sa_refresh_deferred(struct task_struct *p);
@@ -358,6 +363,10 @@ void walt_unregister_yield_ops(const struct marble_yield_ops *ops);
 
 int walt_register_eas_ops(const struct marble_eas_ops *ops);
 void walt_unregister_eas_ops(const struct marble_eas_ops *ops);
+int walt_register_stune_ops(const struct marble_stune_ops *ops);
+void walt_unregister_stune_ops(const struct marble_stune_ops *ops);
+struct proc_dir_entry *marble_sa_binder_proc_dir(void);
+struct proc_dir_entry *oplus_uad_proc_dir(void);
 bool marble_sa_task_in_cpugrp(struct task_struct *p);
 #else
 static inline bool marble_sa_task_ux(struct task_struct *p) { return false; }

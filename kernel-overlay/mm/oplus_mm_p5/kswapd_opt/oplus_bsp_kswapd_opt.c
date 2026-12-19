@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Marble ColorOS P5 kswapd_opt delta module.
+ * Does NOT duplicate /proc/oplus_mem/{alloc_adjust_ctrl,kswapd_load_stat,
+ * kswapd_debug,kswapd_nice} owned by mm/oplus_reclaim.c.
+ * Adds only the missing donor controls:
+ *   - /proc/oplus_mem/costly_alloc_mask_reclaim
+ *   - /proc/oplus_mem/mask_kswapd_reclaim
+ *   - /proc/oplus_mem/kswapd_slowpath_orders
+ */
+#define pr_fmt(fmt) "oplus_kswapd_opt: " fmt
+
+#include <linux/atomic.h>
+#include <linux/cred.h>
+#include <linux/gfp.h>
+#include <linux/jump_label.h>
+#include <linux/kernel.h>
+#include <linux/marble_mm_osvelte.h>
+#include <linux/mmzone.h>
+#include <linux/module.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/uaccess.h>
+#include <trace/hooks/mm.h>
+
+#define ALLOC_MASK_KSWAPD_RECLAIM_ORDER	3U
+
+static DEFINE_STATIC_KEY_FALSE(costly_alloc_mask_reclaim);
+static bool g_mask_reclaim_enabled;
+static int g_mask_kswapd_reclaim_status;
+static atomic64_t slowpath_orders[NR_PAGE_ORDERS];
+static atomic64_t masked_reclaim_cnt = ATOMIC64_INIT(0);
+static atomic64_t masked_kswapd_cnt = ATOMIC64_INIT(0);
+
+static struct proc_dir_entry *mask_reclaim_entry;
+static struct proc_dir_entry *mask_kswapd_entry;
+static struct proc_dir_entry *slowpath_entry;
+
+static bool kopt_allowed(void)
+{
+	return capable(CAP_SYS_ADMIN) || uid_eq(current_uid(), KUIDT_INIT(1000));
+}
+
+static int parse_int_user(const char __user *buf, size_t count, int *out)
+{
+	char kbuf[32];
+
+	if (!kopt_allowed())
+		return -EPERM;
+	if (!count || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+	if (memchr(kbuf, '\0', count))
+		return -EINVAL;
+	kbuf[count] = '\0';
+	return kstrtoint(strim(kbuf), 0, out);
+}
+
+static void vh_customize_alloc_gfp(void *unused, gfp_t *alloc_gfp,
+				   unsigned int order)
+{
+	if (!static_branch_unlikely(&costly_alloc_mask_reclaim))
+		return;
+	if ((*alloc_gfp & __GFP_NOFAIL) || (current->flags & PF_MEMALLOC))
+		return;
+	if (READ_ONCE(g_mask_kswapd_reclaim_status) > 0 &&
+	    order == ALLOC_MASK_KSWAPD_RECLAIM_ORDER &&
+	    !(*alloc_gfp & __GFP_DMA32)) {
+		*alloc_gfp &= ~__GFP_KSWAPD_RECLAIM;
+		atomic64_inc(&masked_kswapd_cnt);
+	}
+	if (likely(order <= PAGE_ALLOC_COSTLY_ORDER))
+		return;
+	*alloc_gfp &= ~__GFP_RECLAIM;
+	atomic64_inc(&masked_reclaim_cnt);
+}
+
+static void vh_alloc_pages_slowpath_end(void *unused, gfp_t *gfp_mask,
+					unsigned int order,
+					unsigned long alloc_start,
+					u64 stime,
+					unsigned long did_some_progress,
+					unsigned long pages_reclaimed,
+					int retry_loop_count)
+{
+	if (!gfp_mask || !(*gfp_mask & __GFP_KSWAPD_RECLAIM))
+		return;
+	if (order >= NR_PAGE_ORDERS)
+		return;
+	atomic64_inc(&slowpath_orders[order]);
+}
+
+static int mask_reclaim_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", READ_ONCE(g_mask_reclaim_enabled) ? 1 : 0);
+	return 0;
+}
+
+static int mask_reclaim_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mask_reclaim_show, NULL);
+}
+
+static ssize_t mask_reclaim_write(struct file *file, const char __user *buf,
+				  size_t count, loff_t *ppos)
+{
+	int val, ret;
+
+	ret = parse_int_user(buf, count, &val);
+	if (ret)
+		return ret;
+	if (val != 0 && val != 1)
+		return -EINVAL;
+	WRITE_ONCE(g_mask_reclaim_enabled, !!val);
+	if (val)
+		static_branch_enable(&costly_alloc_mask_reclaim);
+	else
+		static_branch_disable(&costly_alloc_mask_reclaim);
+	return count;
+}
+
+static const struct proc_ops mask_reclaim_ops = {
+	.proc_open	= mask_reclaim_open,
+	.proc_read	= seq_read,
+	.proc_write	= mask_reclaim_write,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
+static int mask_kswapd_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", READ_ONCE(g_mask_kswapd_reclaim_status));
+	return 0;
+}
+
+static int mask_kswapd_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, mask_kswapd_show, NULL);
+}
+
+static ssize_t mask_kswapd_write(struct file *file, const char __user *buf,
+				 size_t count, loff_t *ppos)
+{
+	int val, ret;
+
+	ret = parse_int_user(buf, count, &val);
+	if (ret)
+		return ret;
+	if (val < 0 || val > 1)
+		return -EINVAL;
+	WRITE_ONCE(g_mask_kswapd_reclaim_status, val);
+	return count;
+}
+
+static const struct proc_ops mask_kswapd_ops = {
+	.proc_open	= mask_kswapd_open,
+	.proc_read	= seq_read,
+	.proc_write	= mask_kswapd_write,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
+static int slowpath_orders_show(struct seq_file *m, void *v)
+{
+	unsigned int i;
+
+	seq_puts(m, "order\tcount\n");
+	for (i = 0; i < NR_PAGE_ORDERS; i++)
+		seq_printf(m, "%u\t%lld\n", i, atomic64_read(&slowpath_orders[i]));
+	seq_printf(m, "masked_reclaim\t%lld\nmasked_kswapd\t%lld\n",
+		   atomic64_read(&masked_reclaim_cnt),
+		   atomic64_read(&masked_kswapd_cnt));
+	return 0;
+}
+
+static int __init oplus_kswapd_opt_init(void)
+{
+	int ret;
+
+	if (!oplus_mem_proc_dir)
+		return -ENOENT;
+
+	ret = register_trace_android_vh_customize_alloc_gfp(
+		vh_customize_alloc_gfp, NULL);
+	if (ret)
+		return ret;
+	ret = register_trace_android_vh_alloc_pages_slowpath_end(
+		vh_alloc_pages_slowpath_end, NULL);
+	if (ret)
+		goto err_h1;
+
+	mask_reclaim_entry = proc_create("costly_alloc_mask_reclaim", 0660,
+					 oplus_mem_proc_dir, &mask_reclaim_ops);
+	mask_kswapd_entry = proc_create("mask_kswapd_reclaim", 0660,
+					oplus_mem_proc_dir, &mask_kswapd_ops);
+	slowpath_entry = proc_create_single("kswapd_slowpath_orders", 0444,
+					    oplus_mem_proc_dir,
+					    slowpath_orders_show);
+	if (!mask_reclaim_entry || !mask_kswapd_entry || !slowpath_entry) {
+		ret = -ENOMEM;
+		goto err_proc;
+	}
+	proc_set_user(mask_reclaim_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	proc_set_user(mask_kswapd_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	return 0;
+
+err_proc:
+	proc_remove(slowpath_entry);
+	proc_remove(mask_kswapd_entry);
+	proc_remove(mask_reclaim_entry);
+	unregister_trace_android_vh_alloc_pages_slowpath_end(
+		vh_alloc_pages_slowpath_end, NULL);
+err_h1:
+	unregister_trace_android_vh_customize_alloc_gfp(
+		vh_customize_alloc_gfp, NULL);
+	tracepoint_synchronize_unregister();
+	return ret;
+}
+
+static void __exit oplus_kswapd_opt_exit(void)
+{
+	proc_remove(slowpath_entry);
+	proc_remove(mask_kswapd_entry);
+	proc_remove(mask_reclaim_entry);
+	unregister_trace_android_vh_alloc_pages_slowpath_end(
+		vh_alloc_pages_slowpath_end, NULL);
+	unregister_trace_android_vh_customize_alloc_gfp(
+		vh_customize_alloc_gfp, NULL);
+	tracepoint_synchronize_unregister();
+}
+
+module_init(oplus_kswapd_opt_init);
+module_exit(oplus_kswapd_opt_exit);
+
+MODULE_SOFTDEP("pre: oplus_bsp_mm_osvelte");
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("OPlus kswapd_opt delta (costly alloc mask + slowpath order stats)");

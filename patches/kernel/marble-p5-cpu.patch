@@ -1,0 +1,73 @@
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+index cfb06f9..72102ba 100644
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -37,3 +37,4 @@ obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
+ obj-$(CONFIG_SCHED_WALT) += walt/
+ obj-$(CONFIG_MARBLE_SA_CORE) += marble_sa_core.o
+ obj-$(CONFIG_SCHED_WALT) += oplus_cpu/
++obj-$(CONFIG_SCHED_WALT) += oplus_cpu_p5/
+diff --git a/kernel/sched/walt/Kconfig b/kernel/sched/walt/Kconfig
+index 4cda67f..4a1682e 100644
+--- a/kernel/sched/walt/Kconfig
++++ b/kernel/sched/walt/Kconfig
+@@ -87,3 +87,5 @@ config OPLUS_FEATURE_MIDAS
+ 	help
+ 	  Provide /dev/midas_dev and /proc/midas/* per-UID/cluster time-in-state,
+ 	  energy estimates, memory snapshot, and OCH OPP health telemetry.
++
++source "kernel/sched/oplus_cpu_p5/Kconfig"
+diff --git a/kernel/sched/walt/walt.h b/kernel/sched/walt/walt.h
+index aa74482..e24894b 100644
+--- a/kernel/sched/walt/walt.h
++++ b/kernel/sched/walt/walt.h
+@@ -29,6 +29,8 @@ void walt_cfs_promote_ddl_task(struct rq *rq, struct task_struct *p);
+ void marble_p1_ux_tl_enqueue(struct rq *rq, struct task_struct *p, int mvp_prio);
+ void marble_p1_ux_tl_dequeue(struct rq *rq, struct task_struct *p);
+ void marble_p1_ux_tl_tick(struct rq *rq, struct task_struct *p);
++void marble_p1_stune_enqueue(struct rq *rq, struct task_struct *p);
++void marble_p1_stune_dequeue(struct rq *rq, struct task_struct *p);
+ #endif
+ #include <linux/jump_label.h>
+ 
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index 857f6a6..3fa841d 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -1669,6 +1669,7 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
+ 
+ #ifdef CONFIG_MARBLE_SA_CORE
+ 	marble_p1_ddl_enqueue(rq, p);
++	marble_p1_stune_enqueue(rq, p);
+ #endif
+ 	mvp_prio = walt_get_mvp_task_prio(p);
+ 
+@@ -1747,6 +1748,7 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
+ #ifdef CONFIG_MARBLE_SA_CORE
+ 	marble_p1_ddl_dequeue(rq, p);
+ 	marble_p1_ux_tl_dequeue(rq, p);
++	marble_p1_stune_dequeue(rq, p);
+ #endif
+ 	if (!list_empty(&wts->mvp_list) && wts->mvp_list.next)
+ 		walt_cfs_deactivate_mvp_task(rq, p);
+diff --git a/drivers/thermal/Makefile b/drivers/thermal/Makefile
+index 9b9a22d..0d50a54 100644
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -66,3 +66,4 @@ obj-$(CONFIG_KHADAS_MCU_FAN_THERMAL)	+= khadas_mcu_fan.o
+ obj-$(CONFIG_LOONGSON2_THERMAL)	+= loongson2_thermal.o
+ #xiaomi thermal control interface
+ obj-$(CONFIG_MI_THERMAL_INTERFACE)	+= mi_thermal_interface.o
++obj-y				+= oplus_thermal_p5/
+diff --git a/drivers/thermal/Kconfig b/drivers/thermal/Kconfig
+index abb57d1..d66c530 100644
+--- a/drivers/thermal/Kconfig
++++ b/drivers/thermal/Kconfig
+@@ -482,6 +482,7 @@ config GENERIC_ADC_THERMAL
+ menu "Qualcomm thermal drivers"
+ depends on (ARCH_QCOM && OF) || COMPILE_TEST
+ source "drivers/thermal/qcom/Kconfig"
++source "drivers/thermal/oplus_thermal_p5/Kconfig"
+ endmenu
+ 
+ config MI_THERMAL_INTERFACE

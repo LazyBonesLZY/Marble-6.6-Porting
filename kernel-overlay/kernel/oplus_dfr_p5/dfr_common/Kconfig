@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config OPLUS_BSP_DFR_LAST_BOOT_REASON
+	tristate "OPlus last boot reason monitor"
+	depends on PROC_FS
+	help
+	  Provides /proc/last_boot_reason and /proc/shutdown_recorder in-memory
+	  without writing to raw partitions.
+
+config OPLUS_BSP_DFR_KEYEVENT_HANDLER
+	tristate "OPlus generic key event notifier"
+	depends on INPUT
+	help
+	  Read-only input_handler forwarding subscribed EV_KEY events to OPlus
+	  DFR observers via keyevent_register_notifier().
+
+config OPLUS_BSP_DFR_COMBKEY_MONITOR
+	tristate "OPlus power+volup combination key monitor"
+	depends on OPLUS_BSP_DFR_KEYEVENT_HANDLER && TRACEPOINTS
+	help
+	  Read-only observer for KEY_POWER + KEY_VOLUMEUP long-press events.
+
+config OPLUS_BSP_DFR_INIT_WATCHDOG
+	tristate "OPlus init process watchdog (log-only)"
+	depends on PROC_FS
+	help
+	  Provides /proc/oplus_init_watchdog/{kick,debug} in safe log-only mode.
+
+config OPLUS_BSP_DFR_KP_FREEZE_DETECT
+	tristate "OPlus key-process freeze detector"
+	depends on SYSFS && ANDROID_VENDOR_HOOKS && TRACEPOINTS
+	help
+	  Observes freezing of critical Android processes via native vendor
+	  hooks (no kprobes) and emits tracepoints.
+
+config OPLUS_BSP_DFR_UBT
+	tristate "OPlus userspace backtrace helper"
+	depends on MMU
+	help
+	  Provides safe dump_userspace_backtrace() using mmap_read_trylock and
+	  access_process_vm.
+
+config OPLUS_BSP_DFR_SAUPWK
+	tristate "OPlus silent/SAU powerkey counter"
+	depends on PROC_FS && INPUT
+	help
+	  Provides /proc/oplus_saupwk/sau_pwknum counting powerkey presses.
+
+config OPLUS_BSP_DFR_KMSG_REBOOT
+	tristate "OPlus in-memory kmsg writeback and reboot speed helper"
+	depends on PROC_FS
+	help
+	  Provides /proc/oplus_kmsg_wb and /proc/oplus_reboot_speed without
+	  touching raw partitions or colliding with /proc/bootprof.

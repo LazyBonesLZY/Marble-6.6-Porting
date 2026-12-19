@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "OPlus P5 boot, DFR and power modules (Marble)"
+
+source "kernel/oplus_dfr_p5/boot/Kconfig"
+source "kernel/oplus_dfr_p5/dfr_common/Kconfig"
+source "kernel/oplus_dfr_p5/dfr_qcom/Kconfig"
+source "kernel/oplus_dfr_p5/power/Kconfig"
+
+endmenu

@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "Marble OPlus P5 storage extras, DFT, MM feedback and patch modules"
+
+config OPLUS_BSP_FILE_RECORD
+	tristate "OPlus filemap I/O file path recorder"
+	depends on PROC_FS && TRACEPOINTS
+	help
+	  Traces mm_filemap_add_to_page_cache for configured processes and
+	  exposes /proc/oplus_storage/file_record (and /proc/io_file_record).
+
+config OPLUS_BSP_F2FSLOG_STORAGE
+	tristate "OPlus F2FS event log level controller"
+	depends on F2FS_FS && PROC_FS && TRACEPOINTS
+	help
+	  Observes F2FS sync, unlink, and GC tracepoints without kprobes and
+	  exposes /proc/f2fslog_storage/{f2fslog_level,f2fslog_stat}.
+
+config OPLUS_BSP_UPROBE
+	tristate "OPlus dynamic uprobe diagnostic module"
+	depends on UPROBES && PROC_FS
+	help
+	  Provides safe root-only /proc/oplus_uprobe/{ctl,status} backed by
+	  native Linux uprobe_register/uprobe_unregister APIs. Never panics.
+
+config OPLUS_BSP_UFS_DBG
+	tristate "OPlus UFS debug and latency telemetry module"
+	depends on SCSI_UFSHCD && ANDROID_VENDOR_HOOKS && PROC_FS
+	help
+	  Hooks UFS send/complete/sdev vendor hooks to expose command latency,
+	  active/sleep counters, and /proc/ufs_signalShow/* without touching
+	  /proc/devinfo/ufs* or oplus_bsp_storage_io_metrics.
+
+config OPLUS_BSP_DFT_OLC
+	tristate "OPlus DFT On-line Log Collector (OLC)"
+	depends on NET && PROC_FS
+	help
+	  Provides the "olc" generic netlink family, /proc/olc/*, and exports
+	  olc_raise_exception().
+
+config OPLUS_BSP_DFT_KERNEL_FB
+	tristate "OPlus DFT kernel feedback (fb_guard)"
+	depends on NET && PROC_FS
+	help
+	  Provides the "fb_guard" generic netlink family, /proc/oplus_feedback/*,
+	  /proc/{kern_fb,crash_cause}, and exports oplus_kevent_fb*() and
+	  fb_kevent_send_to_user().
+
+config OPLUS_MM_KEVENT
+	tristate "OPlus multimedia feedback generic netlink transport"
+	depends on NET
+	help
+	  Provides the "mm_fb" generic netlink family and exports
+	  mm_fb_kevent_send_to_user() and mm_fb_kevent_set_recv_user().
+
+config OPLUS_MM_KEVENT_FB
+	tristate "OPlus multimedia feedback rate-limited reporter"
+	depends on OPLUS_MM_KEVENT && PROC_FS
+	help
+	  Exposes /proc/mm_fb and /proc/adsp_crash_cause and exports
+	  upload_mm_kevent_fb_data(), upload_mm_fb_kevent_limit(), and
+	  upload_mm_fb_kevent_to_atlas_limit().
+
+config OPLUS_PATCH
+	tristate "OPlus runtime kprobe diagnostic patch manager"
+	depends on KPROBES && PROC_FS
+	help
+	  Exposes /proc/kprobe_log and root-only /proc/kprobe_ctl. Empty and
+	  disabled by default at module load.
+
+endmenu

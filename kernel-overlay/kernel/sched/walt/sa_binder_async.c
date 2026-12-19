@@ -326,3 +326,9 @@ void sa_binder_async_exit(void)
 	unregister_trace_android_vh_alloc_oem_binder_struct(sb_alloc_oem_binder_struct, NULL);
 	tracepoint_synchronize_unregister();
 }
+
+struct proc_dir_entry *marble_sa_binder_proc_dir(void)
+{
+	return READ_ONCE(binder_dir);
+}
+EXPORT_SYMBOL_GPL(marble_sa_binder_proc_dir);

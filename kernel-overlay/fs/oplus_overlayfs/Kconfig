@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config OPLUS_OVERLAY_FS
+	tristate "OPlus Overlay filesystem (oplus_overlay)"
+	help
+	  Provides the loadable oplus_overlay filesystem module ported to
+	  Linux 6.6.165 VFS APIs. Coexists cleanly with built-in overlayfs.

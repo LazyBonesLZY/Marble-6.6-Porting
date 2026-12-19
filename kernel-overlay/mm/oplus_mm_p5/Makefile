@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-$(CONFIG_OPLUS_FEATURE_LZ4K)		+= lz4k/
+obj-$(CONFIG_OPLUS_FEATURE_ZSTDN_O)		+= zstd_o/
+obj-$(CONFIG_OPLUS_FEATURE_AIZEROFS)		+= aizerofs/
+obj-$(CONFIG_OPLUS_FEATURE_GLOOM)		+= gloom/
+obj-$(CONFIG_OPLUS_FEATURE_FILE_READ_RECORD)	+= file_read_record/
+obj-$(CONFIG_OPLUS_FEATURE_DUMP_TASKS_MM)	+= dump_tasks_mem/
+obj-$(CONFIG_OPLUS_FEATURE_MEMLEAK_DETECT)	+= memleak_detect/
+obj-$(CONFIG_OPLUS_FEATURE_KSWAPD_OPT)		+= kswapd_opt/

@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config OPLUS_NETWORK_ES_REPORT
+	tristate "OPlus TCP establish event generic netlink reporter"
+	depends on INET && ANDROID_VENDOR_HOOKS
+	help
+	  Reports TCP_ESTABLISHED transitions over the oplus_es_report
+	  generic netlink family via android_vh_tcp_state_change.
+
+config OPLUS_NETWORK_QR_SCAN
+	tristate "OPlus QR scan flow detector"
+	depends on INET && IPV6 && NETFILTER
+	help
+	  Provides the qr_monitor generic netlink family and bounded
+	  HTTP/mmtls flow detection for QR scan acceleration.
+
+config OPLUS_NETWORK_OEM_QMI
+	tristate "OPlus OEM QMI client bridge"
+	depends on QCOM_QMI_HELPERS && QRTR
+	help
+	  Provides deferred QMI/QRTR client lookup for UIM and OEM
+	  modem services using Marble's qmi_helpers.ko.
+
+config OPLUS_NETWORK_SIM_DETECT
+	tristate "OPlus SIM detect procfs bridge"
+	depends on GPIOLIB && OF_GPIO && OPLUS_NETWORK_OEM_QMI
+	help
+	  Exposes /proc/sim_detect with graceful DT/GPIO and optional
+	  OEM QMI fallback on Marble.
+
+config OPLUS_NETWORK_RF_CABLE
+	tristate "OPlus RF cable monitor"
+	depends on GPIOLIB && OF
+	help
+	  Exposes /proc/rf_cable_config with graceful DT/GPIO fallback.
+
+config OPLUS_WIFI_SWTP
+	tristate "OPlus Wi-Fi SWTP proximity monitor"
+	depends on OF && OF_GPIO && OF_IRQ && NET
+	help
+	  Exposes /proc/swtp_status and the oplus_swtp generic netlink
+	  family with graceful DT/GPIO fallback.
+
+config OPLUS_WIFI_WSA
+	tristate "OPlus Wi-Fi Smart Antenna (WSA)"
+	depends on OF && NET && PINCTRL
+	help
+	  Exposes /proc/oplus_wsa/* and the WSA_GEN_NL generic netlink
+	  family with graceful DT/pinctrl fallback.
+
+config OPLUS_WIFI_WONDER
+	tristate "Google Wonder virtual mac80211 Wi-Fi driver"
+	depends on MAC80211 && CFG80211 && OF
+	help
+	  Standalone virtual mac80211 driver adapted for Linux 6.6.165
+	  without vendor-specific external symbol dependencies.

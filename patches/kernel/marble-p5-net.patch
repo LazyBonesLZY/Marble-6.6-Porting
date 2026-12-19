@@ -1,0 +1,20 @@
+diff --git a/net/Kconfig b/net/Kconfig
+index 24a5662..e09db4b 100644
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -568,4 +568,6 @@ config OPLUS_FEATURE_LINKPOWER
+ 	  sport-to-PID tracking, wakeup packet logging, and QCOM
+ 	  heartbeat/QRTR wakeup stats interfaces without offset kprobes.
+ 
++source "net/oplus_net_p5/Kconfig"
++
+ endif   # if NET
+diff --git a/net/Makefile b/net/Makefile
+index 82c7007..ae59113 100644
+--- a/net/Makefile
++++ b/net/Makefile
+@@ -83,3 +83,4 @@ obj-$(CONFIG_MCTP)		+= mctp/
+ obj-$(CONFIG_NET_HANDSHAKE)	+= handshake/
+ obj-y				+= oplus_net/
+ obj-y				+= oplus_net_ext/
++obj-y				+= oplus_net_p5/

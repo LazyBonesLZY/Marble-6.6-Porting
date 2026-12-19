@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config OPLUS_BSP_DFR_DUMP_REASON
+	tristate "OPlus DFR dump reason, device info and ordump"
+	depends on PROC_FS && SYSFS
+	help
+	  Provides /proc/minidump_rus, /sys/kernel/ordump/*, the optional
+	  dump_device_info platform driver, and exports
+	  save_dump_reason_to_smem() with safe in-memory fallback when QCOM
+	  SMEM items are unavailable.
+
+config OPLUS_BSP_DFR_FORCE_SHUTDOWN
+	tristate "OPlus DFR force shutdown proc interface"
+	depends on PROC_FS
+	help
+	  Provides root-only /proc/oplus_ke/force_shutdown (0600). Requires
+	  an explicit write and CAP_SYS_BOOT; never triggers at module load.
+
+config OPLUS_BSP_DFR_QCOM_WDOG
+	tristate "OPlus DFR QCOM watchdog and PMIC monitor (safe observer)"
+	depends on PROC_FS && SYSFS
+	help
+	  Provides enhanced watchdog dump helpers, /proc/pmicwd_config,
+	  /proc/pmicwd_enhance, /proc/pmicwd_test, and /sys/kernel/pmic_info/*.
+	  Runs in safe observer mode with the PMIC watchdog disabled by default
+	  and performs no PMIC register writes or forced resets.
+
+config OPLUS_BSP_FAULT_INJECT
+	tristate "OPlus fault injection proc framework (no kprobes)"
+	depends on PROC_FS
+	help
+	  Provides root-only /proc/oplus_fault_inject/{enable,test} framework
+	  strictly disabled by default (enable=0) without kprobes/kretprobes.

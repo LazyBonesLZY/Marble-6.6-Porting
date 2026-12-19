@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config OPLUS_LOCKING_STRATEGY
+	tristate "OPlus locking contention telemetry and opt-in tuning for Marble"
+	depends on ARM64 && SCHED_WALT && PROC_FS && ANDROID_VENDOR_HOOKS && OPLUS_FEATURE_SCHED_ASSIST
+	help
+	  Add missing /proc/oplus_locking contention and lock statistics nodes
+	  without duplicating sched-walt or sa_locking ownership.
+
+config OPLUS_BINDER_STRATEGY
+	tristate "OPlus binder trans_ctrl and extended binder telemetry for Marble"
+	depends on ARM64 && SCHED_WALT && PROC_FS && ANDROID_VENDOR_HOOKS && OPLUS_FEATURE_SCHED_ASSIST
+	help
+	  Add trans_ctrl and extended /proc/oplus_binder nodes cooperating with
+	  sa_binder_async without duplicating binder UX hooks or OEM bits.
+
+config OPLUS_CPUFREQ_EFFIENCY
+	tristate "OPlus cpufreq efficiency helper for Marble 4+3+1"
+	depends on ARM64 && CPU_FREQ && ENERGY_MODEL && PROC_FS
+	help
+	  Dynamic SM7475 4+3+1 Energy Model driven cpufreq efficiency telemetry
+	  and opt-in threshold adjustment (no hardcoded SM8850 tables).
+
+config OPLUS_CPUFREQ_HEALTH
+	tristate "OPlus cpufreq health limit/voltage telemetry for Marble 4+3+1"
+	depends on ARM64 && CPU_FREQ && PROC_FS
+	help
+	  Track floor/ceiling limits, counts, and OPP voltages dynamically across
+	  Marble 4+3+1 clusters without colliding with qcom-cpufreq-hw sysfs.
+
+config OPLUS_FREQ_TUNE_POLICY
+	tristate "OPlus /proc/oplus_cpu/inefficient frequency marker for Marble"
+	depends on ARM64 && CPU_FREQ && PROC_FS && OPLUS_FEATURE_UAD
+	help
+	  Expose /proc/oplus_cpu/inefficient to mark inefficient OPPs using
+	  native Linux 6.6 CPUFREQ_INEFFICIENT_FREQ.
+
+config OPLUS_TASK_OVERTIME
+	tristate "OPlus abnormal task overtime detection (/proc/atd) for Marble"
+	depends on ARM64 && SCHED_WALT && PROC_FS && TRACEPOINTS
+	help
+	  Track long-running abnormal tasks via sched_stat_runtime and expose
+	  /proc/atd/{abnormal_task,atd_enable,atd_level}.
+
+config OPLUS_SCHED_TUNE
+	tristate "OPlus sched_tune RCU bridge for Marble WALT"
+	depends on ARM64 && SCHED_WALT && PROC_FS && CGROUP_SCHED && ANDROID_VENDOR_HOOKS
+	help
+	  Provide stune_util() and /proc/oplus_sched_tune using sched-walt RCU
+	  enqueue/dequeue ops and external per-task tracking (zero RVH -EBUSY).
+
+config OPLUS_TASK_SCHED_INFO
+	tristate "OPlus extended task_sched_info telemetry for Marble"
+	depends on ARM64 && SCHED_WALT && PROC_FS && TRACEPOINTS
+	help
+	  Add missing d_convert/d_backtrace/io_backtrace/limit_table nodes under
+	  /proc/task_info/task_sched_info plus CPU isolate export helpers.
+
+config OPLUS_GAME_EARLY_DETECT
+	tristate "OPlus standalone oplus_game (/proc/oplus_cpu_game) for Marble"
+	depends on ARM64 && SCHED_WALT && CPU_FREQ && PROC_FS
+	help
+	  Expose /proc/oplus_cpu_game/early_detect without colliding with
+	  oplus_bsp_game_opt.ko (/proc/game_opt).

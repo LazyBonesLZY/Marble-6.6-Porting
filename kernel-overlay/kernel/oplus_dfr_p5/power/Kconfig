@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config OPLUS_BSP_FREEZE_DEBUG
+	tristate "OPlus freeze debug logging helper"
+	depends on PROC_FS && ANDROID_VENDOR_HOOKS && TRACEPOINTS && PM_SLEEP
+	help
+	  Provides /proc/oplus_freeze/{freezing_logging_on,
+	  system_server_order_adv_enable} backed by native freeze vendor hooks.
+
+config OPLUS_BSP_RPMH_STATICS
+	tristate "OPlus RPMh sleep statistics exporter"
+	depends on SYSFS && OF && QCOM_SMEM
+	help
+	  Exports read-only RPMh and subsystem sleep statistics via safe
+	  of_iomap() and qcom_smem_get() with graceful fallback.
+
+config OPLUS_BSP_SMP2P_STATS
+	tristate "OPlus SMP2P wakeup statistics"
+	depends on PROC_FS
+	help
+	  Provides /proc/oplus_lpm_smp2p/{oplus_smp2p_stats,
+	  oplus_smp2p_stats_switch} and exports update_smp2p_stats_info().

@@ -1,0 +1,325 @@
+diff --git a/mm/Kconfig b/mm/Kconfig
+index ea6c811..977c846 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1415,4 +1415,14 @@ config OPLUS_FEATURE_MM_RECLAIM_EXT
+ 	  extent scanning, /proc/oplus_mem/sigkill_reason, and 6.6-compatible
+ 	  ZRAM swappiness/throttle/wmark hooks alongside stock zram.ko.
+ 
++config OPLUS_THP_ZSMALLOC
++	bool "OPlus THP/high-order zspage allocation and compaction stats"
++	depends on ZSMALLOC
++	help
++	  Enables high-order contiguous zspage batch attempts with safe order-0
++	  fallback and compaction/allocation telemetry inside zsmalloc.ko while
++	  preserving all zs_* exports and struct page/folio ABI.
++
++source "mm/oplus_mm_p5/Kconfig"
++
+ endmenu
+diff --git a/mm/Makefile b/mm/Makefile
+index 44e1e90..70d646e 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -150,3 +150,4 @@ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
+ obj-y += oplus_mm/
+ obj-y += oplus_mm_ext/
++obj-y += oplus_mm_p5/
+diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
+index e623dc4..ddd6e3a 100644
+--- a/mm/zsmalloc.c
++++ b/mm/zsmalloc.c
+@@ -981,6 +981,27 @@ static void create_page_chain(struct size_class *class, struct zspage *zspage,
+ /*
+  * Allocate a zspage for the given size class
+  */
++#ifdef CONFIG_OPLUS_THP_ZSMALLOC
++static bool thp_order_enable = true;
++module_param(thp_order_enable, bool, 0644);
++static atomic64_t zs_thp_alloc_attempts = ATOMIC64_INIT(0);
++static atomic64_t zs_thp_alloc_multi = ATOMIC64_INIT(0);
++static atomic64_t zs_thp_compact_freed = ATOMIC64_INIT(0);
++static atomic64_t zs_thp_compact_runs = ATOMIC64_INIT(0);
++static int zs_thp_stat_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "attempts=%lld multi_page=%lld compact_runs=%lld compact_freed=%lld\n",
++			  atomic64_read(&zs_thp_alloc_attempts),
++			  atomic64_read(&zs_thp_alloc_multi),
++			  atomic64_read(&zs_thp_compact_runs),
++			  atomic64_read(&zs_thp_compact_freed));
++}
++static const struct kernel_param_ops zs_thp_stat_ops = {
++	.get = zs_thp_stat_get,
++};
++module_param_cb(thp_stats, &zs_thp_stat_ops, NULL, 0444);
++#endif
++
+ static struct zspage *alloc_zspage(struct zs_pool *pool,
+ 					struct size_class *class,
+ 					gfp_t gfp)
+@@ -998,6 +1019,26 @@ static struct zspage *alloc_zspage(struct zs_pool *pool,
+ 	zspage->magic = ZSPAGE_MAGIC;
+ 	migrate_lock_init(zspage);
+ 
++#ifdef CONFIG_OPLUS_THP_ZSMALLOC
++	if (READ_ONCE(thp_order_enable) && class->pages_per_zspage > 1 &&
++	    is_power_of_2(class->pages_per_zspage)) {
++		unsigned int order = ilog2(class->pages_per_zspage);
++		struct page *head;
++
++		atomic64_inc(&zs_thp_alloc_attempts);
++		head = alloc_pages((gfp & ~__GFP_DIRECT_RECLAIM) |
++				   __GFP_NOWARN | __GFP_NORETRY, order);
++		if (head) {
++			split_page(head, order);
++			for (i = 0; i < class->pages_per_zspage; i++) {
++				inc_zone_page_state(head + i, NR_ZSPAGES);
++				pages[i] = head + i;
++			}
++			atomic64_inc(&zs_thp_alloc_multi);
++			goto pages_ready;
++		}
++	}
++#endif
+ 	for (i = 0; i < class->pages_per_zspage; i++) {
+ 		struct page *page;
+ 
+@@ -1015,6 +1056,9 @@ static struct zspage *alloc_zspage(struct zs_pool *pool,
+ 		pages[i] = page;
+ 	}
+ 
++#ifdef CONFIG_OPLUS_THP_ZSMALLOC
++pages_ready:
++#endif
+ 	create_page_chain(class, zspage, pages);
+ 	init_zspage(class, zspage);
+ 	zspage->pool = pool;
+@@ -2074,6 +2118,10 @@ unsigned long zs_compact(struct zs_pool *pool)
+ 			continue;
+ 		pages_freed += __zs_compact(pool, class);
+ 	}
++#ifdef CONFIG_OPLUS_THP_ZSMALLOC
++	atomic64_inc(&zs_thp_compact_runs);
++	atomic64_add(pages_freed, &zs_thp_compact_freed);
++#endif
+ 	atomic_long_add(pages_freed, &pool->stats.pages_compacted);
+ 	atomic_set(&pool->compaction_in_progress, 0);
+ 
+diff --git a/drivers/block/zram/Kconfig b/drivers/block/zram/Kconfig
+index af20139..05b3c90 100644
+--- a/drivers/block/zram/Kconfig
++++ b/drivers/block/zram/Kconfig
+@@ -96,3 +96,18 @@ config ZRAM_MULTI_COMP
+ 	  re-compress pages using a potentially slower but more effective
+ 	  compression algorithm. Note, that IDLE page recompression
+ 	  requires ZRAM_TRACK_ENTRY_ACTIME.
++
++config OPLUS_HYBRIDSWAP
++	bool "OPlus HybridSwap / NandSwap engine inside zram.ko"
++	depends on ZRAM && MEMCG && ANDROID_VENDOR_HOOKS && PROC_FS
++	help
++	  Adds HybridSwap/NandSwap memcg xarray tracking, hybridswapd kthread,
++	  /sys/block/zramX/hybridswap_* attributes, and /proc/nandswap/* nodes
++	  without modifying struct mem_cgroup or pg_data_t layout.
++
++config OPLUS_KCOMPRESSD
++	bool "OPlus kcompressd async write compression daemon inside zram.ko"
++	depends on ZRAM && ANDROID_VENDOR_HOOKS && PROC_FS
++	help
++	  Adds kcompressd async bio compression workers and
++	  /proc/oplus_mem/kcompressd_stat to zram.ko.
+diff --git a/drivers/block/zram/Makefile b/drivers/block/zram/Makefile
+index de9e457..858df1e 100644
+--- a/drivers/block/zram/Makefile
++++ b/drivers/block/zram/Makefile
+@@ -1,4 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ zram-y	:=	zcomp.o zram_drv.o
++zram-$(CONFIG_OPLUS_HYBRIDSWAP)	+= hybridswap/hybridswap_core.o
++zram-$(CONFIG_OPLUS_KCOMPRESSD)	+= hybridswap/kcompressd.o
+ 
+ obj-$(CONFIG_ZRAM)	+=	zram.o
+diff --git a/drivers/block/zram/zram_drv.h b/drivers/block/zram/zram_drv.h
+index 35e3221..ac6821d 100644
+--- a/drivers/block/zram/zram_drv.h
++++ b/drivers/block/zram/zram_drv.h
+@@ -139,5 +139,8 @@ struct zram {
+ #ifdef CONFIG_ZRAM_MEMORY_TRACKING
+ 	struct dentry *debugfs_dir;
+ #endif
++#ifdef CONFIG_OPLUS_HYBRIDSWAP
++	u16 *slot_memcg;
++#endif
+ };
+ #endif
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index 8d3bb11..9a5e8e9 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -34,7 +34,10 @@
+ #include <linux/cpuhotplug.h>
+ #include <linux/part_stat.h>
+ 
++#include <linux/memcontrol.h>
+ #include "zram_drv.h"
++#include "hybridswap/hybridswap.h"
++#include "hybridswap/kcompressd.h"
+ 
+ static DEFINE_IDR(zram_index_idr);
+ /* idr index must be protected */
+@@ -1256,6 +1259,7 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
+ 		zram_free_page(zram, index);
+ 
+ 	zs_destroy_pool(zram->mem_pool);
++	hybridswap_meta_free(zram);
+ 	vfree(zram->table);
+ 	zram->table = NULL;
+ }
+@@ -1266,6 +1270,8 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
+ 
+ 	num_pages = disksize >> PAGE_SHIFT;
+ 	zram->table = vzalloc(array_size(num_pages, sizeof(*zram->table)));
++	if (zram->table)
++		hybridswap_meta_alloc(zram, num_pages);
+ 	if (!zram->table)
+ 		return false;
+ 
+@@ -1293,6 +1299,7 @@ static void zram_free_page(struct zram *zram, size_t index)
+ #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+ 	zram->table[index].ac_time = 0;
+ #endif
++	hybridswap_untrack(zram, (u32)index);
+ 	if (zram_test_flag(zram, index, ZRAM_IDLE))
+ 		zram_clear_flag(zram, index, ZRAM_IDLE);
+ 
+@@ -1563,6 +1570,16 @@ out:
+ 	}
++#ifdef CONFIG_OPLUS_HYBRIDSWAP
++	{
++		unsigned long md = READ_ONCE(page_folio(page)->memcg_data);
++		struct mem_cgroup *mc = NULL;
++
++		if (md && !(md & (MEMCG_DATA_OBJCGS | MEMCG_DATA_KMEM)))
++			mc = (struct mem_cgroup *)(md & ~MEMCG_DATA_FLAGS_MASK);
++		hybridswap_track(zram, index, mc);
++	}
++#endif
+ 	zram_slot_unlock(zram, index);
+ 
+ 	/* Update stats */
+ 	atomic64_inc(&zram->stats.pages_stored);
+ 	return ret;
+@@ -1941,7 +1958,7 @@ static void zram_bio_read(struct zram *zram, struct bio *bio)
+ 	bio_endio(bio);
+ }
+ 
+-static void zram_bio_write(struct zram *zram, struct bio *bio)
++static void zram_bio_write_sync(struct zram *zram, struct bio *bio)
+ {
+ 	unsigned long start_time = bio_start_io_acct(bio);
+ 	struct bvec_iter iter = bio->bi_iter;
+@@ -1974,6 +1991,18 @@ static void zram_bio_write(struct zram *zram, struct bio *bio)
+ /*
+  * Handler function for all zram I/O requests.
+  */
++static void zram_bio_write_cb(void *mem, struct bio *bio)
++{
++	zram_bio_write_sync((struct zram *)mem, bio);
++}
++
++static void zram_bio_write(struct zram *zram, struct bio *bio)
++{
++	if (kcompressd_enabled() && !schedule_bio_write(zram, bio, zram_bio_write_cb))
++		return;
++	zram_bio_write_sync(zram, bio);
++}
++
+ static void zram_submit_bio(struct bio *bio)
+ {
+ 	struct zram *zram = bio->bi_bdev->bd_disk->private_data;
+@@ -2050,6 +2079,7 @@ static void zram_reset_device(struct zram *zram)
+ 	zram->disksize = 0;
+ 	zram_destroy_comps(zram);
+ 	memset(&zram->stats, 0, sizeof(zram->stats));
++	hybridswap_unbind(zram);
+ 	reset_bdev(zram);
+ 	up_write(&zram->init_lock);
+ }
+@@ -2188,6 +2218,25 @@ static DEVICE_ATTR_RW(recomp_algorithm);
+ static DEVICE_ATTR_WO(recompress);
+ #endif
+ 
++#ifdef CONFIG_OPLUS_HYBRIDSWAP
++static DEVICE_ATTR_RW(hybridswap_enable);
++static DEVICE_ATTR_RW(hybridswap_core_enable);
++static DEVICE_ATTR_RW(hybridswap_swapd_pause);
++static DEVICE_ATTR_RW(hybridswap_loop_device);
++static DEVICE_ATTR_RW(hybridswap_dev_life);
++static DEVICE_ATTR_RW(hybridswap_quota_day);
++static DEVICE_ATTR_RW(hybridswap_loglevel);
++static DEVICE_ATTR_RO(hybridswap_psi_stat);
++static DEVICE_ATTR_RO(hybridswap_stat_snap);
++static DEVICE_ATTR_RW(hybridswap_stored_wm_ratio);
++static DEVICE_ATTR_RO(hybridswap_report_stat);
++static DEVICE_ATTR_RO(hybridswap_report);
++static DEVICE_ATTR_RO(hybridswap_meminfo);
++static DEVICE_ATTR_RO(hybridswap_vmstat);
++static DEVICE_ATTR_RW(hybridswap_zram_used_limit_mb);
++static DEVICE_ATTR_RW(hybridswap_zram_increase);
++#endif
++
+ static struct attribute *zram_disk_attrs[] = {
+ 	&dev_attr_disksize.attr,
+ 	&dev_attr_initstate.attr,
+@@ -2213,6 +2262,24 @@ static struct attribute *zram_disk_attrs[] = {
+ #ifdef CONFIG_ZRAM_MULTI_COMP
+ 	&dev_attr_recomp_algorithm.attr,
+ 	&dev_attr_recompress.attr,
++#endif
++#ifdef CONFIG_OPLUS_HYBRIDSWAP
++	&dev_attr_hybridswap_enable.attr,
++	&dev_attr_hybridswap_core_enable.attr,
++	&dev_attr_hybridswap_swapd_pause.attr,
++	&dev_attr_hybridswap_loop_device.attr,
++	&dev_attr_hybridswap_dev_life.attr,
++	&dev_attr_hybridswap_quota_day.attr,
++	&dev_attr_hybridswap_loglevel.attr,
++	&dev_attr_hybridswap_psi_stat.attr,
++	&dev_attr_hybridswap_stat_snap.attr,
++	&dev_attr_hybridswap_stored_wm_ratio.attr,
++	&dev_attr_hybridswap_report_stat.attr,
++	&dev_attr_hybridswap_report.attr,
++	&dev_attr_hybridswap_meminfo.attr,
++	&dev_attr_hybridswap_vmstat.attr,
++	&dev_attr_hybridswap_zram_used_limit_mb.attr,
++	&dev_attr_hybridswap_zram_increase.attr,
+ #endif
+ 	NULL,
+ };
+@@ -2460,6 +2527,8 @@ static int __init zram_init(void)
+ 	}
+ 
+ 	zram_debugfs_create();
++	hybridswap_pre_init();
++	kcompressd_init();
+ 	zram_major = register_blkdev(0, "zram");
+ 	if (zram_major <= 0) {
+ 		pr_err("Unable to get major number\n");
+@@ -2481,12 +2550,16 @@ static int __init zram_init(void)
+ 
+ out_error:
+ 	destroy_devices();
++	kcompressd_exit();
++	hybridswap_exit();
+ 	return ret;
+ }
+ 
+ static void __exit zram_exit(void)
+ {
+ 	destroy_devices();
++	kcompressd_exit();
++	hybridswap_exit();
+ }
+ 
+ module_init(zram_init);

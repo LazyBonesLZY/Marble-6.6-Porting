@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config OPLUS_FEATURE_LZ4K
+	tristate "OPlus LZ4K compression crypto provider"
+	depends on CRYPTO
+	help
+	  Registers the "lz4k" crypto_alg and scomp_alg provider.
+
+config OPLUS_FEATURE_ZSTDN_O
+	tristate "OPlus zstdn_o level-1 compression crypto provider"
+	depends on CRYPTO && CRYPTO_ZSTD
+	help
+	  Registers the "zstdn_o" crypto_alg and scomp_alg provider wrapping
+	  in-kernel lib/zstd/ exports at level 1 without colliding with zstdn.
+
+config OPLUS_FEATURE_AIZEROFS
+	tristate "OPlus AIZeroFS DMA-BUF cache and shrinker"
+	depends on DMA_SHARED_BUFFER && SYSFS && PROC_FS && ANDROID_VENDOR_HOOKS
+	help
+	  Provides /dev/aizerofs, /sys/kernel/aizerofs/, and /proc/dma_buf_cache/.
+
+config OPLUS_FEATURE_GLOOM
+	tristate "OPlus Gloom VA reservation and anti-fragmentation"
+	depends on PROC_FS && ANDROID_VENDOR_HOOKS
+	help
+	  Provides /proc/oplus_mem/gloom_va_feature* using native 6.6
+	  android_vh_update_unmapped_area_info and android_vh_exit_mm hooks.
+
+config OPLUS_FEATURE_FILE_READ_RECORD
+	tristate "OPlus File Read Record tracing"
+	depends on PROC_FS && ANDROID_VENDOR_HOOKS
+	help
+	  Provides /proc/oplus_mem/{oplus_frr,oplus_frr_debug}.
+
+config OPLUS_FEATURE_DUMP_TASKS_MM
+	tristate "OPlus task memory monitor dump"
+	depends on PROC_FS
+	help
+	  Provides /proc/oplus_mem/tasks_memory (and memory_monitor alias).
+
+config OPLUS_FEATURE_MEMLEAK_DETECT
+	tristate "OPlus SLUB and vmalloc memory leak detector (disabled by default)"
+	depends on PROC_FS && ANDROID_VENDOR_HOOKS && SLUB_DEBUG
+	help
+	  Provides /proc/oplus_mem/memleak_detect/ tracking. Strictly disabled
+	  at boot unless explicitly enabled.
+
+config OPLUS_FEATURE_KSWAPD_OPT
+	tristate "OPlus kswapd_opt delta (costly alloc mask and slowpath stats)"
+	depends on PROC_FS && ANDROID_VENDOR_HOOKS
+	help
+	  Provides /proc/oplus_mem/{costly_alloc_mask_reclaim,mask_kswapd_reclaim,
+	  kswapd_slowpath_orders} without duplicating mm/oplus_reclaim.c nodes.

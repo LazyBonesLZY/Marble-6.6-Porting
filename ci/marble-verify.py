@@ -111,6 +111,77 @@ dfr_power_early = ["oplus_bsp_power_monitor.ko", "oplus_bsp_dfr_stability.ko",
                    "oplus_bsp_fmonitor.ko"]
 hw_bridge_modules = ["oplus_haptic_bridge.ko", "oplus_audio_bridge.ko",
                      "oplus_cam_bridge.ko"]
+p5_modules = {
+    "oplus_bsp_aizerofs.ko": "mm/oplus_mm_p5/aizerofs/oplus_bsp_aizerofs.ko",
+    "oplus_bsp_dump_tasks_mm.ko": "mm/oplus_mm_p5/dump_tasks_mem/oplus_bsp_dump_tasks_mm.ko",
+    "oplus_bsp_file_read_record.ko": "mm/oplus_mm_p5/file_read_record/oplus_bsp_file_read_record.ko",
+    "oplus_bsp_gloom.ko": "mm/oplus_mm_p5/gloom/oplus_bsp_gloom.ko",
+    "oplus_bsp_kswapd_opt.ko": "mm/oplus_mm_p5/kswapd_opt/oplus_bsp_kswapd_opt.ko",
+    "oplus_bsp_lz4k.ko": "mm/oplus_mm_p5/lz4k/oplus_bsp_lz4k.ko",
+    "oplus_bsp_memleak_detect.ko": "mm/oplus_mm_p5/memleak_detect/oplus_bsp_memleak_detect.ko",
+    "oplus_bsp_zstdn_o.ko": "mm/oplus_mm_p5/zstd_o/oplus_bsp_zstdn_o.ko",
+    "oplus_bsp_freq_tune_policy.ko": "kernel/sched/oplus_cpu_p5/oplus_bsp_freq_tune_policy.ko",
+    "oplus_bsp_task_overtime.ko": "kernel/sched/oplus_cpu_p5/oplus_bsp_task_overtime.ko",
+    "oplus_bsp_sched_tune.ko": "kernel/sched/oplus_cpu_p5/oplus_bsp_sched_tune.ko",
+    "oplus_bsp_task_sched_info.ko": "kernel/sched/oplus_cpu_p5/oplus_bsp_task_sched_info.ko",
+    "oplus_bsp_oplus_game.ko": "kernel/sched/oplus_cpu_p5/oplus_bsp_oplus_game.ko",
+    "oplus_bsp_cpufreq_effiency.ko": "kernel/sched/oplus_cpu_p5/cpufreq/oplus_bsp_cpufreq_effiency.ko",
+    "oplus_bsp_cpufreq_health.ko": "kernel/sched/oplus_cpu_p5/cpufreq/oplus_bsp_cpufreq_health.ko",
+    "oplus_binder_strategy.ko": "kernel/sched/oplus_cpu_p5/ipc/oplus_binder_strategy.ko",
+    "oplus_locking_strategy.ko": "kernel/sched/oplus_cpu_p5/synchronize/oplus_locking_strategy.ko",
+    "horae_shell_temp.ko": "drivers/thermal/oplus_thermal_p5/horae_shell_temp.ko",
+    "oplus_ipa_thermal.ko": "drivers/thermal/oplus_thermal_p5/oplus_ipa_thermal.ko",
+    "oplus_network_socket_stats_report.ko": "net/oplus_net_p5/oplus_network_socket_stats_report.ko",
+    "oplus_network_qr_scan.ko": "net/oplus_net_p5/oplus_network_qr_scan.ko",
+    "oplus_network_oem_qmi.ko": "net/oplus_net_p5/oplus_network_oem_qmi.ko",
+    "oplus_network_sim_detect.ko": "net/oplus_net_p5/oplus_network_sim_detect.ko",
+    "oplus_network_rf_cable_monitor.ko": "net/oplus_net_p5/oplus_network_rf_cable_monitor.ko",
+    "oplus_wifi_swtp.ko": "net/oplus_net_p5/oplus_wifi_swtp.ko",
+    "oplus_wifi_wsa.ko": "net/oplus_net_p5/oplus_wifi_wsa.ko",
+    "oplus_wifi_wonder.ko": "net/oplus_net_p5/wonder/oplus_wifi_wonder.ko",
+    "oplus_bsp_boot_projectinfo.ko": "kernel/oplus_dfr_p5/boot/oplus_bsp_boot_projectinfo.ko",
+    "oplus_bsp_bootloader_log.ko": "kernel/oplus_dfr_p5/boot/oplus_bsp_bootloader_log.ko",
+    "oplus_bsp_oplus_custom.ko": "kernel/oplus_dfr_p5/boot/oplus_bsp_oplus_custom.ko",
+    "oplus_bsp_boot_htb.ko": "kernel/oplus_dfr_p5/boot/oplus_bsp_boot_htb.ko",
+    "oplus_bsp_dfr_last_boot_reason.ko": "kernel/oplus_dfr_p5/dfr_common/oplus_bsp_dfr_last_boot_reason.ko",
+    "oplus_bsp_dfr_keyevent_handler.ko": "kernel/oplus_dfr_p5/dfr_common/oplus_bsp_dfr_keyevent_handler.ko",
+    "oplus_bsp_dfr_combkey_monitor.ko": "kernel/oplus_dfr_p5/dfr_common/oplus_bsp_dfr_combkey_monitor.ko",
+    "oplus_bsp_dfr_init_watchdog.ko": "kernel/oplus_dfr_p5/dfr_common/oplus_bsp_dfr_init_watchdog.ko",
+    "oplus_bsp_dfr_kp_freeze_detect.ko": "kernel/oplus_dfr_p5/dfr_common/oplus_bsp_dfr_kp_freeze_detect.ko",
+    "oplus_bsp_dfr_ubt.ko": "kernel/oplus_dfr_p5/dfr_common/oplus_bsp_dfr_ubt.ko",
+    "oplus_bsp_dfr_saupwk.ko": "kernel/oplus_dfr_p5/dfr_common/oplus_bsp_dfr_saupwk.ko",
+    "oplus_bsp_dfr_kmsg_reboot.ko": "kernel/oplus_dfr_p5/dfr_common/oplus_bsp_dfr_kmsg_reboot.ko",
+    "oplus_bsp_dfr_dump_reason.ko": "kernel/oplus_dfr_p5/dfr_qcom/oplus_bsp_dfr_dump_reason.ko",
+    "oplus_bsp_dfr_force_shutdown.ko": "kernel/oplus_dfr_p5/dfr_qcom/oplus_bsp_dfr_force_shutdown.ko",
+    "oplus_bsp_dfr_qcom_wdog.ko": "kernel/oplus_dfr_p5/dfr_qcom/oplus_bsp_dfr_qcom_wdog.ko",
+    "oplus_bsp_fault_inject.ko": "kernel/oplus_dfr_p5/dfr_qcom/oplus_bsp_fault_inject.ko",
+    "oplus_bsp_freeze_debug.ko": "kernel/oplus_dfr_p5/power/oplus_bsp_freeze_debug.ko",
+    "oplus_rpmh_statics.ko": "kernel/oplus_dfr_p5/power/oplus_rpmh_statics.ko",
+    "oplus_bsp_smp2p_stats.ko": "kernel/oplus_dfr_p5/power/oplus_bsp_smp2p_stats.ko",
+    "oplus_overlayfs.ko": "fs/oplus_overlayfs/oplus_overlayfs.ko",
+    "oplus_bsp_dft_olc.ko": "drivers/oplus_p5_misc/dft/oplus_bsp_dft_olc.ko",
+    "oplus_bsp_dft_kernel_fb.ko": "drivers/oplus_p5_misc/dft/oplus_bsp_dft_kernel_fb.ko",
+    "oplus_mm_kevent.ko": "drivers/oplus_p5_misc/multimedia_fb/oplus_mm_kevent.ko",
+    "oplus_mm_kevent_fb.ko": "drivers/oplus_p5_misc/multimedia_fb/oplus_mm_kevent_fb.ko",
+    "oplus_patch.ko": "drivers/oplus_p5_misc/patch/oplus_patch.ko",
+    "oplus_bsp_file_record.ko": "drivers/oplus_p5_misc/storage_extras/oplus_bsp_file_record.ko",
+    "oplus_bsp_f2fslog_storage.ko": "drivers/oplus_p5_misc/storage_extras/oplus_bsp_f2fslog_storage.ko",
+    "oplus_bsp_uprobe.ko": "drivers/oplus_p5_misc/storage_extras/oplus_bsp_uprobe.ko",
+    "oplus_bsp_ufs_dbg.ko": "drivers/oplus_p5_misc/storage_extras/oplus_bsp_ufs_dbg.ko",
+}
+if len(p5_modules) != 56:
+    raise ValueError(f"Expected 56 P5 modules, got {len(p5_modules)}")
+p5_early = ["oplus_bsp_boot_projectinfo.ko", "oplus_bsp_dfr_last_boot_reason.ko",
+            "horae_shell_temp.ko", "oplus_locking_strategy.ko",
+            "oplus_binder_strategy.ko", "oplus_bsp_lz4k.ko",
+            "oplus_bsp_zstdn_o.ko", "oplus_bsp_dft_olc.ko",
+            "oplus_bsp_dft_kernel_fb.ko", "oplus_mm_kevent.ko",
+            "oplus_mm_kevent_fb.ko"]
+p5_configs = [line.strip() for line in (repo / "config/kernels/marble-coloros-abi.fragment").read_text().splitlines()
+              if line.startswith(("CONFIG_OPLUS_", "CONFIG_MARBLE_"))]
+missing_cfg = sorted(set(p5_configs) - set((out / ".config").read_text().splitlines()))
+if missing_cfg:
+    raise ValueError(f"Missing ColorOS ABI configs in .config: {missing_cfg}")
 required.update(controls)
 required.update(mm_modules)
 required.update(mm_ext_modules)
@@ -120,6 +191,7 @@ required.update(net_modules)
 required.update(net_ext_modules)
 required.update(dfr_power_modules)
 required.update(hw_bridge_modules)
+required.update(p5_modules)
 names = set()
 modules = []
 rows = []
@@ -144,6 +216,8 @@ for group, folder in [("kernel", out), ("external", root / "modules")]:
             raise ValueError(f"Expected in-tree ColorOS DFR/power module: {mod}")
         if mod.name in hw_bridge_modules and mod != out / "drivers/oplus_hw" / mod.name:
             raise ValueError(f"Expected in-tree ColorOS HW bridge module: {mod}")
+        if mod.name in p5_modules and mod != out / p5_modules[mod.name]:
+            raise ValueError(f"Expected in-tree P5 module {p5_modules[mod.name]}: {mod}")
         if mod.name == ddr_module and mod != out / "drivers/soc/qcom" / ddr_module:
             raise ValueError(f"Expected in-tree DDR devinfo module: {mod}")
         if mod.name in net_modules and mod != out / "net/oplus_net" / mod.name:
@@ -154,6 +228,9 @@ for group, folder in [("kernel", out), ("external", root / "modules")]:
         modules.append((mod, Path("modules") / group / mod.relative_to(folder)))
 if required != names:
     raise ValueError(sorted(required ^ names))
+for req_canon in ("zram.ko", "zsmalloc.ko"):
+    if req_canon not in names:
+        raise ValueError(f"Missing canonical extended module: {req_canon}")
 
 # Reject an older/stale module before signing or staging any module payload.
 btf_hashes = {}
@@ -206,6 +283,7 @@ early.append(f"lib/modules/{ddr_module}")
 early.extend(f"lib/modules/{name}" for name in net_ext_modules)
 early.extend(f"lib/modules/{name}" for name in net_modules)
 early.extend(f"lib/modules/{name}" for name in dfr_power_early)
+early.extend(f"lib/modules/{name}" for name in p5_early)
 wifi = by_name["qca_cld3_qca6490.ko"]
 print("Signed Wi-Fi bytes:", wifi.stat().st_size)
 if not 10_000_000 < wifi.stat().st_size < 20_000_000:
@@ -216,8 +294,39 @@ full_meta = compute_depmod(root, release, out / "System.map",
                            [by_name[n] for n in sorted(by_name)],
                            prefix="/vendor/lib/modules/")
 full_soft_pre = {k: list(v) for k, v in full_meta["soft_pre"].items()}
-full_soft_pre.setdefault("oplus-bsp-fmonitor", []).append("oplus-bsp-storage-io-metrics")
-full_soft_pre.setdefault("oplus-game-first", []).append("oplus-network-data-module")
+for before, after in (
+    ("oplus-bsp-storage-io-metrics", "oplus-bsp-fmonitor"),
+    ("oplus-network-data-module", "oplus-game-first"),
+    ("oplus-bsp-lz4k", "zram"),
+    ("oplus-bsp-zstdn-o", "zram"),
+    ("oplus-bsp-mm-osvelte", "oplus-bsp-gloom"),
+    ("oplus-bsp-mm-osvelte", "oplus-bsp-dump-tasks-mm"),
+    ("oplus-bsp-mm-osvelte", "oplus-bsp-kswapd-opt"),
+    ("oplus-bsp-storage-io-metrics", "oplus-bsp-file-record"),
+    ("oplus-bsp-storage-io-metrics", "oplus-bsp-ufs-dbg"),
+    ("sched-walt", "oplus-locking-strategy"),
+    ("sched-walt", "oplus-binder-strategy"),
+    ("sched-walt", "oplus-bsp-task-sched-info"),
+    ("sched-walt", "oplus-bsp-sched-tune"),
+    ("sched-walt", "oplus-bsp-task-overtime"),
+    ("sched-walt", "oplus-bsp-oplus-game"),
+    ("oplus-bsp-sched-assist", "oplus-locking-strategy"),
+    ("oplus-bsp-sched-assist", "oplus-binder-strategy"),
+    ("oplus-bsp-uad", "oplus-bsp-freq-tune-policy"),
+    ("smem", "oplus-bsp-boot-projectinfo"),
+    ("smem", "oplus-bsp-dfr-dump-reason"),
+    ("smem", "oplus-bsp-dfr-qcom-wdog"),
+    ("smem", "oplus-rpmh-statics"),
+    ("oplus-bsp-dfr-keyevent-handler", "oplus-bsp-dfr-combkey-monitor"),
+    ("oplus-mm-kevent", "oplus-mm-kevent-fb"),
+    ("qmi-helpers", "oplus-network-oem-qmi"),
+    ("oplus-network-oem-qmi", "oplus-network-sim-detect"),
+    ("cfg80211", "oplus-wifi-wonder"),
+    ("mac80211", "oplus-wifi-wonder"),
+):
+    lst = full_soft_pre.setdefault(after, [])
+    if before not in lst:
+        lst.append(before)
 full_load = topological_load_order(sorted(by_name), full_meta["deps_map"], full_soft_pre)
 meta_dir = dest / "modules" / "metadata"
 meta_dir.mkdir(parents=True, exist_ok=True)

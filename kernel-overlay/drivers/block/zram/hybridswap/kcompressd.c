@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Marble ColorOS P5 kcompressd: async zram bio write compression daemon.
+ * Adapted cleanly to Linux 6.6.165 with safe teardown and zero proc collisions.
+ */
+#define pr_fmt(fmt) "kcompressd: " fmt
+
+#include <linux/atomic.h>
+#include <linux/bio.h>
+#include <linux/kfifo.h>
+#include <linux/kthread.h>
+#include <linux/marble_mm_osvelte.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/swap.h>
+#include <linux/wait.h>
+#include <trace/hooks/mm.h>
+
+#include "kcompressd.h"
+
+#define KCOMP_DEFAULT_QUEUE_SIZE	4096U
+#define KCOMP_MAX_WORKERS		4U
+
+struct kcomp_work {
+	void *mem;
+	struct bio *bio;
+	kcompress_cb_t cb;
+};
+
+struct kcomp_worker {
+	struct task_struct *tsk;
+	struct kfifo fifo;
+	spinlock_t lock;
+	wait_queue_head_t wq;
+	atomic_t active;
+};
+
+static bool g_kcomp_enable;
+module_param_named(kcompressd_enable, g_kcomp_enable, bool, 0644);
+static unsigned int nr_kcompressd = 1;
+module_param(nr_kcompressd, uint, 0444);
+static unsigned int queue_size_per_kcompressd = KCOMP_DEFAULT_QUEUE_SIZE;
+module_param(queue_size_per_kcompressd, uint, 0444);
+
+static DEFINE_MUTEX(kcomp_ctrl_lock);
+static struct kcomp_worker *kcomp_workers;
+static unsigned int kcomp_worker_cnt;
+static atomic_t kcomp_ready = ATOMIC_INIT(0);
+static atomic_t kcomp_rr = ATOMIC_INIT(0);
+static atomic64_t kcomp_queued = ATOMIC64_INIT(0);
+static atomic64_t kcomp_done = ATOMIC64_INIT(0);
+static atomic64_t kcomp_dropped = ATOMIC64_INIT(0);
+static struct proc_dir_entry *kcomp_stat_entry;
+
+int kcompressd_enabled(void)
+{
+	return atomic_read(&kcomp_ready) && READ_ONCE(g_kcomp_enable) &&
+	       READ_ONCE(kcomp_worker_cnt) > 0;
+}
+EXPORT_SYMBOL_GPL(kcompressd_enabled);
+
+static void kcomp_drain_fifo(struct kcomp_worker *w)
+{
+	struct kcomp_work item;
+	unsigned long flags;
+
+	for (;;) {
+		spin_lock_irqsave(&w->lock, flags);
+		if (kfifo_out(&w->fifo, &item, sizeof(item)) != sizeof(item)) {
+			spin_unlock_irqrestore(&w->lock, flags);
+			break;
+		}
+		spin_unlock_irqrestore(&w->lock, flags);
+		if (item.bio) {
+			if (item.cb)
+				item.cb(item.mem, item.bio);
+			bio_put(item.bio);
+			atomic64_inc(&kcomp_done);
+		}
+	}
+}
+
+static int kcompressd_fn(void *data)
+{
+	struct kcomp_worker *w = data;
+	struct kcomp_work item;
+	unsigned long flags;
+
+	while (!kthread_should_stop()) {
+		wait_event_interruptible(w->wq,
+					 kthread_should_stop() ||
+					 atomic_read(&w->active) != 0);
+		if (kthread_should_stop())
+			break;
+
+		for (;;) {
+			spin_lock_irqsave(&w->lock, flags);
+			if (kfifo_out(&w->fifo, &item, sizeof(item)) != sizeof(item)) {
+				atomic_set(&w->active, 0);
+				spin_unlock_irqrestore(&w->lock, flags);
+				break;
+			}
+			spin_unlock_irqrestore(&w->lock, flags);
+			if (item.bio && item.cb)
+				item.cb(item.mem, item.bio);
+			if (item.bio)
+				bio_put(item.bio);
+			atomic64_inc(&kcomp_done);
+		}
+	}
+
+	kcomp_drain_fifo(w);
+	return 0;
+}
+
+int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb)
+{
+	unsigned int cnt = READ_ONCE(kcomp_worker_cnt);
+	unsigned int idx;
+	struct kcomp_worker *w;
+	struct kcomp_work item;
+	unsigned long flags;
+
+	if (!atomic_read(&kcomp_ready) || !cnt || !bio || !cb)
+		return -EAGAIN;
+
+	idx = (unsigned int)atomic_inc_return(&kcomp_rr) % cnt;
+	w = &kcomp_workers[idx];
+	bio_get(bio);
+	item.mem = mem;
+	item.bio = bio;
+	item.cb = cb;
+
+	spin_lock_irqsave(&w->lock, flags);
+	if (!atomic_read(&kcomp_ready) ||
+	    kfifo_in(&w->fifo, &item, sizeof(item)) != sizeof(item)) {
+		spin_unlock_irqrestore(&w->lock, flags);
+		bio_put(bio);
+		atomic64_inc(&kcomp_dropped);
+		return -ENOSPC;
+	}
+	atomic_set(&w->active, 1);
+	spin_unlock_irqrestore(&w->lock, flags);
+
+	atomic64_inc(&kcomp_queued);
+	wake_up_interruptible(&w->wq);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(schedule_bio_write);
+
+static void vh_swap_writepage(void *unused, unsigned long *sis_flags,
+			      struct page *page)
+{
+	if (!kcompressd_enabled() || !sis_flags)
+		return;
+	/* Keep synchronous write semantics when direct swap is urgent. */
+	if (current->flags & PF_MEMALLOC)
+		return;
+	*sis_flags &= ~SWP_SYNCHRONOUS_IO;
+}
+
+static int kcomp_stat_show(struct seq_file *m, void *v)
+{
+	seq_printf(m,
+		   "enabled: %d\n"
+		   "workers: %u\n"
+		   "queue_size: %u\n"
+		   "queued: %lld\n"
+		   "done: %lld\n"
+		   "dropped: %lld\n",
+		   kcompressd_enabled(),
+		   READ_ONCE(kcomp_worker_cnt),
+		   READ_ONCE(queue_size_per_kcompressd),
+		   atomic64_read(&kcomp_queued),
+		   atomic64_read(&kcomp_done),
+		   atomic64_read(&kcomp_dropped));
+	return 0;
+}
+
+int kcompressd_init(void)
+{
+	unsigned int cnt, qsize, i;
+	int ret;
+
+	mutex_lock(&kcomp_ctrl_lock);
+	cnt = clamp(nr_kcompressd, 1U, KCOMP_MAX_WORKERS);
+	qsize = roundup_pow_of_two(clamp(queue_size_per_kcompressd, 64U, 16384U));
+	kcomp_workers = kcalloc(cnt, sizeof(*kcomp_workers), GFP_KERNEL);
+	if (!kcomp_workers) {
+		ret = -ENOMEM;
+		goto out_unlock;
+	}
+
+	for (i = 0; i < cnt; i++) {
+		spin_lock_init(&kcomp_workers[i].lock);
+		init_waitqueue_head(&kcomp_workers[i].wq);
+		atomic_set(&kcomp_workers[i].active, 0);
+		ret = kfifo_alloc(&kcomp_workers[i].fifo,
+				  qsize * sizeof(struct kcomp_work), GFP_KERNEL);
+		if (ret)
+			goto err_alloc;
+		kcomp_workers[i].tsk = kthread_run(kcompressd_fn,
+						   &kcomp_workers[i],
+						   "kcompressd:%u", i);
+		if (IS_ERR(kcomp_workers[i].tsk)) {
+			ret = PTR_ERR(kcomp_workers[i].tsk);
+			kcomp_workers[i].tsk = NULL;
+			kfifo_free(&kcomp_workers[i].fifo);
+			goto err_alloc;
+		}
+	}
+
+	ret = register_trace_android_vh_swap_writepage(vh_swap_writepage, NULL);
+	if (ret)
+		goto err_alloc;
+
+	WRITE_ONCE(kcomp_worker_cnt, cnt);
+	atomic_set(&kcomp_ready, 1);
+
+	if (oplus_mem_proc_dir)
+		kcomp_stat_entry = proc_create_single("kcompressd_stat", 0444,
+						      oplus_mem_proc_dir,
+						      kcomp_stat_show);
+	mutex_unlock(&kcomp_ctrl_lock);
+	return 0;
+
+err_alloc:
+	while (i-- > 0) {
+		if (kcomp_workers[i].tsk) {
+			kthread_stop(kcomp_workers[i].tsk);
+			kcomp_workers[i].tsk = NULL;
+		}
+		kcomp_drain_fifo(&kcomp_workers[i]);
+		kfifo_free(&kcomp_workers[i].fifo);
+	}
+	kfree(kcomp_workers);
+	kcomp_workers = NULL;
+	WRITE_ONCE(kcomp_worker_cnt, 0);
+out_unlock:
+	mutex_unlock(&kcomp_ctrl_lock);
+	return ret;
+}
+
+void kcompressd_exit(void)
+{
+	unsigned int i, cnt;
+
+	mutex_lock(&kcomp_ctrl_lock);
+	proc_remove(kcomp_stat_entry);
+	kcomp_stat_entry = NULL;
+
+	atomic_set(&kcomp_ready, 0);
+	cnt = READ_ONCE(kcomp_worker_cnt);
+	WRITE_ONCE(kcomp_worker_cnt, 0);
+
+	if (kcomp_workers) {
+		unregister_trace_android_vh_swap_writepage(vh_swap_writepage, NULL);
+		tracepoint_synchronize_unregister();
+		for (i = 0; i < cnt; i++) {
+			if (kcomp_workers[i].tsk) {
+				kthread_stop(kcomp_workers[i].tsk);
+				kcomp_workers[i].tsk = NULL;
+			}
+			kcomp_drain_fifo(&kcomp_workers[i]);
+			kfifo_free(&kcomp_workers[i].fifo);
+		}
+		kfree(kcomp_workers);
+		kcomp_workers = NULL;
+	}
+	mutex_unlock(&kcomp_ctrl_lock);
+}

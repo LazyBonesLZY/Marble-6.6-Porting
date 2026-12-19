@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config OPLUS_THERMAL_HORAE
+	tristate "OPlus Horae virtual shell thermal zones for Marble"
+	depends on THERMAL && PROC_FS
+	help
+	  Expose /proc/shell-temp and virtual shell_front/shell_frame/shell_back
+	  thermal zones seeded from real Marble sensors. Never bypasses mi-thermal.
+
+config OPLUS_IPA_THERMAL
+	tristate "OPlus IPA thermal telemetry helper for Marble"
+	depends on THERMAL && CPU_FREQ && ENERGY_MODEL
+	help
+	  Non-destructive opt-in thermal power telemetry helper using Marble's
+	  real Energy Model and cpufreq state. Never overrides mi-thermal.

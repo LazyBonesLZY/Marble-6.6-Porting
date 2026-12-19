@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Marble /proc/oplus_cpu/inefficient frequency tune policy.
+ * Uses oplus_uad_proc_dir() from oplus_bsp_uad.ko so /proc/oplus_cpu is never
+ * duplicated and unload order is strictly enforced. Uses native Linux 6.6
+ * CPUFREQ_INEFFICIENT_FREQ.
+ */
+#include <linux/cpufreq.h>
+#include <linux/cred.h>
+#include <linux/marble_sa.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#define FTP_MAX_ENTRIES	16
+
+struct ftp_entry {
+	unsigned int cpu;
+	unsigned long freq;
+};
+
+static DEFINE_MUTEX(ftp_lock);
+static struct ftp_entry ftp_entries[FTP_MAX_ENTRIES];
+static int ftp_num_entries;
+static struct proc_dir_entry *ftp_entry;
+
+static bool ftp_privileged(void)
+{
+	return uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
+	       uid_eq(current_uid(), KUIDT_INIT(1000));
+}
+
+static int ftp_set_inefficient(unsigned int cpu, unsigned long freq)
+{
+	struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+	struct cpufreq_frequency_table *pos;
+
+	if (!pol)
+		return -EINVAL;
+	if (pol->freq_table_sorted == CPUFREQ_TABLE_UNSORTED || !pol->freq_table) {
+		cpufreq_cpu_put(pol);
+		return -EINVAL;
+	}
+	cpufreq_for_each_valid_entry(pos, pol->freq_table) {
+		if (pos->frequency == freq) {
+			pos->flags |= CPUFREQ_INEFFICIENT_FREQ;
+			pol->efficiencies_available = true;
+			cpufreq_cpu_put(pol);
+			return 0;
+		}
+	}
+	cpufreq_cpu_put(pol);
+	return -EINVAL;
+}
+
+static ssize_t ftp_write(struct file *file, const char __user *buf,
+			 size_t count, loff_t *ppos)
+{
+	char kbuf[192], *next, *token;
+	struct ftp_entry staged[FTP_MAX_ENTRIES];
+	int n = 0, ret = 0, i;
+
+	if (!ftp_privileged())
+		return -EPERM;
+	if (!count || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+	if (memchr(kbuf, '\0', count))
+		return -EINVAL;
+	kbuf[count] = '\0';
+
+	next = strim(kbuf);
+	if (!*next)
+		return -EINVAL;
+
+	while ((token = strsep(&next, ",")) != NULL) {
+		char *cpu_str, *freq_str;
+		unsigned int cpu;
+		unsigned long freq;
+
+		token = strim(token);
+		if (!*token)
+			continue;
+		if (n >= FTP_MAX_ENTRIES)
+			return -ENOSPC;
+		freq_str = token;
+		cpu_str = strsep(&freq_str, ":");
+		if (!cpu_str || !freq_str)
+			return -EINVAL;
+		if (kstrtouint(cpu_str, 10, &cpu) || cpu >= nr_cpu_ids || !cpu_possible(cpu))
+			return -EINVAL;
+		if (kstrtoul(freq_str, 10, &freq) || !freq)
+			return -EINVAL;
+		staged[n].cpu = cpu;
+		staged[n].freq = freq;
+		n++;
+	}
+
+	mutex_lock(&ftp_lock);
+	for (i = 0; i < n; i++) {
+		if (ftp_set_inefficient(staged[i].cpu, staged[i].freq))
+			pr_warn_ratelimited("freq_tune_policy: cpu%u freq=%lu not found\n",
+					    staged[i].cpu, staged[i].freq);
+	}
+	memcpy(ftp_entries, staged, (size_t)n * sizeof(*staged));
+	ftp_num_entries = n;
+	mutex_unlock(&ftp_lock);
+	return ret ? ret : (ssize_t)count;
+}
+
+static int ftp_show(struct seq_file *m, void *v)
+{
+	int i;
+
+	mutex_lock(&ftp_lock);
+	for (i = 0; i < ftp_num_entries; i++) {
+		seq_printf(m, "%u:%lu%s", ftp_entries[i].cpu, ftp_entries[i].freq,
+			   (i == ftp_num_entries - 1) ? "\n" : ",");
+	}
+	mutex_unlock(&ftp_lock);
+	return 0;
+}
+
+static int ftp_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ftp_show, NULL);
+}
+
+static const struct proc_ops ftp_fops = {
+	.proc_open = ftp_open,
+	.proc_read = seq_read,
+	.proc_write = ftp_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static int __init ftp_init(void)
+{
+	struct proc_dir_entry *parent = oplus_uad_proc_dir();
+
+	if (!parent)
+		return -ENODEV;
+	ftp_entry = proc_create("inefficient", 0660, parent, &ftp_fops);
+	if (!ftp_entry)
+		return -ENOMEM;
+	proc_set_user(ftp_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	return 0;
+}
+
+static void __exit ftp_exit(void)
+{
+	proc_remove(ftp_entry);
+	ftp_entry = NULL;
+}
+
+module_init(ftp_init);
+module_exit(ftp_exit);
+MODULE_SOFTDEP("pre: sched-walt oplus_bsp_uad");
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Marble ColorOS /proc/oplus_cpu/inefficient frequency policy");
