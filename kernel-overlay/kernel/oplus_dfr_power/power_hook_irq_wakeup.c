@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * NO_SUSPEND IRQ wakeup monitor using native irq_handler_entry tracepoint
+ * and exported s2idle_state (no kprobes, no offset hacks).
+ */
+#define pr_fmt(fmt) "oplus_irq_wakeup_hook: " fmt
+
+#include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/irqdesc.h>
+#include <linux/mutex.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/suspend.h>
+#include <linux/uaccess.h>
+#include <linux/wakeup_reason.h>
+#include <trace/events/irq.h>
+
+#include "oplus_dfr_power_internal.h"
+
+static DEFINE_MUTEX(irq_hook_lock);
+static struct proc_dir_entry *irq_hook_proc;
+static bool irq_hook_on = true;
+static bool irq_tp_registered;
+
+static void oplus_irq_entry_probe(void *unused, int irq, struct irqaction *action)
+{
+	struct irq_desc *desc;
+	const char *name;
+
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return;
+	if (!idle_should_enter_s2idle())
+		return;
+
+	desc = irq_to_desc(irq);
+	if (!desc)
+		return;
+
+	if (desc->no_suspend_depth && !irqd_is_wakeup_set(&desc->irq_data)) {
+		name = (action && action->name) ? action->name : "(unnamed)";
+		log_abnormal_wakeup_reason("NO_SUSPEND IRQ %d %s", irq, name);
+	}
+}
+
+static int irq_tp_enable(void)
+{
+	int ret;
+
+	if (irq_tp_registered)
+		return 0;
+
+	ret = register_trace_irq_handler_entry(oplus_irq_entry_probe, NULL);
+	if (!ret)
+		irq_tp_registered = true;
+	return ret;
+}
+
+static void irq_tp_disable(void)
+{
+	if (!irq_tp_registered)
+		return;
+
+	unregister_trace_irq_handler_entry(oplus_irq_entry_probe, NULL);
+	tracepoint_synchronize_unregister();
+	irq_tp_registered = false;
+}
+
+static int irq_hook_show(struct seq_file *seq, void *v)
+{
+	seq_printf(seq, "%d\n", READ_ONCE(irq_hook_on));
+	return 0;
+}
+
+static int irq_hook_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, irq_hook_show, NULL);
+}
+
+static ssize_t irq_hook_write(struct file *file, const char __user *buff,
+			      size_t len, loff_t *data)
+{
+	char buf[16];
+	unsigned int val = 0;
+	int ret;
+
+	if (len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, buff, len))
+		return -EFAULT;
+	buf[len] = '\0';
+
+	ret = kstrtouint(strim(buf), 10, &val);
+	if (ret)
+		return ret;
+
+	mutex_lock(&irq_hook_lock);
+	if (val && !irq_hook_on) {
+		ret = irq_tp_enable();
+		if (!ret)
+			irq_hook_on = true;
+	} else if (!val && irq_hook_on) {
+		irq_tp_disable();
+		irq_hook_on = false;
+	}
+	mutex_unlock(&irq_hook_lock);
+
+	return ret ? ret : (ssize_t)len;
+}
+
+static const struct proc_ops irq_hook_fops = {
+	.proc_open	= irq_hook_open,
+	.proc_read	= seq_read,
+	.proc_write	= irq_hook_write,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
+int pm_irq_wakeup_hook_init(void)
+{
+	struct proc_dir_entry *dir = pm_get_oplus_lpm_dir();
+	int ret;
+
+	ret = irq_tp_enable();
+	if (ret) {
+		pr_warn("failed to register irq_handler_entry tracepoint: %d\n", ret);
+		irq_hook_on = false;
+	}
+
+	if (dir)
+		irq_hook_proc = proc_create("oplus_irq_hook_on", 0664, dir, &irq_hook_fops);
+	return 0;
+}
+
+void pm_irq_wakeup_hook_exit(void)
+{
+	proc_remove(irq_hook_proc);
+	irq_hook_proc = NULL;
+
+	mutex_lock(&irq_hook_lock);
+	irq_tp_disable();
+	irq_hook_on = false;
+	mutex_unlock(&irq_hook_lock);
+}

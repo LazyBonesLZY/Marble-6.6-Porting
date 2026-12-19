@@ -23,6 +23,7 @@
 
 enum msa_entry {
 	ENABLE, SCENE, UX, UX_APP, IM, IM_APP, IMPORTANT, PIPELINE,
+	UX_TIMELINE, UX_TIMELINE_ENABLE, IM_FLAG_STATS,
 	AUDIO_ENABLE, AUDIO_STATUS, AUDIO_THRESHOLD,
 };
 
@@ -30,7 +31,11 @@ static const char * const names[] = {
 	[ENABLE] = "sched_assist_enabled", [SCENE] = "sched_assist_scene",
 	[UX] = "ux_task", [UX_APP] = "ux_task_app", [IM] = "im_flag",
 	[IM_APP] = "im_flag_app", [IMPORTANT] = "sched_impt_task",
-	[PIPELINE] = "pipeline_pids_cpus", [AUDIO_ENABLE] = "enable",
+	[PIPELINE] = "pipeline_pids_cpus",
+	[UX_TIMELINE] = "ux_timeline",
+	[UX_TIMELINE_ENABLE] = "ux_timeline_enable",
+	[IM_FLAG_STATS] = "im_flag_stats",
+	[AUDIO_ENABLE] = "enable",
 	[AUDIO_STATUS] = "status", [AUDIO_THRESHOLD] = "threshold_util",
 };
 
@@ -397,6 +402,48 @@ done:
 	return n;
 }
 
+static ssize_t msa_tl_read(enum msa_entry e, char __user *buf, size_t count, loff_t *pos)
+{
+	static const char * const cls_names[MSA_TL_MAX] = {
+		"light", "heavy", "animator", "listpick", "swift", "ddl",
+	};
+	static const char * const im_names[MSA_IM_HIT_MAX] = {
+		"camera", "input", "animation", "audio",
+		"hwbinder", "camera_suppressed", "app_ux",
+	};
+	struct marble_ux_tl_snap snap;
+	char *out;
+	int i, len = 0;
+	ssize_t ret;
+
+	if (e == UX_TIMELINE_ENABLE) {
+		char tmp[8];
+
+		len = scnprintf(tmp, sizeof(tmp), "%u\n", marble_sa_ux_tl_enabled());
+		return simple_read_from_buffer(buf, count, pos, tmp, len);
+	}
+	out = kmalloc(1024, GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+	marble_sa_read_ux_tl(&snap);
+	if (e == UX_TIMELINE) {
+		len += scnprintf(out + len, 1024 - len, "enabled=%u\n", snap.enabled);
+		for (i = 0; i < MSA_TL_MAX; i++)
+			len += scnprintf(out + len, 1024 - len,
+					 "%-9s enq=%llu deq=%llu tick=%llu run_us=%llu vrun_credit_us=%llu\n",
+					 cls_names[i], snap.enqueues[i], snap.dequeues[i],
+					 snap.ticks[i], div_u64(snap.runtime_ns[i], 1000),
+					 div_u64(snap.vruntime_credit_ns[i], 1000));
+	} else {
+		for (i = 0; i < MSA_IM_HIT_MAX; i++)
+			len += scnprintf(out + len, 1024 - len, "%-18s %llu\n",
+					 im_names[i], snap.im_hits[i]);
+	}
+	ret = simple_read_from_buffer(buf, count, pos, out, len);
+	kfree(out);
+	return ret;
+}
+
 static ssize_t msa_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
 {
 	enum msa_entry e = msa_entry(file);
@@ -443,6 +490,11 @@ static ssize_t msa_read(struct file *file, char __user *buf, size_t count, loff_
 				put_task_struct(p);
 		}
 		break;
+	case UX_TIMELINE:
+	case UX_TIMELINE_ENABLE:
+	case IM_FLAG_STATS:
+		mutex_unlock(&msa_lock);
+		return msa_tl_read(e, buf, count, pos);
 	default:
 		len = -EOPNOTSUPP;
 	}
@@ -457,6 +509,8 @@ static ssize_t msa_write(struct file *file, const char __user *buf, size_t count
 	u32 val;
 	int ret = 0;
 
+	if (e == UX_TIMELINE || e == IM_FLAG_STATS)
+		return -EPERM;
 	if (e != IM_APP && !msa_privileged())
 		return -EPERM;
 	if (!READ_ONCE(msa_live) || !marble_walt_sa_ready())
@@ -495,6 +549,11 @@ static ssize_t msa_write(struct file *file, const char __user *buf, size_t count
 		case AUDIO_THRESHOLD:
 			WRITE_ONCE(marble_sa.audio_threshold, val);
 			break;
+		case UX_TIMELINE_ENABLE:
+			marble_sa_set_ux_tl_enabled(val != 0);
+			if (!val)
+				marble_sa_reset_ux_tl();
+			break;
 		default:
 			ret = -EOPNOTSUPP;
 		}
@@ -510,6 +569,70 @@ static int msa_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+static ssize_t msa_ux_app_read(struct file *file, char __user *buf,
+			       size_t count, loff_t *pos)
+{
+	char out[32];
+	int len;
+
+	if (!READ_ONCE(msa_live) || !marble_walt_sa_ready())
+		return -EAGAIN;
+	mutex_lock(&msa_lock);
+	len = scnprintf(out, sizeof(out), "%u\n", msa_visible_ux(current));
+	mutex_unlock(&msa_lock);
+	return simple_read_from_buffer(buf, count, pos, out, len);
+}
+
+static ssize_t msa_ux_app_write(struct file *file, const char __user *buf,
+				size_t count, loff_t *pos)
+{
+	char text[64], *s, *a, *b, *c;
+	int pid = 0, tid = 0, val = 0, ret;
+	struct task_struct *p;
+
+	if (!READ_ONCE(msa_live) || !marble_walt_sa_ready())
+		return -EAGAIN;
+	if (!count || count >= sizeof(text))
+		return -EINVAL;
+	if (copy_from_user(text, buf, count))
+		return -EFAULT;
+	if (memchr(text, 0, count))
+		return -EINVAL;
+	text[count] = '\0';
+	s = strim(text);
+	if (!*s)
+		return -EINVAL;
+
+	a = msa_token(&s);
+	b = msa_token(&s);
+	c = msa_token(&s);
+	if (!a || msa_token(&s))
+		return -EINVAL;
+	if (b && !c)
+		return -EINVAL;
+	if (!b) {
+		if (kstrtoint(a, 10, &val))
+			return -EINVAL;
+		pid = task_tgid_vnr(current);
+		tid = task_pid_vnr(current);
+	} else {
+		if (kstrtoint(a, 10, &pid) || kstrtoint(b, 10, &tid) || kstrtoint(c, 10, &val))
+			return -EINVAL;
+	}
+	p = msa_task(tid);
+	if (!p)
+		return -ESRCH;
+	mutex_lock(&msa_lock);
+	ret = msa_permission(p, true);
+	if (!ret && (pid <= 0 || task_tgid_vnr(p) != pid))
+		ret = -EINVAL;
+	if (!ret)
+		ret = msa_update(p, UX_APP, val, false);
+	mutex_unlock(&msa_lock);
+	put_task_struct(p);
+	return ret ? ret : count;
+}
+
 #define MSA_IOCTL_OPS .proc_ioctl = msa_ioctl,
 #ifdef CONFIG_COMPAT
 #define MSA_COMPAT_OPS .proc_compat_ioctl = msa_compat_ioctl,
@@ -517,6 +640,9 @@ static int msa_release(struct inode *inode, struct file *file)
 #define MSA_COMPAT_OPS
 #endif
 static const struct proc_ops ux_app_ops = {
+	.proc_read = msa_ux_app_read,
+	.proc_write = msa_ux_app_write,
+	.proc_lseek = default_llseek,
 	MSA_IOCTL_OPS MSA_COMPAT_OPS
 };
 static const struct proc_ops msa_ops = {
@@ -545,8 +671,10 @@ static int __init msa_init(void)
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		struct proc_dir_entry *node;
 		bool app = i == UX_APP || i == IM_APP;
+		umode_t mode = app ? 0666 :
+			       ((i == UX_TIMELINE || i == IM_FLAG_STATS) ? 0440 : 0660);
 
-		node = proc_create_data(names[i], app ? 0666 : 0660, i >= AUDIO_ENABLE ? audio : dir,
+		node = proc_create_data(names[i], mode, i >= AUDIO_ENABLE ? audio : dir,
 					i == UX_APP ? &ux_app_ops : &msa_ops, (void *)(unsigned long)i);
 		if (!node)
 			goto fail_proc;

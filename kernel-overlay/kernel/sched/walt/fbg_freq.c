@@ -45,6 +45,12 @@ static const char * const stune_names[BOOST_MAX_TYPE] = {
 static DEFINE_RAW_SPINLOCK(fbg_rt_lock);
 static struct fbg_group_rt fbg_rt[MAX_NUM_FBG_ID];
 static u64 fbg_last_kick_ns;
+static unsigned int fbg_cfbt_util_down = 1024;
+
+void fbg_freq_set_cfbt_util_down(unsigned int q10)
+{
+	WRITE_ONCE(fbg_cfbt_util_down, clamp_t(unsigned int, q10, 256U, 1024U));
+}
 
 /* Game early-detect signal state */
 static DEFINE_RAW_SPINLOCK(fbg_ed_lock);
@@ -144,8 +150,14 @@ static bool fbg_freq_policy_util(unsigned int policy_flags,
 		gu = max(gu, vutil);
 		if (g->obtain_view && g->stune[BOOST_UTIL_MIN_OBTAIN_VIEW] > 0)
 			gu = max_t(unsigned long, gu, g->stune[BOOST_UTIL_MIN_OBTAIN_VIEW]);
-		if (g->rescue && g->stune[BOOST_UTIL_MIN_TIMEOUT] > 0)
-			gu = max_t(unsigned long, gu, g->stune[BOOST_UTIL_MIN_TIMEOUT]);
+		if (g->rescue && g->stune[BOOST_UTIL_MIN_TIMEOUT] > 0) {
+			unsigned long rmin = g->stune[BOOST_UTIL_MIN_TIMEOUT];
+			unsigned int q10 = READ_ONCE(fbg_cfbt_util_down);
+
+			if (q10 < 1024U)
+				rmin = (rmin * q10) >> 10;
+			gu = max_t(unsigned long, gu, rmin);
+		}
 		if ((slide || input) && i >= MULTI_FBG_ID)
 			gu = max_t(unsigned long, gu, 400UL);
 

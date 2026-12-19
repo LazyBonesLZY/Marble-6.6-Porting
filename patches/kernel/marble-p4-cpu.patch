@@ -1,0 +1,114 @@
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+index c753f91..cfb06f9 100644
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -36,3 +36,4 @@ obj-$(CONFIG_OPLUS_JANK_CPU_LOAD) += oplus_jank_load.o
+ obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
+ obj-$(CONFIG_SCHED_WALT) += walt/
+ obj-$(CONFIG_MARBLE_SA_CORE) += marble_sa_core.o
++obj-$(CONFIG_SCHED_WALT) += oplus_cpu/
+diff --git a/kernel/sched/walt/Kconfig b/kernel/sched/walt/Kconfig
+index 0644bc7..4cda67f 100644
+--- a/kernel/sched/walt/Kconfig
++++ b/kernel/sched/walt/Kconfig
+@@ -51,3 +51,39 @@ config OPLUS_FEATURE_SCHED_ASSIST
+ 	  Provide the ColorOS UX control ABI. The existing Qualcomm scheduler
+ 	  owns placement, timeslices, task lifetime and thermal exclusions.
+ 	  The control module is optional; until loaded all new hints are off.
++
++config OPLUS_FEATURE_UAD
++	tristate "OPlus UAD /proc/oplus_cpu/ua_ctrl bridge for Marble WALT"
++	depends on ARM64 && SCHED_WALT && PROC_FS && ANDROID_VENDOR_HOOKS && OPLUS_FEATURE_SCHED_ASSIST
++	help
++	  Provide /proc/oplus_cpu/ua_ctrl full ioctl protocol integrated with
++	  oplus_bsp_frame_boost and oplus_bsp_sched_assist, plus dynamic Marble
++	  4+3+1 OPP inspection and touch state tracking.
++
++config OPLUS_FEATURE_FREQQOS
++	tristate "OPlus FreqQoS monitor, safe arbiter, and OMRG for Marble"
++	depends on ARM64 && SCHED_WALT && PROC_FS && ANDROID_VENDOR_HOOKS
++	help
++	  Provide /proc/oplus_freqreq_monitor, /proc/oplus_freq_arbiter, and
++	  /proc/oplus_omrg while strictly honoring MI DCVS and thermal limits.
++
++config OPLUS_FEATURE_SCHEDINFO
++	tristate "OPlus sched_info, task_cpustats, task_load, waker_identify, close_loop"
++	depends on ARM64 && SCHED_WALT && PROC_FS && ANDROID_VENDOR_HOOKS
++	help
++	  Provide ColorOS scheduling telemetry without colliding with built-in
++	  jank_info, oplus_healthinfo, or oplus_power nodes.
++
++config OPLUS_FEATURE_GEAS
++	tristate "OPlus Game Energy-Aware Scheduling helper for Marble 4+3+1"
++	depends on ARM64 && SCHED_WALT && PROC_FS && ANDROID_VENDOR_HOOKS
++	help
++	  Provide Marble SM7475 4+3+1 Energy Model driven target OPP guidance
++	  and sysctl/procfs interfaces without bypassing WALT or thermal caps.
++
++config OPLUS_FEATURE_MIDAS
++	tristate "OPlus Midas v2 per-UID and per-cluster telemetry for Marble"
++	depends on ARM64 && SCHED_WALT && PROC_FS && ANDROID_VENDOR_HOOKS
++	help
++	  Provide /dev/midas_dev and /proc/midas/* per-UID/cluster time-in-state,
++	  energy estimates, memory snapshot, and OCH OPP health telemetry.
+diff --git a/kernel/sched/walt/Makefile b/kernel/sched/walt/Makefile
+index f9890e9..c0ef708 100644
+--- a/kernel/sched/walt/Makefile
++++ b/kernel/sched/walt/Makefile
+@@ -13,5 +13,5 @@ sched-walt-$(CONFIG_MARBLE_SA_CORE) += marble_task_info.o marble_p1_walt.o
+ 
+ oplus_bsp_sched_assist-y := oplus_bsp_sched_assist_main.o sa_locking.o sa_binder_async.o sa_ddl.o afs_config.o
+ oplus_bsp_frame_boost-y := oplus_bsp_frame_boost_main.o fbg_freq.o fbg_sysctl.o
+-oplus_bsp_game_opt-y := oplus_bsp_game_opt_main.o game_rt_task.o game_cpu_load.o game_yield_rwsem.o
++oplus_bsp_game_opt-y := oplus_bsp_game_opt_main.o game_rt_task.o game_cpu_load.o game_yield_rwsem.o frame_detect.o
+ obj-$(CONFIG_OPLUS_FEATURE_SCHED_ASSIST) += oplus_bsp_sched_assist.o oplus_bsp_frame_boost.o oplus_bsp_game_opt.o storage_log.o oplus_hans.o cpufreq_bouncing.o oplus_bsp_task_overload.o oplus_bsp_eas_opt.o
+diff --git a/kernel/sched/walt/walt.h b/kernel/sched/walt/walt.h
+index 11a8ac0..aa74482 100644
+--- a/kernel/sched/walt/walt.h
++++ b/kernel/sched/walt/walt.h
+@@ -26,6 +26,9 @@ void marble_p1_ddl_enqueue(struct rq *rq, struct task_struct *p);
+ void marble_p1_ddl_dequeue(struct rq *rq, struct task_struct *p);
+ void marble_p1_ddl_check_rq(struct rq *rq);
+ void walt_cfs_promote_ddl_task(struct rq *rq, struct task_struct *p);
++void marble_p1_ux_tl_enqueue(struct rq *rq, struct task_struct *p, int mvp_prio);
++void marble_p1_ux_tl_dequeue(struct rq *rq, struct task_struct *p);
++void marble_p1_ux_tl_tick(struct rq *rq, struct task_struct *p);
+ #endif
+ #include <linux/jump_label.h>
+ 
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index a17d7b8..857f6a6 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -1679,6 +1679,9 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
+ 		return;
+ 
+ 	wts->mvp_prio = mvp_prio;
++#ifdef CONFIG_MARBLE_SA_CORE
++	marble_p1_ux_tl_enqueue(rq, p, mvp_prio);
++#endif
+ 	walt_cfs_insert_mvp_task(wrq, wts, task_on_cpu(rq, p));
+ }
+ 
+@@ -1743,6 +1746,7 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
+ 
+ #ifdef CONFIG_MARBLE_SA_CORE
+ 	marble_p1_ddl_dequeue(rq, p);
++	marble_p1_ux_tl_dequeue(rq, p);
+ #endif
+ 	if (!list_empty(&wts->mvp_list) && wts->mvp_list.next)
+ 		walt_cfs_deactivate_mvp_task(rq, p);
+@@ -1763,8 +1767,12 @@ void walt_cfs_tick(struct rq *rq)
+ #endif
+ 	running_mvp = !list_empty(&wts->mvp_list) && wts->mvp_list.next;
+ 	changed = walt_cfs_update_mvp_throttle(rq, running_mvp);
+-	if (running_mvp)
++	if (running_mvp) {
+ 		walt_cfs_account_mvp_runtime(rq, rq->curr);
++#ifdef CONFIG_MARBLE_SA_CORE
++		marble_p1_ux_tl_tick(rq, rq->curr);
++#endif
++	}
+ 
+ 	/* A throttle transition with no pending MVP work need not reschedule. */
+ 	if (rq->cfs.h_nr_running > 1 &&

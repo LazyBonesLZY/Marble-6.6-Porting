@@ -192,7 +192,19 @@ def create_early_archive(workspace, output, paths, verified, release, system_map
         ("oplus_bsp_sched_assist.ko", "oplus_bsp_eas_opt.ko"),
         ("oplus_bsp_sched_assist.ko", "oplus_bsp_uxmem_opt.ko"),
         ("oplus_bsp_mm_osvelte.ko", "oplus_bsp_uxmem_opt.ko"),
+        ("oplus_bsp_mm_osvelte.ko", "oplus_bsp_async_reclaim.ko"),
+        ("oplus_bsp_mm_osvelte.ko", "oplus_bsp_memload_opt.ko"),
+        ("oplus_bsp_sched_assist.ko", "oplus_bsp_memload_opt.ko"),
+        ("oplus_bsp_mm_osvelte.ko", "oplus_bsp_boost_pool.ko"),
+        ("sched-walt.ko", "oplus_bsp_uad.ko"),
+        ("oplus_bsp_sched_assist.ko", "oplus_bsp_uad.ko"),
+        ("oplus_bsp_frame_boost.ko", "oplus_bsp_uad.ko"),
+        ("sched-walt.ko", "oplus_bsp_freqqos.ko"),
+        ("sched-walt.ko", "oplus_bsp_schedinfo.ko"),
+        ("sched-walt.ko", "oplus_bsp_geas.ko"),
+        ("sched-walt.ko", "oplus_bsp_midas.ko"),
         ("smem.ko", "marble_ddr_devinfo.ko"),
+        ("smem.ko", "oplus_bsp_power_monitor.ko"),
     ):
         if before in idx and after in idx and idx[before] >= idx[after]:
             raise ValueError(f"Invalid early load order: {before} must precede {after}")

@@ -102,5 +102,6 @@ void fbg_freq_update_group(int id, bool active, bool rescue, bool obtain_view,
 void fbg_freq_kick(u32 cpu_mask);
 int fbg_freq_apply_stune(const struct ofb_stune_data *d);
 int fbg_freq_set_sf_gpu(int level);
+void fbg_freq_set_cfbt_util_down(unsigned int q10);
 
 #endif /* _MARBLE_FBG_INTERNAL_H */

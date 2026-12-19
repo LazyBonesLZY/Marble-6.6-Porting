@@ -91,13 +91,35 @@ controls = ["oplus_bsp_sched_assist.ko", "oplus_bsp_frame_boost.ko",
             "oplus_bsp_eas_opt.ko"]
 mm_modules = ["oplus_bsp_mm_osvelte.ko", "oplus_bsp_uxmem_opt.ko",
               "oplus_bsp_proactive_compact.ko"]
+mm_ext_modules = ["oplus_bsp_async_reclaim.ko", "oplus_bsp_memload_opt.ko",
+                  "oplus_bsp_boost_pool.ko", "oplus_bsp_mm_reclaim_ext.ko"]
+mm_ext_early = ["oplus_bsp_async_reclaim.ko", "oplus_bsp_memload_opt.ko",
+                "oplus_bsp_boost_pool.ko"]
+cpu_ext_modules = ["oplus_bsp_uad.ko", "oplus_bsp_freqqos.ko",
+                   "oplus_bsp_schedinfo.ko", "oplus_bsp_geas.ko",
+                   "oplus_bsp_midas.ko"]
 ddr_module = "marble_ddr_devinfo.ko"
 net_modules = ["oplus_game_first.ko", "oplus_connectivity_routerboost.ko",
                "oplus_score.ko"]
+net_ext_modules = ["oplus_network_data_module.ko",
+                   "oplus_connectivity_sla.ko",
+                   "oplus_network_tuning.ko",
+                   "oplus_linkpower.ko"]
+dfr_power_modules = ["oplus_bsp_power_monitor.ko", "oplus_bsp_theia.ko",
+                     "oplus_bsp_dfr_stability.ko", "oplus_bsp_fmonitor.ko"]
+dfr_power_early = ["oplus_bsp_power_monitor.ko", "oplus_bsp_dfr_stability.ko",
+                   "oplus_bsp_fmonitor.ko"]
+hw_bridge_modules = ["oplus_haptic_bridge.ko", "oplus_audio_bridge.ko",
+                     "oplus_cam_bridge.ko"]
 required.update(controls)
 required.update(mm_modules)
+required.update(mm_ext_modules)
+required.update(cpu_ext_modules)
 required.add(ddr_module)
 required.update(net_modules)
+required.update(net_ext_modules)
+required.update(dfr_power_modules)
+required.update(hw_bridge_modules)
 names = set()
 modules = []
 rows = []
@@ -112,6 +134,16 @@ for group, folder in [("kernel", out), ("external", root / "modules")]:
             raise ValueError(f"Expected in-tree ColorOS module: {mod}")
         if mod.name in mm_modules and mod != out / "mm/oplus_mm" / mod.name:
             raise ValueError(f"Expected in-tree ColorOS MM module: {mod}")
+        if mod.name in mm_ext_modules and mod != out / "mm/oplus_mm_ext" / mod.name:
+            raise ValueError(f"Expected in-tree ColorOS MM ext module: {mod}")
+        if mod.name in cpu_ext_modules and mod != out / "kernel/sched/oplus_cpu" / mod.name:
+            raise ValueError(f"Expected in-tree ColorOS CPU ext module: {mod}")
+        if mod.name in net_ext_modules and mod != out / "net/oplus_net_ext" / mod.name:
+            raise ValueError(f"Expected in-tree ColorOS network ext module: {mod}")
+        if mod.name in dfr_power_modules and mod != out / "kernel/oplus_dfr_power" / mod.name:
+            raise ValueError(f"Expected in-tree ColorOS DFR/power module: {mod}")
+        if mod.name in hw_bridge_modules and mod != out / "drivers/oplus_hw" / mod.name:
+            raise ValueError(f"Expected in-tree ColorOS HW bridge module: {mod}")
         if mod.name == ddr_module and mod != out / "drivers/soc/qcom" / ddr_module:
             raise ValueError(f"Expected in-tree DDR devinfo module: {mod}")
         if mod.name in net_modules and mod != out / "net/oplus_net" / mod.name:
@@ -168,8 +200,12 @@ if len(set(early)) != 86 or len(early) != 86:
 early.append(f"lib/modules/{ufs_module}")
 early.extend(f"lib/modules/{name}" for name in controls)
 early.extend(f"lib/modules/{name}" for name in mm_modules)
+early.extend(f"lib/modules/{name}" for name in mm_ext_early)
+early.extend(f"lib/modules/{name}" for name in cpu_ext_modules)
 early.append(f"lib/modules/{ddr_module}")
+early.extend(f"lib/modules/{name}" for name in net_ext_modules)
 early.extend(f"lib/modules/{name}" for name in net_modules)
+early.extend(f"lib/modules/{name}" for name in dfr_power_early)
 wifi = by_name["qca_cld3_qca6490.ko"]
 print("Signed Wi-Fi bytes:", wifi.stat().st_size)
 if not 10_000_000 < wifi.stat().st_size < 20_000_000:
@@ -179,7 +215,10 @@ verified = {name: (by_name[name], digest) for name, digest in signed_hashes.item
 full_meta = compute_depmod(root, release, out / "System.map",
                            [by_name[n] for n in sorted(by_name)],
                            prefix="/vendor/lib/modules/")
-full_load = topological_load_order(sorted(by_name), full_meta["deps_map"], full_meta["soft_pre"])
+full_soft_pre = {k: list(v) for k, v in full_meta["soft_pre"].items()}
+full_soft_pre.setdefault("oplus-bsp-fmonitor", []).append("oplus-bsp-storage-io-metrics")
+full_soft_pre.setdefault("oplus-game-first", []).append("oplus-network-data-module")
+full_load = topological_load_order(sorted(by_name), full_meta["deps_map"], full_soft_pre)
 meta_dir = dest / "modules" / "metadata"
 meta_dir.mkdir(parents=True, exist_ok=True)
 (meta_dir / "modules.dep").write_text(full_meta["modules.dep"], encoding="utf-8", newline="\n")

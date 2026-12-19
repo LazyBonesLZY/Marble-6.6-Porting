@@ -1,0 +1,678 @@
+diff --git a/net/Kconfig b/net/Kconfig
+index 615bdeae..24a56620 100644
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -537,4 +537,35 @@ config OPLUS_FEATURE_NET_SCORE
+ 	  Provides the net_score generic netlink family and foreground
+ 	  TCP uplink/downlink quality scoring.
+ 
++config OPLUS_FEATURE_DATA_MODULE
++	tristate "OPlus network data_module (DPI, comm_netlink, cls_dpi)"
++	depends on INET && IPV6 && NETFILTER && NET_CLS && NET_CLS_ACT && ANDROID_VENDOR_OEM_DATA
++	help
++	  Provides OPlus DPI classification, TMGP SGame battle-stream
++	  tagging onto sk->android_oem_data1, comm_netlink generic
++	  netlink transport, and the TC dpi classifier.
++
++config OPLUS_FEATURE_WIFI_SLA
++	tristate "OPlus Wi-Fi/cellular dual-link SLA telemetry"
++	depends on INET && NETFILTER && NF_CONNTRACK
++	help
++	  Provides the oplus_sla generic netlink family, net/oplus_sla
++	  sysctls, and dual-link packet marking/reroute hooks.
++
++config OPLUS_FEATURE_NETWORK_TUNING
++	tristate "OPlus network tuning, DNS hook, apps monitor and stats"
++	depends on INET && IPV6 && NETFILTER && NF_CONNTRACK
++	help
++	  Provides TCP tuning compatibility hooks, dns_hook,
++	  apps_monitor / app_power_monitor, socket establish report,
++	  and oplus_stats per-interface/UID traffic telemetry.
++
++config OPLUS_FEATURE_LINKPOWER
++	tristate "OPlus linkpower telemetry module"
++	depends on INET && IPV6 && NETFILTER && ANDROID_VENDOR_HOOKS
++	help
++	  Provides the linkpower generic netlink family, TCP connect
++	  sport-to-PID tracking, wakeup packet logging, and QCOM
++	  heartbeat/QRTR wakeup stats interfaces without offset kprobes.
++
+ endif   # if NET
+diff --git a/net/Makefile b/net/Makefile
+index 28590d76..82c70075 100644
+--- a/net/Makefile
++++ b/net/Makefile
+@@ -82,3 +82,4 @@ obj-$(CONFIG_MPTCP)		+= mptcp/
+ obj-$(CONFIG_MCTP)		+= mctp/
+ obj-$(CONFIG_NET_HANDSHAKE)	+= handshake/
+ obj-y				+= oplus_net/
++obj-y				+= oplus_net_ext/
+diff --git a/net/wireless/oplus_wificapcenter.c b/net/wireless/oplus_wificapcenter.c
+index ea9df152..f89a337f 100644
+--- a/net/wireless/oplus_wificapcenter.c
++++ b/net/wireless/oplus_wificapcenter.c
+@@ -1,110 +1,494 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Read-only subset of OPlus WCC v1, backed by cfg80211 on Marble. */
++/* OPlus WCC v1 capability queries, backed by cfg80211 on Marble (QCA6490). */
+ #include <linux/module.h>
++#include <linux/rcupdate.h>
++#include <linux/slab.h>
+ #include "core.h"
+ 
+-#define OPLUS_WCC_SYNC_FAMILY "oplus_wcc_sync"
+-#define OPLUS_WIFI_CAP_CENTER_SYNC_CMD 1
+-#define OPLUS_WIFI_CAP_CENTER_NOTIFY_PID 2
+-#define OPLUS_SYNC_SUPPORTED_CHANNELS_GET 9
+-#define OPLUS_WFD_FREQS_NUM_MAX 100
++#define OPLUS_WCC_SYNC_FAMILY			"oplus_wcc_sync"
++#define OPLUS_WCC_ASYNC_FAMILY			"oplus_wcc_async"
++#define OPLUS_WFD_FREQS_NUM_MAX			100
+ 
+-/* Serialized by generic netlink. Never use the saved ID as a destination. */
+-static u32 wcc_portid;
+-static bool wcc_registered;
++enum {
++	OPLUS_WIFI_CAP_CENTER_UNDEFINE,
++	OPLUS_COMMON_MSG_BASE,
++	OPLUS_WIFI_CAP_CENTER_NOTIFY_PID,
+ 
+-/* Wire format: a native u32 count followed by that many frequencies in MHz.
+- * These are supported channels, not permission to initiate radiation.
+- */
+-static int wcc_channels(const struct wiphy *wiphy, u32 band, u32 *freqs)
++	OPLUS_SYNC_MSG_BASE,
++	OPLUS_SAMPLE_SYNC_GET,
++	OPLUS_SAMPLE_SYNC_GET_NO_RESP,
++	OPLUS_SYNC_REMOVE_HE_IE_FROM_PROBE_REQUEST,
++	OPLUS_SYNC_DBS_CAPACITY_GET,
++	OPLUS_SYNC_PHY_CAPACITY_GET,
++	OPLUS_SYNC_SUPPORTED_CHANNELS_GET,
++	OPLUS_SYNC_AVOID_CHANNELS_GET,
++
++	OPLUS_ASYNC_MSG_BASE,
++	OPLUS_SAMPLE_ASYNC_GET,
++
++	__OPLUS_WIFI_CAP_CENTER_MSG_MAX,
++};
++#define OPLUS_WIFI_CAP_CENTER_MSG_MAX (__OPLUS_WIFI_CAP_CENTER_MSG_MAX - 1)
++
++enum {
++	OPLUS_WIFI_CAP_CENTER_UNSPEC,
++	OPLUS_WIFI_CAP_CENTER_SYNC_CMD,
++	OPLUS_WIFI_CAP_CENTER_ASYNC_CMD,
++	__OPLUS_WIFI_CAP_CENTER_CMD_MAX,
++};
++#define OPLUS_WIFI_CAP_CENTER_CMD_MAX (__OPLUS_WIFI_CAP_CENTER_CMD_MAX - 1)
++
++enum {
++	OPLUS_WCC_PHY_CAP_HT	= BIT(0),
++	OPLUS_WCC_PHY_CAP_VHT	= BIT(1),
++	OPLUS_WCC_PHY_CAP_HE	= BIT(2),
++};
++
++struct oplus_wfd_wlan_ops_t {
++	void (*remove_he_ie_from_probe_request)(int remove);
++	int (*get_dbs_capacity)(void);
++	int (*get_phy_capacity)(int band);
++	void (*get_supported_channels)(int band, int *len, int *freqs,
++				       int max_num);
++	void (*get_avoid_channels)(int *len, int *freqs, int max_num);
++};
++
++/* Serialized by generic netlink. Never trust a client-supplied PID. */
++static u32 wcc_sync_portid;
++static u32 wcc_async_portid;
++static bool wcc_sync_registered;
++static bool wcc_async_registered;
++static struct oplus_wfd_wlan_ops_t __rcu *wcc_wlan_ops;
++
++void register_oplus_wfd_wlan_ops(struct oplus_wfd_wlan_ops_t *ops);
++void unregister_oplus_wfd_wlan_ops(struct oplus_wfd_wlan_ops_t *ops);
++
++void register_oplus_wfd_wlan_ops(struct oplus_wfd_wlan_ops_t *ops)
++{
++	rcu_assign_pointer(wcc_wlan_ops, ops);
++	synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(register_oplus_wfd_wlan_ops);
++
++void unregister_oplus_wfd_wlan_ops(struct oplus_wfd_wlan_ops_t *ops)
++{
++	if (rcu_access_pointer(wcc_wlan_ops) == ops) {
++		rcu_assign_pointer(wcc_wlan_ops, NULL);
++		synchronize_rcu();
++	}
++}
++EXPORT_SYMBOL_GPL(unregister_oplus_wfd_wlan_ops);
++
++static int wcc_with_wlan0_wiphy(struct genl_info *info,
++				int (*cb)(const struct wiphy *, void *),
++				void *ctx)
++{
++	struct net_device *dev;
++	struct wiphy *wiphy;
++	int ret = -ENODEV;
++
++	/* Like nl80211, take RTNL before the wiphy lock. */
++	rtnl_lock();
++	dev = __dev_get_by_name(genl_info_net(info), "wlan0");
++	if (dev && dev->ieee80211_ptr && dev->ieee80211_ptr->wiphy) {
++		wiphy = dev->ieee80211_ptr->wiphy;
++		wiphy_lock(wiphy);
++		if (wiphy->registered &&
++		    net_eq(wiphy_net(wiphy), genl_info_net(info)))
++			ret = cb(wiphy, ctx);
++		wiphy_unlock(wiphy);
++	}
++	rtnl_unlock();
++	return ret;
++}
++
++static int wcc_send_reply(struct genl_info *info, u16 attr_type,
++			  const void *data, int len)
++{
++	struct sk_buff *reply;
++	void *hdr;
++
++	reply = genlmsg_new(nla_total_size(len), GFP_KERNEL);
++	if (!reply)
++		return -ENOMEM;
++	hdr = genlmsg_iput(reply, info);
++	if (!hdr || nla_put(reply, attr_type, len, data)) {
++		nlmsg_free(reply);
++		return -EMSGSIZE;
++	}
++	genlmsg_end(reply, hdr);
++	return genlmsg_reply(reply, info);
++}
++
++struct wcc_chan_ctx {
++	u32 band;
++	u32 *freqs;
++};
++
++static int wcc_channels_cb(const struct wiphy *wiphy, void *data)
+ {
+ 	static const enum nl80211_band bands[] = {
+ 		NL80211_BAND_2GHZ, NL80211_BAND_5GHZ, NL80211_BAND_6GHZ,
+ 	};
++	struct wcc_chan_ctx *ctx = data;
+ 	const struct ieee80211_supported_band *sband;
+ 	unsigned int count = 0;
+ 	int i;
+ 
+-	if (band >= ARRAY_SIZE(bands))
++	if (ctx->band >= ARRAY_SIZE(bands))
+ 		return -EINVAL;
+-	sband = wiphy->bands[bands[band]];
++	sband = wiphy->bands[bands[ctx->band]];
+ 	if (sband) {
+ 		for (i = 0; i < sband->n_channels; i++) {
+-			const struct ieee80211_channel *chan = &sband->channels[i];
++			const struct ieee80211_channel *chan =
++				&sband->channels[i];
+ 
+ 			if (chan->flags & IEEE80211_CHAN_DISABLED)
+ 				continue;
+ 			if (count == OPLUS_WFD_FREQS_NUM_MAX)
+ 				return -EOVERFLOW;
++			ctx->freqs[++count] = chan->center_freq;
++		}
++	}
++	ctx->freqs[0] = count;
++	return (int)((count + 1) * sizeof(*ctx->freqs));
++}
++
++static int wcc_avoid_cb(const struct wiphy *wiphy, void *data)
++{
++	static const enum nl80211_band bands[] = {
++		NL80211_BAND_2GHZ, NL80211_BAND_5GHZ, NL80211_BAND_6GHZ,
++	};
++	u32 *freqs = data;
++	unsigned int count = 0;
++	unsigned int b;
++	int i;
++
++	for (b = 0; b < ARRAY_SIZE(bands); b++) {
++		const struct ieee80211_supported_band *sband =
++			wiphy->bands[bands[b]];
++
++		if (!sband)
++			continue;
++		for (i = 0; i < sband->n_channels; i++) {
++			const struct ieee80211_channel *chan =
++				&sband->channels[i];
++
++			if (chan->flags & IEEE80211_CHAN_DISABLED)
++				continue;
++			if (!(chan->flags & (IEEE80211_CHAN_RADAR |
++					     IEEE80211_CHAN_NO_IR)))
++				continue;
++			if (count == OPLUS_WFD_FREQS_NUM_MAX)
++				goto done;
+ 			freqs[++count] = chan->center_freq;
+ 		}
+ 	}
++done:
+ 	freqs[0] = count;
+-	return (count + 1) * sizeof(*freqs);
++	return (int)((count + 1) * sizeof(*freqs));
+ }
+ 
+-static int wcc_get_channels(struct genl_info *info, u32 band)
++static int wcc_dbs_cb(const struct wiphy *wiphy, void *data)
+ {
+-	u32 freqs[OPLUS_WFD_FREQS_NUM_MAX + 1];
+-	struct net_device *dev;
+-	struct sk_buff *reply;
+-	struct wiphy *wiphy;
++	s32 cap = 0;
++	int i, j;
++
++	if (wiphy->iface_combinations) {
++		for (i = 0; i < wiphy->n_iface_combinations; i++) {
++			const struct ieee80211_iface_combination *c =
++				&wiphy->iface_combinations[i];
++			bool has_sta = false, has_p2p_or_ap = false;
++
++			if (c->num_different_channels < 2)
++				continue;
++			if (cap < 1)
++				cap = 1;
++			for (j = 0; j < c->n_limits; j++) {
++				u16 types = c->limits[j].types;
++
++				if (types & BIT(NL80211_IFTYPE_STATION))
++					has_sta = true;
++				if (types & (BIT(NL80211_IFTYPE_AP) |
++					     BIT(NL80211_IFTYPE_P2P_CLIENT) |
++					     BIT(NL80211_IFTYPE_P2P_GO)))
++					has_p2p_or_ap = true;
++			}
++			if (has_sta && has_p2p_or_ap) {
++				cap = 2;
++				break;
++			}
++		}
++	}
++	*(s32 *)data = cap;
++	return 0;
++}
++
++struct wcc_phy_ctx {
++	u32 band;
++	u32 cap;
++};
++
++static int wcc_phy_cb(const struct wiphy *wiphy, void *data)
++{
++	static const enum nl80211_band bands[] = {
++		NL80211_BAND_2GHZ, NL80211_BAND_5GHZ, NL80211_BAND_6GHZ,
++	};
++	struct wcc_phy_ctx *ctx = data;
++	const struct ieee80211_supported_band *sband;
++	u32 cap = 0;
++
++	if (ctx->band >= ARRAY_SIZE(bands))
++		return -EINVAL;
++	sband = wiphy->bands[bands[ctx->band]];
++	if (sband) {
++		if (sband->ht_cap.ht_supported)
++			cap |= OPLUS_WCC_PHY_CAP_HT;
++		if (sband->vht_cap.vht_supported)
++			cap |= OPLUS_WCC_PHY_CAP_VHT;
++		if (ieee80211_get_he_iftype_cap(sband, NL80211_IFTYPE_STATION))
++			cap |= OPLUS_WCC_PHY_CAP_HE;
++	}
++	ctx->cap = cap;
++	return 0;
++}
++
++static int wcc_handle_supported_channels(struct genl_info *info, u32 band)
++{
++	struct oplus_wfd_wlan_ops_t *ops;
++	struct wcc_chan_ctx ctx;
++	u32 *freqs;
+ 	int len = -ENODEV;
+-	void *hdr;
+ 
+-	/* The WCC request has no interface selector. Use the primary WLAN
+-	 * only. Like nl80211, take RTNL before the wiphy lock.
+-	 */
+-	rtnl_lock();
+-	dev = __dev_get_by_name(genl_info_net(info), "wlan0");
+-	if (dev && dev->ieee80211_ptr && dev->ieee80211_ptr->wiphy) {
+-		wiphy = dev->ieee80211_ptr->wiphy;
+-		wiphy_lock(wiphy);
+-		if (wiphy->registered && net_eq(wiphy_net(wiphy), genl_info_net(info)))
+-			len = wcc_channels(wiphy, band, freqs);
+-		wiphy_unlock(wiphy);
++	if (band >= 3)
++		return -EINVAL;
++	freqs = kcalloc(OPLUS_WFD_FREQS_NUM_MAX + 1, sizeof(*freqs),
++			GFP_KERNEL);
++	if (!freqs)
++		return -ENOMEM;
++
++	rcu_read_lock();
++	ops = rcu_dereference(wcc_wlan_ops);
++	if (ops && ops->get_supported_channels) {
++		int cnt = 0;
++
++		ops->get_supported_channels((int)band, &cnt, (int *)(freqs + 1),
++					    OPLUS_WFD_FREQS_NUM_MAX);
++		if (cnt < 0)
++			cnt = 0;
++		if (cnt > OPLUS_WFD_FREQS_NUM_MAX)
++			cnt = OPLUS_WFD_FREQS_NUM_MAX;
++		freqs[0] = (u32)cnt;
++		len = (cnt + 1) * sizeof(*freqs);
+ 	}
+-	rtnl_unlock();
+-	if (len < 0)
+-		return len;
++	rcu_read_unlock();
+ 
+-	reply = genlmsg_new(nla_total_size(len), GFP_KERNEL);
+-	if (!reply)
++	if (len < 0) {
++		ctx.band = band;
++		ctx.freqs = freqs;
++		len = wcc_with_wlan0_wiphy(info, wcc_channels_cb, &ctx);
++	}
++	if (len >= 0)
++		len = wcc_send_reply(info, OPLUS_SYNC_SUPPORTED_CHANNELS_GET,
++				     freqs, len);
++	kfree(freqs);
++	return len;
++}
++
++static int wcc_handle_avoid_channels(struct genl_info *info)
++{
++	struct oplus_wfd_wlan_ops_t *ops;
++	u32 *freqs;
++	int len = -ENODEV;
++
++	freqs = kcalloc(OPLUS_WFD_FREQS_NUM_MAX + 1, sizeof(*freqs),
++			GFP_KERNEL);
++	if (!freqs)
+ 		return -ENOMEM;
+-	hdr = genlmsg_iput(reply, info);
+-	if (!hdr || nla_put(reply, OPLUS_SYNC_SUPPORTED_CHANNELS_GET, len, freqs)) {
+-		nlmsg_free(reply);
+-		return -EMSGSIZE;
++
++	rcu_read_lock();
++	ops = rcu_dereference(wcc_wlan_ops);
++	if (ops && ops->get_avoid_channels) {
++		int cnt = 0;
++
++		ops->get_avoid_channels(&cnt, (int *)(freqs + 1),
++					OPLUS_WFD_FREQS_NUM_MAX);
++		if (cnt < 0)
++			cnt = 0;
++		if (cnt > OPLUS_WFD_FREQS_NUM_MAX)
++			cnt = OPLUS_WFD_FREQS_NUM_MAX;
++		freqs[0] = (u32)cnt;
++		len = (cnt + 1) * sizeof(*freqs);
+ 	}
+-	genlmsg_end(reply, hdr);
+-	return genlmsg_reply(reply, info);
++	rcu_read_unlock();
++
++	if (len < 0)
++		len = wcc_with_wlan0_wiphy(info, wcc_avoid_cb, freqs);
++	if (len >= 0)
++		len = wcc_send_reply(info, OPLUS_SYNC_AVOID_CHANNELS_GET,
++				     freqs, len);
++	kfree(freqs);
++	return len;
++}
++
++static int wcc_handle_dbs_cap(struct genl_info *info)
++{
++	struct oplus_wfd_wlan_ops_t *ops;
++	s32 cap = 0;
++	bool handled = false;
++	int ret;
++
++	rcu_read_lock();
++	ops = rcu_dereference(wcc_wlan_ops);
++	if (ops && ops->get_dbs_capacity) {
++		cap = ops->get_dbs_capacity();
++		handled = true;
++	}
++	rcu_read_unlock();
++
++	if (!handled) {
++		ret = wcc_with_wlan0_wiphy(info, wcc_dbs_cb, &cap);
++		if (ret < 0)
++			return ret;
++	}
++	return wcc_send_reply(info, OPLUS_SYNC_DBS_CAPACITY_GET,
++			      &cap, sizeof(cap));
++}
++
++static int wcc_handle_phy_cap(struct genl_info *info, u32 band)
++{
++	struct oplus_wfd_wlan_ops_t *ops;
++	struct wcc_phy_ctx ctx = { .band = band, .cap = 0 };
++	bool handled = false;
++	int ret;
++
++	if (band >= 3)
++		return -EINVAL;
++
++	rcu_read_lock();
++	ops = rcu_dereference(wcc_wlan_ops);
++	if (ops && ops->get_phy_capacity) {
++		ctx.cap = (u32)ops->get_phy_capacity((int)band);
++		handled = true;
++	}
++	rcu_read_unlock();
++
++	if (!handled) {
++		ret = wcc_with_wlan0_wiphy(info, wcc_phy_cb, &ctx);
++		if (ret < 0)
++			return ret;
++	}
++	return wcc_send_reply(info, OPLUS_SYNC_PHY_CAPACITY_GET,
++			      &ctx.cap, sizeof(ctx.cap));
++}
++
++static int wcc_handle_remove_he_ie(u32 remove)
++{
++	struct oplus_wfd_wlan_ops_t *ops;
++	int ret = -EOPNOTSUPP;
++
++	rcu_read_lock();
++	ops = rcu_dereference(wcc_wlan_ops);
++	if (ops && ops->remove_he_ie_from_probe_request) {
++		ops->remove_he_ie_from_probe_request((int)remove);
++		ret = 0;
++	}
++	rcu_read_unlock();
++	return ret;
+ }
+ 
+ static int wcc_sync(struct sk_buff *skb, struct genl_info *info)
+ {
+-	const struct nlattr *notify = info->attrs[OPLUS_WIFI_CAP_CENTER_NOTIFY_PID];
+-	const struct nlattr *query = info->attrs[OPLUS_SYNC_SUPPORTED_CHANNELS_GET];
+-	const struct nlattr *attr = notify ?: query;
++	struct nlattr *attr;
++	int rem;
+ 
+-	/* WCC uses exactly one attribute as its message selector. */
+-	if (!attr || !info->snd_portid || (notify && query) ||
+-	    genlmsg_len(info->genlhdr) != nla_total_size(nla_len(attr)))
++	if (!info || !info->genlhdr || !info->snd_portid)
+ 		return -EINVAL;
+-	if (notify) {
+-		if (nla_len(notify) && nla_len(notify) != sizeof(u32))
++	attr = genlmsg_data(info->genlhdr);
++	rem = genlmsg_len(info->genlhdr);
++	if (!nla_ok(attr, rem) || rem != nla_total_size(nla_len(attr)))
++		return -EINVAL;
++
++	if (nla_type(attr) == OPLUS_WIFI_CAP_CENTER_NOTIFY_PID) {
++		if (nla_len(attr) && nla_len(attr) != sizeof(u32))
++			return -EINVAL;
++		wcc_sync_portid = info->snd_portid;
++		return 0;
++	}
++	if (wcc_sync_portid != info->snd_portid)
++		return -EPERM;
++
++	switch (nla_type(attr)) {
++	case OPLUS_SAMPLE_SYNC_GET: {
++		static const u32 resp[4] = { 5, 6, 7, 8 };
++
++		if (nla_len(attr) < (int)(4 * sizeof(u32)))
++			return -EINVAL;
++		return wcc_send_reply(info, OPLUS_SAMPLE_SYNC_GET,
++				      resp, sizeof(resp));
++	}
++	case OPLUS_SAMPLE_SYNC_GET_NO_RESP:
++		if (nla_len(attr) < (int)(4 * sizeof(u32)))
+ 			return -EINVAL;
+-		/* Only trust the actual sender, not a PID from the message. */
+-		wcc_portid = info->snd_portid;
+ 		return 0;
++	case OPLUS_SYNC_REMOVE_HE_IE_FROM_PROBE_REQUEST:
++		if (nla_len(attr) != sizeof(u32))
++			return -EINVAL;
++		return wcc_handle_remove_he_ie(nla_get_u32(attr));
++	case OPLUS_SYNC_DBS_CAPACITY_GET:
++		if (nla_len(attr) && nla_len(attr) != sizeof(u32))
++			return -EINVAL;
++		return wcc_handle_dbs_cap(info);
++	case OPLUS_SYNC_PHY_CAPACITY_GET:
++		if (nla_len(attr) != sizeof(u32))
++			return -EINVAL;
++		return wcc_handle_phy_cap(info, nla_get_u32(attr));
++	case OPLUS_SYNC_SUPPORTED_CHANNELS_GET:
++		if (nla_len(attr) != sizeof(u32))
++			return -EINVAL;
++		return wcc_handle_supported_channels(info, nla_get_u32(attr));
++	case OPLUS_SYNC_AVOID_CHANNELS_GET:
++		if (nla_len(attr) && nla_len(attr) != sizeof(u32))
++			return -EINVAL;
++		return wcc_handle_avoid_channels(info);
++	default:
++		return -EINVAL;
+ 	}
+-	if (nla_len(query) != sizeof(u32))
++}
++
++static int wcc_async(struct sk_buff *skb, struct genl_info *info)
++{
++	struct nlattr *attr;
++	int rem;
++
++	if (!info || !info->genlhdr || !info->snd_portid)
++		return -EINVAL;
++	attr = genlmsg_data(info->genlhdr);
++	rem = genlmsg_len(info->genlhdr);
++	if (!nla_ok(attr, rem) || rem != nla_total_size(nla_len(attr)))
+ 		return -EINVAL;
+-	if (wcc_portid != info->snd_portid)
++
++	if (nla_type(attr) == OPLUS_WIFI_CAP_CENTER_NOTIFY_PID) {
++		if (nla_len(attr) && nla_len(attr) != sizeof(u32))
++			return -EINVAL;
++		wcc_async_portid = info->snd_portid;
++		return 0;
++	}
++	if (wcc_async_portid != info->snd_portid)
+ 		return -EPERM;
+-	return wcc_get_channels(info, nla_get_u32(query));
++
++	if (nla_type(attr) == OPLUS_SAMPLE_ASYNC_GET) {
++		static const u32 resp[4] = { 5, 6, 7, 8 };
++
++		if (nla_len(attr) < (int)(4 * sizeof(u32)))
++			return -EINVAL;
++		return wcc_send_reply(info, OPLUS_SAMPLE_ASYNC_GET,
++				      resp, sizeof(resp));
++	}
++	return -EINVAL;
+ }
+ 
+-static const struct genl_ops wcc_ops[] = {
++static const struct genl_ops wcc_sync_ops[] = {
+ 	{
+ 		.cmd = OPLUS_WIFI_CAP_CENTER_SYNC_CMD,
+ 		.flags = GENL_ADMIN_PERM,
+@@ -112,27 +496,61 @@ static const struct genl_ops wcc_ops[] = {
+ 	},
+ };
+ 
+-static struct genl_family wcc_family = {
++static const struct genl_ops wcc_async_ops[] = {
++	{
++		.cmd = OPLUS_WIFI_CAP_CENTER_ASYNC_CMD,
++		.flags = GENL_ADMIN_PERM,
++		.doit = wcc_async,
++	},
++};
++
++static struct genl_family wcc_sync_family = {
+ 	.name = OPLUS_WCC_SYNC_FAMILY,
+ 	.version = 1,
+ 	.module = THIS_MODULE,
+-	.ops = wcc_ops,
+-	.n_ops = ARRAY_SIZE(wcc_ops),
+-	.maxattr = OPLUS_SYNC_SUPPORTED_CHANNELS_GET,
++	.ops = wcc_sync_ops,
++	.n_ops = ARRAY_SIZE(wcc_sync_ops),
++	.maxattr = OPLUS_WIFI_CAP_CENTER_MSG_MAX,
++	.resv_start_op = OPLUS_WIFI_CAP_CENTER_CMD_MAX + 1,
++};
++
++static struct genl_family wcc_async_family = {
++	.name = OPLUS_WCC_ASYNC_FAMILY,
++	.version = 1,
++	.module = THIS_MODULE,
++	.ops = wcc_async_ops,
++	.n_ops = ARRAY_SIZE(wcc_async_ops),
++	.maxattr = OPLUS_WIFI_CAP_CENTER_MSG_MAX,
++	.resv_start_op = OPLUS_WIFI_CAP_CENTER_CMD_MAX + 1,
+ };
+ 
+ void __init oplus_wcc_init(void)
+ {
+-	int err = genl_register_family(&wcc_family);
++	int err = genl_register_family(&wcc_sync_family);
+ 
+-	if (err)
++	if (err) {
+ 		pr_warn("oplus_wcc_sync unavailable: %d\n", err);
++		return;
++	}
++	wcc_sync_registered = true;
++
++	err = genl_register_family(&wcc_async_family);
++	if (err)
++		pr_warn("oplus_wcc_async unavailable: %d\n", err);
+ 	else
+-		wcc_registered = true;
++		wcc_async_registered = true;
+ }
+ 
+ void __exit oplus_wcc_exit(void)
+ {
+-	if (wcc_registered)
+-		genl_unregister_family(&wcc_family);
++	if (wcc_async_registered) {
++		genl_unregister_family(&wcc_async_family);
++		wcc_async_registered = false;
++	}
++	if (wcc_sync_registered) {
++		genl_unregister_family(&wcc_sync_family);
++		wcc_sync_registered = false;
++	}
++	rcu_assign_pointer(wcc_wlan_ops, NULL);
++	synchronize_rcu();
+ }

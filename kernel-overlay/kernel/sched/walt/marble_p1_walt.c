@@ -446,6 +446,154 @@ void marble_p1_ddl_check_rq(struct rq *rq)
 	}
 }
 
+/*
+ * Fine per-CPU UX timeline and IM_FLAG consumer accounting.
+ * Stored per-CPU outside walt_task_struct / marble_p1_task_ext so we add
+ * zero bytes to task_struct vendor/oem budgets.
+ */
+struct msa_ux_tl_cpu {
+	u64 enqueues[MSA_TL_MAX];
+	u64 dequeues[MSA_TL_MAX];
+	u64 ticks[MSA_TL_MAX];
+	u64 runtime_ns[MSA_TL_MAX];
+	u64 vruntime_credit_ns[MSA_TL_MAX];
+	u64 im_hits[MSA_IM_HIT_MAX];
+};
+
+static DEFINE_PER_CPU(struct msa_ux_tl_cpu, msa_ux_tl);
+static bool msa_ux_tl_en = true;
+
+static int msa_ux_tl_class(struct task_struct *p, int mvp_prio)
+{
+	u32 ux;
+
+	if (mvp_prio == WALT_DDL_MVP)
+		return MSA_TL_DDL;
+	if (!walt_mvp_is_sa_ux(mvp_prio))
+		return -1;
+	ux = marble_sa_effective_ux(p);
+	if (ux & MSA_SWIFT)
+		return MSA_TL_SWIFT;
+	if (ux & MSA_ANIMATOR)
+		return MSA_TL_ANIMATOR;
+	if (ux & MSA_LISTPICK)
+		return MSA_TL_LISTPICK;
+	if (ux & MSA_HEAVY)
+		return MSA_TL_HEAVY;
+	return MSA_TL_LIGHT;
+}
+
+void marble_sa_im_hit(enum msa_im_hit_cat cat)
+{
+	if (unlikely(!READ_ONCE(msa_ux_tl_en) || (unsigned int)cat >= MSA_IM_HIT_MAX))
+		return;
+	this_cpu_inc(msa_ux_tl.im_hits[cat]);
+}
+EXPORT_SYMBOL_GPL(marble_sa_im_hit);
+
+void marble_p1_ux_tl_enqueue(struct rq *rq, struct task_struct *p, int mvp_prio)
+{
+	struct msa_ux_tl_cpu *tl;
+	int cls;
+
+	if (unlikely(!READ_ONCE(msa_ux_tl_en)))
+		return;
+	cls = msa_ux_tl_class(p, mvp_prio);
+	if (cls < 0)
+		return;
+	tl = &per_cpu(msa_ux_tl, cpu_of(rq));
+	WRITE_ONCE(tl->enqueues[cls], tl->enqueues[cls] + 1);
+}
+
+void marble_p1_ux_tl_dequeue(struct rq *rq, struct task_struct *p)
+{
+	struct walt_task_struct *wts = marble_sa_wts(p);
+	struct msa_ux_tl_cpu *tl;
+	u64 start, now, delta;
+	int cls;
+
+	if (unlikely(!READ_ONCE(msa_ux_tl_en)))
+		return;
+	cls = msa_ux_tl_class(p, wts->mvp_prio);
+	if (cls < 0)
+		return;
+	tl = &per_cpu(msa_ux_tl, cpu_of(rq));
+	WRITE_ONCE(tl->dequeues[cls], tl->dequeues[cls] + 1);
+	start = wts->sum_exec_snapshot_for_total;
+	now = p->se.sum_exec_runtime;
+	if (start != U64_MAX && now > start) {
+		delta = min_t(u64, now - start, 100ULL * NSEC_PER_MSEC);
+		WRITE_ONCE(tl->runtime_ns[cls], tl->runtime_ns[cls] + delta);
+		/* Track bounded vruntime credit granted to UX/animator/swift slices. */
+		if (cls == MSA_TL_ANIMATOR || cls == MSA_TL_SWIFT || cls == MSA_TL_DDL)
+			WRITE_ONCE(tl->vruntime_credit_ns[cls],
+				   tl->vruntime_credit_ns[cls] + (delta >> 1));
+		else if (cls == MSA_TL_LIGHT)
+			WRITE_ONCE(tl->vruntime_credit_ns[cls],
+				   tl->vruntime_credit_ns[cls] + (delta >> 2));
+	}
+}
+
+void marble_p1_ux_tl_tick(struct rq *rq, struct task_struct *p)
+{
+	struct walt_task_struct *wts = marble_sa_wts(p);
+	struct msa_ux_tl_cpu *tl;
+	int cls;
+
+	if (unlikely(!READ_ONCE(msa_ux_tl_en)))
+		return;
+	cls = msa_ux_tl_class(p, wts->mvp_prio);
+	if (cls < 0)
+		return;
+	tl = &per_cpu(msa_ux_tl, cpu_of(rq));
+	WRITE_ONCE(tl->ticks[cls], tl->ticks[cls] + 1);
+}
+
+void marble_sa_read_ux_tl(struct marble_ux_tl_snap *out)
+{
+	int cpu, i;
+
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	out->enabled = READ_ONCE(msa_ux_tl_en);
+	for_each_possible_cpu(cpu) {
+		const struct msa_ux_tl_cpu *tl = &per_cpu(msa_ux_tl, cpu);
+
+		for (i = 0; i < MSA_TL_MAX; i++) {
+			out->enqueues[i] += READ_ONCE(tl->enqueues[i]);
+			out->dequeues[i] += READ_ONCE(tl->dequeues[i]);
+			out->ticks[i] += READ_ONCE(tl->ticks[i]);
+			out->runtime_ns[i] += READ_ONCE(tl->runtime_ns[i]);
+			out->vruntime_credit_ns[i] += READ_ONCE(tl->vruntime_credit_ns[i]);
+		}
+		for (i = 0; i < MSA_IM_HIT_MAX; i++)
+			out->im_hits[i] += READ_ONCE(tl->im_hits[i]);
+	}
+}
+EXPORT_SYMBOL_GPL(marble_sa_read_ux_tl);
+
+void marble_sa_reset_ux_tl(void)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		memset(&per_cpu(msa_ux_tl, cpu), 0, sizeof(struct msa_ux_tl_cpu));
+}
+EXPORT_SYMBOL_GPL(marble_sa_reset_ux_tl);
+
+void marble_sa_set_ux_tl_enabled(bool en)
+{
+	WRITE_ONCE(msa_ux_tl_en, en);
+}
+EXPORT_SYMBOL_GPL(marble_sa_set_ux_tl_enabled);
+
+bool marble_sa_ux_tl_enabled(void)
+{
+	return READ_ONCE(msa_ux_tl_en);
+}
+EXPORT_SYMBOL_GPL(marble_sa_ux_tl_enabled);
+
 void marble_p1_walt_init(void)
 {
 	int cpu;
@@ -456,5 +604,6 @@ void marble_p1_walt_init(void)
 		raw_spin_lock_init(&q->lock);
 		init_irq_work(&q->work, msa_refresh_irq_fn);
 		INIT_LIST_HEAD(&per_cpu(msa_ddl_rq, cpu));
+		memset(&per_cpu(msa_ux_tl, cpu), 0, sizeof(struct msa_ux_tl_cpu));
 	}
 }

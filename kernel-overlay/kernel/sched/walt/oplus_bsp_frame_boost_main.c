@@ -160,19 +160,108 @@ static struct {
 	unsigned int cursor;
 	bool enabled, suspended, debug;
 	int rescue[3];
+	int util_down;
+	bool select_opt;
+	bool cx_opt_enable;
+	bool cx_voting_running;
+	u32 cx_vote_starts, cx_vote_stops;
 	u64 interval;
 	u64 samples[8][MAX_FRAME_STAGE_NUM];
 	unsigned int index, count, stages;
 } cfbt = {
 	.rescue = { 1, 512, 512 },
+	.util_down = 1024,
 	.stages = 4,
 };
+
+static DEFINE_MUTEX(cfbt_cx_lock);
+static int (*cfbt_cx_voter)(int enable, int period_ms);
+static unsigned long fbg_ua_status_bits;
+
+static void cfbt_cx_stop_locked(void)
+{
+	int ret;
+
+	mutex_lock(&cfbt_cx_lock);
+	if (cfbt.cx_voting_running) {
+		ret = cfbt_cx_voter ? cfbt_cx_voter(0, 0) : 0;
+		if (!ret) {
+			cfbt.cx_voting_running = false;
+			cfbt.cx_vote_stops++;
+		}
+	}
+	mutex_unlock(&cfbt_cx_lock);
+}
+
+static void cfbt_cx_start_locked(int period_ms)
+{
+	int ret;
+
+	if (!cfbt.cx_opt_enable)
+		return;
+	mutex_lock(&cfbt_cx_lock);
+	if (!cfbt.cx_voting_running) {
+		ret = cfbt_cx_voter ? cfbt_cx_voter(1, period_ms) : 0;
+		if (!ret) {
+			cfbt.cx_voting_running = true;
+			cfbt.cx_vote_starts++;
+		}
+	}
+	mutex_unlock(&cfbt_cx_lock);
+}
+
+int cfbt_register_cx_voter(int (*fn)(int enable, int period_ms))
+{
+	int ret = 0;
+
+	if (!fn)
+		return -EINVAL;
+	mutex_lock(&cfbt_cx_lock);
+	if (cfbt_cx_voter)
+		ret = -EBUSY;
+	else
+		cfbt_cx_voter = fn;
+	mutex_unlock(&cfbt_cx_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cfbt_register_cx_voter);
+
+void cfbt_unregister_cx_voter(int (*fn)(int enable, int period_ms))
+{
+	mutex_lock(&cfbt_cx_lock);
+	if (cfbt_cx_voter == fn) {
+		if (cfbt.cx_voting_running) {
+			fn(0, 0);
+			cfbt.cx_voting_running = false;
+			cfbt.cx_vote_stops++;
+		}
+		cfbt_cx_voter = NULL;
+	}
+	mutex_unlock(&cfbt_cx_lock);
+}
+EXPORT_SYMBOL_GPL(cfbt_unregister_cx_voter);
 
 static DEFINE_MUTEX(fb_lock);
 static LIST_HEAD(fb_tasks);
 static struct ofb_group groups[MAX_NUM_FBG_ID];
 static struct fb_vote votes[FB_NR];
 static struct hrtimer fb_timer;
+
+static void cfbt_clear_select_opt(unsigned long mask)
+{
+	struct fb_task *t;
+
+	list_for_each_entry(t, &fb_tasks, node) {
+		if (t->groups & mask) {
+			struct task_struct *p = get_pid_task(t->pid, PIDTYPE_PID);
+
+			if (p) {
+				marble_sa_set_pref_cluster(p, -1);
+				put_task_struct(p);
+			}
+		}
+	}
+}
 static bool publishing, rescan, stopping;
 static int last_app;
 
@@ -674,12 +763,17 @@ static void cfbt_account(struct cfbt_frame *f, u64 now)
 
 static void cfbt_release(int id)
 {
+	if (cfbt.select_opt)
+		cfbt_clear_select_opt(BIT(CFBT_BASE + id));
 	fb_detach(BIT(CFBT_BASE + id));
 	memset(&cfbt.frames[id], 0, sizeof(cfbt.frames[id]));
 }
 
 static void cfbt_end(void)
 {
+	cfbt_cx_stop_locked();
+	if (cfbt.select_opt)
+		cfbt_clear_select_opt(CFBT_MASK);
 	fb_detach(CFBT_MASK);
 	memset(cfbt.frames, 0, sizeof(cfbt.frames));
 	put_pid(cfbt.owner);
@@ -795,6 +889,7 @@ static int cfbt_event(unsigned int nr, struct cfbt_struct *d, u64 now)
 		f->expires = now + target + min(target / 2, MAX_HINT_NS);
 		f->normal_until = min(now + MAX_HINT_NS, f->expires);
 		f->frame_at = now + ((target * 819) >> 10);
+		cfbt_cx_start_locked((int)div_u64(target, NSEC_PER_MSEC));
 		return 0;
 	case CFBT_SET_STAGE:
 		return cfbt_stage(f, d, now);
@@ -872,10 +967,11 @@ static void cfbt_rescue_vote(struct fb_vote *v, struct cfbt_frame *f, u64 at,
 			     int enhance, u64 now, u64 *next)
 {
 	u64 end;
+	int scaled = (enhance * cfbt.util_down) >> 10;
 
-	if (!at || !enhance || at >= f->expires)
+	if (!at || !scaled || at >= f->expires)
 		return;
-	end = min(f->expires, at + ((MAX_HINT_NS * enhance) >> 10));
+	end = min(f->expires, at + ((MAX_HINT_NS * scaled) >> 10));
 	fb_next(next, at, now);
 	fb_next(next, end, now);
 	if (now >= at && now < end) {
@@ -970,6 +1066,13 @@ static void fb_publish(void)
 				int cpu = task_cpu(p);
 
 				WRITE_ONCE(ext->fbg_state, ofb_bits);
+				if (cfbt.select_opt && (t->groups & CFBT_MASK)) {
+					/* Marble SM7475 4+3+1: prefer Gold (1) during CFBT rescue. */
+					if (v.rescue && v.until > now)
+						marble_sa_set_pref_cluster(p, 1);
+					else if (!v.rescue)
+						marble_sa_set_pref_cluster(p, -1);
+				}
 				if (v.until && !t->applied.until)
 					WRITE_ONCE(ext->fbg_wake_ts, now);
 				else if (!v.until)
@@ -1038,37 +1141,55 @@ static enum hrtimer_restart fb_timeout(struct hrtimer *timer)
 }
 
 enum fb_node {
-	UA_CTRL, CTRL, SYS_CTRL, INFO, CFBT_ENABLE, CFBT_SUSPEND,
+	CTRL, SYS_CTRL, INFO, CFBT_ENABLE, CFBT_SUSPEND,
 	CFBT_DEBUG, CFBT_RESCUE, CFBT_SCENE,
+	CFBT_UTIL_DOWN, CFBT_SELECT_OPT, CFBT_CX_OPT,
 };
 
-static long ua_ioctl(unsigned int cmd, void __user *arg, bool compat)
+/* Exported integration API consumed by oplus_bsp_uad.ko (/proc/oplus_cpu/ua_ctrl). */
+int fbg_ua_get_util_info(unsigned long *prev, unsigned long *curr)
 {
-	struct ua_info_data data;
+	struct ua_info_data data = {};
 	int ret;
 
-	/* UA_AUDIO_* in the donor only sets an unconsumed bit. */
-	if (cmd == CPU_CTRL_SET_UA_STATUS)
-		return -EOPNOTSUPP;
-	if (cmd != CPU_CTRL_GET_UTIL_INFO)
-		return -ENOTTY;
-	memset(&data, 0, sizeof(data));
-	if (get_user(data.status, (int __user *)arg))
-		return -EFAULT;
+	if (!prev || !curr)
+		return -EINVAL;
+	if (!marble_walt_sa_ready())
+		return -EAGAIN;
 	mutex_lock(&fb_lock);
 	fb_expire(ktime_get_ns());
 	ret = ua_util(&data);
 	fb_publish();
 	mutex_unlock(&fb_lock);
-	if (ret)
-		return ret;
-	if (compat) {
-		u32 out[] = { data.status, data.frame_prev_util_scale, data.frame_curr_util_scale };
-
-		return copy_to_user(arg, out, sizeof(out)) ? -EFAULT : 0;
+	if (!ret) {
+		*prev = data.frame_prev_util_scale;
+		*curr = data.frame_curr_util_scale;
 	}
-	return copy_to_user(arg, &data, sizeof(data)) ? -EFAULT : 0;
+	return ret;
 }
+EXPORT_SYMBOL_GPL(fbg_ua_get_util_info);
+
+int fbg_ua_notify_status(int status)
+{
+	/* Synchronize UAD audio status bits with sched_assist audio state. */
+	if (status < 0 || status >= BITS_PER_LONG)
+		return -EINVAL;
+	mutex_lock(&fb_lock);
+	if (status == 1) { /* UA_AUDIO_OFF */
+		clear_bit(0, &fbg_ua_status_bits);
+		clear_bit(2, &fbg_ua_status_bits);
+		set_bit(1, &fbg_ua_status_bits);
+		WRITE_ONCE(marble_sa.audio_status, 0);
+	} else {
+		clear_bit(1, &fbg_ua_status_bits);
+		set_bit(status, &fbg_ua_status_bits);
+		if (status == 0 || status == 2)
+			WRITE_ONCE(marble_sa.audio_status, 1);
+	}
+	mutex_unlock(&fb_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(fbg_ua_notify_status);
 
 static long cfbt_ioctl(unsigned int cmd, void __user *arg)
 {
@@ -1245,8 +1366,6 @@ static long fb_dispatch(struct file *file, unsigned int cmd, void __user *arg, b
 		return -EAGAIN;
 	if (!arg)
 		return -EFAULT;
-	if (node == UA_CTRL)
-		return ua_ioctl(cmd, arg, compat);
 	if (node == SYS_CTRL && _IOC_TYPE(cmd) == CFBT_MAGIC)
 		return cfbt_ioctl(cmd, arg);
 	return ofb_ioctl(node, cmd, arg, compat);
@@ -1262,17 +1381,9 @@ static long fb_compat_ioctl(struct file *file, unsigned int cmd, unsigned long a
 {
 	/* Only the two unsigned-long payloads differ between ARM and arm64. */
 	switch (cmd) {
-	case CPU_CTRL_SET_UA_STATUS32:
-		cmd = CPU_CTRL_SET_UA_STATUS;
-		break;
-	case CPU_CTRL_GET_UTIL_INFO32:
-		cmd = CPU_CTRL_GET_UTIL_INFO;
-		break;
 	case CMD_ID_NOTIFY_FRAME_START32:
 		cmd = CMD_ID_NOTIFY_FRAME_START;
 		break;
-	case CPU_CTRL_SET_UA_STATUS:
-	case CPU_CTRL_GET_UTIL_INFO:
 	case CMD_ID_NOTIFY_FRAME_START:
 		return -ENOTTY;
 	}
@@ -1348,6 +1459,17 @@ static int fb_show(struct seq_file *m, void *unused)
 			   cfbt_stage_ms(1), cfbt_stage_ms(2), cfbt_stage_ms(3),
 			   cfbt_stage_ms(4), cfbt.index);
 		break;
+	case CFBT_UTIL_DOWN:
+		seq_printf(m, "%d\n", cfbt.util_down);
+		break;
+	case CFBT_SELECT_OPT:
+		seq_printf(m, "cfbt_select_opt_enable=%d\n", cfbt.select_opt);
+		break;
+	case CFBT_CX_OPT:
+		seq_printf(m, "cfbt_cx_opt_enable=%d running=%d starts=%u stops=%u\n",
+			   cfbt.cx_opt_enable, cfbt.cx_voting_running,
+			   cfbt.cx_vote_starts, cfbt.cx_vote_stops);
+		break;
 	default:
 		break;
 	}
@@ -1402,6 +1524,15 @@ static int cfbt_config(enum fb_node node, char *str)
 		cfbt.count = cfbt.index = 0;
 		return 0;
 	}
+	if (node == CFBT_UTIL_DOWN) {
+		if (kstrtoint(str, 10, &value))
+			return -EINVAL;
+		if (value < 256 || value > 1024)
+			return -ERANGE;
+		cfbt.util_down = value;
+		fbg_freq_set_cfbt_util_down((unsigned int)value);
+		return 0;
+	}
 	if (kstrtoint(str, 10, &value) || (value != 0 && value != 1))
 		return -EINVAL;
 	switch (node) {
@@ -1418,6 +1549,16 @@ static int cfbt_config(enum fb_node node, char *str)
 		break;
 	case CFBT_DEBUG:
 		cfbt.debug = value;
+		break;
+	case CFBT_SELECT_OPT:
+		if (!value && cfbt.select_opt)
+			cfbt_clear_select_opt(CFBT_MASK);
+		cfbt.select_opt = value;
+		break;
+	case CFBT_CX_OPT:
+		cfbt.cx_opt_enable = value;
+		if (!value)
+			cfbt_cx_stop_locked();
 		break;
 	default:
 		return -EINVAL;
@@ -1458,16 +1599,16 @@ static const struct proc_ops fb_config_ops = {
 	.proc_release = single_release,
 };
 
-static struct proc_dir_entry *ua_dir, *fb_dir;
+static struct proc_dir_entry *fb_dir;
 
 static void fb_cleanup(void)
 {
 	fbg_sysctl_exit();
 	fbg_freq_exit();
+	cfbt_cx_stop_locked();
 	marble_sa_clear_all_pref_cluster();
 	proc_remove(fb_dir);
-	proc_remove(ua_dir);
-	fb_dir = ua_dir = NULL;
+	fb_dir = NULL;
 	mutex_lock(&fb_lock);
 	stopping = true;
 	mutex_unlock(&fb_lock);
@@ -1484,11 +1625,14 @@ static void fb_cleanup(void)
 static int __init fb_init(void)
 {
 	static const char * const names[] = {
-		[UA_CTRL] = "ua_ctrl", [CTRL] = "ctrl", [SYS_CTRL] = "sys_ctrl",
+		[CTRL] = "ctrl", [SYS_CTRL] = "sys_ctrl",
 		[INFO] = "info", [CFBT_ENABLE] = "cfbt_enable", [CFBT_SUSPEND] = "cfbt_suspend",
 		[CFBT_DEBUG] = "cfbt_debug", [CFBT_RESCUE] = "cfbt_rescue", [CFBT_SCENE] = "cfbt_scene",
+		[CFBT_UTIL_DOWN] = "cfbt_util_down",
+		[CFBT_SELECT_OPT] = "cfbt_select_opt_enable",
+		[CFBT_CX_OPT] = "cfbt_cx_opt_enable",
 	};
-	struct proc_dir_entry *entry, *dir;
+	struct proc_dir_entry *entry;
 	unsigned long i;
 	int ret;
 
@@ -1496,20 +1640,16 @@ static int __init fb_init(void)
 		groups[i].period = DEFAULT_PERIOD;
 	hrtimer_init(&fb_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
 	fb_timer.function = fb_timeout;
-	ua_dir = proc_mkdir("oplus_cpu", NULL);
-	if (!ua_dir)
-		return -ENOMEM;
 	fb_dir = proc_mkdir("oplus_frame_boost", NULL);
 	if (!fb_dir)
-		goto fail;
+		return -ENOMEM;
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
-		dir = i == UA_CTRL ? ua_dir : fb_dir;
 		if (i == INFO)
-			entry = proc_create_single_data(names[i], 0440, dir, fb_show, (void *)i);
+			entry = proc_create_single_data(names[i], 0440, fb_dir, fb_show, (void *)i);
 		else if (i <= SYS_CTRL)
-			entry = proc_create_data(names[i], 0666, dir, &fb_ioctl_ops, (void *)i);
+			entry = proc_create_data(names[i], 0666, fb_dir, &fb_ioctl_ops, (void *)i);
 		else
-			entry = proc_create_data(names[i], 0664, dir, &fb_config_ops, (void *)i);
+			entry = proc_create_data(names[i], 0664, fb_dir, &fb_config_ops, (void *)i);
 		if (!entry)
 			goto fail;
 		if (i == INFO)

@@ -1,0 +1,1205 @@
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/inc/aw882xx.h b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/inc/aw882xx.h
+index 6f55274..5e27f84 100755
+--- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/inc/aw882xx.h
++++ b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/inc/aw882xx.h
+@@ -174,6 +174,9 @@ struct aw882xx {
+ 	struct mutex lock;
+ 	int dsm_state;
+ 	int widget_pos;
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++	struct list_head bridge_node;
++#endif
+ };
+ 
+ void aw882xx_kcontorl_set(struct aw882xx *aw882xx);
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
+index 47176fc..2cbecba 100755
+--- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
+@@ -28,6 +28,9 @@
+ #include <linux/workqueue.h>
+ #include <linux/syscalls.h>
+ #include <sound/control.h>
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++#include <linux/marble_hw_bridge.h>
++#endif
+ #include <linux/uaccess.h>
+ #include <linux/vmalloc.h>
+ 
+@@ -56,6 +59,100 @@ static unsigned int g_algo_copp_en = true;
+ static unsigned int g_dsm_sleep_duration = 10;
+ 
+ static DEFINE_MUTEX(g_aw882xx_lock);
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++static DEFINE_MUTEX(g_aw882xx_reg_lock);
++static bool g_aw882xx_bridge_registered;
++static LIST_HEAD(g_aw882xx_bridge_list);
++
++static int aw882xx_bridge_get_count(void *ctx)
++{
++	struct aw882xx *pos;
++	int count = 0;
++
++	mutex_lock(&g_aw882xx_lock);
++	list_for_each_entry(pos, &g_aw882xx_bridge_list, bridge_node)
++		count++;
++	mutex_unlock(&g_aw882xx_lock);
++	return count;
++}
++
++static int aw882xx_bridge_get_info(void *ctx, int index,
++				   struct marble_audio_pa_info *info)
++{
++	struct aw882xx *pos;
++	struct aw_device *aw_dev;
++	int i = 0, ret = -ENOENT;
++
++	mutex_lock(&g_aw882xx_lock);
++	list_for_each_entry(pos, &g_aw882xx_bridge_list, bridge_node) {
++		if (i++ != index)
++			continue;
++		aw_dev = pos->aw_pa;
++		if (!aw_dev) {
++			ret = -ENODEV;
++			break;
++		}
++		info->valid = 1;
++		info->index = aw_dev->index;
++		info->channel = aw_dev->channel;
++		info->chip_id = aw_dev->chip_id;
++		info->status = aw_dev->status;
++		info->mute_st = aw_dev->mute_st;
++		info->amppd_st = aw_dev->amppd_st;
++		info->cali_re = aw_dev->cali_desc.cali_re;
++		info->cali_f0 = aw_dev->cali_desc.cali_f0;
++		info->cali_q = aw_dev->cali_desc.cali_q;
++		info->re_min = aw_dev->re_min;
++		info->re_max = aw_dev->re_max;
++		info->cali_result = aw_dev->cali_desc.cali_result;
++		info->cali_check_st = aw_dev->cali_desc.cali_check_st;
++		info->cur_prof = aw_dev->cur_prof;
++		info->set_prof = aw_dev->set_prof;
++		info->dsm_state = pos->dsm_state;
++		info->monitor_switch =
++			aw_dev->monitor_desc.monitor_cfg.monitor_switch;
++		info->temp_pre_val = aw_dev->monitor_desc.temp_trace.pre_val;
++		info->vol_pre_val = aw_dev->monitor_desc.vol_trace.pre_val;
++		if (pos->dev && dev_name(pos->dev))
++			strscpy(info->name, dev_name(pos->dev),
++				sizeof(info->name));
++		ret = 0;
++		break;
++	}
++	mutex_unlock(&g_aw882xx_lock);
++	return ret;
++}
++
++static const struct marble_audio_pa_ops aw882xx_bridge_ops = {
++	.owner = THIS_MODULE,
++	.ctx = NULL,
++	.get_count = aw882xx_bridge_get_count,
++	.get_info = aw882xx_bridge_get_info,
++};
++
++/*
++ * Lock order: g_aw882xx_reg_lock -> g_aw882xx_lock (never held across
++ * synchronize_srcu(); SRCU callbacks take only g_aw882xx_lock).
++ */
++static void aw882xx_bridge_sync_registration(void)
++{
++	bool non_empty;
++
++	mutex_lock(&g_aw882xx_reg_lock);
++	mutex_lock(&g_aw882xx_lock);
++	non_empty = !list_empty(&g_aw882xx_bridge_list);
++	mutex_unlock(&g_aw882xx_lock);
++
++	if (non_empty && !g_aw882xx_bridge_registered) {
++		if (!marble_audio_pa_register_ops(&aw882xx_bridge_ops))
++			g_aw882xx_bridge_registered = true;
++	} else if (!non_empty && g_aw882xx_bridge_registered) {
++		marble_audio_pa_unregister_ops(&aw882xx_bridge_ops);
++		g_aw882xx_bridge_registered = false;
++	}
++	mutex_unlock(&g_aw882xx_reg_lock);
++}
++#endif
+ struct aw_container *g_awinic_cfg = NULL;
+ 
+ static const char *const aw882xx_switch[] = {"Disable", "Enable"};
+@@ -2540,8 +2637,15 @@ static int aw882xx_i2c_probe(struct i2c_client *i2c)
+ 	aw882xx->index = aw882xx->aw_pa->index;
+ 	/*add device to total list*/
+ 	mutex_lock(&g_aw882xx_lock);
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++	list_add_tail(&aw882xx->bridge_node, &g_aw882xx_bridge_list);
++	g_aw882xx_dev_cnt++;
++	mutex_unlock(&g_aw882xx_lock);
++	aw882xx_bridge_sync_registration();
++#else
+ 	g_aw882xx_dev_cnt++;
+ 	mutex_unlock(&g_aw882xx_lock);
++#endif
+ 	aw_dev_info(&i2c->dev, "dev_cnt %d", g_aw882xx_dev_cnt);
+ 	return ret;
+ err_sysfs:
+@@ -2555,6 +2659,13 @@ static void aw882xx_i2c_remove(struct i2c_client *i2c)
+ 
+ 	aw_dev_info(aw882xx->dev, "enter");
+ 
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++	mutex_lock(&g_aw882xx_lock);
++	list_del_init(&aw882xx->bridge_node);
++	mutex_unlock(&g_aw882xx_lock);
++	aw882xx_bridge_sync_registration();
++#endif
++
+ 	/*rm irq*/
+ 	if (gpio_to_irq(aw882xx->irq_gpio))
+ 		devm_free_irq(&i2c->dev,
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
+index 028ca3f..300c46b 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/marble_hw_bridge.h>
+ #include <cam_sensor_cmn_header.h>
+ #include "cam_sensor_core.h"
+ #include "cam_sensor_util.h"
+@@ -261,6 +262,10 @@ static int32_t cam_sensor_i2c_pkt_parse(struct cam_sensor_ctrl_t *s_ctrl,
+ 			goto end;
+ 
+ 		s_ctrl->streamon_count = s_ctrl->streamon_count + 1;
++		marble_cam_report_state(s_ctrl->soc_info.index,
++					s_ctrl->sensor_state,
++					s_ctrl->streamon_count,
++					s_ctrl->streamoff_count);
+ 		i2c_reg_settings = &i2c_data->streamon_settings;
+ 		i2c_reg_settings->request_id = 0;
+ 		i2c_reg_settings->is_settings_valid = 1;
+@@ -271,6 +276,10 @@ static int32_t cam_sensor_i2c_pkt_parse(struct cam_sensor_ctrl_t *s_ctrl,
+ 			goto end;
+ 
+ 		s_ctrl->streamoff_count = s_ctrl->streamoff_count + 1;
++		marble_cam_report_state(s_ctrl->soc_info.index,
++					s_ctrl->sensor_state,
++					s_ctrl->streamon_count,
++					s_ctrl->streamoff_count);
+ 		i2c_reg_settings = &i2c_data->streamoff_settings;
+ 		i2c_reg_settings->request_id = 0;
+ 		i2c_reg_settings->is_settings_valid = 1;
+@@ -992,6 +1001,13 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
+ 		/* Match sensor ID */
+ 		rc = cam_sensor_match_id(s_ctrl);
+ 		if (rc < 0) {
++			marble_cam_report_probe(s_ctrl->soc_info.index,
++				s_ctrl->sensor_name,
++				s_ctrl->soc_info.dev_name,
++				s_ctrl->sensordata->slave_info.sensor_id,
++				s_ctrl->sensordata->slave_info.sensor_slave_addr,
++				s_ctrl->sensordata->slave_info.sensor_id_reg_addr,
++				false);
+ 			CAM_ERR(CAM_SENSOR,
+ 				"Probe failed for %s slot:%d, slave_addr:0x%x, sensor_id:0x%x",
+ 				s_ctrl->sensor_name,
+@@ -1033,6 +1049,13 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
+ 		 */
+ 		s_ctrl->is_probe_succeed = 1;
+ 		s_ctrl->sensor_state = CAM_SENSOR_INIT;
++		marble_cam_report_probe(s_ctrl->soc_info.index,
++			s_ctrl->sensor_name,
++			s_ctrl->soc_info.dev_name,
++			s_ctrl->sensordata->slave_info.sensor_id,
++			s_ctrl->sensordata->slave_info.sensor_slave_addr,
++			s_ctrl->sensordata->slave_info.sensor_id_reg_addr,
++			true);
+ 
+ 		CAM_INFO(CAM_SENSOR,
+ 				"Probe success for %s slot:%d,slave_addr:0x%x,sensor_id:0x%x",
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.c b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.c
+index 3fc7d82..921699f 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "cam_sensor_dev.h"
++#include <linux/marble_hw_bridge.h>
+ #include "cam_req_mgr_dev.h"
+ #include "cam_sensor_soc.h"
+ #include "cam_sensor_core.h"
+@@ -463,6 +464,7 @@ static void cam_sensor_component_unbind(struct device *dev,
+ 	}
+ 
+ 	CAM_DBG(CAM_SENSOR, "Component unbind called for: %s", pdev->name);
++	marble_cam_unregister_slot(s_ctrl->soc_info.index);
+ 	mutex_lock(&(s_ctrl->cam_sensor_mutex));
+ 	cam_sensor_shutdown(s_ctrl);
+ 	mutex_unlock(&(s_ctrl->cam_sensor_mutex));
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+index dd4d415..ae3b22b 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Read-only ColorOS display metadata on the existing Marble DSI provider.
++ * ColorOS /sys/kernel/oplus_display/ compatibility layer bridged strictly to
++ * Marble's native M16T dsi_panel / dsi_panel_mi / dsi_display_mi ops & state.
++ * Zero OnePlus raw panel DCS opcodes.
+  */
+ #include <linux/kobject.h>
+ #include <linux/marble_devinfo.h>
+@@ -21,13 +23,15 @@ struct marble_oplus_timing {
+ };
+ 
+ /*
+- * Serialize the namespace lifecycle independently of reads. The state lock
+- * makes provider teardown wait for an in-flight, non-sleeping metadata read.
+- * It is never held over a sysfs call or while taking a native display lock.
++ * Lock ordering:
++ *   oplus_display_lifecycle (mutex) -> panel->panel_lock / display->mi.lock
++ *   oplus_display_state_lock (spinlock) is leaf-only: never sleep under it
++ *   and never acquire any display mutex under it.
+  */
+ static DEFINE_MUTEX(oplus_display_lifecycle);
+ static DEFINE_SPINLOCK(oplus_display_state_lock);
+ static struct kobject *oplus_display_kobj;
++static struct kobject *oplus_display_panel_kobj;
+ static struct proc_dir_entry *oplus_lcd_entry;
+ static struct dsi_display *oplus_primary;
+ static struct dsi_display *oplus_secondary;
+@@ -51,10 +55,6 @@ static int marble_oplus_power_value(void)
+ 	} else if (READ_ONCE(second->panel_initialized)) {
+ 		selected = second;
+ 	} else {
+-		/*
+-		 * The donor retains its last current display with both panels
+-		 * inactive. There is no such ownership state in Marble.
+-		 */
+ 		selected = NULL;
+ 		mode = -ENODATA;
+ 	}
+@@ -128,6 +128,337 @@ static ssize_t esd_status_show(struct kobject *kobj,
+ }
+ static struct kobj_attribute esd_status_attr = __ATTR_RO(esd_status);
+ 
++static ssize_t hbm_show(struct kobject *kobj,
++			struct kobj_attribute *attr, char *buf)
++{
++	struct dsi_panel *panel;
++	unsigned long flags;
++	int active = -ENODEV;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary) {
++		panel = READ_ONCE(oplus_primary->panel);
++		active = panel ? !!READ_ONCE(panel->mi.hbm_active) : -ENODEV;
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	return active < 0 ? active : sysfs_emit(buf, "%d\n", active);
++}
++
++static ssize_t hbm_store(struct kobject *kobj,
++			 struct kobj_attribute *attr,
++			 const char *buf, size_t count)
++{
++	struct dsi_panel *panel;
++	bool en;
++	u32 target, normal_max;
++	int rc;
++
++	if (kstrtobool(buf, &en))
++		return -EINVAL;
++
++	mutex_lock(&oplus_display_lifecycle);
++	if (!oplus_primary || !oplus_primary->panel) {
++		rc = -ENODEV;
++		goto out_life;
++	}
++	panel = oplus_primary->panel;
++	mutex_lock(&panel->panel_lock);
++	if (!panel->mi.hbm_reg53 || !panel->bl_config.bl_max_level) {
++		rc = -EOPNOTSUPP;
++	} else if (!panel->panel_initialized ||
++		   panel->power_mode != SDE_MODE_DPMS_ON ||
++		   panel->mi.doze || panel->mi.lhbm_nits) {
++		rc = -EAGAIN;
++	} else {
++		normal_max = panel->bl_config.bl_max_level / 2;
++		target = en ? panel->bl_config.bl_max_level :
++			      min(panel->mi.last_bl_lvl, normal_max);
++		rc = dsi_panel_set_backlight(panel, target);
++	}
++	mutex_unlock(&panel->panel_lock);
++out_life:
++	mutex_unlock(&oplus_display_lifecycle);
++	return rc ? rc : (ssize_t)count;
++}
++static struct kobj_attribute hbm_attr = __ATTR(hbm, 0660, hbm_show, hbm_store);
++
++static int marble_oplus_lhbm_trigger(bool en)
++{
++	struct dsi_display *display;
++	struct dsi_display_mi *mi;
++	int rc = 0;
++
++	mutex_lock(&oplus_display_lifecycle);
++	display = oplus_primary;
++	if (!display || !display->panel) {
++		rc = -ENODEV;
++		goto out;
++	}
++	if (!display->panel->mi.lhbm || !display->mi.worker) {
++		rc = -ENODEV;
++		goto out;
++	}
++	mi = &display->mi;
++	mutex_lock(&mi->lock);
++	mi->lhbm_target = en ? 1000 : 0;
++	mutex_unlock(&mi->lock);
++	kthread_queue_work(mi->worker, &mi->lhbm_work);
++out:
++	mutex_unlock(&oplus_display_lifecycle);
++	return rc;
++}
++
++static ssize_t dimlayer_hbm_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	struct dsi_panel *panel;
++	unsigned long flags;
++	int active = -ENODEV;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary) {
++		panel = READ_ONCE(oplus_primary->panel);
++		active = panel ? (READ_ONCE(panel->mi.lhbm_nits) > 0) : -ENODEV;
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	return active < 0 ? active : sysfs_emit(buf, "%d\n", active);
++}
++
++static ssize_t dimlayer_hbm_store(struct kobject *kobj,
++				  struct kobj_attribute *attr,
++				  const char *buf, size_t count)
++{
++	bool en;
++	int rc;
++
++	if (kstrtobool(buf, &en))
++		return -EINVAL;
++	rc = marble_oplus_lhbm_trigger(en);
++	return rc ? rc : (ssize_t)count;
++}
++static struct kobj_attribute dimlayer_hbm_attr =
++	__ATTR(dimlayer_hbm, 0660, dimlayer_hbm_show, dimlayer_hbm_store);
++
++static ssize_t notify_fppress_show(struct kobject *kobj,
++				   struct kobj_attribute *attr, char *buf)
++{
++	unsigned long flags;
++	int fod_ui = -ENODEV;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary)
++		fod_ui = READ_ONCE(oplus_primary->mi.fod_ui) ? 1 : 0;
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	return fod_ui < 0 ? fod_ui : sysfs_emit(buf, "%d\n", fod_ui);
++}
++
++static ssize_t notify_fppress_store(struct kobject *kobj,
++				    struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	bool en;
++	int rc;
++
++	if (kstrtobool(buf, &en))
++		return -EINVAL;
++	rc = marble_oplus_lhbm_trigger(en);
++	return rc ? rc : (ssize_t)count;
++}
++static struct kobj_attribute notify_fppress_attr =
++	__ATTR(notify_fppress, 0660, notify_fppress_show, notify_fppress_store);
++
++static ssize_t aod_light_mode_set_show(struct kobject *kobj,
++				       struct kobj_attribute *attr, char *buf)
++{
++	struct dsi_panel *panel;
++	unsigned long flags;
++	int val = -ENODEV;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary) {
++		panel = READ_ONCE(oplus_primary->panel);
++		val = panel ? (int)READ_ONCE(panel->mi.doze_request) : -ENODEV;
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	return val < 0 ? val : sysfs_emit(buf, "%d\n", val);
++}
++
++static ssize_t aod_light_mode_set_store(struct kobject *kobj,
++					struct kobj_attribute *attr,
++					const char *buf, size_t count)
++{
++	u32 val;
++	int rc;
++
++	if (kstrtou32(buf, 0, &val) || val > 2)
++		return -EINVAL;
++
++	mutex_lock(&oplus_display_lifecycle);
++	if (!oplus_primary || !oplus_primary->panel) {
++		rc = -ENODEV;
++		goto out;
++	}
++	mutex_lock(&oplus_primary->panel->panel_lock);
++	rc = dsi_panel_mi_request_doze(oplus_primary->panel, val);
++	mutex_unlock(&oplus_primary->panel->panel_lock);
++out:
++	mutex_unlock(&oplus_display_lifecycle);
++	return rc ? rc : (ssize_t)count;
++}
++static struct kobj_attribute aod_light_mode_set_attr =
++	__ATTR(aod_light_mode_set, 0660,
++	       aod_light_mode_set_show, aod_light_mode_set_store);
++
++static ssize_t dc_dimming_show(struct kobject *kobj,
++			       struct kobj_attribute *attr, char *buf)
++{
++	/* M16T has no separate DC-dimming DCS command; never inject OnePlus DCS. */
++	return sysfs_emit(buf, "0\n");
++}
++
++static ssize_t dc_dimming_store(struct kobject *kobj,
++				struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	int val;
++
++	if (kstrtoint(buf, 0, &val))
++		return -EINVAL;
++	return val ? -EOPNOTSUPP : (ssize_t)count;
++}
++static struct kobj_attribute dc_dimming_attr =
++	__ATTR(dc_dimming, 0660, dc_dimming_show, dc_dimming_store);
++
++static ssize_t dim_alpha_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
++	struct dsi_panel *panel;
++	unsigned long flags;
++	u32 alpha = 0;
++	int rc = 0;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (!oplus_primary || !oplus_primary->panel) {
++		rc = -ENODEV;
++	} else {
++		panel = oplus_primary->panel;
++		if (panel->mi.lhbm_alpha && panel->mi.lhbm_alpha_size) {
++			u32 lvl = READ_ONCE(panel->mi.last_bl_lvl);
++
++			if (lvl < panel->mi.lhbm_alpha_size)
++				alpha = panel->mi.lhbm_alpha[lvl];
++			else
++				alpha = panel->mi.lhbm_alpha_max;
++			alpha |= panel->mi.lhbm_alpha_or;
++		}
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	return rc ? rc : sysfs_emit(buf, "%u\n", alpha);
++}
++
++static ssize_t dim_alpha_store(struct kobject *kobj,
++			       struct kobj_attribute *attr,
++			       const char *buf, size_t count)
++{
++	int val;
++
++	if (kstrtoint(buf, 0, &val))
++		return -EINVAL;
++	return val ? -EOPNOTSUPP : (ssize_t)count;
++}
++static struct kobj_attribute dim_alpha_attr =
++	__ATTR(dim_alpha, 0660, dim_alpha_show, dim_alpha_store);
++
++static ssize_t panel_serial_number_show(struct kobject *kobj,
++					struct kobj_attribute *attr, char *buf)
++{
++	unsigned long flags;
++	u64 pid = ~0ULL;
++	bool bound;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	bound = oplus_primary != NULL;
++	if (bound)
++		pid = READ_ONCE(oplus_primary->panel_id);
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++
++	if (!bound)
++		return -ENODEV;
++	if (pid == ~0ULL)
++		return -ENODATA;
++	return sysfs_emit(buf, "%016llx\n", pid);
++}
++static struct kobj_attribute panel_serial_number_attr =
++	__ATTR_RO(panel_serial_number);
++
++static ssize_t panel_id_show(struct kobject *kobj,
++			     struct kobj_attribute *attr, char *buf)
++{
++	unsigned long flags;
++	u64 pid = ~0ULL;
++	int batch = -1;
++	bool bound;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	bound = oplus_primary != NULL;
++	if (bound) {
++		pid = READ_ONCE(oplus_primary->panel_id);
++		if (oplus_primary->panel)
++			batch = READ_ONCE(oplus_primary->panel->mi.batch);
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++
++	if (!bound)
++		return -ENODEV;
++	if (pid != ~0ULL)
++		return sysfs_emit(buf, "%016llx\n", pid);
++	if (batch >= 0)
++		return sysfs_emit(buf, "0x%02x\n", batch);
++	return -ENODATA;
++}
++static struct kobj_attribute panel_id_attr = __ATTR_RO(panel_id);
++
++static ssize_t dynamic_dsi_clock_show(struct kobject *kobj,
++				      struct kobj_attribute *attr, char *buf)
++{
++	unsigned long flags;
++	u64 clk = 0;
++	bool bound;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	bound = oplus_primary != NULL;
++	if (bound) {
++		clk = READ_ONCE(oplus_primary->dyn_bit_clk);
++		if (!clk)
++			clk = READ_ONCE(oplus_primary->cached_clk_rate);
++		if (!clk && oplus_primary_timing.valid)
++			clk = oplus_primary_timing.clock_hz;
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++
++	if (!bound)
++		return -ENODEV;
++	if (!clk)
++		return -ENODATA;
++	return sysfs_emit(buf, "%llu\n", clk);
++}
++static struct kobj_attribute dynamic_dsi_clock_attr =
++	__ATTR_RO(dynamic_dsi_clock);
++
++static ssize_t mipi_hopping_show(struct kobject *kobj,
++				 struct kobj_attribute *attr, char *buf)
++{
++	unsigned long flags;
++	int pending = -ENODEV;
++
++	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	if (oplus_primary)
++		pending = READ_ONCE(oplus_primary->dyn_bit_clk_pending) ? 1 : 0;
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	return pending < 0 ? pending : sysfs_emit(buf, "%d\n", pending);
++}
++static struct kobj_attribute mipi_hopping_attr = __ATTR_RO(mipi_hopping);
++
+ void marble_oplus_display_esd_irq(struct dsi_display *display,
+ 				  const struct drm_connector *connector,
+ 				  bool registered)
+@@ -151,6 +482,16 @@ static struct attribute *oplus_display_attrs[] = {
+ 	&power_status_attr.attr,
+ 	&dump_info_attr.attr,
+ 	&esd_status_attr.attr,
++	&hbm_attr.attr,
++	&dimlayer_hbm_attr.attr,
++	&aod_light_mode_set_attr.attr,
++	&notify_fppress_attr.attr,
++	&dc_dimming_attr.attr,
++	&dim_alpha_attr.attr,
++	&panel_serial_number_attr.attr,
++	&panel_id_attr.attr,
++	&dynamic_dsi_clock_attr.attr,
++	&mipi_hopping_attr.attr,
+ 	NULL,
+ };
+ 
+@@ -158,6 +499,15 @@ static const struct attribute_group oplus_display_group = {
+ 	.attrs = oplus_display_attrs,
+ };
+ 
++static struct attribute *oplus_display_panel_attrs[] = {
++	&dynamic_dsi_clock_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group oplus_display_panel_group = {
++	.attrs = oplus_display_panel_attrs,
++};
++
+ /* Use the boot-selected DT node just like Xiaomi panel_info, not the
+  * fallback panel label. No DSI I/O or display locks during proc reads.
+  */
+@@ -172,7 +522,7 @@ static int marble_lcd_show(struct seq_file *m, void *unused)
+ void marble_oplus_display_bind(struct dsi_display *display)
+ {
+ 	unsigned long flags;
+-	struct kobject *kobj;
++	struct kobject *kobj, *panel_kobj = NULL;
+ 	const char *name;
+ 	bool primary;
+ 	int ret;
+@@ -204,12 +554,21 @@ void marble_oplus_display_bind(struct dsi_display *display)
+ 		goto done;
+ 	}
+ 
++	panel_kobj = kobject_create_and_add("panel", kobj);
++	if (panel_kobj) {
++		if (sysfs_create_group(panel_kobj, &oplus_display_panel_group)) {
++			kobject_put(panel_kobj);
++			panel_kobj = NULL;
++		}
++	}
++
+ 	spin_lock_irqsave(&oplus_display_state_lock, flags);
+ 	oplus_primary_timing.valid = false;
+ 	oplus_primary_esd_connector = NULL;
+ 	oplus_primary = display;
+ 	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
+ 	oplus_display_kobj = kobj;
++	oplus_display_panel_kobj = panel_kobj;
+ 
+ 	if (!display->fw && !display->panel->host_config.ext_bridge_mode &&
+ 	    display->panel_node && display->panel_node->name) {
+@@ -225,7 +584,7 @@ done:
+ 
+ void marble_oplus_display_unbind(struct dsi_display *display)
+ {
+-	struct kobject *kobj = NULL;
++	struct kobject *kobj = NULL, *panel_kobj = NULL;
+ 	unsigned long flags;
+ 
+ 	mutex_lock(&oplus_display_lifecycle);
+@@ -236,6 +595,8 @@ void marble_oplus_display_unbind(struct dsi_display *display)
+ 		oplus_primary = NULL;
+ 		kobj = oplus_display_kobj;
+ 		oplus_display_kobj = NULL;
++		panel_kobj = oplus_display_panel_kobj;
++		oplus_display_panel_kobj = NULL;
+ 	}
+ 	if (oplus_secondary == display)
+ 		oplus_secondary = NULL;
+@@ -244,6 +605,10 @@ void marble_oplus_display_unbind(struct dsi_display *display)
+ 	if (kobj) {
+ 		marble_devinfo_unregister(oplus_lcd_entry);
+ 		oplus_lcd_entry = NULL;
++		if (panel_kobj) {
++			sysfs_remove_group(panel_kobj, &oplus_display_panel_group);
++			kobject_put(panel_kobj);
++		}
+ 		sysfs_remove_group(kobj, &oplus_display_group);
+ 		kobject_put(kobj);
+ 	}
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+index 700134c..25e0539 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -417,11 +417,28 @@ static void goodix_devinfo_init(struct goodix_ts_core *cd)
+  */
+ static int goodix_game_send(struct goodix_ts_core *cd, int level, int direction)
+ {
++	int edge = cd->game.limit_enable ? clamp(cd->game.edge_limit, 0, 3) : 0;
++	int smooth = clamp(cd->game.smooth_level, 0, 4);
++	int sens = clamp(cd->game.sensitive_level, 0, 4);
+ 	struct goodix_ts_cmd cmd = {
+ 		.len = 6,
+ 		.cmd = level ? 0x17 : 0x18,
+ 		.data = { 3 | (2 << 3) | (direction << 6),
+-			  level ? (2 | (2 << 3) | (2 << 6)) : 0x80 },
++			  level ? (smooth | (sens << 3) | (edge << 6)) : 0x80 },
++	};
++
++	return cd->hw_ops->send_cmd(cd, &cmd);
++}
++
++/* Marble GT9916 charger mode opcode 0xAF verified from Pzqqt 5.10 brl_charger_on(). */
++#define GOODIX_MARBLE_CHARGER_CMD	0xAF
++
++static int goodix_charger_send(struct goodix_ts_core *cd, int on)
++{
++	struct goodix_ts_cmd cmd = {
++		.len = 5,
++		.cmd = GOODIX_MARBLE_CHARGER_CMD,
++		.data = { on ? 1 : 0 },
+ 	};
+ 
+ 	return cd->hw_ops->send_cmd(cd, &cmd);
+@@ -451,16 +468,42 @@ static int goodix_game_apply(struct goodix_ts_core *cd, int level, int direction
+ 	return 0;
+ }
+ 
++static int goodix_charger_apply(struct goodix_ts_core *cd, int on)
++{
++	struct goodix_game_state *game = &cd->game;
++	int ret;
++
++	if (!game->dir || cd->init_stage != CORE_INIT_STAGE2)
++		return -ENODEV;
++	if (game->paused || game->updating || atomic_read(&cd->suspended) ||
++	    !cd->power_on || !atomic_read(&cd->irq_enabled))
++		return -EBUSY;
++
++	ret = goodix_charger_send(cd, on);
++	if (ret)
++		return ret;
++	game->charger_mode = on ? 1 : 0;
++	game->charger_configured = true;
++	return 0;
++}
++
+ static void goodix_game_restore(struct goodix_ts_core *cd)
+ {
+ 	struct goodix_game_state *game = &cd->game;
+ 	int ret;
+ 
+-	if (!game->configured || game->paused || game->updating)
++	if (game->paused || game->updating)
+ 		return;
+-	ret = goodix_game_apply(cd, game->level, game->direction);
+-	if (ret)
+-		ts_err("failed to restore game settings: %d", ret);
++	if (game->configured) {
++		ret = goodix_game_apply(cd, game->level, game->direction);
++		if (ret)
++			ts_err("failed to restore game settings: %d", ret);
++	}
++	if (game->charger_configured) {
++		ret = goodix_charger_apply(cd, game->charger_mode);
++		if (ret)
++			ts_err("failed to restore charger mode: %d", ret);
++	}
+ }
+ 
+ static ssize_t goodix_game_read(struct file *file, char __user *buf,
+@@ -472,8 +515,8 @@ static ssize_t goodix_game_read(struct file *file, char __user *buf,
+ 
+ 	mutex_lock(&cd->game.lock);
+ 	len = scnprintf(line, sizeof(line),
+-			"%d, high_frame_support:0, high_frame_value:0\n",
+-			cd->game.level);
++			"%d, high_frame_support:1, high_frame_value:%d\n",
++			cd->game.level, READ_ONCE(cd->high_report_rate) ? 480 : 240);
+ 	mutex_unlock(&cd->game.lock);
+ 	return simple_read_from_buffer(buf, count, pos, line, len);
+ }
+@@ -677,6 +720,305 @@ static const struct proc_ops goodix_fp_ops = {
+ 	.proc_lseek = default_llseek,
+ };
+ 
++static int goodix_parse_proc_int(const char __user *buf, size_t count, int *val)
++{
++	char text[16];
++
++	if (!goodix_game_privileged())
++		return -EPERM;
++	if (!count || count >= sizeof(text))
++		return -EINVAL;
++	if (copy_from_user(text, buf, count))
++		return -EFAULT;
++	if (memchr(text, '\0', count))
++		return -EINVAL;
++	text[count] = '\0';
++	return kstrtoint(strim(text), 10, val);
++}
++
++static ssize_t goodix_param_read(struct file *file, char __user *buf,
++				 size_t count, loff_t *pos, int val)
++{
++	char line[16];
++	int len;
++
++	len = scnprintf(line, sizeof(line), "%d\n", val);
++	return simple_read_from_buffer(buf, count, pos, line, len);
++}
++
++static int goodix_game_apply_field(struct goodix_ts_core *cd,
++				   int *field, int new_val)
++{
++	int prev, ret;
++
++	mutex_lock(&cd->game.lock);
++	prev = *field;
++	*field = new_val;
++	ret = goodix_game_apply(cd, cd->game.level, cd->game.direction);
++	if (ret)
++		*field = prev;
++	mutex_unlock(&cd->game.lock);
++	return ret;
++}
++
++static ssize_t goodix_edge_limit_read(struct file *file, char __user *buf,
++				      size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val;
++
++	mutex_lock(&cd->game.lock);
++	val = cd->game.edge_limit;
++	mutex_unlock(&cd->game.lock);
++	return goodix_param_read(file, buf, count, pos, val);
++}
++
++static ssize_t goodix_edge_limit_write(struct file *file, const char __user *buf,
++				       size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val, ret;
++
++	ret = goodix_parse_proc_int(buf, count, &val);
++	if (ret || val < 0 || val > 3)
++		return ret ? ret : -EINVAL;
++	ret = goodix_game_apply_field(cd, &cd->game.edge_limit, val);
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct proc_ops goodix_edge_limit_ops = {
++	.proc_read = goodix_edge_limit_read,
++	.proc_write = goodix_edge_limit_write,
++	.proc_lseek = default_llseek,
++};
++
++static ssize_t goodix_limit_en_read(struct file *file, char __user *buf,
++				    size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val;
++
++	mutex_lock(&cd->game.lock);
++	val = cd->game.limit_enable;
++	mutex_unlock(&cd->game.lock);
++	return goodix_param_read(file, buf, count, pos, val);
++}
++
++static ssize_t goodix_limit_en_write(struct file *file, const char __user *buf,
++				     size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val, ret;
++
++	ret = goodix_parse_proc_int(buf, count, &val);
++	if (ret || val < 0 || val > 1)
++		return ret ? ret : -EINVAL;
++	ret = goodix_game_apply_field(cd, &cd->game.limit_enable, val);
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct proc_ops goodix_limit_en_ops = {
++	.proc_read = goodix_limit_en_read,
++	.proc_write = goodix_limit_en_write,
++	.proc_lseek = default_llseek,
++};
++
++static ssize_t goodix_smooth_read(struct file *file, char __user *buf,
++				  size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val;
++
++	mutex_lock(&cd->game.lock);
++	val = cd->game.smooth_level;
++	mutex_unlock(&cd->game.lock);
++	return goodix_param_read(file, buf, count, pos, val);
++}
++
++static ssize_t goodix_smooth_write(struct file *file, const char __user *buf,
++				   size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val, ret;
++
++	ret = goodix_parse_proc_int(buf, count, &val);
++	if (ret || val < 0 || val > 4)
++		return ret ? ret : -EINVAL;
++	ret = goodix_game_apply_field(cd, &cd->game.smooth_level, val);
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct proc_ops goodix_smooth_ops = {
++	.proc_read = goodix_smooth_read,
++	.proc_write = goodix_smooth_write,
++	.proc_lseek = default_llseek,
++};
++
++static ssize_t goodix_sensitive_read(struct file *file, char __user *buf,
++				     size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val;
++
++	mutex_lock(&cd->game.lock);
++	val = cd->game.sensitive_level;
++	mutex_unlock(&cd->game.lock);
++	return goodix_param_read(file, buf, count, pos, val);
++}
++
++static ssize_t goodix_sensitive_write(struct file *file, const char __user *buf,
++				      size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val, ret;
++
++	ret = goodix_parse_proc_int(buf, count, &val);
++	if (ret || val < 0 || val > 4)
++		return ret ? ret : -EINVAL;
++	ret = goodix_game_apply_field(cd, &cd->game.sensitive_level, val);
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct proc_ops goodix_sensitive_ops = {
++	.proc_read = goodix_sensitive_read,
++	.proc_write = goodix_sensitive_write,
++	.proc_lseek = default_llseek,
++};
++
++static int goodix_apply_report_rate(struct goodix_ts_core *cd, int high)
++{
++	struct goodix_game_state *game = &cd->game;
++	int ret;
++
++	mutex_lock(&game->lock);
++	if (!game->dir || cd->init_stage != CORE_INIT_STAGE2) {
++		ret = -ENODEV;
++	} else if (game->paused || game->updating ||
++		   atomic_read(&cd->suspended) || !cd->power_on ||
++		   !atomic_read(&cd->irq_enabled)) {
++		ret = -EBUSY;
++	} else {
++		ret = goodix_set_cur_value(cd, TOUCH_MODE_REPORT_RATE,
++					   high ? 1 : 0);
++	}
++	mutex_unlock(&game->lock);
++	return ret;
++}
++
++static ssize_t goodix_report_rate_read(struct file *file, char __user *buf,
++				       size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++
++	return goodix_param_read(file, buf, count, pos,
++				 READ_ONCE(cd->high_report_rate) ? 480 : 240);
++}
++
++static ssize_t goodix_report_rate_write(struct file *file,
++					const char __user *buf,
++					size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val, high, ret;
++
++	ret = goodix_parse_proc_int(buf, count, &val);
++	if (ret)
++		return ret;
++	if (val == 0 || val == 240)
++		high = 0;
++	else if (val == 1 || val == 480)
++		high = 1;
++	else
++		return -EINVAL;
++	ret = goodix_apply_report_rate(cd, high);
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct proc_ops goodix_report_rate_ops = {
++	.proc_read = goodix_report_rate_read,
++	.proc_write = goodix_report_rate_write,
++	.proc_lseek = default_llseek,
++};
++
++static ssize_t goodix_hfr_read(struct file *file, char __user *buf,
++			       size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++
++	return goodix_param_read(file, buf, count, pos,
++				 READ_ONCE(cd->high_report_rate) ? 1 : 0);
++}
++
++static ssize_t goodix_hfr_write(struct file *file, const char __user *buf,
++				size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val, ret;
++
++	ret = goodix_parse_proc_int(buf, count, &val);
++	if (ret || val < 0 || val > 1)
++		return ret ? ret : -EINVAL;
++	ret = goodix_apply_report_rate(cd, val);
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct proc_ops goodix_hfr_ops = {
++	.proc_read = goodix_hfr_read,
++	.proc_write = goodix_hfr_write,
++	.proc_lseek = default_llseek,
++};
++
++static ssize_t goodix_charger_mode_read(struct file *file, char __user *buf,
++					size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val;
++
++	mutex_lock(&cd->game.lock);
++	val = cd->game.charger_mode;
++	mutex_unlock(&cd->game.lock);
++	return goodix_param_read(file, buf, count, pos, val);
++}
++
++static ssize_t goodix_charger_mode_write(struct file *file,
++					 const char __user *buf,
++					 size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int val, ret;
++
++	ret = goodix_parse_proc_int(buf, count, &val);
++	if (ret || val < 0 || val > 1)
++		return ret ? ret : -EINVAL;
++	mutex_lock(&cd->game.lock);
++	ret = goodix_charger_apply(cd, val);
++	mutex_unlock(&cd->game.lock);
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct proc_ops goodix_charger_mode_ops = {
++	.proc_read = goodix_charger_mode_read,
++	.proc_write = goodix_charger_mode_write,
++	.proc_lseek = default_llseek,
++};
++
++static ssize_t goodix_tp_fw_update_read(struct file *file, char __user *buf,
++					size_t count, loff_t *pos)
++{
++	struct goodix_ts_core *cd = pde_data(file_inode(file));
++	int updating;
++
++	mutex_lock(&cd->game.lock);
++	updating = cd->game.updating ? 1 : 0;
++	mutex_unlock(&cd->game.lock);
++	return goodix_param_read(file, buf, count, pos, updating);
++}
++
++static const struct proc_ops goodix_tp_fw_update_ops = {
++	.proc_read = goodix_tp_fw_update_read,
++	.proc_lseek = default_llseek,
++};
++
+ static void goodix_game_init(struct goodix_ts_core *cd)
+ {
+ 	struct device_node *np = cd->bus->dev->of_node;
+@@ -706,24 +1048,51 @@ static void goodix_game_init(struct goodix_ts_core *cd)
+ 	     strcmp(b->cfg_bin_name, "goodix_cfg_group_TM_Second.bin")))
+ 		return;
+ 
++	mutex_lock(&cd->game.lock);
++	cd->game.edge_limit = 2;
++	cd->game.limit_enable = 1;
++	cd->game.smooth_level = 2;
++	cd->game.sensitive_level = 2;
++	mutex_unlock(&cd->game.lock);
++
+ 	dir = proc_mkdir("touchpanel", NULL);
+ 	if (!dir)
+ 		return;
+ 	{
+-		struct proc_dir_entry *g_ent, *d_ent, *dt_ent, *fp_ent;
+-
+-		g_ent = proc_create_data("game_switch_enable", 0660, dir, &goodix_game_ops, cd);
+-		d_ent = proc_create_data("oplus_tp_direction", 0660, dir, &goodix_direction_ops, cd);
+-		dt_ent = proc_create_data("double_tap_enable", 0660, dir, &goodix_double_tap_ops, cd);
+-		fp_ent = proc_create_data("fp_enable", 0660, dir, &goodix_fp_ops, cd);
+-		if (!g_ent || !d_ent || !dt_ent || !fp_ent) {
+-			proc_remove(dir);
+-			return;
++		static const struct {
++			const char *name;
++			umode_t mode;
++			const struct proc_ops *ops;
++			bool sys_rw;
++		} entries[] = {
++			{ "game_switch_enable", 0660, &goodix_game_ops, true },
++			{ "oplus_tp_direction", 0660, &goodix_direction_ops, true },
++			{ "double_tap_enable", 0660, &goodix_double_tap_ops, true },
++			{ "fp_enable", 0660, &goodix_fp_ops, true },
++			{ "edge_limit", 0660, &goodix_edge_limit_ops, true },
++			{ "oplus_tp_limit_enable", 0660, &goodix_limit_en_ops, true },
++			{ "smooth_level", 0660, &goodix_smooth_ops, true },
++			{ "sensitive_level", 0660, &goodix_sensitive_ops, true },
++			{ "report_rate", 0660, &goodix_report_rate_ops, true },
++			{ "high_frame_rate", 0660, &goodix_hfr_ops, true },
++			{ "charger_mode", 0660, &goodix_charger_mode_ops, true },
++			{ "tp_fw_update", 0444, &goodix_tp_fw_update_ops, false },
++		};
++		size_t i;
++
++		for (i = 0; i < ARRAY_SIZE(entries); i++) {
++			struct proc_dir_entry *ent;
++
++			ent = proc_create_data(entries[i].name, entries[i].mode,
++					       dir, entries[i].ops, cd);
++			if (!ent) {
++				proc_remove(dir);
++				return;
++			}
++			if (entries[i].sys_rw)
++				proc_set_user(ent, GLOBAL_ROOT_UID,
++					      KGIDT_INIT(1000));
+ 		}
+-		proc_set_user(g_ent, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+-		proc_set_user(d_ent, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+-		proc_set_user(dt_ent, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+-		proc_set_user(fp_ent, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+ 	}
+ 	mutex_lock(&cd->game.lock);
+ 	cd->game.dir = dir;
+@@ -738,6 +1107,7 @@ static void goodix_game_exit(struct goodix_ts_core *cd)
+ 	dir = cd->game.dir;
+ 	cd->game.dir = NULL;
+ 	cd->game.configured = false;
++	cd->game.charger_configured = false;
+ 	mutex_unlock(&cd->game.lock);
+ 	proc_remove(dir);
+ }
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+index 0f91168..f229eaa 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+@@ -518,7 +518,13 @@ struct goodix_game_state {
+ 	int direction;
+ 	int double_tap_enable;
+ 	int fp_enable;
++	int edge_limit;
++	int limit_enable;
++	int smooth_level;
++	int sensitive_level;
++	int charger_mode;
+ 	bool configured;
++	bool charger_configured;
+ 	bool paused;
+ 	bool updating;
+ };

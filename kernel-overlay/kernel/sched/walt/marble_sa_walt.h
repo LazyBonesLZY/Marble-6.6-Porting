@@ -32,19 +32,40 @@ static bool msa_wake_idle(struct task_struct *p)
 	/* App hints are local to foreground/audio groups and never create MVP. */
 	if (READ_ONCE(marble_sa.audio_enable) &&
 	    task_util(p) <= READ_ONCE(marble_sa.audio_threshold) &&
-	    ((im & MSA_AUDIO) || ((READ_ONCE(wts->sa_app_im) & MSA_AUDIO) &&
-	     (top || msa_group(p, &marble_sa.audio)))))
+	    ((im & MSA_IM_AUDIO) || ((READ_ONCE(wts->sa_app_im) & MSA_IM_AUDIO) &&
+	     (top || msa_group(p, &marble_sa.audio))))) {
+		marble_sa_im_hit(MSA_IM_HIT_AUDIO);
 		return true;
-	if (top && (READ_ONCE(wts->sa_app_ux) & MSA_TYPES))
+	}
+	if (top && (READ_ONCE(wts->sa_app_ux) & MSA_TYPES)) {
+		marble_sa_im_hit(MSA_IM_HIT_APP_UX);
 		return true;
-	if ((scene & MSA_CAMERA) && ((ux & MSA_LISTPICK) || (im & BIT(5))))
+	}
+	if ((scene & MSA_CAMERA) && ((ux & MSA_LISTPICK) || (im & MSA_IM_CAMERA_HAL))) {
+		/* Honor donor IM_FLAG_AUDIO_CAMERA_HAL suppression when audio is active. */
+		if ((im & MSA_IM_AUDIO_CAMERA_HAL) && READ_ONCE(marble_sa.audio_status)) {
+			marble_sa_im_hit(MSA_IM_HIT_CAM_SUPPRESSED);
+			return false;
+		}
+		marble_sa_im_hit(MSA_IM_HIT_CAMERA);
 		return true;
+	}
 	if ((scene & (MSA_ANIM | MSA_ANIM_START | MSA_SLIDE | MSA_LAUNCHER_SI)) &&
-	    (im & (BIT(1) | BIT(3) | BIT(8) | BIT(18))))
+	    ((im & (MSA_IM_SF | MSA_IM_RENDERENGINE | MSA_IM_LAUNCHER | MSA_IM_RENDER_THREAD)) ||
+	     (top && (im & MSA_IM_HWBINDER)))) {
+		marble_sa_im_hit((im & MSA_IM_HWBINDER) ? MSA_IM_HIT_HWBINDER : MSA_IM_HIT_ANIM);
 		return true;
+	}
 	if (top && (scene & (MSA_LAUNCH | MSA_INPUT)) &&
-	    ((ux & (MSA_HEAVY | MSA_ANIMATOR)) || (im & (BIT(4) | BIT(18)))))
+	    ((ux & (MSA_HEAVY | MSA_ANIMATOR)) ||
+	     (im & (MSA_IM_WEBVIEW | MSA_IM_RENDER_THREAD | MSA_IM_SF | MSA_IM_RENDERENGINE)))) {
+		marble_sa_im_hit(MSA_IM_HIT_INPUT);
 		return true;
+	}
+	if ((scene & MSA_INPUT) && (im & (MSA_IM_WEBVIEW | MSA_IM_RENDER_THREAD))) {
+		marble_sa_im_hit(MSA_IM_HIT_INPUT);
+		return true;
+	}
 	return (ux & (MSA_LIGHT | MSA_ANIMATOR)) ||
 	       ((ux & MSA_TYPES) && (ux >> 24) >= 5);
 }

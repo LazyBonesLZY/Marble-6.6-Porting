@@ -24,6 +24,20 @@ struct rq;
 #define MSA_PRIO	GENMASK(31, 24)
 #define MSA_PRIO_MAX	10U
 #define MSA_AUDIO	BIT(6)
+/* Donor enum IM_FLAG_TYPE bit positions */
+#define MSA_IM_SF		BIT(1)
+#define MSA_IM_RENDERENGINE	BIT(3)
+#define MSA_IM_WEBVIEW		BIT(4)
+#define MSA_IM_CAMERA_HAL	BIT(5)
+#define MSA_IM_AUDIO		BIT(6)
+#define MSA_IM_HWBINDER		BIT(7)
+#define MSA_IM_LAUNCHER		BIT(8)
+#define MSA_IM_SYSTEMSERVER	BIT(12)
+#define MSA_IM_MIDASD		BIT(13)
+#define MSA_IM_AUDIO_CAMERA_HAL	BIT(14)
+#define MSA_IM_AFFINITY_THREAD	BIT(15)
+#define MSA_IM_RENDER_THREAD	BIT(18)
+
 #define MSA_LAUNCH	BIT(0)
 #define MSA_SLIDE	BIT(1)
 #define MSA_CAMERA	BIT(2)
@@ -281,6 +295,49 @@ void marble_sa_set_abnormal_flag(struct task_struct *p, u8 flags);
 void marble_sa_clear_all_abnormal(void);
 void marble_sa_frame_hint(struct task_struct *p, u64 deadline_ns, bool rescue);
 void marble_sa_game_hint(struct task_struct *p, u64 deadline_ns, bool rescue);
+enum msa_ux_tl_cls {
+	MSA_TL_LIGHT = 0,
+	MSA_TL_HEAVY,
+	MSA_TL_ANIMATOR,
+	MSA_TL_LISTPICK,
+	MSA_TL_SWIFT,
+	MSA_TL_DDL,
+	MSA_TL_MAX,
+};
+
+enum msa_im_hit_cat {
+	MSA_IM_HIT_CAMERA = 0,
+	MSA_IM_HIT_INPUT,
+	MSA_IM_HIT_ANIM,
+	MSA_IM_HIT_AUDIO,
+	MSA_IM_HIT_HWBINDER,
+	MSA_IM_HIT_CAM_SUPPRESSED,
+	MSA_IM_HIT_APP_UX,
+	MSA_IM_HIT_MAX,
+};
+
+struct marble_ux_tl_snap {
+	u64 enqueues[MSA_TL_MAX];
+	u64 dequeues[MSA_TL_MAX];
+	u64 ticks[MSA_TL_MAX];
+	u64 runtime_ns[MSA_TL_MAX];
+	u64 vruntime_credit_ns[MSA_TL_MAX];
+	u64 im_hits[MSA_IM_HIT_MAX];
+	bool enabled;
+};
+
+void marble_sa_read_ux_tl(struct marble_ux_tl_snap *out);
+void marble_sa_reset_ux_tl(void);
+void marble_sa_set_ux_tl_enabled(bool en);
+bool marble_sa_ux_tl_enabled(void);
+void marble_sa_im_hit(enum msa_im_hit_cat cat);
+
+/* Integration exports between oplus_bsp_frame_boost.ko and oplus_bsp_uad.ko */
+int fbg_ua_get_util_info(unsigned long *prev, unsigned long *curr);
+int fbg_ua_notify_status(int status);
+int cfbt_register_cx_voter(int (*fn)(int enable, int period_ms));
+void cfbt_unregister_cx_voter(int (*fn)(int enable, int period_ms));
+
 struct proc_dir_entry *marble_sa_proc_root(void);
 
 int walt_register_fbg_ops(const struct marble_fbg_ops *ops);

@@ -89,6 +89,7 @@ static int game_bind(int nr, bool thread)
 	game_rt_task_on_bind(owner ? pid_vnr(owner) : 0, render ? pid_vnr(render) : 0);
 	game_cpu_load_on_bind(owner ? pid_vnr(owner) : 0);
 	game_yield_rwsem_on_bind(owner ? pid_vnr(owner) : 0);
+	game_frame_detect_on_bind(owner ? pid_vnr(owner) : 0, render ? pid_vnr(render) : 0);
 	return 0;
 }
 
@@ -149,6 +150,7 @@ static int game_frame(int type, struct frame_event *event, bool missed)
 		}
 		game_cpu_load_on_frame(period);
 		game_yield_on_frame(period);
+		game_frame_detect_on_frame(now, period, late);
 		marble_game_qos_event(settings[ED] ? NSEC_PER_SEC / settings[ED_FPS] : period,
 				      settings[ED] && late);
 		mod_delayed_work(system_wq, &expiry, nsecs_to_jiffies(period) + 1);
@@ -331,6 +333,7 @@ static void game_cleanup(void)
 	mutex_lock(&game_lock);
 	ready = false;
 	mutex_unlock(&game_lock);
+	game_frame_detect_exit();
 	game_yield_rwsem_exit();
 	game_cpu_load_exit();
 	game_rt_task_exit();
@@ -378,10 +381,15 @@ static int __init game_init(void)
 	ret = game_yield_rwsem_init(root);
 	if (ret)
 		goto fail_cl;
+	ret = game_frame_detect_init(root);
+	if (ret)
+		goto fail_yr;
 	mutex_lock(&game_lock);
 	ready = true;
 	mutex_unlock(&game_lock);
 	return 0;
+fail_yr:
+	game_yield_rwsem_exit();
 fail_cl:
 	game_cpu_load_exit();
 fail_rt:

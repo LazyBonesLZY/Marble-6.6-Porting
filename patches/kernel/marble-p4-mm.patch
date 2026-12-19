@@ -1,0 +1,160 @@
+diff --git a/mm/Kconfig b/mm/Kconfig
+index f10c335..ea6c811 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1386,4 +1386,33 @@ config OPLUS_FEATURE_PROACTIVE_COMPACT
+ 	  Exposes /proc/oplus_mem/fragmentation_index and dynamically tunes
+ 	  proactive compaction watermarks via vendor hooks.
+ 
++config OPLUS_FEATURE_ASYNC_RECLAIM
++	tristate "Marble ColorOS async reclaim (kshrink_lruvecd, kshrink_slabd, pcppages_opt)"
++	depends on ANDROID_VENDOR_HOOKS && PROC_FS && SWAP && MEMCG
++	help
++	  Provides async folio trylock reclaim, async slab shrinking, and
++	  selective order-0 PCP drain bypass via native 6.6 vendor hooks.
++
++config OPLUS_FEATURE_MEMLOAD_OPT
++	tristate "Marble ColorOS memload_opt (look_around, mapped_protect, mglru_opt)"
++	depends on ANDROID_VENDOR_HOOKS && PROC_FS && SWAP
++	help
++	  Provides look_around, multi-mapped/foreground folio protection, and
++	  native 6.6 MGLRU activation tuning without kallsyms or kprobes.
++
++config OPLUS_FEATURE_BOOST_POOL
++	tristate "Marble ColorOS DMA-BUF and CMA camera/display boost page pool"
++	depends on ANDROID_VENDOR_HOOKS && PROC_FS && CMA
++	help
++	  Maintains order-8/4/0 DMA-BUF recycle pools and a bounded non-secure
++	  CMA block cache exposed under /proc/boost_pool/.
++
++config OPLUS_FEATURE_MM_RECLAIM_EXT
++	tristate "Marble ColorOS dynamic_readahead, process_reclaim, sigkill_diagnosis, zram_opt"
++	depends on ANDROID_VENDOR_HOOKS && PROC_FS && SWAP
++	help
++	  Provides UX/foreground-aware readahead tuning, /proc/process_reclaim
++	  extent scanning, /proc/oplus_mem/sigkill_reason, and 6.6-compatible
++	  ZRAM swappiness/throttle/wmark hooks alongside stock zram.ko.
++
+ endmenu
+diff --git a/mm/Makefile b/mm/Makefile
+index 467dc79..44e1e90 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -149,3 +149,4 @@ obj-$(CONFIG_HAVE_BOOTMEM_INFO_NODE) += bootmem_info.o
+ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
+ obj-y += oplus_mm/
++obj-y += oplus_mm_ext/
+diff --git a/mm/oplus_reclaim.h b/mm/oplus_reclaim.h
+index 24a8867..c78dc59 100644
+--- a/mm/oplus_reclaim.h
++++ b/mm/oplus_reclaim.h
+@@ -6,6 +6,7 @@
+ 
+ extern int sysctl_marble_kswapd_swappiness;
+ extern int oplus_direct_swappiness;
++void __lru_cache_activate_folio(struct folio *folio);
+ 
+ #if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
+ extern unsigned int oplus_fault_around;
+diff --git a/mm/oplus_reclaim.c b/mm/oplus_reclaim.c
+index d897cff..d10ade5 100644
+--- a/mm/oplus_reclaim.c
++++ b/mm/oplus_reclaim.c
+@@ -56,9 +56,11 @@ bool oplus_background_task(struct task_struct *task, unsigned int min_adj)
+ #endif
+ 	return !protected;
+ }
++EXPORT_SYMBOL_GPL(oplus_background_task);
+ 
+ /* 0 disables speculative PTEs; 1 inherits the native/debugfs window. */
+ unsigned int oplus_fault_around __read_mostly = 1;
++EXPORT_SYMBOL_GPL(oplus_fault_around);
+ 
+ static int fault_around_show(struct seq_file *m, void *v)
+ {
+@@ -78,6 +80,7 @@ static int fault_around_set(char *str)
+ }
+ 
+ unsigned int oplus_background_ra_pages __read_mostly;
++EXPORT_SYMBOL_GPL(oplus_background_ra_pages);
+ 
+ static int background_ra_show(struct seq_file *m, void *v)
+ {
+@@ -97,6 +100,7 @@ static int background_ra_set(char *str)
+ 
+ #ifdef CONFIG_ADVISE_SYSCALLS
+ unsigned int oplus_process_reclaim_min_adj __read_mostly;
++EXPORT_SYMBOL_GPL(oplus_process_reclaim_min_adj);
+ 
+ static int reclaim_adj_show(struct seq_file *m, void *v)
+ {
+@@ -153,6 +157,7 @@ int oplus_kswapd_swappiness(int base)
+ 	}
+ 	return base;
+ }
++EXPORT_SYMBOL_GPL(oplus_kswapd_swappiness);
+ 
+ static int dynamic_show(struct seq_file *m, void *v)
+ {
+diff --git a/mm/swap.c b/mm/swap.c
+index 11d03bd..273aee2 100644
+--- a/mm/swap.c
++++ b/mm/swap.c
+@@ -39,6 +39,7 @@
+ #include <linux/buffer_head.h>
+ 
+ #include "internal.h"
++#include "oplus_reclaim.h"
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/pagemap.h>
+@@ -384,8 +385,9 @@ void folio_activate(struct folio *folio)
+ 	}
+ }
+ #endif
++EXPORT_SYMBOL_GPL(folio_activate);
+ 
+-static void __lru_cache_activate_folio(struct folio *folio)
++void __lru_cache_activate_folio(struct folio *folio)
+ {
+ 	struct folio_batch *fbatch;
+ 	int i;
+@@ -414,6 +416,7 @@ static void __lru_cache_activate_folio(struct folio *folio)
+ 
+ 	local_unlock(&cpu_fbatches.lock);
+ }
++EXPORT_SYMBOL_GPL(__lru_cache_activate_folio);
+ 
+ #ifdef CONFIG_LRU_GEN
+ static void folio_inc_refs(struct folio *folio)
+@@ -730,6 +733,7 @@ void deactivate_file_folio(struct folio *folio)
+ 	folio_batch_add_and_move(fbatch, folio, lru_deactivate_file_fn);
+ 	local_unlock(&cpu_fbatches.lock);
+ }
++EXPORT_SYMBOL_GPL(deactivate_file_folio);
+ 
+ /*
+  * folio_deactivate - deactivate a folio
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index 40f1b96..c7afbf5 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -221,7 +221,9 @@ int vm_swappiness = 60;
+ 
+ /* Zero inherits the existing swappiness for every reclaim context. */
+ int sysctl_marble_kswapd_swappiness __read_mostly;
++EXPORT_SYMBOL_GPL(sysctl_marble_kswapd_swappiness);
+ int oplus_direct_swappiness __read_mostly;
++EXPORT_SYMBOL_GPL(oplus_direct_swappiness);
+ static int sysctl_marble_reclaim_file_trylock __read_mostly;
+ 
+ LIST_HEAD(shrinker_list);
+@@ -3623,6 +3625,7 @@ DEFINE_STATIC_KEY_ARRAY_TRUE(lru_gen_caps, NR_LRU_GEN_CAPS);
+ DEFINE_STATIC_KEY_ARRAY_FALSE(lru_gen_caps, NR_LRU_GEN_CAPS);
+ #define get_cap(cap)	static_branch_unlikely(&lru_gen_caps[cap])
+ #endif
++EXPORT_SYMBOL_GPL(lru_gen_caps);
+ 
+ static bool should_walk_mmu(void)
+ {

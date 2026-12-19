@@ -1,0 +1,60 @@
+--- a/kernel/Kconfig.freezer
++++ b/kernel/Kconfig.freezer
+@@ -1,3 +1,37 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ config FREEZER
+ 	def_bool PM_SLEEP || CGROUP_FREEZER
++
++config OPLUS_BSP_POWER_MONITOR
++	tristate "OPlus standby power monitor stack"
++	depends on PM_SLEEP && TRACEPOINTS && NET && QCOM_SMEM
++	help
++	  Provides /proc/oplus_lpm/{oplus_alarmtimer_hook_on,oplus_timer_stats,
++	  oplus_irq_hook_on,oplus_netlink_hook_on}, /proc/subsys_sleepmon/*,
++	  /proc/oplus_power/top_process, power_diag sysfs knobs, and the
++	  standby_netlink Generic Netlink family.
++
++config OPLUS_BSP_THEIA
++	tristate "OPlus Theia screen, powerkey, input and SF freeze monitor"
++	depends on INPUT && NET && QCOM_PANEL_EVENT_NOTIFIER
++	help
++	  Provides black/bright screen, powerkey, input, and SurfaceFlinger
++	  freeze monitoring via /proc/{blackSwitch,brightSwitch,pwkMonitorParam,
++	  theiaPwkReport}, /proc/theia/*, /dev/theia_screen_monitor, and the
++	  theia_monitor Generic Netlink family.
++
++config OPLUS_BSP_DFR_STABILITY
++	tristate "OPlus DFR stability, phoenix, shutdown detect and genl keventupload"
++	depends on NET && DETECT_HUNG_TASK && ANDROID_VENDOR_HOOKS && TRACEPOINTS
++	help
++	  Provides hung_task_enhance, /proc/fdleak_detect, oplus_stability_helper
++	  (oplus_frk_nl genl), /proc/{phoenix,opbootfrom,bootprof},
++	  /proc/shutdown_detect, and Generic Netlink oplus_kevent upload
++	  without any rootguard/secureguard components.
++
++config OPLUS_BSP_FMONITOR
++	tristate "OPlus storage file monitor"
++	depends on F2FS_FS && TRACEPOINTS
++	help
++	  Provides /proc/oplus_storage/file_monitor/{path_filter,remove_event,
++	  unlink_switch} backed by the native f2fs_unlink_enter tracepoint.
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -49,6 +49,7 @@
+ obj-y += sched/
+ obj-y += locking/
+ obj-y += power/
++obj-y += oplus_dfr_power/
+ obj-y += printk/
+ obj-y += irq/
+ obj-y += rcu/
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -61,6 +61,7 @@
+ static DECLARE_SWAIT_QUEUE_HEAD(s2idle_wait_head);
+ 
+ enum s2idle_states __read_mostly s2idle_state;
++EXPORT_SYMBOL_GPL(s2idle_state);
+ static DEFINE_RAW_SPINLOCK(s2idle_lock);
+ 
+ /**

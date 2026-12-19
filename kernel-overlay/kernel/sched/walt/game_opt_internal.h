@@ -29,4 +29,11 @@ void game_yield_rwsem_exit(void);
 void game_yield_rwsem_on_bind(pid_t game_tgid);
 void game_yield_on_frame(u64 period_ns);
 
+/* frame_detect.c */
+int game_frame_detect_init(struct proc_dir_entry *root);
+void game_frame_detect_exit(void);
+void game_frame_detect_on_bind(pid_t game_tgid, pid_t render_tid);
+void game_frame_detect_on_frame(u64 now_ns, u64 period_ns, bool late);
+void game_frame_detect_reset(void);
+
 #endif /* _MARBLE_GAME_OPT_INTERNAL_H */

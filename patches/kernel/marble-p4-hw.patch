@@ -1,0 +1,1162 @@
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index 620a20b..7304c18 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -245,6 +245,8 @@ source "drivers/cdx/Kconfig"
+ 
+ source "drivers/mihw/Kconfig"
+ 
++source "drivers/oplus_hw/Kconfig"
++
+ source "drivers/kernelsu/Kconfig"
+ 
+ endmenu
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 6d374ee..1f7ba5a 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -201,4 +201,5 @@ obj-$(CONFIG_CDX_BUS)		+= cdx/
+ obj-$(CONFIG_S390)		+= s390/
+ 
+ obj-$(CONFIG_MI_DCVS_ARBI)	+= mihw/
++obj-y				+= oplus_hw/
+ obj-$(CONFIG_KSU)		+= kernelsu/
+diff --git a/drivers/input/misc/aw8622x_haptic/aw8622x.c b/drivers/input/misc/aw8622x_haptic/aw8622x.c
+index 33716e0..cc13c81 100644
+--- a/drivers/input/misc/aw8622x_haptic/aw8622x.c
++++ b/drivers/input/misc/aw8622x_haptic/aw8622x.c
+@@ -4306,3 +4306,107 @@ void aw8622x_haptics_set_gain(struct input_dev *dev, u16 gain)
+ 	aw8622x->new_gain = gain;
+ 	queue_work(aw8622x->work_queue, &aw8622x->set_gain_work);
+ }
++
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++int aw8622x_bridge_read_param(void *ctx, enum marble_haptic_param param, int *val)
++{
++	struct aw8622x *aw8622x = ctx;
++	unsigned char reg = 0;
++
++	if (!aw8622x || !val)
++		return -EINVAL;
++
++	switch (param) {
++	case MARBLE_HAPTIC_VMAX:
++		*val = aw8622x->vmax;
++		return 0;
++	case MARBLE_HAPTIC_GAIN:
++		aw8622x_i2c_read(aw8622x, AW8622X_REG_PLAYCFG2, &reg);
++		*val = reg;
++		return 0;
++	case MARBLE_HAPTIC_F0:
++		mutex_lock(&aw8622x->lock);
++		aw8622x_i2c_write_bits(aw8622x, AW8622X_REG_SYSCTRL7,
++				       AW8622X_BIT_SYSCTRL7_D2S_GAIN_MASK,
++				       AW8622X_BIT_SYSCTRL7_D2S_GAIN_40);
++		aw8622x_i2c_read(aw8622x, AW8622X_REG_TRIMCFG3, &reg);
++		aw8622x_haptic_upload_lra(aw8622x, AW8622X_WRITE_ZERO);
++		aw8622x_haptic_cont_get_f0(aw8622x);
++		aw8622x_i2c_write(aw8622x, AW8622X_REG_TRIMCFG3, reg);
++		aw8622x_i2c_write_bits(aw8622x, AW8622X_REG_SYSCTRL7,
++				       AW8622X_BIT_SYSCTRL7_D2S_GAIN_MASK,
++				       aw8622x->dts_info.d2s_gain);
++		*val = (int)aw8622x->f0;
++		mutex_unlock(&aw8622x->lock);
++		return 0;
++	case MARBLE_HAPTIC_RTP:
++		*val = (int)aw8622x->rtp_cnt;
++		return 0;
++	case MARBLE_HAPTIC_INDEX:
++		aw8622x_i2c_read(aw8622x, AW8622X_REG_WAVCFG1, &reg);
++		aw8622x->index = reg;
++		*val = aw8622x->index;
++		return 0;
++	case MARBLE_HAPTIC_ACTIVATE_MODE:
++		*val = aw8622x->activate_mode;
++		return 0;
++	case MARBLE_HAPTIC_LRA_RESISTANCE:
++		aw8622x_haptic_get_lra_resistance(aw8622x);
++		*val = (int)aw8622x->lra;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++int aw8622x_bridge_write_param(void *ctx, enum marble_haptic_param param,
++			       unsigned int val)
++{
++	struct aw8622x *aw8622x = ctx;
++
++	if (!aw8622x)
++		return -EINVAL;
++
++	switch (param) {
++	case MARBLE_HAPTIC_VMAX:
++		return -EOPNOTSUPP;
++	case MARBLE_HAPTIC_GAIN:
++		if (val > 0x80)
++			val = 0x80;
++		mutex_lock(&aw8622x->lock);
++		aw8622x->gain = val;
++		aw8622x_haptic_set_gain(aw8622x, aw8622x->gain);
++		mutex_unlock(&aw8622x->lock);
++		return 0;
++	case MARBLE_HAPTIC_RTP:
++		if (val >= (sizeof(aw8622x_rtp_name) / AW8622X_RTP_NAME_MAX))
++			return -EINVAL;
++		mutex_lock(&aw8622x->lock);
++		aw8622x_haptic_stop(aw8622x);
++		aw8622x_haptic_set_rtp_aei(aw8622x, false);
++		aw8622x_interrupt_clear(aw8622x);
++		aw8622x->rtp_file_num = val;
++		if (val)
++			schedule_work(&aw8622x->rtp_work);
++		mutex_unlock(&aw8622x->lock);
++		return 0;
++	case MARBLE_HAPTIC_INDEX:
++		if (val > 0xff)
++			return -EINVAL;
++		mutex_lock(&aw8622x->lock);
++		aw8622x->index = (int)val;
++		aw8622x_haptic_set_repeat_wav_seq(aw8622x, aw8622x->index);
++		mutex_unlock(&aw8622x->lock);
++		return 0;
++	case MARBLE_HAPTIC_ACTIVATE_MODE:
++		if (val > 0xff)
++			return -EINVAL;
++		mutex_lock(&aw8622x->lock);
++		aw8622x->activate_mode = (unsigned char)val;
++		mutex_unlock(&aw8622x->lock);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++#endif
+diff --git a/drivers/input/misc/aw8622x_haptic/aw8622x.h b/drivers/input/misc/aw8622x_haptic/aw8622x.h
+index 5efc79b..e376fa6 100644
+--- a/drivers/input/misc/aw8622x_haptic/aw8622x.h
++++ b/drivers/input/misc/aw8622x_haptic/aw8622x.h
+@@ -355,5 +355,11 @@ extern int aw8622x_haptics_upload_effect(struct input_dev *dev,
+ 					 struct ff_effect *effect,
+ 					 struct ff_effect *old);
+ extern void aw8622x_haptics_set_gain_work_routine(struct work_struct *work);
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++#include <linux/marble_hw_bridge.h>
++int aw8622x_bridge_read_param(void *ctx, enum marble_haptic_param param, int *val);
++int aw8622x_bridge_write_param(void *ctx, enum marble_haptic_param param,
++			       unsigned int val);
++#endif
+ 
+ #endif
+diff --git a/drivers/input/misc/aw8622x_haptic/aw8624.c b/drivers/input/misc/aw8622x_haptic/aw8624.c
+index 9aec223..486acef 100644
+--- a/drivers/input/misc/aw8622x_haptic/aw8624.c
++++ b/drivers/input/misc/aw8622x_haptic/aw8624.c
+@@ -4264,3 +4264,98 @@ int aw8624_haptic_init(struct aw8624 *aw8624)
+ 	mutex_unlock(&aw8624->lock);
+ 	return ret;
+ }
++
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++int aw8624_bridge_read_param(void *ctx, enum marble_haptic_param param, int *val)
++{
++	struct aw8624 *aw8624 = ctx;
++	unsigned char reg = 0;
++
++	if (!aw8624 || !val)
++		return -EINVAL;
++
++	switch (param) {
++	case MARBLE_HAPTIC_VMAX:
++		*val = aw8624->vmax;
++		return 0;
++	case MARBLE_HAPTIC_GAIN:
++		*val = aw8624->level;
++		return 0;
++	case MARBLE_HAPTIC_F0:
++		mutex_lock(&aw8624->lock);
++		aw8624->f0_cali_flag = AW8624_HAPTIC_LRA_F0;
++		aw8624_haptic_upload_lra(aw8624, NORMAL_CALI);
++		aw8624_haptic_get_f0(aw8624);
++		*val = (int)aw8624->f0;
++		mutex_unlock(&aw8624->lock);
++		return 0;
++	case MARBLE_HAPTIC_RTP:
++		*val = (int)aw8624->rtp_cnt;
++		return 0;
++	case MARBLE_HAPTIC_INDEX:
++		aw8624_i2c_read(aw8624, AW8624_REG_WAVSEQ1, &reg);
++		aw8624->index = reg;
++		*val = aw8624->index;
++		return 0;
++	case MARBLE_HAPTIC_ACTIVATE_MODE:
++		*val = aw8624->activate_mode;
++		return 0;
++	case MARBLE_HAPTIC_LRA_RESISTANCE:
++		*val = (int)aw8624_lra_resistance_detector(aw8624);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++int aw8624_bridge_write_param(void *ctx, enum marble_haptic_param param,
++			      unsigned int val)
++{
++	struct aw8624 *aw8624 = ctx;
++
++	if (!aw8624)
++		return -EINVAL;
++
++	switch (param) {
++	case MARBLE_HAPTIC_VMAX:
++		return -EOPNOTSUPP;
++	case MARBLE_HAPTIC_GAIN:
++		if (val > 0x80)
++			val = 0x80;
++		mutex_lock(&aw8624->lock);
++		aw8624->level = val;
++		aw8624_haptic_set_gain(aw8624, aw8624->level);
++		mutex_unlock(&aw8624->lock);
++		return 0;
++	case MARBLE_HAPTIC_RTP:
++		if (val >= (sizeof(aw8624_rtp_name) / AW8624_RTP_NAME_MAX))
++			return -EINVAL;
++		mutex_lock(&aw8624->lock);
++		aw8624_haptic_stop(aw8624);
++		aw8624_haptic_set_rtp_aei(aw8624, false);
++		aw8624_interrupt_clear(aw8624);
++		aw8624->rtp_file_num = val;
++		if (val)
++			queue_work(aw8624->work_queue, &aw8624->rtp_work);
++		mutex_unlock(&aw8624->lock);
++		return 0;
++	case MARBLE_HAPTIC_INDEX:
++		if (val > 0xff)
++			return -EINVAL;
++		mutex_lock(&aw8624->lock);
++		aw8624->index = (int)val;
++		aw8624_haptic_set_repeat_wav_seq(aw8624, aw8624->index);
++		mutex_unlock(&aw8624->lock);
++		return 0;
++	case MARBLE_HAPTIC_ACTIVATE_MODE:
++		if (val > 0xff)
++			return -EINVAL;
++		mutex_lock(&aw8624->lock);
++		aw8624->activate_mode = (unsigned char)val;
++		mutex_unlock(&aw8624->lock);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++#endif
+diff --git a/drivers/input/misc/aw8622x_haptic/aw8624.h b/drivers/input/misc/aw8622x_haptic/aw8624.h
+index 2290df0..75fc21b 100644
+--- a/drivers/input/misc/aw8622x_haptic/aw8624.h
++++ b/drivers/input/misc/aw8622x_haptic/aw8624.h
+@@ -375,5 +375,11 @@ extern int aw8624_ram_init(struct aw8624 *aw8624);
+ extern void aw8624_haptics_set_gain(struct input_dev *dev, u16 gain);
+ extern irqreturn_t aw8624_irq(int irq, void *data);
+ extern struct attribute_group aw8624_vibrator_attribute_group;
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++#include <linux/marble_hw_bridge.h>
++int aw8624_bridge_read_param(void *ctx, enum marble_haptic_param param, int *val);
++int aw8624_bridge_write_param(void *ctx, enum marble_haptic_param param,
++			      unsigned int val);
++#endif
+ 
+ #endif
+diff --git a/drivers/input/misc/aw8622x_haptic/aw_haptic.c b/drivers/input/misc/aw8622x_haptic/aw_haptic.c
+index 1e723e9..cd145b9 100644
+--- a/drivers/input/misc/aw8622x_haptic/aw_haptic.c
++++ b/drivers/input/misc/aw8622x_haptic/aw_haptic.c
+@@ -23,6 +23,22 @@
+ #include "aw8624.h"
+ #include "aw8622x.h"
+ 
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++static struct marble_haptic_ops aw8624_bridge_ops = {
++	.name = "aw8624",
++	.owner = THIS_MODULE,
++	.read_param = aw8624_bridge_read_param,
++	.write_param = aw8624_bridge_write_param,
++};
++
++static struct marble_haptic_ops aw8622x_bridge_ops = {
++	.name = "aw8622x",
++	.owner = THIS_MODULE,
++	.read_param = aw8622x_bridge_read_param,
++	.write_param = aw8622x_bridge_write_param,
++};
++#endif
++
+ /******************************************************
+  *
+  * Marco
+@@ -504,6 +520,10 @@ static int awinic_i2c_probe(struct i2c_client *i2c)
+ 				"register input device failed, rc=%d\n", rc);
+ 			goto aw8624_destroy_ff;
+ 		}
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++		aw8624_bridge_ops.ctx = awinic->aw8624;
++		marble_haptic_register_ops(&aw8624_bridge_ops);
++#endif
+ 
+ 	} else if (awinic->name == AW86223 || awinic->name == AW86224_5) {
+ 		awinic->aw8622x = devm_kzalloc(
+@@ -615,6 +635,10 @@ static int awinic_i2c_probe(struct i2c_client *i2c)
+ 				   "register input device failed, rc=%d\n", rc);
+ 			goto aw8622x_destroy_ff;
+ 		}
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++		aw8622x_bridge_ops.ctx = awinic->aw8622x;
++		marble_haptic_register_ops(&aw8622x_bridge_ops);
++#endif
+ 	} else {
+ 		goto err_parse_dt;
+ 	}
+@@ -674,6 +698,10 @@ static void awinic_i2c_remove(struct i2c_client *i2c)
+ 
+ 	if (awinic->name == AW8624) {
+ 		aw_dev_err(&i2c->dev, "%s remove aw8624\n", __func__);
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++		marble_haptic_unregister_ops(&aw8624_bridge_ops);
++		aw8624_bridge_ops.ctx = NULL;
++#endif
+ 		sysfs_remove_group(&i2c->dev.kobj,
+ 				   &aw8624_vibrator_attribute_group);
+ 
+@@ -692,6 +720,10 @@ static void awinic_i2c_remove(struct i2c_client *i2c)
+ 		awinic->aw8624 = NULL;
+ 	} else if (awinic->name == AW86223 || awinic->name == AW86224_5) {
+ 		aw_dev_err(&i2c->dev, "%s remove aw8622x\n", __func__);
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++		marble_haptic_unregister_ops(&aw8622x_bridge_ops);
++		aw8622x_bridge_ops.ctx = NULL;
++#endif
+ 		cancel_delayed_work_sync(&awinic->aw8622x->ram_work);
+ 		cancel_work_sync(&awinic->aw8622x->haptic_audio.work);
+ 		hrtimer_cancel(&awinic->aw8622x->haptic_audio.timer);
+diff --git a/drivers/input/misc/aw86927_haptic/aw86927.c b/drivers/input/misc/aw86927_haptic/aw86927.c
+index a5e1546..a0fbf6e 100644
+--- a/drivers/input/misc/aw86927_haptic/aw86927.c
++++ b/drivers/input/misc/aw86927_haptic/aw86927.c
+@@ -4630,3 +4630,99 @@ void aw86927_haptics_set_gain(struct input_dev *dev, u16 gain)
+ 	aw86927->new_gain = gain;
+ 	queue_work(aw86927->work_queue, &aw86927->set_gain_work);
+ }
++
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++int aw86927_bridge_read_param(void *ctx, enum marble_haptic_param param, int *val)
++{
++	struct aw86927 *aw86927 = ctx;
++	unsigned char seq = 0;
++
++	if (!aw86927 || !val)
++		return -EINVAL;
++
++	switch (param) {
++	case MARBLE_HAPTIC_VMAX:
++		*val = aw86927->vmax;
++		return 0;
++	case MARBLE_HAPTIC_GAIN:
++		*val = aw86927->gain;
++		return 0;
++	case MARBLE_HAPTIC_F0:
++		mutex_lock(&aw86927->lock);
++		aw86927_haptic_upload_lra(aw86927, AW86927_WRITE_ZERO);
++		aw86927_haptic_cont_get_f0(aw86927);
++		*val = (int)aw86927->f0;
++		mutex_unlock(&aw86927->lock);
++		return 0;
++	case MARBLE_HAPTIC_RTP:
++		*val = (int)aw86927->rtp_cnt;
++		return 0;
++	case MARBLE_HAPTIC_INDEX:
++		aw86927_haptic_get_wav_seq(aw86927, 0x00, &seq);
++		aw86927->index = seq;
++		*val = aw86927->index;
++		return 0;
++	case MARBLE_HAPTIC_ACTIVATE_MODE:
++		*val = aw86927->activate_mode;
++		return 0;
++	case MARBLE_HAPTIC_LRA_RESISTANCE:
++		aw86927_haptic_get_lra_resistance(aw86927);
++		*val = (int)aw86927->lra;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++int aw86927_bridge_write_param(void *ctx, enum marble_haptic_param param,
++			       unsigned int val)
++{
++	struct aw86927 *aw86927 = ctx;
++
++	if (!aw86927)
++		return -EINVAL;
++
++	switch (param) {
++	case MARBLE_HAPTIC_VMAX:
++		mutex_lock(&aw86927->lock);
++		aw86927->vmax = (int)val;
++		aw86927_haptic_set_bst_vol(aw86927, aw86927->vmax);
++		mutex_unlock(&aw86927->lock);
++		return 0;
++	case MARBLE_HAPTIC_GAIN:
++		if (val > 0x80)
++			val = 0x80;
++		mutex_lock(&aw86927->lock);
++		aw86927->gain = (int)val;
++		aw86927_haptic_set_gain(aw86927, aw86927->gain);
++		mutex_unlock(&aw86927->lock);
++		return 0;
++	case MARBLE_HAPTIC_RTP:
++		mutex_lock(&aw86927->lock);
++		aw86927_haptic_stop(aw86927);
++		aw86927_haptic_set_rtp_aei(aw86927, false);
++		aw86927_interrupt_clear(aw86927);
++		if (val > 0)
++			queue_work(aw86927->work_queue, &aw86927->rtp_work);
++		mutex_unlock(&aw86927->lock);
++		return 0;
++	case MARBLE_HAPTIC_INDEX:
++		if (val > aw86927->ram.ram_num)
++			return -EINVAL;
++		mutex_lock(&aw86927->lock);
++		aw86927->index = (int)val;
++		aw86927_haptic_set_repeat_wav_seq(aw86927, aw86927->index);
++		mutex_unlock(&aw86927->lock);
++		return 0;
++	case MARBLE_HAPTIC_ACTIVATE_MODE:
++		if (val > 0xff)
++			return -EINVAL;
++		mutex_lock(&aw86927->lock);
++		aw86927->activate_mode = (unsigned char)val;
++		mutex_unlock(&aw86927->lock);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++#endif
+diff --git a/drivers/input/misc/aw86927_haptic/aw86927.h b/drivers/input/misc/aw86927_haptic/aw86927.h
+index c0d0e15..3325c06 100644
+--- a/drivers/input/misc/aw86927_haptic/aw86927.h
++++ b/drivers/input/misc/aw86927_haptic/aw86927.h
+@@ -828,4 +828,10 @@ extern struct attribute_group aw86927_vibrator_attribute_group;
+ extern int aw86927_parse_dt(struct aw86927 *aw86927, struct device *dev,
+ 			    struct device_node *np);
+ extern int aw86927_check_qualify(struct aw86927 *aw86927);
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++#include <linux/marble_hw_bridge.h>
++int aw86927_bridge_read_param(void *ctx, enum marble_haptic_param param, int *val);
++int aw86927_bridge_write_param(void *ctx, enum marble_haptic_param param,
++			       unsigned int val);
++#endif
+ #endif
+diff --git a/drivers/input/misc/aw86927_haptic/aw8697.c b/drivers/input/misc/aw86927_haptic/aw8697.c
+index 29ecb49..3b89922 100644
+--- a/drivers/input/misc/aw86927_haptic/aw8697.c
++++ b/drivers/input/misc/aw86927_haptic/aw8697.c
+@@ -4559,3 +4559,108 @@ int aw8697_ram_init(struct aw8697 *aw8697)
+ #endif
+ 	return 0;
+ }
++
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++int aw8697_bridge_read_param(void *ctx, enum marble_haptic_param param, int *val)
++{
++	struct aw8697 *aw8697 = ctx;
++	char *tmp;
++	int ret;
++
++	if (!aw8697 || !val)
++		return -EINVAL;
++
++	switch (param) {
++	case MARBLE_HAPTIC_VMAX:
++		*val = aw8697->vmax;
++		return 0;
++	case MARBLE_HAPTIC_GAIN:
++		*val = aw8697->level;
++		return 0;
++	case MARBLE_HAPTIC_F0:
++		mutex_lock(&aw8697->lock);
++		aw8697_haptic_upload_lra(aw8697, AW8697_WRITE_ZERO);
++		aw8697_haptic_get_f0(aw8697);
++		*val = (int)aw8697->f0;
++		mutex_unlock(&aw8697->lock);
++		return 0;
++	case MARBLE_HAPTIC_RTP:
++		*val = (int)aw8697->rtp_cnt;
++		return 0;
++	case MARBLE_HAPTIC_INDEX:
++		*val = aw8697->index;
++		return 0;
++	case MARBLE_HAPTIC_ACTIVATE_MODE:
++		*val = aw8697->activate_mode;
++		return 0;
++	case MARBLE_HAPTIC_LRA_RESISTANCE:
++		tmp = kmalloc(PAGE_SIZE, GFP_KERNEL);
++		if (!tmp)
++			return -ENOMEM;
++		ret = (int)aw8697_lra_resistance_show(aw8697->dev, NULL, tmp);
++		if (ret > 0 && !kstrtoint(strim(tmp), 10, val))
++			ret = 0;
++		else
++			ret = -EIO;
++		kfree(tmp);
++		return ret;
++	default:
++		return -EINVAL;
++	}
++}
++
++int aw8697_bridge_write_param(void *ctx, enum marble_haptic_param param,
++			      unsigned int val)
++{
++	struct aw8697 *aw8697 = ctx;
++
++	if (!aw8697)
++		return -EINVAL;
++
++	switch (param) {
++	case MARBLE_HAPTIC_VMAX:
++		mutex_lock(&aw8697->lock);
++		aw8697->vmax = (int)val;
++		aw8697_haptic_set_bst_vol(aw8697, aw8697->vmax);
++		mutex_unlock(&aw8697->lock);
++		return 0;
++	case MARBLE_HAPTIC_GAIN:
++		if (val > 0x80)
++			val = 0x80;
++		mutex_lock(&aw8697->lock);
++		aw8697->level = (int)val;
++		aw8697_haptic_set_gain(aw8697, aw8697->level);
++		mutex_unlock(&aw8697->lock);
++		return 0;
++	case MARBLE_HAPTIC_RTP:
++		if (val >= awinic_rtp_name_len)
++			return -EINVAL;
++		mutex_lock(&aw8697->lock);
++		aw8697_haptic_stop(aw8697);
++		aw8697_haptic_set_rtp_aei(aw8697, false);
++		aw8697_interrupt_clear(aw8697);
++		aw8697->rtp_file_num = val;
++		if (val)
++			queue_work(aw8697->work_queue, &aw8697->rtp_work);
++		mutex_unlock(&aw8697->lock);
++		return 0;
++	case MARBLE_HAPTIC_INDEX:
++		if (val > 0xff)
++			return -EINVAL;
++		mutex_lock(&aw8697->lock);
++		aw8697->index = (int)val;
++		aw8697_haptic_set_repeat_wav_seq(aw8697, aw8697->index);
++		mutex_unlock(&aw8697->lock);
++		return 0;
++	case MARBLE_HAPTIC_ACTIVATE_MODE:
++		if (val > 0xff)
++			return -EINVAL;
++		mutex_lock(&aw8697->lock);
++		aw8697->activate_mode = (unsigned char)val;
++		mutex_unlock(&aw8697->lock);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++#endif
+diff --git a/drivers/input/misc/aw86927_haptic/aw8697.h b/drivers/input/misc/aw86927_haptic/aw8697.h
+index 4eed6ac..75f95f0 100644
+--- a/drivers/input/misc/aw86927_haptic/aw8697.h
++++ b/drivers/input/misc/aw86927_haptic/aw8697.h
+@@ -759,5 +759,11 @@ struct aw8697_que_seq {
+ #define AW8697_HAPTIC_SET_GAIN _IOWR(AW8697_HAPTIC_IOCTL_MAGIC, 6, unsigned int)
+ #define AW8697_HAPTIC_PLAY_REPEAT_SEQ                                          \
+ 	_IOWR(AW8697_HAPTIC_IOCTL_MAGIC, 7, unsigned int)
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++#include <linux/marble_hw_bridge.h>
++int aw8697_bridge_read_param(void *ctx, enum marble_haptic_param param, int *val);
++int aw8697_bridge_write_param(void *ctx, enum marble_haptic_param param,
++			      unsigned int val);
++#endif
+ 
+ #endif
+diff --git a/drivers/input/misc/aw86927_haptic/aw_haptic.c b/drivers/input/misc/aw86927_haptic/aw_haptic.c
+index 6994e56..04fc5f5 100644
+--- a/drivers/input/misc/aw86927_haptic/aw_haptic.c
++++ b/drivers/input/misc/aw86927_haptic/aw_haptic.c
+@@ -71,6 +71,22 @@
+ 
+ #include "aw86927.h"
+ 
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++static struct marble_haptic_ops aw8697_bridge_ops = {
++	.name = "aw8697",
++	.owner = THIS_MODULE,
++	.read_param = aw8697_bridge_read_param,
++	.write_param = aw8697_bridge_write_param,
++};
++
++static struct marble_haptic_ops aw86927_bridge_ops = {
++	.name = "aw86927",
++	.owner = THIS_MODULE,
++	.read_param = aw86927_bridge_read_param,
++	.write_param = aw86927_bridge_write_param,
++};
++#endif
++
+ #define AW_DRIVER_VERSION "v0.5.1.1"
+ 
+ /******************************************************
+@@ -1379,6 +1395,16 @@ static int awinic_i2c_probe(struct i2c_client *i2c)
+ 		goto err_rb;
+ 	}
+ 
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++	if (awinic->name == AW8697) {
++		aw8697_bridge_ops.ctx = awinic->aw8697;
++		marble_haptic_register_ops(&aw8697_bridge_ops);
++	} else if (awinic->name == AW86927) {
++		aw86927_bridge_ops.ctx = awinic->aw86927;
++		marble_haptic_register_ops(&aw86927_bridge_ops);
++	}
++#endif
++
+ 	aw_info("%s probe completed successfully!\n", __func__);
+ 
+ 	return 0;
+@@ -1474,6 +1500,11 @@ static void awinic_i2c_remove(struct i2c_client *i2c)
+ 	if (awinic->name == AW8697) {
+ 		aw_err("%s remove aw8697\n", __func__);
+ 
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++		marble_haptic_unregister_ops(&aw8697_bridge_ops);
++		aw8697_bridge_ops.ctx = NULL;
++#endif
++
+ 		misc_deregister(&aw8697_haptic_misc);
+ 
+ 		sysfs_remove_group(&i2c->dev.kobj,
+@@ -1505,6 +1536,11 @@ static void awinic_i2c_remove(struct i2c_client *i2c)
+ 	} else if (awinic->name == AW86927) {
+ 		aw_err("%s remove aw86927\n", __func__);
+ 
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++		marble_haptic_unregister_ops(&aw86927_bridge_ops);
++		aw86927_bridge_ops.ctx = NULL;
++#endif
++
+ 		sysfs_remove_group(&i2c->dev.kobj,
+ 
+ 				   &aw86927_vibrator_attribute_group);
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+index 915e296..3a96b76 100644
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -1952,6 +1952,24 @@ static DEVICE_ATTR(stop_charging_enable, 0660,
+ 		   stop_charging_enable_show, stop_charging_enable_store);
+ 
+ #ifndef CONFIG_MI_CHARGER_M81
++static int oplus_thermal_max_levels(struct battery_chg_dev *bcdev)
++{
++	return bcdev->num_thermal_levels > 0 ?
++	       bcdev->num_thermal_levels : MAX_THERMAL_LEVEL;
++}
++
++static int oplus_compute_user_thermal_locked(struct battery_chg_dev *bcdev)
++{
++	int max_levels = oplus_thermal_max_levels(bcdev);
++	int call_floor = (bcdev->oplus_call_mode ||
++			  bcdev->oplus_gsm_call_ongoing) ? 1 : 0;
++	int target = max(bcdev->oplus_cool_down, call_floor);
++
++	if (target >= max_levels)
++		target = max_levels - 1;
++	return target < 0 ? 0 : target;
++}
++
+ static ssize_t cool_down_show(struct device *dev,
+ 			      struct device_attribute *attr, char *buf)
+ {
+@@ -1969,9 +1987,8 @@ static ssize_t cool_down_store(struct device *dev,
+ 			       const char *buf, size_t count)
+ {
+ 	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
+-	int max_levels = bcdev->num_thermal_levels > 0 ?
+-			 bcdev->num_thermal_levels : MAX_THERMAL_LEVEL;
+-	int val, prev, rc;
++	int max_levels = oplus_thermal_max_levels(bcdev);
++	int val, prev_cool, prev_user, rc;
+ 
+ 	if (kstrtoint(buf, 0, &val) || val < 0)
+ 		return -EINVAL;
+@@ -1980,17 +1997,245 @@ static ssize_t cool_down_store(struct device *dev,
+ 		val = max_levels - 1;
+ 
+ 	mutex_lock(&bcdev->thermal_lock);
+-	prev = bcdev->user_thermal_level;
+-	bcdev->user_thermal_level = val;
++	prev_cool = bcdev->oplus_cool_down;
++	prev_user = bcdev->user_thermal_level;
++	bcdev->oplus_cool_down = val;
++	bcdev->user_thermal_level = oplus_compute_user_thermal_locked(bcdev);
+ 	rc = battery_psy_apply_thermal_limit_locked(bcdev);
+-	if (rc < 0)
+-		bcdev->user_thermal_level = prev;
++	if (rc < 0) {
++		bcdev->oplus_cool_down = prev_cool;
++		bcdev->user_thermal_level = prev_user;
++	}
+ 	mutex_unlock(&bcdev->thermal_lock);
+ 	return rc < 0 ? rc : count;
+ }
+ static DEVICE_ATTR(cool_down, 0660, cool_down_show, cool_down_store);
++
++static ssize_t oplus_call_flag_store(struct battery_chg_dev *bcdev,
++				     bool *field, const char *buf, size_t count)
++{
++	bool en, prev_flag;
++	int prev_user, rc;
++
++	if (kstrtobool(buf, &en))
++		return -EINVAL;
++
++	/* Only ever raises user_thermal_level; ADSP enforces max(curr, user). */
++	mutex_lock(&bcdev->thermal_lock);
++	prev_flag = *field;
++	prev_user = bcdev->user_thermal_level;
++	*field = en;
++	bcdev->user_thermal_level = oplus_compute_user_thermal_locked(bcdev);
++	rc = battery_psy_apply_thermal_limit_locked(bcdev);
++	if (rc < 0) {
++		*field = prev_flag;
++		bcdev->user_thermal_level = prev_user;
++	}
++	mutex_unlock(&bcdev->thermal_lock);
++	return rc < 0 ? rc : count;
++}
++
++static ssize_t call_mode_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	bool en;
++
++	mutex_lock(&bcdev->thermal_lock);
++	en = bcdev->oplus_call_mode;
++	mutex_unlock(&bcdev->thermal_lock);
++	return sysfs_emit(buf, "%d\n", en);
++}
++
++static ssize_t call_mode_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++
++	return oplus_call_flag_store(bcdev, &bcdev->oplus_call_mode,
++				     buf, count);
++}
++static DEVICE_ATTR(call_mode, 0660, call_mode_show, call_mode_store);
++
++static ssize_t gsm_call_ongoing_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	bool en;
++
++	mutex_lock(&bcdev->thermal_lock);
++	en = bcdev->oplus_gsm_call_ongoing;
++	mutex_unlock(&bcdev->thermal_lock);
++	return sysfs_emit(buf, "%d\n", en);
++}
++
++static ssize_t gsm_call_ongoing_store(struct device *dev,
++				      struct device_attribute *attr,
++				      const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++
++	return oplus_call_flag_store(bcdev, &bcdev->oplus_gsm_call_ongoing,
++				     buf, count);
++}
++static DEVICE_ATTR(gsm_call_ongoing, 0660,
++		   gsm_call_ongoing_show, gsm_call_ongoing_store);
+ #endif
+ 
++static ssize_t oplus_copy_ascii(char *dst, size_t dst_sz,
++				const char *buf, size_t count)
++{
++	size_t len = min(count, dst_sz - 1);
++	size_t i;
++
++	while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
++		len--;
++	for (i = 0; i < len; i++) {
++		if (buf[i] < ' ' || buf[i] > '~')
++			return -EINVAL;
++	}
++	memcpy(dst, buf, len);
++	dst[len] = '\0';
++	return (ssize_t)count;
++}
++
++static ssize_t bcc_current_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	val = bcdev->oplus_bcc_current;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return sysfs_emit(buf, "%d\n", val);
++}
++
++static ssize_t bcc_current_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	if (kstrtoint(buf, 0, &val) || val < 0 || val > 20000)
++		return -EINVAL;
++
++	/* Advisory state only: never relaxes Xiaomi OVP/OCP/JEITA/FCC limits. */
++	mutex_lock(&bcdev->oplus_chg_lock);
++	bcdev->oplus_bcc_current = val;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return count;
++}
++static DEVICE_ATTR(bcc_current, 0660, bcc_current_show, bcc_current_store);
++
++static ssize_t bcc_parms_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	ssize_t len;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	len = sysfs_emit(buf, "%s\n", bcdev->oplus_bcc_parms);
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return len;
++}
++
++static ssize_t bcc_parms_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	ssize_t ret;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	ret = oplus_copy_ascii(bcdev->oplus_bcc_parms,
++			       sizeof(bcdev->oplus_bcc_parms), buf, count);
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return ret;
++}
++static DEVICE_ATTR(bcc_parms, 0660, bcc_parms_show, bcc_parms_store);
++
++static ssize_t bcc_exception_store(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	ssize_t ret;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	ret = oplus_copy_ascii(bcdev->oplus_bcc_exception,
++			       sizeof(bcdev->oplus_bcc_exception), buf, count);
++	if (ret >= 0 && bcdev->oplus_bcc_exception[0])
++		dev_info(bcdev->dev, "oplus bcc_exception: %s\n",
++			 bcdev->oplus_bcc_exception);
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return ret;
++}
++static struct device_attribute dev_attr_bcc_exception =
++	__ATTR(bcc_exception, 0220, NULL, bcc_exception_store);
++
++static ssize_t em_mode_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	bool en;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	en = bcdev->oplus_em_mode;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return sysfs_emit(buf, "%d\n", en);
++}
++
++static ssize_t em_mode_store(struct device *dev,
++			     struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	bool en;
++
++	if (kstrtobool(buf, &en))
++		return -EINVAL;
++
++	/* Never force-enable subchargers or bypass safety limits. */
++	mutex_lock(&bcdev->oplus_chg_lock);
++	bcdev->oplus_em_mode = en;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return count;
++}
++static DEVICE_ATTR(em_mode, 0660, em_mode_show, em_mode_store);
++
++static ssize_t soc_ajust_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	val = bcdev->oplus_soc_ajust;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return sysfs_emit(buf, "%d\n", val);
++}
++
++static ssize_t soc_ajust_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	if (kstrtoint(buf, 0, &val) || val < 0 || val > 100)
++		return -EINVAL;
++
++	/* Never overrides authentic gauge capacity reporting. */
++	mutex_lock(&bcdev->oplus_chg_lock);
++	bcdev->oplus_soc_ajust = val;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return count;
++}
++static DEVICE_ATTR(soc_ajust, 0660, soc_ajust_show, soc_ajust_store);
++
+ static struct attribute *oplus_battery_attrs[] = {
+ 	&dev_attr_battery_soh.attr,
+ 	&dev_attr_battery_cc.attr,
+@@ -2005,11 +2250,116 @@ static struct attribute *oplus_battery_attrs[] = {
+ 	&dev_attr_stop_charging_enable.attr,
+ #ifndef CONFIG_MI_CHARGER_M81
+ 	&dev_attr_cool_down.attr,
++	&dev_attr_call_mode.attr,
++	&dev_attr_gsm_call_ongoing.attr,
+ #endif
++	&dev_attr_bcc_current.attr,
++	&dev_attr_bcc_parms.attr,
++	&dev_attr_bcc_exception.attr,
++	&dev_attr_em_mode.attr,
++	&dev_attr_soc_ajust.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(oplus_battery);
+ 
++static ssize_t super_endurance_mode_status_show(struct device *dev,
++						struct device_attribute *attr,
++						char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	val = bcdev->oplus_super_endurance_status;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return sysfs_emit(buf, "%d\n", val);
++}
++
++static ssize_t super_endurance_mode_status_store(struct device *dev,
++						 struct device_attribute *attr,
++						 const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	if (kstrtoint(buf, 0, &val) || val < 0 || val > 1)
++		return -EINVAL;
++	mutex_lock(&bcdev->oplus_chg_lock);
++	bcdev->oplus_super_endurance_status = val;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return count;
++}
++static DEVICE_ATTR(super_endurance_mode_status, 0660,
++		   super_endurance_mode_status_show,
++		   super_endurance_mode_status_store);
++
++static ssize_t super_endurance_mode_count_show(struct device *dev,
++					       struct device_attribute *attr,
++					       char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	val = bcdev->oplus_super_endurance_count;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return sysfs_emit(buf, "%d\n", val);
++}
++
++static ssize_t super_endurance_mode_count_store(struct device *dev,
++						struct device_attribute *attr,
++						const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	if (kstrtoint(buf, 0, &val) || val < 0)
++		return -EINVAL;
++	mutex_lock(&bcdev->oplus_chg_lock);
++	bcdev->oplus_super_endurance_count = val;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return count;
++}
++static DEVICE_ATTR(super_endurance_mode_count, 0660,
++		   super_endurance_mode_count_show,
++		   super_endurance_mode_count_store);
++
++static ssize_t time_zone_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	mutex_lock(&bcdev->oplus_chg_lock);
++	val = bcdev->oplus_time_zone;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return sysfs_emit(buf, "%d\n", val);
++}
++
++static ssize_t time_zone_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct battery_chg_dev *bcdev = dev_get_drvdata(dev);
++	int val;
++
++	if (kstrtoint(buf, 0, &val) || val < -86400 || val > 86400)
++		return -EINVAL;
++	mutex_lock(&bcdev->oplus_chg_lock);
++	bcdev->oplus_time_zone = val;
++	mutex_unlock(&bcdev->oplus_chg_lock);
++	return count;
++}
++static DEVICE_ATTR(time_zone, 0660, time_zone_show, time_zone_store);
++
++static struct attribute *oplus_common_attrs[] = {
++	&dev_attr_super_endurance_mode_status.attr,
++	&dev_attr_super_endurance_mode_count.attr,
++	&dev_attr_time_zone.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(oplus_common);
++
+ static ssize_t typec_cc_orientation_show(struct device *dev,
+ 					 struct device_attribute *attr,
+ 					 char *buf)
+@@ -2142,7 +2492,7 @@ ATTRIBUTE_GROUPS(oplus_usb);
+ static void oplus_battery_register(struct battery_chg_dev *bcdev)
+ {
+ 	struct class *class;
+-	struct device *battery, *usb;
++	struct device *battery, *usb, *common;
+ 
+ 	class = class_create("oplus_chg");
+ 	if (IS_ERR(class)) {
+@@ -2161,11 +2511,17 @@ static void oplus_battery_register(struct battery_chg_dev *bcdev)
+ 
+ 	usb = device_create_with_groups(class, bcdev->dev, 0, bcdev,
+ 					oplus_usb_groups, "usb");
+-	if (IS_ERR(usb)) {
++	if (IS_ERR(usb))
+ 		dev_warn(bcdev->dev, "OPlus USB orientation device: %ld\n", PTR_ERR(usb));
+-		return;
+-	}
+-	bcdev->oplus_usb_dev = usb;
++	else
++		bcdev->oplus_usb_dev = usb;
++
++	common = device_create_with_groups(class, bcdev->dev, 0, bcdev,
++					   oplus_common_groups, "common");
++	if (IS_ERR(common))
++		dev_warn(bcdev->dev, "OPlus common device: %ld\n", PTR_ERR(common));
++	else
++		bcdev->oplus_common_dev = common;
+ }
+ 
+ static void oplus_battery_unregister(struct battery_chg_dev *bcdev)
+@@ -2174,6 +2530,8 @@ static void oplus_battery_unregister(struct battery_chg_dev *bcdev)
+ 		return;
+ 
+ 	/* Drain sysfs reads before the native GLINK provider is removed. */
++	if (bcdev->oplus_common_dev)
++		device_unregister(bcdev->oplus_common_dev);
+ 	if (bcdev->oplus_usb_dev)
+ 		device_unregister(bcdev->oplus_usb_dev);
+ 	device_unregister(bcdev->oplus_battery_dev);
+diff --git a/drivers/power/supply/qti_battery_charger.h b/drivers/power/supply/qti_battery_charger.h
+index c7d2eca..333c0e3 100644
+--- a/drivers/power/supply/qti_battery_charger.h
++++ b/drivers/power/supply/qti_battery_charger.h
+@@ -681,10 +681,22 @@ struct battery_chg_dev {
+ #endif /* !#ifndef CONFIG_MI_CHARGER_M81 */
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+ 	struct device			*oplus_usb_dev;
++	struct device			*oplus_common_dev;
+ 	atomic64_t			oplus_usb_reply;
+ 	struct mutex			oplus_chg_lock;
+ 	bool				oplus_mmi_stop;
+ 	bool				oplus_user_stop;
++	bool				oplus_call_mode;
++	bool				oplus_gsm_call_ongoing;
++	bool				oplus_em_mode;
++	int				oplus_cool_down;
++	int				oplus_bcc_current;
++	char				oplus_bcc_parms[128];
++	char				oplus_bcc_exception[128];
++	int				oplus_soc_ajust;
++	int				oplus_super_endurance_status;
++	int				oplus_super_endurance_count;
++	int				oplus_time_zone;
+ 	/* Protected by state_sem; never used to drive charger policy. */
+ 	struct delayed_work		oplus_wired_work;
+ 	ktime_t				oplus_wired_deadline;
+diff --git a/fs/proc/marble_devinfo.c b/fs/proc/marble_devinfo.c
+index 016ad48..d34594f 100644
+--- a/fs/proc/marble_devinfo.c
++++ b/fs/proc/marble_devinfo.c
+@@ -15,6 +15,10 @@ static const char * const devinfo_names[] = {
+ 	[MARBLE_DEVINFO_AUDIO_MAINBOARD] = "audio_mainboard",
+ 	[MARBLE_DEVINFO_DDR] = "ddr",
+ 	[MARBLE_DEVINFO_DDR_TYPE] = "ddr_type",
++	[MARBLE_DEVINFO_CAMERA_MAIN] = "camera_main",
++	[MARBLE_DEVINFO_CAMERA_WIDE] = "camera_wide",
++	[MARBLE_DEVINFO_CAMERA_MACRO] = "camera_macro",
++	[MARBLE_DEVINFO_CAMERA_FRONT] = "camera_front",
+ };
+ static struct proc_dir_entry *devinfo_entries[ARRAY_SIZE(devinfo_names)];
+ static struct proc_dir_entry *devinfo_root;
+diff --git a/include/linux/marble_devinfo.h b/include/linux/marble_devinfo.h
+index d533fbb..7280bd7 100644
+--- a/include/linux/marble_devinfo.h
++++ b/include/linux/marble_devinfo.h
+@@ -16,6 +16,10 @@ enum marble_devinfo_id {
+ 	MARBLE_DEVINFO_AUDIO_MAINBOARD,
+ 	MARBLE_DEVINFO_DDR,
+ 	MARBLE_DEVINFO_DDR_TYPE,
++	MARBLE_DEVINFO_CAMERA_MAIN,
++	MARBLE_DEVINFO_CAMERA_WIDE,
++	MARBLE_DEVINFO_CAMERA_MACRO,
++	MARBLE_DEVINFO_CAMERA_FRONT,
+ };
+ 
+ /* Optional metadata only. NULL means unpublished; never fail native probe.

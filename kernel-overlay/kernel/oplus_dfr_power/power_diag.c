@@ -1,0 +1,369 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Power diagnostic sampler adapted for Marble 6.6.165 (QCOM).
+ * Uses sched_stat_runtime tracepoint, energy_model, cpufreq_quick_get,
+ * and pm_get_active_wakeup_sources (no MTK cmdq, no internal sched.h).
+ */
+#define pr_fmt(fmt) "oplus_power_diag: " fmt
+
+#include <linux/cpufreq.h>
+#include <linux/energy_model.h>
+#include <linux/jiffies.h>
+#include <linux/kobject.h>
+#include <linux/sched.h>
+#include <linux/slab.h>
+#include <linux/sort.h>
+#include <linux/spinlock.h>
+#include <linux/suspend.h>
+#include <linux/sysfs.h>
+#include <linux/timer.h>
+#include <linux/tracepoint.h>
+#include <linux/vmalloc.h>
+
+#include "oplus_dfr_power_internal.h"
+
+#define DIAG_MAX_SAMPLES	256
+#define DIAG_MAX_TASKS		256
+#define DIAG_WS_BUF_LEN		256
+#define DIAG_TOP_PRINT		10
+#define DIAG_INTERVAL_MIN_S	5
+#define DIAG_INTERVAL_MAX_S	600
+#define DIAG_WINDOW_S		5
+
+struct diag_sample {
+	pid_t pid;
+	pid_t tgid;
+	u64 runtime_ns;
+	unsigned long jiff;
+	unsigned int freq_khz;
+	bool little_core;
+	char comm[TASK_COMM_LEN];
+};
+
+struct diag_cpu_buf {
+	unsigned int idx;
+	struct diag_sample samples[DIAG_MAX_SAMPLES];
+};
+
+struct diag_task_stat {
+	pid_t pid;
+	pid_t tgid;
+	u64 runtime_ns;
+	u64 energy_proxy;
+	u64 lcore_energy;
+	char comm[TASK_COMM_LEN];
+};
+
+static struct diag_cpu_buf *cpu_bufs;
+static struct diag_task_stat *task_stats;
+static DEFINE_MUTEX(diag_stat_lock);
+
+static struct timer_list diag_timer;
+static struct notifier_block diag_pm_nb;
+static bool diag_suspended;
+static bool diag_unloading;
+static bool diag_sysfs_added;
+static bool diag_pm_registered;
+static struct tracepoint *tp_sched_stat;
+static bool diag_tp_registered;
+
+static unsigned int diag_interval_s = 30;
+static unsigned int pm_qos_debug_flag;
+
+static u64 diag_get_power(int cpu, unsigned int freq_khz)
+{
+	struct em_perf_domain *domain;
+	struct em_perf_table *table;
+	u64 power = 0;
+	int i;
+
+	domain = em_cpu_get(cpu);
+	if (!domain)
+		return 0;
+
+	rcu_read_lock();
+	table = rcu_dereference(domain->em_table);
+	if (table) {
+		for (i = domain->nr_perf_states - 1; i >= 0; i--) {
+			if (table->state[i].frequency == freq_khz) {
+				power = table->state[i].power;
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+	return power;
+}
+
+static void diag_sched_runtime_probe(void *unused, struct task_struct *tsk,
+				     u64 runtime, u64 vruntime)
+{
+	int cpu;
+	unsigned int idx;
+	struct diag_sample *s;
+
+	if (!tsk || !cpu_bufs)
+		return;
+	if (!READ_ONCE(pm_qos_debug_flag))
+		return;
+
+	cpu = smp_processor_id();
+	if (cpu < 0 || cpu >= nr_cpu_ids)
+		return;
+
+	idx = cpu_bufs[cpu].idx % DIAG_MAX_SAMPLES;
+	s = &cpu_bufs[cpu].samples[idx];
+	s->pid = tsk->pid;
+	s->tgid = tsk->tgid;
+	s->runtime_ns = runtime;
+	s->jiff = jiffies;
+	s->freq_khz = cpufreq_quick_get(cpu);
+	s->little_core = arch_scale_cpu_capacity(cpu) < SCHED_CAPACITY_SCALE;
+	strscpy(s->comm, tsk->comm, sizeof(s->comm));
+	WRITE_ONCE(cpu_bufs[cpu].idx, idx + 1);
+}
+
+static int diag_stat_cmp(const void *a, const void *b)
+{
+	const struct diag_task_stat *sa = a;
+	const struct diag_task_stat *sb = b;
+
+	if (sb->energy_proxy > sa->energy_proxy)
+		return 1;
+	if (sb->energy_proxy < sa->energy_proxy)
+		return -1;
+	return 0;
+}
+
+static void diag_accumulate_and_log(void)
+{
+	unsigned long cutoff = jiffies - DIAG_WINDOW_S * HZ;
+	unsigned int count = 0;
+	int cpu, i, j;
+	char ws_buf[DIAG_WS_BUF_LEN];
+
+	if (!cpu_bufs || !task_stats)
+		return;
+
+	mutex_lock(&diag_stat_lock);
+	memset(task_stats, 0, DIAG_MAX_TASKS * sizeof(*task_stats));
+
+	for_each_possible_cpu(cpu) {
+		for (i = 0; i < DIAG_MAX_SAMPLES; i++) {
+			struct diag_sample *s = &cpu_bufs[cpu].samples[i];
+			struct diag_task_stat *ts = NULL;
+			u64 pwr;
+
+			if (!s->pid || time_before(s->jiff, cutoff))
+				continue;
+
+			for (j = 0; j < count; j++) {
+				if (task_stats[j].pid == s->pid) {
+					ts = &task_stats[j];
+					break;
+				}
+			}
+			if (!ts) {
+				if (count >= DIAG_MAX_TASKS)
+					continue;
+				ts = &task_stats[count++];
+				ts->pid = s->pid;
+				ts->tgid = s->tgid;
+				strscpy(ts->comm, s->comm, sizeof(ts->comm));
+			}
+
+			pwr = diag_get_power(cpu, s->freq_khz) * (s->runtime_ns >> 20);
+			ts->runtime_ns += s->runtime_ns;
+			ts->energy_proxy += pwr;
+			if (s->little_core)
+				ts->lcore_energy += pwr;
+		}
+	}
+
+	sort(task_stats, count, sizeof(*task_stats), diag_stat_cmp, NULL);
+	for (i = 0; i < min_t(unsigned int, count, DIAG_TOP_PRINT); i++) {
+		pr_info("top[%d] %s pid=%d tgid=%d energy=%llu lcore=%llu rt_ms=%llu\n",
+			i, task_stats[i].comm, task_stats[i].pid, task_stats[i].tgid,
+			task_stats[i].energy_proxy, task_stats[i].lcore_energy,
+			div_u64(task_stats[i].runtime_ns, NSEC_PER_MSEC));
+	}
+	mutex_unlock(&diag_stat_lock);
+
+	memset(ws_buf, 0, sizeof(ws_buf));
+	pm_get_active_wakeup_sources(ws_buf, sizeof(ws_buf));
+	pr_info("active_ws: %s\n", ws_buf);
+}
+
+static void diag_work_fn(struct work_struct *work)
+{
+	if (!READ_ONCE(diag_suspended) && READ_ONCE(pm_qos_debug_flag))
+		diag_accumulate_and_log();
+}
+
+static DECLARE_WORK(diag_work, diag_work_fn);
+
+static void diag_timer_cb(struct timer_list *t)
+{
+	if (READ_ONCE(diag_suspended))
+		return;
+	if (READ_ONCE(pm_qos_debug_flag))
+		schedule_work(&diag_work);
+	mod_timer(&diag_timer, jiffies + READ_ONCE(diag_interval_s) * HZ);
+}
+
+static int diag_pm_event(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		WRITE_ONCE(diag_suspended, true);
+		timer_delete_sync(&diag_timer);
+		break;
+	case PM_POST_SUSPEND:
+		if (READ_ONCE(diag_unloading))
+			break;
+		WRITE_ONCE(diag_suspended, false);
+		mod_timer(&diag_timer, jiffies + READ_ONCE(diag_interval_s) * HZ);
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static ssize_t power_debug_interval_show(struct kobject *kobj,
+					 struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(diag_interval_s));
+}
+
+static ssize_t power_debug_interval_store(struct kobject *kobj,
+					  struct kobj_attribute *attr,
+					  const char *buf, size_t count)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 0, &val))
+		return -EINVAL;
+	if (val < DIAG_INTERVAL_MIN_S || val > DIAG_INTERVAL_MAX_S)
+		return -EINVAL;
+
+	WRITE_ONCE(diag_interval_s, val);
+	return count;
+}
+
+static struct kobj_attribute power_debug_interval_attr =
+	__ATTR_RW(power_debug_interval);
+
+static ssize_t pm_qos_flag_show(struct kobject *kobj,
+				struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(pm_qos_debug_flag));
+}
+
+static ssize_t pm_qos_flag_store(struct kobject *kobj,
+				 struct kobj_attribute *attr,
+				 const char *buf, size_t count)
+{
+	unsigned int val;
+
+	if (kstrtouint(buf, 0, &val))
+		return -EINVAL;
+
+	WRITE_ONCE(pm_qos_debug_flag, val);
+	return count;
+}
+
+static struct kobj_attribute pm_qos_flag_attr =
+	__ATTR_RW(pm_qos_flag);
+
+static struct attribute *power_diag_attrs[] = {
+	&power_debug_interval_attr.attr,
+	&pm_qos_flag_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group power_diag_group = {
+	.attrs = power_diag_attrs,
+};
+
+int pm_power_diag_init(void)
+{
+	int ret;
+
+	cpu_bufs = vzalloc(array_size(nr_cpu_ids, sizeof(*cpu_bufs)));
+	if (!cpu_bufs)
+		return -ENOMEM;
+
+	task_stats = vzalloc(DIAG_MAX_TASKS * sizeof(*task_stats));
+	if (!task_stats) {
+		ret = -ENOMEM;
+		goto err_cpu_bufs;
+	}
+
+	tp_sched_stat = oplus_find_tracepoint("sched_stat_runtime");
+	if (tp_sched_stat) {
+		ret = tracepoint_probe_register(tp_sched_stat,
+						diag_sched_runtime_probe, NULL);
+		if (!ret)
+			diag_tp_registered = true;
+	}
+
+	diag_pm_nb.notifier_call = diag_pm_event;
+	ret = register_pm_notifier(&diag_pm_nb);
+	if (ret)
+		goto err_tp;
+	diag_pm_registered = true;
+
+	ret = sysfs_create_group(kernel_kobj, &power_diag_group);
+	if (ret)
+		goto err_pm;
+	diag_sysfs_added = true;
+
+	timer_setup(&diag_timer, diag_timer_cb, 0);
+	mod_timer(&diag_timer, jiffies + READ_ONCE(diag_interval_s) * HZ);
+	return 0;
+
+err_pm:
+	unregister_pm_notifier(&diag_pm_nb);
+	diag_pm_registered = false;
+err_tp:
+	if (diag_tp_registered) {
+		tracepoint_probe_unregister(tp_sched_stat,
+					    diag_sched_runtime_probe, NULL);
+		tracepoint_synchronize_unregister();
+		diag_tp_registered = false;
+	}
+	vfree(task_stats);
+	task_stats = NULL;
+err_cpu_bufs:
+	vfree(cpu_bufs);
+	cpu_bufs = NULL;
+	return ret;
+}
+
+void pm_power_diag_exit(void)
+{
+	WRITE_ONCE(diag_unloading, true);
+	WRITE_ONCE(diag_suspended, true);
+
+	if (diag_sysfs_added) {
+		sysfs_remove_group(kernel_kobj, &power_diag_group);
+		diag_sysfs_added = false;
+	}
+	if (diag_pm_registered) {
+		unregister_pm_notifier(&diag_pm_nb);
+		diag_pm_registered = false;
+	}
+	timer_delete_sync(&diag_timer);
+	cancel_work_sync(&diag_work);
+	if (diag_tp_registered) {
+		tracepoint_probe_unregister(tp_sched_stat,
+					    diag_sched_runtime_probe, NULL);
+		tracepoint_synchronize_unregister();
+		diag_tp_registered = false;
+	}
+	vfree(task_stats);
+	vfree(cpu_bufs);
+	task_stats = NULL;
+	cpu_bufs = NULL;
+}

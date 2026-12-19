@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "Marble OPlus hardware compatibility bridges"
+
+config MARBLE_HW_BRIDGE
+	bool "Marble SRCU hardware callback bridge core"
+	help
+	  Provides built-in, unload-safe SRCU registries bridging Marble's
+	  real Awinic haptic, Awinic AW882xx SmartPA, and Qualcomm cam_sensor
+	  drivers to OPlus compatibility telemetry and control modules.
+
+config OPLUS_HAPTIC_BRIDGE
+	tristate "OPlus haptic compatibility bridge for Marble AW8622x/AW86927"
+	depends on MARBLE_HW_BRIDGE && PROC_FS && SYSFS
+	help
+	  Exposes /proc/oplus_haptic/* and /sys/class/haptic_feedback/
+	  haptic_feedback/* backed by Marble's real Awinic haptic driver.
+	  Never collides with /sys/class/leds/vibrator/.
+
+config OPLUS_AUDIO_BRIDGE
+	tristate "OPlus speaker manager and aud_knl_nt bridge for Marble AW882xx"
+	depends on MARBLE_HW_BRIDGE && NET && PROC_FS && SYSFS
+	help
+	  Exposes /proc/oplus_speaker_manager/*, /sys/class/oplus_speaker_manager/,
+	  /proc/audio_msg_kel, and the aud_knl_nt generic netlink family backed
+	  by Marble's real aw882xx SmartPA driver.
+
+config OPLUS_CAM_BRIDGE
+	tristate "OPlus cam_monitor and /proc/devinfo/camera_* bridge for Marble"
+	depends on MARBLE_HW_BRIDGE && MARBLE_OPLUS_UFS_DEVINFO && PROC_FS && SYSFS
+	help
+	  Exposes /proc/devinfo/camera_{main,wide,macro,front}, /proc/cam_monitor,
+	  and /sys/kernel/camera_extension_control/* backed by Marble's real
+	  cam_sensor probe and stream state telemetry.
+
+endmenu

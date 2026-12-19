@@ -44,7 +44,10 @@ static int msa_update_ux(u32 old, u32 value, bool ioctl, u32 *next)
 static int msa_update_im(u32 old, int value, bool app, u32 *next)
 {
 	int bit = value > 64 ? value - 64 : value;
-	u32 allowed = MSA_AUDIO | BIT(1) | BIT(3) | BIT(4) | BIT(5) | BIT(8) | BIT(18);
+	u32 allowed = MSA_AUDIO | MSA_IM_SF | MSA_IM_RENDERENGINE | MSA_IM_WEBVIEW |
+		      MSA_IM_CAMERA_HAL | MSA_IM_HWBINDER | MSA_IM_LAUNCHER |
+		      MSA_IM_SYSTEMSERVER | MSA_IM_MIDASD | MSA_IM_AUDIO_CAMERA_HAL |
+		      MSA_IM_AFFINITY_THREAD | MSA_IM_RENDER_THREAD;
 
 	if (bit <= 0 || bit > 18 || !(allowed & BIT(bit)))
 		return -EOPNOTSUPP;
