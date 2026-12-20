@@ -106,8 +106,6 @@ static void lk_mutex_opt_spin_finish(void *unused, struct mutex *lock,
 static void lk_mutex_can_spin_on_owner(void *unused, struct mutex *lock,
 				       int *retval)
 {
-	struct lk_mutex_osq_state *s = this_cpu_ptr(&mutex_osq_cpu);
-
 	if (!lock || !retval || !*retval)
 		return;
 	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE))
@@ -116,7 +114,7 @@ static void lk_mutex_can_spin_on_owner(void *unused, struct mutex *lock,
 		return;
 
 	if (lk_osq_veto_non_ux() || lk_has_ux_waiter(lock)) {
-		s->deferred++;
+		this_cpu_inc(mutex_osq_cpu.deferred);
 		*retval = 0;
 	}
 }

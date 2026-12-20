@@ -72,7 +72,14 @@ static int msa_permission(struct task_struct *p, bool app)
 		return msa_privileged() ? 0 : -EPERM;
 	if (uid != 1000 && (uid < 10000 || uid > 19999))
 		return -EPERM;
-	return same_thread_group(p, current) && uid_eq(task_uid(p), current_uid()) ? 0 : -EPERM;
+	{
+		bool ok;
+
+		rcu_read_lock();
+		ok = same_thread_group(p, current) && uid_eq(task_uid(p), current_uid());
+		rcu_read_unlock();
+		return ok ? 0 : -EPERM;
+	}
 }
 
 static struct task_struct *msa_task(int tid)

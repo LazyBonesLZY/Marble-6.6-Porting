@@ -174,6 +174,7 @@ static int shd_proc_open(struct inode *inode, struct file *file)
 static ssize_t shd_proc_write(struct file *filp, const char __user *ubuf,
 			      size_t cnt, loff_t *data)
 {
+	struct task_struct *stop_task = NULL;
 	char buf[64];
 	unsigned long val;
 	int ret;
@@ -227,6 +228,8 @@ static ssize_t shd_proc_write(struct file *filp, const char __user *ubuf,
 		shd_started = false;
 		shd_phase = 0;
 		shd_enable = false;
+		stop_task = shd_monitor_task;
+		shd_monitor_task = NULL;
 		timer_delete(&shd_timer);
 		if (shd_ws)
 			__pm_relax(shd_ws);
@@ -271,6 +274,10 @@ static ssize_t shd_proc_write(struct file *filp, const char __user *ubuf,
 		break;
 	}
 	mutex_unlock(&shd_lock);
+	if (stop_task) {
+		kthread_stop(stop_task);
+		put_task_struct(stop_task);
+	}
 	return cnt;
 }
 
@@ -292,7 +299,8 @@ int dfr_shutdown_detect_init(void)
 	proc_set_user(shd_proc, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
 	shd_ws = wakeup_source_register(NULL, "shutdown_wakelock");
-	timer_setup(&shd_timer, shd_timer_cb, TIMER_DEFERRABLE);
+	/* Non-deferrable: this timer releases an active wakelock (__pm_stay_awake). */
+	timer_setup(&shd_timer, shd_timer_cb, 0);
 
 	ret = register_reboot_notifier(&shd_reboot_nb);
 	if (!ret)

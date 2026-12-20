@@ -200,15 +200,14 @@ static inline size_t osv_used_bytes_locked(void)
 	return (size_t)(osv_seq_tail - osv_seq_head);
 }
 
-static void osv_ring_write(const void *src, size_t len)
+static void osv_ring_write_at(u64 seq, const void *src, size_t len)
 {
-	size_t w_off = (size_t)(osv_seq_tail % OSV_LOG_BUF_SIZE);
+	size_t w_off = (size_t)(seq % OSV_LOG_BUF_SIZE);
 	size_t first = min(len, OSV_LOG_BUF_SIZE - w_off);
 
 	memcpy(osv_log_buf + w_off, src, first);
 	if (len > first)
 		memcpy(osv_log_buf, (const u8 *)src + first, len - first);
-	WRITE_ONCE(osv_seq_tail, osv_seq_tail + len);
 }
 
 static void osv_ring_read(u64 seq, void *dst, size_t len)
@@ -262,8 +261,9 @@ static ssize_t osv_dev_write(struct file *file, const char __user *buf, size_t c
 	mutex_lock(&osv_log_lock);
 	while (osv_used_bytes_locked() + total > OSV_LOG_BUF_SIZE)
 		osv_drop_oldest_locked();
-	osv_ring_write(&hdr, sizeof(hdr));
-	osv_ring_write(tmp, count);
+	osv_ring_write_at(osv_seq_tail, &hdr, sizeof(hdr));
+	osv_ring_write_at(osv_seq_tail + sizeof(hdr), tmp, count);
+	smp_store_release(&osv_seq_tail, osv_seq_tail + total);
 	mutex_unlock(&osv_log_lock);
 
 	kfree(tmp);
@@ -280,37 +280,28 @@ static ssize_t osv_dev_read(struct file *file, char __user *buf, size_t count, l
 
 	if (!rd)
 		return -EINVAL;
-	if (file->f_flags & O_NONBLOCK) {
+
+	for (;;) {
 		mutex_lock(&osv_log_lock);
-		if (rd->r_seq < osv_seq_head)
-			rd->r_seq = osv_seq_head;
-		if (rd->r_seq >= osv_seq_tail) {
-			mutex_unlock(&osv_log_lock);
-			return -EAGAIN;
+		if (rd->r_seq < osv_seq_head || rd->r_seq > osv_seq_tail)
+			WRITE_ONCE(rd->r_seq, osv_seq_head);
+		if (osv_seq_tail - rd->r_seq >= sizeof(hdr)) {
+			osv_ring_read(rd->r_seq, &hdr, sizeof(hdr));
+			if (hdr.len && hdr.len <= OSV_LOG_MAX_ENTRY &&
+			    osv_seq_tail - rd->r_seq >= sizeof(hdr) + hdr.len)
+				break;
+			/* Corrupted/incomplete entry: resync to tail and re-wait. */
+			WRITE_ONCE(rd->r_seq, osv_seq_tail);
 		}
 		mutex_unlock(&osv_log_lock);
-	} else {
+
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
 		ret = wait_event_interruptible(osv_log_wq,
-					       READ_ONCE(osv_seq_tail) > READ_ONCE(osv_seq_head) &&
-					       READ_ONCE(rd->r_seq) != READ_ONCE(osv_seq_tail));
+					       smp_load_acquire(&osv_seq_tail) > READ_ONCE(osv_seq_head) &&
+					       READ_ONCE(rd->r_seq) != smp_load_acquire(&osv_seq_tail));
 		if (ret)
 			return ret;
-	}
-
-	mutex_lock(&osv_log_lock);
-	if (rd->r_seq < osv_seq_head || rd->r_seq > osv_seq_tail)
-		rd->r_seq = osv_seq_head;
-	if (osv_seq_tail - rd->r_seq < sizeof(hdr)) {
-		rd->r_seq = osv_seq_tail;
-		mutex_unlock(&osv_log_lock);
-		return 0;
-	}
-	osv_ring_read(rd->r_seq, &hdr, sizeof(hdr));
-	if (!hdr.len || hdr.len > OSV_LOG_MAX_ENTRY ||
-	    osv_seq_tail - rd->r_seq < sizeof(hdr) + hdr.len) {
-		rd->r_seq = osv_seq_tail;
-		mutex_unlock(&osv_log_lock);
-		return 0;
 	}
 	if (count < hdr.len) {
 		mutex_unlock(&osv_log_lock);

@@ -9,6 +9,7 @@
 #include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/sort.h>
+#include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 #include <trace/hooks/dtask.h>
 #include <trace/hooks/futex.h>
@@ -630,20 +631,57 @@ struct ti_snapshot {
 };
 static DEFINE_RAW_SPINLOCK(ti_sample_lock);
 static struct ti_sample *ti_samples;
+static DEFINE_PER_CPU(unsigned int, ti_cur_freq_khz);
+static struct tracepoint *ti_tp_cpu_freq;
+static bool ti_freq_hooked;
+
+static void ti_on_cpu_freq(void *unused, unsigned int frequency,
+			   unsigned int cpu_id)
+{
+	if (cpu_id < nr_cpu_ids)
+		WRITE_ONCE(per_cpu(ti_cur_freq_khz, cpu_id), frequency);
+}
+
+static void ti_find_freq_tp(struct tracepoint *tp, void *priv)
+{
+	if (tp->name && strcmp(tp->name, "cpu_frequency") == 0)
+		*(struct tracepoint **)priv = tp;
+}
 
 static int ti_cpustats_enable(bool enable)
 {
 	struct ti_sample *samples = NULL;
 
 	if (enable) {
+		int cpu;
+
 		samples = kvcalloc(nr_cpu_ids * TI_WINDOW, sizeof(*samples), GFP_KERNEL);
 		if (!samples)
 			return -ENOMEM;
+		if (!ti_freq_hooked && ti_tp_cpu_freq) {
+			for_each_possible_cpu(cpu)
+				WRITE_ONCE(per_cpu(ti_cur_freq_khz, cpu), 0);
+			if (!tracepoint_probe_register(ti_tp_cpu_freq,
+						       ti_on_cpu_freq, NULL)) {
+				ti_freq_hooked = true;
+				for_each_possible_cpu(cpu) {
+					unsigned int freq = cpufreq_quick_get(cpu);
+
+					if (freq)
+						cmpxchg(&per_cpu(ti_cur_freq_khz, cpu), 0, freq);
+				}
+			}
+		}
 	}
 	raw_spin_lock_irq(&ti_sample_lock);
 	swap(ti_samples, samples);
 	raw_spin_unlock_irq(&ti_sample_lock);
 	kvfree(samples);
+	if (!enable && ti_freq_hooked && ti_tp_cpu_freq) {
+		tracepoint_probe_unregister(ti_tp_cpu_freq, ti_on_cpu_freq, NULL);
+		tracepoint_synchronize_unregister();
+		ti_freq_hooked = false;
+	}
 	return 0;
 }
 
@@ -663,16 +701,17 @@ static void ti_tick(void *d, struct rq *rq)
 	if (!READ_ONCE(ti_samples) || !p->pid)
 		return;
 	pd = em_cpu_get(cpu);
-	if (!pd)
+	if (!pd || !pd->nr_perf_states)
 		return;
-	freq = cpufreq_quick_get(cpu);
+	freq = READ_ONCE(per_cpu(ti_cur_freq_khz, cpu));
+	if (!freq)
+		return;
 	rcu_read_lock();
 	states = em_perf_state_from_pd(pd);
 	for (i = 0; i < pd->nr_perf_states; i++) {
-		if (states[i].frequency == freq) {
-			s.energy = states[i].power * jiffies_to_msecs(1);
+		s.energy = states[i].power * jiffies_to_msecs(1);
+		if (states[i].frequency >= freq)
 			break;
-		}
 	}
 	rcu_read_unlock();
 	if (!s.energy)
@@ -1136,6 +1175,7 @@ int marble_task_info_init(void)
 		raw_spin_lock_init(&ti_waits[i].guard);
 	for_each_possible_cpu(i)
 		raw_spin_lock_init(&per_cpu(ti_loads, i).lock);
+	for_each_kernel_tracepoint(ti_find_freq_tp, &ti_tp_cpu_freq);
 	info = ti_dir("task_info", NULL);
 	if (!info)
 		return -ENOMEM;

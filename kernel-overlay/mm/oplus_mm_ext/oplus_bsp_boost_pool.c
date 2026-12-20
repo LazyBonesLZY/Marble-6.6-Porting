@@ -195,8 +195,8 @@ static void bp_pool_add_page(struct bp_page_pool *pool, struct page *page)
 	spin_lock_irqsave(&pool->lock, flags);
 	list_add_tail(&page->lru, &pool->items);
 	pool->count++;
-	spin_unlock_irqrestore(&pool->lock, flags);
 	atomic64_add(1UL << pool->order, &bp_pool_pages);
+	spin_unlock_irqrestore(&pool->lock, flags);
 }
 
 static struct page *bp_pool_pop_page(struct bp_page_pool *pool)
@@ -816,12 +816,13 @@ static int bp_pages_show(struct seq_file *m, void *unused)
 {
 	struct bp_state *bp = m->private;
 	int eff = bp_effective_wm(bp);
+	int sf = READ_ONCE(bp->sf_pages);
 
 	seq_printf(m, "camera %ldMib.\n", BP_M(READ_ONCE(bp->camera_pages)));
 	seq_printf(m, "camera_origin %ldMib.\n",
 		   BP_M(READ_ONCE(bp->camera_origin_pages)));
 	seq_printf(m, "dyn_camera %ldMib.\n",
-		   BP_M(eff - READ_ONCE(bp->sf_pages)));
+		   BP_M(eff > sf ? eff - sf : 0));
 	seq_printf(m, "avail_delta %ldMib.\n", BP_M(bp_total_pages(bp) - eff));
 	return 0;
 }

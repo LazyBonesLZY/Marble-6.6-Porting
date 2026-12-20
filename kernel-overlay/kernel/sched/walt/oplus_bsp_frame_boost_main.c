@@ -314,9 +314,18 @@ static struct fb_task *fb_resolve(int tid, struct pid *tgid, bool leader)
 	if (!pid_alive(p) || (READ_ONCE(p->flags) & (PF_EXITING | PF_KTHREAD)))
 		goto put;
 	ret = -EPERM;
-	if ((tgid && task_tgid(p) != tgid) || (leader && !thread_group_leader(p)) ||
-	    (!fb_system() && !uid_eq(task_uid(p), current_uid())))
-		goto put;
+	{
+		bool uid_ok = fb_system();
+
+		if (!uid_ok) {
+			rcu_read_lock();
+			uid_ok = uid_eq(task_uid(p), current_uid());
+			rcu_read_unlock();
+		}
+		if ((tgid && task_tgid(p) != tgid) || (leader && !thread_group_leader(p)) ||
+		    !uid_ok)
+			goto put;
+	}
 	put_task_struct(p);
 	t = fb_find(pid);
 	if (t) {

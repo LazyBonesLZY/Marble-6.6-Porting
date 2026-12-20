@@ -15,6 +15,7 @@
 #include <linux/atomic.h>
 #include <linux/input.h>
 #include <linux/ktime.h>
+#include <linux/marble_mm_osvelte.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -451,10 +452,13 @@ static void theia_panel_cb(enum panel_event_notifier_tag tag,
 		WRITE_ONCE(g_black.blank, DRM_PANEL_EVENT_BLANK);
 		WRITE_ONCE(g_bright.blank, DRM_PANEL_EVENT_BLANK);
 		cancel_screen_timer(&g_black, "PANEL_BLANK");
+		if (!notif->notif_data.early_trigger)
+			marble_osvelte_set_scene(MM_SCENE_DISPLAY_OFF, true);
 	} else if (notif->notif_type == DRM_PANEL_EVENT_UNBLANK) {
 		WRITE_ONCE(g_black.blank, DRM_PANEL_EVENT_UNBLANK);
 		WRITE_ONCE(g_bright.blank, DRM_PANEL_EVENT_UNBLANK);
 		cancel_screen_timer(&g_bright, "PANEL_UNBLANK");
+		marble_osvelte_set_scene(MM_SCENE_DISPLAY_OFF, false);
 	}
 }
 
@@ -482,8 +486,25 @@ static struct drm_panel *find_panel_from_prop(struct device_node *np, const char
 
 static struct drm_panel *theia_find_active_panel(void)
 {
+	static const char *const panel_holders[] = {
+		"thermal-screen",
+		"charge-screen",
+		"fingerprint-screen",
+		"mi_thermal",
+	};
 	struct device_node *np;
 	struct drm_panel *panel = NULL;
+	size_t i;
+
+	for (i = 0; i < ARRAY_SIZE(panel_holders); i++) {
+		np = of_find_node_by_name(NULL, panel_holders[i]);
+		if (!np)
+			continue;
+		panel = find_panel_from_prop(np, "panel");
+		of_node_put(np);
+		if (panel)
+			return panel;
+	}
 
 	np = of_find_node_with_property(NULL, "qcom,display-panels");
 	if (np) {
@@ -501,12 +522,13 @@ static struct drm_panel *theia_find_active_panel(void)
 			return panel;
 	}
 
-	np = of_find_node_by_name(NULL, "mi_thermal");
-	if (np) {
-		panel = find_panel_from_prop(np, "panel");
-		of_node_put(np);
-		if (panel)
+	/* Universal QCOM DSI panel fallback (only the probed panel is registered). */
+	for_each_node_with_property(np, "qcom,mdss-dsi-panel-name") {
+		panel = of_drm_find_panel(np);
+		if (!IS_ERR(panel)) {
+			of_node_put(np);
 			return panel;
+		}
 	}
 	return NULL;
 }
@@ -524,7 +546,7 @@ static void panel_retry_work_fn(struct work_struct *work)
 	}
 
 	cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
-					       PANEL_EVENT_NOTIFIER_CLIENT_ECM,
+					       PANEL_EVENT_NOTIFIER_CLIENT_OPLUS_THEIA,
 					       g_active_panel,
 					       theia_panel_cb, NULL);
 	if (IS_ERR(cookie)) {
@@ -723,10 +745,13 @@ static int theia_status_show(struct seq_file *m, void *v)
 {
 	seq_printf(m,
 		   "black_status=%d bright_status=%d blank=%d boot_completed=%d "
+		   "panel_attached=%d display_off=%d "
 		   "sf_enabled=%d sf_timeout_ms=%u sf_hb=%lld sf_freeze=%lld "
 		   "pwk_press=%lld pwk_release=%lld input_events=%lld last_input_ms=%lld\n",
 		   g_black.status, g_bright.status, READ_ONCE(g_black.blank),
-		   READ_ONCE(boot_completed), atomic_read(&g_sf_enabled),
+		   READ_ONCE(boot_completed), READ_ONCE(g_panel_cookie) ? 1 : 0,
+		   marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF) ? 1 : 0,
+		   atomic_read(&g_sf_enabled),
 		   READ_ONCE(g_sf_timeout_ms), (long long)atomic64_read(&g_sf_hb_cnt),
 		   (long long)atomic64_read(&g_sf_freeze_cnt),
 		   (long long)atomic64_read(&g_pwk_press_cnt),
@@ -931,7 +956,7 @@ static int __init oplus_theia_init(void)
 
 	INIT_WORK(&g_black.err_work, black_err_work_fn);
 	INIT_WORK(&g_bright.err_work, bright_err_work_fn);
-	INIT_DELAYED_WORK(&g_panel_work, panel_retry_work_fn);
+	INIT_DEFERRABLE_WORK(&g_panel_work, panel_retry_work_fn);
 	timer_setup(&g_black.timer, black_timer_cb, TIMER_DEFERRABLE);
 	timer_setup(&g_bright.timer, bright_timer_cb, TIMER_DEFERRABLE);
 	timer_setup(&g_recovery_timer, recovery_timer_cb, TIMER_DEFERRABLE);
@@ -1003,6 +1028,7 @@ static void __exit oplus_theia_exit(void)
 		g_panel_cookie = NULL;
 	}
 	g_active_panel = NULL;
+	marble_osvelte_set_scene(MM_SCENE_DISPLAY_OFF, false);
 
 	timer_delete_sync(&g_sf_timer);
 	timer_delete_sync(&g_bright.timer);
@@ -1020,5 +1046,6 @@ static void __exit oplus_theia_exit(void)
 module_init(oplus_theia_init);
 module_exit(oplus_theia_exit);
 
+MODULE_SOFTDEP("pre: panel_event_notifier oplus_bsp_mm_osvelte");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("OPlus Theia screen, powerkey, input and SF freeze monitor");

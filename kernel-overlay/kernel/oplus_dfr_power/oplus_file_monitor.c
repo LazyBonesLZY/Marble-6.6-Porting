@@ -110,7 +110,7 @@ static ssize_t remove_read(struct file *file, char __user *buf,
 static ssize_t remove_write(struct file *file, const char __user *buf,
 			    size_t count, loff_t *off)
 {
-	char *tmp;
+	char *tmp, *trimmed;
 	unsigned long flags;
 	size_t n = min_t(size_t, count, FMON_BUF_SIZE - 1);
 
@@ -123,10 +123,10 @@ static ssize_t remove_write(struct file *file, const char __user *buf,
 		return -EFAULT;
 	}
 	tmp[n] = '\0';
-	strim(tmp);
+	trimmed = strim(tmp);
 
 	spin_lock_irqsave(&fmon_lock, flags);
-	remove_len = strscpy(remove_buf, tmp, FMON_BUF_SIZE);
+	remove_len = strscpy(remove_buf, trimmed, FMON_BUF_SIZE);
 	spin_unlock_irqrestore(&fmon_lock, flags);
 
 	kfree(tmp);

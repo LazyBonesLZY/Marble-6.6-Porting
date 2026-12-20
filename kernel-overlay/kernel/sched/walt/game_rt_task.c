@@ -6,14 +6,17 @@
 #include <linux/compat.h>
 #include <linux/cpufreq.h>
 #include <linux/marble_sa.h>
+#include <linux/math64.h>
 #include <linux/pid.h>
 #include <linux/proc_fs.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/sched/topology.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/spinlock.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <trace/events/sched.h>
 #include "game_opt_internal.h"
@@ -133,7 +136,7 @@ static void game_on_sched_waking(void *unused, struct task_struct *p)
 
 	raw_spin_lock_irqsave(&rt_stat_lock, flags);
 	if (is_tracked_tgid_locked(ptgid) && current->tgid == ptgid && current != p) {
-		st = find_or_alloc_stat_locked(p, ktime_get_ns());
+		st = find_or_alloc_stat_locked(p, ktime_get_mono_fast_ns());
 		if (st)
 			st->wake_count++;
 	}
@@ -144,7 +147,8 @@ static void game_on_stat_runtime(void *unused, struct task_struct *tsk, u64 runt
 {
 	struct game_thread_stat *st;
 	unsigned long flags;
-	unsigned int cpu, cur_freq, max_freq;
+	unsigned int cpu;
+	unsigned long cap, freq_cap;
 	u64 scaled;
 
 	if (!tsk || !runtime)
@@ -153,17 +157,15 @@ static void game_on_stat_runtime(void *unused, struct task_struct *tsk, u64 runt
 		return;
 
 	cpu = task_cpu(tsk);
-	cur_freq = cpufreq_quick_get(cpu);
-	max_freq = cpufreq_quick_get_max(cpu);
-	if (cur_freq && max_freq)
-		scaled = div64_u64(runtime * cur_freq, max_freq);
-	else
-		scaled = runtime;
-	scaled = (scaled * arch_scale_cpu_capacity(cpu)) >> SCHED_CAPACITY_SHIFT;
+	cap = arch_scale_cpu_capacity(cpu);
+	freq_cap = arch_scale_freq_capacity(cpu);
+	scaled = mul_u64_u32_shr(runtime,
+				 (u32)((cap * freq_cap) >> SCHED_CAPACITY_SHIFT),
+				 SCHED_CAPACITY_SHIFT);
 
 	raw_spin_lock_irqsave(&rt_stat_lock, flags);
 	if (is_tracked_tgid_locked(tsk->tgid)) {
-		st = find_or_alloc_stat_locked(tsk, ktime_get_ns());
+		st = find_or_alloc_stat_locked(tsk, ktime_get_mono_fast_ns());
 		if (st)
 			st->exec_scale += scaled;
 	}

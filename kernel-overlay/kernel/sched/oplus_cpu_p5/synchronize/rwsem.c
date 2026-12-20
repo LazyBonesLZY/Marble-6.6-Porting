@@ -116,8 +116,6 @@ static void lk_rwsem_opt_spin_finish(void *unused, struct rw_semaphore *sem,
 static void lk_rwsem_can_spin_on_owner(void *unused, struct rw_semaphore *sem,
 				       bool *ret)
 {
-	struct lk_rwsem_osq_state *s = this_cpu_ptr(&rwsem_osq_cpu);
-
 	if (!sem || !ret || !*ret)
 		return;
 	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE))
@@ -126,7 +124,7 @@ static void lk_rwsem_can_spin_on_owner(void *unused, struct rw_semaphore *sem,
 		return;
 
 	if (lk_osq_veto_non_ux() || lk_has_ux_waiter(sem)) {
-		s->deferred++;
+		this_cpu_inc(rwsem_osq_cpu.deferred);
 		*ret = false;
 	}
 }

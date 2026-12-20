@@ -71,6 +71,7 @@ static int aizerofs_do_batch_io(struct aizerofs_io *io)
 		struct bio_vec *bvec = io->bvec;
 		struct iov_iter iter;
 		struct kiocb kiocb;
+		int retries = 0;
 		int ret;
 
 retry:
@@ -87,12 +88,18 @@ retry:
 		io->comp_len += BATCH_SIZE;
 		if (ret < 0 && ret != -EAGAIN) {
 			pr_err("%s-%s io error at %llx ret:%d\n",
-				__func__, current->comm, io->pos, ret);
+				__func__, current->comm, io->pos + len, ret);
 			return ret;
 		}
 		if (ret == -EAGAIN) {
+			if (retries++ >= 200 || kthread_should_stop() ||
+			    fatal_signal_pending(current)) {
+				pr_err("%s-%s IO retry aborted @%llx\n",
+					__func__, current->comm, io->pos + len);
+				return -EAGAIN;
+			}
 			schedule_timeout_uninterruptible(1);
-			pr_err_ratelimited("%s IO retry @%llx\n", __func__, io->pos);
+			pr_err_ratelimited("%s IO retry @%llx\n", __func__, io->pos + len);
 			goto retry;
 		}
 	}
@@ -350,7 +357,7 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 				dbuf_cache->flags |= DBUF_CACHE_THREAD_IO_ERR;
 				spin_unlock(&dbuf_cache->lock);
 				pr_err("%s-%s io error at %llx ret:%d\n",
-						__func__, current->comm, io->pos, ret);
+						__func__, current->comm, pos, ret);
 				goto out;
 			}
 			pos += len;
@@ -362,6 +369,7 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			struct bio_vec *bvec = io[i].bvec;
 			struct iov_iter iter;
 			struct kiocb kiocb;
+			int retries = 0;
 
 io_retry:
 			for (i = 0; i < npages; i++) {
@@ -379,12 +387,20 @@ io_retry:
 				spin_unlock(&dbuf_cache->lock);
 
 				pr_err("%s-%s io error at %llx ret:%d\n",
-						__func__, current->comm, io->pos, ret);
+						__func__, current->comm, pos, ret);
 				goto out;
 			}
 			if (ret == -EAGAIN) {
+				if (retries++ >= 200 || fatal_signal_pending(current)) {
+					spin_lock(&dbuf_cache->lock);
+					dbuf_cache->flags |= DBUF_CACHE_THREAD_IO_ERR;
+					spin_unlock(&dbuf_cache->lock);
+					pr_err("%s-%s IO retry aborted @%llx\n",
+						__func__, current->comm, pos);
+					goto out;
+				}
 				schedule_timeout_uninterruptible(1);
-				pr_err_ratelimited("%s IO retry @%llx\n", __func__, io->pos);
+				pr_err_ratelimited("%s IO retry @%llx\n", __func__, pos);
 				goto io_retry;
 			}
 		}

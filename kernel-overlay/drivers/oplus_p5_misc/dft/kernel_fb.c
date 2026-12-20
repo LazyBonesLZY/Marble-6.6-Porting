@@ -74,7 +74,7 @@ static bool fb_ready;
 
 static struct workqueue_struct *fb_wq;
 static void fb_flush_work_fn(struct work_struct *work);
-static DECLARE_DELAYED_WORK(fb_flush_dwork, fb_flush_work_fn);
+static DECLARE_DEFERRABLE_WORK(fb_flush_dwork, fb_flush_work_fn);
 
 static struct proc_dir_entry *fb_proc_dir;
 static struct proc_dir_entry *fb_top_kern_fb;
@@ -279,7 +279,6 @@ int oplus_kevent_fb(fb_tag tag_id, const char *event_id, unsigned char *payload)
 {
 	struct fb_packet_node *node;
 	unsigned long flags;
-	bool schedule = false;
 
 	node = fb_packet_alloc(tag_id, event_id, payload);
 	if (!node)
@@ -300,11 +299,8 @@ int oplus_kevent_fb(fb_tag tag_id, const char *event_id, unsigned char *payload)
 	list_add_tail(&node->list, &fb_pending_list);
 	fb_pending_count++;
 	fb_enqueued_count++;
-	schedule = true;
+	queue_delayed_work(fb_wq, &fb_flush_dwork, 0);
 	spin_unlock_irqrestore(&fb_lock, flags);
-
-	if (schedule)
-		queue_delayed_work(fb_wq, &fb_flush_dwork, 0);
 
 	return 0;
 }
@@ -419,9 +415,13 @@ static void fb_flush_work_fn(struct work_struct *work)
 		fb_packet_free(node);
 	}
 
-	if (need_requeue && fb_ready && fb_wq)
-		queue_delayed_work(fb_wq, &fb_flush_dwork,
-				   msecs_to_jiffies(200));
+	if (need_requeue) {
+		spin_lock_irqsave(&fb_lock, flags);
+		if (fb_ready && fb_wq)
+			queue_delayed_work(fb_wq, &fb_flush_dwork,
+					   msecs_to_jiffies(200));
+		spin_unlock_irqrestore(&fb_lock, flags);
+	}
 }
 
 static ssize_t kernel_fb_write(struct file *file, const char __user *buf,

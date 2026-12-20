@@ -24,7 +24,7 @@
 #define OCH_MAX_OPPS		48U
 
 struct oplus_och_state {
-	spinlock_t stat_lock;
+	raw_spinlock_t stat_lock;
 	bool valid;
 	int first_cpu;
 	cpumask_t cpus;
@@ -108,12 +108,12 @@ int cpufreq_health_get_state(int cpu, unsigned int *floor_khz, unsigned int *cei
 	st = och_find_by_cpu(cpu);
 	if (!st)
 		return -ENODEV;
-	spin_lock_irqsave(&st->stat_lock, flags);
+	raw_spin_lock_irqsave(&st->stat_lock, flags);
 	if (floor_khz)
 		*floor_khz = st->floor_limit;
 	if (ceiling_khz)
 		*ceiling_khz = st->ceiling_limit;
-	spin_unlock_irqrestore(&st->stat_lock, flags);
+	raw_spin_unlock_irqrestore(&st->stat_lock, flags);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(cpufreq_health_get_state);
@@ -141,14 +141,14 @@ unsigned int freq_to_voltage(int cpu, unsigned int freq_khz)
 	st = och_find_by_cpu(cpu);
 	if (!st)
 		return 0;
-	spin_lock_irqsave(&st->stat_lock, flags);
+	raw_spin_lock_irqsave(&st->stat_lock, flags);
 	for (i = 0; i < st->nr_opps; i++) {
 		if (st->freq_khz[i] == freq_khz) {
 			mv = st->voltage_mv[i];
 			break;
 		}
 	}
-	spin_unlock_irqrestore(&st->stat_lock, flags);
+	raw_spin_unlock_irqrestore(&st->stat_lock, flags);
 	return mv;
 }
 EXPORT_SYMBOL_GPL(freq_to_voltage);
@@ -167,7 +167,7 @@ int get_cpufreq_health_info(int cpu, unsigned int *cnt, void *buf, unsigned int 
 		*cnt = 0;
 		return -ENODEV;
 	}
-	spin_lock_irqsave(&st->stat_lock, flags);
+	raw_spin_lock_irqsave(&st->stat_lock, flags);
 	n = min(st->nr_opps, max_cnt);
 	for (i = 0; i < n; i++) {
 		out[i].freq_khz = st->freq_khz[i];
@@ -175,7 +175,7 @@ int get_cpufreq_health_info(int cpu, unsigned int *cnt, void *buf, unsigned int 
 		out[i].hit_count = st->hit_count[i];
 	}
 	*cnt = n;
-	spin_unlock_irqrestore(&st->stat_lock, flags);
+	raw_spin_unlock_irqrestore(&st->stat_lock, flags);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(get_cpufreq_health_info);
@@ -222,15 +222,20 @@ static ssize_t cpu_voltage_show(struct kobject *kobj, struct kobj_attribute *att
 static ssize_t cpu_health_info_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	struct oplus_och_state *st = container_of(kobj, struct oplus_och_state, kobj);
+	u64 hits[OCH_MAX_OPPS];
 	unsigned long flags;
-	unsigned int i;
+	unsigned int i, n;
 	int len = 0;
 
-	spin_lock_irqsave(&st->stat_lock, flags);
-	for (i = 0; i < st->nr_opps; i++)
+	raw_spin_lock_irqsave(&st->stat_lock, flags);
+	n = min(st->nr_opps, OCH_MAX_OPPS);
+	for (i = 0; i < n; i++)
+		hits[i] = st->hit_count[i];
+	raw_spin_unlock_irqrestore(&st->stat_lock, flags);
+
+	for (i = 0; i < n; i++)
 		len += sysfs_emit_at(buf, len, "%u %u %llu\n",
-				     st->freq_khz[i], st->voltage_mv[i], st->hit_count[i]);
-	spin_unlock_irqrestore(&st->stat_lock, flags);
+				     st->freq_khz[i], st->voltage_mv[i], hits[i]);
 	return len;
 }
 
@@ -292,7 +297,7 @@ static void och_fast_switch_cb(void *unused, struct cpufreq_policy *pol,
 	if (!st)
 		return;
 	freq = *target_freq;
-	spin_lock_irqsave(&st->stat_lock, flags);
+	raw_spin_lock_irqsave(&st->stat_lock, flags);
 	och_update_limits_locked(st, pol);
 	for (i = 0; i < st->nr_opps; i++) {
 		if (st->freq_khz[i] == freq) {
@@ -300,7 +305,7 @@ static void och_fast_switch_cb(void *unused, struct cpufreq_policy *pol,
 			break;
 		}
 	}
-	spin_unlock_irqrestore(&st->stat_lock, flags);
+	raw_spin_unlock_irqrestore(&st->stat_lock, flags);
 }
 
 static void och_freq_limits_cb(void *unused, struct cpufreq_policy *pol)
@@ -313,13 +318,14 @@ static void och_freq_limits_cb(void *unused, struct cpufreq_policy *pol)
 	st = och_find_by_cpu(pol->cpu);
 	if (!st)
 		return;
-	spin_lock_irqsave(&st->stat_lock, flags);
+	raw_spin_lock_irqsave(&st->stat_lock, flags);
 	och_update_limits_locked(st, pol);
-	spin_unlock_irqrestore(&st->stat_lock, flags);
+	raw_spin_unlock_irqrestore(&st->stat_lock, flags);
 }
 
 static void och_cleanup(void)
 {
+	struct oplus_och_state *dead[OCH_MAX_CLUSTERS];
 	unsigned int i;
 
 	if (och_lim_hooked) {
@@ -335,18 +341,20 @@ static void och_cleanup(void)
 	for (i = 0; i < NR_CPUS; i++)
 		WRITE_ONCE(och_cpu_map[i], NULL);
 	for (i = 0; i < OCH_MAX_CLUSTERS; i++) {
-		struct oplus_och_state *st = och_clusters[i];
-
+		dead[i] = och_clusters[i];
 		och_clusters[i] = NULL;
-		if (!st)
-			continue;
-		if (st->kobj_added)
-			kobject_put(&st->kobj);
-		else
-			kfree(st);
 	}
 	och_nr_clusters = 0;
 	mutex_unlock(&och_lock);
+
+	for (i = 0; i < OCH_MAX_CLUSTERS; i++) {
+		if (!dead[i])
+			continue;
+		if (dead[i]->kobj_added)
+			kobject_put(&dead[i]->kobj);
+		else
+			kfree(dead[i]);
+	}
 	if (och_root_kobj) {
 		kobject_put(och_root_kobj);
 		och_root_kobj = NULL;
@@ -385,7 +393,7 @@ static int __init och_init(void)
 			och_cleanup();
 			return -ENOMEM;
 		}
-		spin_lock_init(&st->stat_lock);
+		raw_spin_lock_init(&st->stat_lock);
 		st->valid = true;
 		st->first_cpu = (int)cpumask_first(pol->related_cpus);
 		cpumask_copy(&st->cpus, pol->related_cpus);

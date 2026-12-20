@@ -136,20 +136,32 @@ static struct proc_tree_node *create_child_locked(struct proc_tree_node *parent,
 	return pdir;
 }
 
-static void remove_children_locked(struct proc_tree_node *node)
+static void detach_children_locked(struct proc_tree_node *node,
+				   struct list_head *dead)
 {
 	struct proc_tree_node *pnode;
 	struct proc_tree_node *safe;
 
 	list_for_each_entry_safe(pnode, safe, &node->sublist, entry) {
+		list_del_init(&pnode->entry);
+		detach_children_locked(pnode, dead);
+		if (dynamic_node_count > 0)
+			dynamic_node_count--;
+		list_add_tail(&pnode->entry, dead);
+	}
+}
+
+static void free_detached_nodes(struct list_head *dead)
+{
+	struct proc_tree_node *pnode;
+	struct proc_tree_node *safe;
+
+	list_for_each_entry_safe(pnode, safe, dead, entry) {
 		list_del(&pnode->entry);
-		remove_children_locked(pnode);
 		if (pnode->proc_node) {
 			proc_remove(pnode->proc_node);
 			pnode->proc_node = NULL;
 		}
-		if (dynamic_node_count > 0)
-			dynamic_node_count--;
 		kfree(pnode->name);
 		kfree(pnode);
 	}
@@ -232,23 +244,22 @@ EXPORT_SYMBOL(oplus_proc_inject_init);
 
 void oplus_proc_inject_exit(struct proc_tree_node *node)
 {
+	LIST_HEAD(dead);
+
 	if (!node)
 		return;
 
 	mutex_lock(&inject_tree_lock);
-	remove_children_locked(node);
+	detach_children_locked(node, &dead);
 	if (node != &root_proc_node) {
-		list_del(&node->entry);
-		if (node->proc_node) {
-			proc_remove(node->proc_node);
-			node->proc_node = NULL;
-		}
+		list_del_init(&node->entry);
 		if (dynamic_node_count > 0)
 			dynamic_node_count--;
-		kfree(node->name);
-		kfree(node);
+		list_add_tail(&node->entry, &dead);
 	}
 	mutex_unlock(&inject_tree_lock);
+
+	free_detached_nodes(&dead);
 }
 EXPORT_SYMBOL(oplus_proc_inject_exit);
 
@@ -368,13 +379,16 @@ static ssize_t oplus_fault_test_write(struct file *file, const char __user *buf,
 	trimmed = strim(kbuf);
 
 	if (!strcmp(trimmed, "cleanall")) {
+		LIST_HEAD(dead);
+
 		mutex_lock(&inject_tree_lock);
 		if (!root_proc_node.proc_node) {
 			mutex_unlock(&inject_tree_lock);
 			return -ENODEV;
 		}
-		remove_children_locked(&root_proc_node);
+		detach_children_locked(&root_proc_node, &dead);
 		mutex_unlock(&inject_tree_lock);
+		free_detached_nodes(&dead);
 		return count;
 	}
 
@@ -467,9 +481,14 @@ static void __exit oplus_inject_proc_exit(void)
 	proc_remove(test_ent);
 	proc_remove(enable_ent);
 
-	mutex_lock(&inject_tree_lock);
-	remove_children_locked(&root_proc_node);
-	mutex_unlock(&inject_tree_lock);
+	{
+		LIST_HEAD(dead);
+
+		mutex_lock(&inject_tree_lock);
+		detach_children_locked(&root_proc_node, &dead);
+		mutex_unlock(&inject_tree_lock);
+		free_detached_nodes(&dead);
+	}
 
 	proc_remove(root_ent);
 }

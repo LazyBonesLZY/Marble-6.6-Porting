@@ -497,11 +497,12 @@ int ml_depot_init(struct proc_dir_entry *parent)
 	}
 	memset(ml_stack_table, 0, size);
 
-	hpentry = proc_create("stack_hash", S_IRUGO|S_IWUGO, parent, &hash_val_ops);
+	hpentry = proc_create("stack_hash", 0660, parent, &hash_val_ops);
 	if (!hpentry) {
 		pr_err("create stack_hash proc failed.\n");
 		goto err_out;
 	}
+	proc_set_user(hpentry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
 	atomic_set(&ml_stack_depot_inited, 1);
 	mutex_unlock(&ml_depot_init_mutex);
@@ -527,6 +528,7 @@ err_out:
 void ml_depot_destory(void)
 {
 	unsigned long flags;
+	struct proc_dir_entry *ent;
 	void **slabs;
 	struct ml_stack_record **table;
 	int i;
@@ -534,9 +536,10 @@ void ml_depot_destory(void)
 	mutex_lock(&ml_depot_init_mutex);
 	if (atomic_read(&ml_stack_depot_inited) == 0) {
 		mutex_unlock(&ml_depot_init_mutex);
-		pr_err("[%s] ml_stack_depot_inited is not inited\n", __func__);
 		return;
 	}
+	ent = hpentry;
+	hpentry = NULL;
 
 	spin_lock_irqsave(&ml_depot_lock, flags);
 	atomic_set(&ml_stack_depot_inited, 0);
@@ -545,6 +548,10 @@ void ml_depot_destory(void)
 	table = ml_stack_table;
 	ml_stack_table = NULL;
 	spin_unlock_irqrestore(&ml_depot_lock, flags);
+	mutex_unlock(&ml_depot_init_mutex);
+
+	/* Remove /proc/.../stack_hash before freeing depot memory (and outside mutex). */
+	proc_remove(ent);
 
 	if (slabs) {
 		for (i = 0; i < STACK_ALLOC_MAX_SLABS; i++) {
@@ -556,7 +563,4 @@ void ml_depot_destory(void)
 		vfree(slabs);
 	}
 	vfree(table);
-
-	proc_remove(hpentry);
-	mutex_unlock(&ml_depot_init_mutex);
 }

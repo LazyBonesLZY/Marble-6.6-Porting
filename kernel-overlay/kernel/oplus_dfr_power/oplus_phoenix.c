@@ -168,21 +168,21 @@ EXPORT_SYMBOL_GPL(phx_set_boot_error);
 void phx_monit(const char *monitoring_command)
 {
 	char cmd[CMD_STR_MAX_SIZE];
-	char *sep;
+	char *trimmed, *sep;
 
 	if (!monitoring_command || !READ_ONCE(phx_enabled))
 		return;
 
 	strscpy(cmd, monitoring_command, sizeof(cmd));
-	strim(cmd);
-	sep = strchr(cmd, '@');
+	trimmed = strim(cmd);
+	sep = strchr(trimmed, '@');
 	if (!sep)
 		return;
 	*sep++ = '\0';
 
-	if (!strcmp(cmd, ACTION_SET_BOOTSTAGE))
+	if (!strcmp(trimmed, ACTION_SET_BOOTSTAGE))
 		phx_set_boot_stage(sep);
-	else if (!strcmp(cmd, ACTION_SET_BOOTERROR))
+	else if (!strcmp(trimmed, ACTION_SET_BOOTERROR))
 		phx_set_boot_error(sep);
 }
 EXPORT_SYMBOL_GPL(phx_monit);

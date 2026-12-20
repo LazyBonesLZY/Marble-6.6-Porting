@@ -2,6 +2,7 @@
 #ifndef _LINUX_MARBLE_MM_OSVELTE_H
 #define _LINUX_MARBLE_MM_OSVELTE_H
 
+#include <linux/bitops.h>
 #include <linux/seq_file.h>
 #include <linux/types.h>
 
@@ -31,6 +32,16 @@ extern unsigned long marble_osvelte_scene_mask;
 static inline bool marble_osvelte_test_scene(enum oplus_mm_scene_bit nr)
 {
 	return nr < NR_MM_SCENE_BIT && test_bit(nr, &marble_osvelte_scene_mask);
+}
+
+static inline void marble_osvelte_set_scene(enum oplus_mm_scene_bit nr, bool on)
+{
+	if (nr >= NR_MM_SCENE_BIT)
+		return;
+	if (on)
+		set_bit(nr, &marble_osvelte_scene_mask);
+	else
+		clear_bit(nr, &marble_osvelte_scene_mask);
 }
 
 #endif /* _LINUX_MARBLE_MM_OSVELTE_H */

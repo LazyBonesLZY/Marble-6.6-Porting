@@ -15,6 +15,7 @@
 #include <linux/version.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/xarray.h>
 #include <trace/hooks/mm.h>
@@ -25,7 +26,9 @@
 #define VD_VALUE_LEN 32
 #define KBUF_LEN 64
 
+static DEFINE_MUTEX(vmalloc_debug_lock);
 static int vmalloc_debug_enable = 0;
+static bool vmalloc_hooks_registered;
 static atomic64_t hash_cal_sum_us = ATOMIC64_INIT(0);
 static atomic64_t hash_cal_times = ATOMIC64_INIT(0);
 static unsigned long hash_cal_max_us;
@@ -49,7 +52,7 @@ static inline u32 GET_VM_STACK_HASH(struct vm_struct *vm)
 static void show_stack_hash(void *data, struct seq_file *m,
 		struct vm_struct *v)
 {
-	if (vmalloc_debug_enable)
+	if (READ_ONCE(vmalloc_debug_enable))
 		seq_printf(m, " hash=%u", GET_VM_STACK_HASH(v));
 }
 
@@ -75,7 +78,7 @@ static void save_vmalloc_stack(void *data, unsigned long flags,
 	unsigned long delay;
 	unsigned long start;
 
-	if (!vmalloc_debug_enable)
+	if (!READ_ONCE(vmalloc_debug_enable))
 		return;
 
 	start = sched_clock();
@@ -99,6 +102,8 @@ static void save_vmalloc_stack(void *data, unsigned long flags,
 	}
 }
 
+int init_vmalloc_debug(void);
+
 static ssize_t vmalloc_debug_enable_write(struct file *file,
 		const char __user *buff, size_t len, loff_t *ppos)
 {
@@ -120,12 +125,21 @@ static ssize_t vmalloc_debug_enable_write(struct file *file,
 	if (ret)
 		return -EINVAL;
 
+	mutex_lock(&vmalloc_debug_lock);
 	if (val) {
-		ret = ml_depot_init(memleak_detect_dir);
-		if (ret)
-			return ret;
+		if (!vmalloc_hooks_registered) {
+			ret = init_vmalloc_debug();
+			if (ret) {
+				mutex_unlock(&vmalloc_debug_lock);
+				return ret;
+			}
+			vmalloc_hooks_registered = true;
+		}
+		WRITE_ONCE(vmalloc_debug_enable, 1);
+	} else {
+		WRITE_ONCE(vmalloc_debug_enable, 0);
 	}
-	vmalloc_debug_enable = val;
+	mutex_unlock(&vmalloc_debug_lock);
 
 	return len;
 }
@@ -145,49 +159,26 @@ struct hash_val_info {
 static ssize_t vmalloc_debug_enable_read(struct file *file,
 		char __user *buffer, size_t count, loff_t *off)
 {
-	char kbuf[VD_VALUE_LEN] = {'0'};
+	char kbuf[VD_VALUE_LEN];
 	int len;
 
-	len = scnprintf(kbuf, VD_VALUE_LEN, "%d\n", vmalloc_debug_enable);
-	if ((len == VD_VALUE_LEN) && (kbuf[len - 1] != '\n'))
-		kbuf[len - 1] = '\n';
-
-	if (len > *off)
-		len -= *off;
-	else
-		return 0;
-
-	if (copy_to_user(buffer, kbuf, (len < count ? len : count)))
-		return -EFAULT;
-
-	*off += (len < count ? len : count);
-	return (len < count ? len : count);
+	len = scnprintf(kbuf, sizeof(kbuf), "%d\n",
+			READ_ONCE(vmalloc_debug_enable));
+	return simple_read_from_buffer(buffer, count, off, kbuf, len);
 }
 
 static ssize_t hash_cal_time_read(struct file *file,
 		char __user *buffer, size_t count, loff_t *off)
 {
-	char kbuf[128] = {'0'};
+	char kbuf[128];
 	int len;
 	unsigned long sum_us = atomic64_read(&hash_cal_sum_us);
 	unsigned long times = atomic64_read(&hash_cal_times);
 
-	len = scnprintf(kbuf, 127, "%lu %lu %lu %lu\n",
+	len = scnprintf(kbuf, sizeof(kbuf), "%lu %lu %lu %lu\n",
 			sum_us, times, times ? (sum_us / times) : 0UL,
-			hash_cal_max_us);
-	if (kbuf[len - 1] != '\n')
-		kbuf[len++] = '\n';
-
-	if (len > *off)
-		len -= *off;
-	else
-		return 0;
-
-	if (copy_to_user(buffer, kbuf + *off, (len < count ? len : count)))
-		return -EFAULT;
-
-	*off += (len < count ? len : count);
-	return (len < count ? len : count);
+			READ_ONCE(hash_cal_max_us));
+	return simple_read_from_buffer(buffer, count, off, kbuf, len);
 }
 
 int init_vmalloc_debug(void)
@@ -240,25 +231,11 @@ static const struct proc_ops proc_vmalloc_debug_enable_ops = {
 static ssize_t vmalloc_used_read(struct file *filp,
 		char __user *buff, size_t count, loff_t *off)
 {
-	char kbuf[KBUF_LEN] = {'\0'};
-	unsigned int len;
+	char kbuf[KBUF_LEN];
+	int len;
 
-	len = scnprintf(kbuf, KBUF_LEN, "%ld\n", vmalloc_nr_pages() << 2);
-	if ((len == KBUF_LEN) && (kbuf[len - 1] != '\n'))
-		return -EFAULT;
-
-	if (len > *off)
-		len -= *off;
-	else
-		return 0;
-
-	if (copy_to_user(buff, kbuf, (len < count ? len : count))) {
-		pr_err("vmalloc_debug : copy to user failed.\n");
-		return -EFAULT;
-	}
-
-	*off += (len < count ? len : count);
-	return (len < count ? len : count);
+	len = scnprintf(kbuf, sizeof(kbuf), "%ld\n", vmalloc_nr_pages() << 2);
+	return simple_read_from_buffer(buff, count, off, kbuf, len);
 }
 
 static const struct proc_ops vmalloc_used_fops = {
@@ -275,13 +252,14 @@ int __init create_vmalloc_debug(struct proc_dir_entry *parent)
 		return -ENOMEM;
 	}
 
-	epentry = proc_create("vmalloc_debug_enable", S_IRUGO|S_IWUGO,
+	epentry = proc_create("vmalloc_debug_enable", 0660,
 			parent, &proc_vmalloc_debug_enable_ops);
 	if (!epentry) {
 		pr_err("create vmalloc_debug_enable proc failed.\n");
 		proc_remove(spentry);
 		return -ENOMEM;
 	}
+	proc_set_user(epentry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
 	tpentry = proc_create("vmalloc_hash_cal", S_IRUGO, parent,
 			&hash_cal_time_ops);
@@ -297,12 +275,27 @@ int __init create_vmalloc_debug(struct proc_dir_entry *parent)
 
 void vmalloc_debug_exit(void)
 {
+	bool registered;
+
 	proc_remove(tpentry);
+	tpentry = NULL;
 	proc_remove(epentry);
+	epentry = NULL;
 	proc_remove(spentry);
-	unregister_trace_android_vh_show_stack_hash(show_stack_hash, NULL);
-	unregister_trace_android_vh_save_vmalloc_stack(save_vmalloc_stack, NULL);
-	tracepoint_synchronize_unregister();
+	spentry = NULL;
+
+	mutex_lock(&vmalloc_debug_lock);
+	WRITE_ONCE(vmalloc_debug_enable, 0);
+	registered = vmalloc_hooks_registered;
+	vmalloc_hooks_registered = false;
+	mutex_unlock(&vmalloc_debug_lock);
+
+	if (registered) {
+		unregister_trace_android_vh_show_stack_hash(show_stack_hash, NULL);
+		unregister_trace_android_vh_save_vmalloc_stack(save_vmalloc_stack, NULL);
+		tracepoint_synchronize_unregister();
+	}
+	ml_depot_destory();
 	xa_destroy(&vm_stack_xa);
 }
 #endif /* _VMALLOC_DEBUG_ */

@@ -201,15 +201,25 @@ static int send_to_frk(int event_type, size_t len, const int *data)
 	return ret;
 }
 
+static inline uid_t sh_task_uid(struct task_struct *t)
+{
+	uid_t uid;
+
+	rcu_read_lock();
+	uid = __kuid_val(task_uid(t));
+	rcu_read_unlock();
+	return uid;
+}
+
 static bool is_system_server_task(struct task_struct *t)
 {
-	return t && task_uid(t).val == SYSTEM_UID &&
+	return t && sh_task_uid(t) == SYSTEM_UID &&
 	       !strcmp(t->comm, "system_server");
 }
 
 static bool is_surfaceflinger_task(struct task_struct *t)
 {
-	return t && task_uid(t).val == SYSTEM_UID &&
+	return t && sh_task_uid(t) == SYSTEM_UID &&
 	       !strcmp(t->comm, "surfaceflinger");
 }
 
@@ -225,7 +235,7 @@ static bool is_key_target(struct task_struct *t)
 	if (!leader)
 		return false;
 	comm = leader->comm;
-	uid = task_uid(leader).val;
+	uid = sh_task_uid(leader);
 
 	if (uid == SYSTEM_UID) {
 		return !strcmp(comm, "system_server") ||

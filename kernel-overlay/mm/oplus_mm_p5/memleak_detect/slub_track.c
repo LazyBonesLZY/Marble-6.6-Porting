@@ -56,9 +56,9 @@ extern void vmalloc_debug_exit(void);
  */
 #define LOCATIONS_TRACK_BUF_SIZE(s) ((s->object_size == 128) ? (PAGE_SIZE << 10) : (PAGE_SIZE * 128))
 #define KD_SLABTRACE_STACK_CNT TRACK_ADDRS_COUNT
-#define KD_BUFF_LEN(total, len) (total - len - 101)
-#define KD_BUFF_LEN_MAX(total) (total - 101 - 100)
-#define KD_BUFF_LEN_EXT(total, len) (total - len - 55)
+#define KD_BUFF_LEN(total, len) ((total) > (len) + 101 ? (total) - (len) - 101 : 0)
+#define KD_BUFF_LEN_MAX(total) ((total) > 201 ? (total) - 201 : 0)
+#define KD_BUFF_LEN_EXT(total, len) ((total) > (len) + 55 ? (total) - (len) - 55 : 0)
 
 #define MEMLEAK_DETECT_SLEEP_SEC (600 * HZ)
 #define KD_VALUE_LEN (32)
@@ -311,6 +311,8 @@ static void save_track_hash_hook(void *data, bool alloc, struct track *p)
 		return;
 
 	nr_entries = stack_depot_fetch(p->handle, &entries);
+	if (!nr_entries || !entries)
+		return;
 	/* save the stack hash */
 	hash = jhash2((u32 *)entries,
 			nr_entries * sizeof(unsigned long) / sizeof(u32),
@@ -1542,19 +1544,21 @@ static int kd_add_location(struct kd_loc_track *t, struct kmem_cache *s,
 	l->max_time = age;
 	l->min_pid = track->pid;
 	l->max_pid = track->pid;
-	l->depth = (u32)(sizeof(l->addrs)/sizeof(l->addrs[0]));
 	l->hash = get_track_hash(track);
 
 	nr_entries = stack_depot_fetch(track->handle, &entries);
+	l->depth = entries ? min_t(u32, nr_entries, ARRAY_SIZE(l->addrs)) : 0;
+	memset(l->addrs, 0, sizeof(l->addrs));
+	if (l->depth) {
 #ifdef COMPACT_OPLUS_SLUB_TRACK
-	 {
-		int i;
+		unsigned int i;
+
 		for (i = 0; i < l->depth; i++)
 			l->addrs[i] = entries[i] + MODULES_VADDR;
-	}
 #else
-	memcpy(l->addrs, entries, sizeof(l->addrs[0])*l->depth);
+		memcpy(l->addrs, entries, sizeof(l->addrs[0]) * l->depth);
 #endif
+	}
 	return 0;
 }
 
@@ -1590,7 +1594,7 @@ static noinline int kd_list_locations(struct kmem_cache *s, char *buf,
 	struct kd_loc_track t = { 0, 0, NULL };
 
 	if (kd_alloc_loc_track(&t, LOCATIONS_TRACK_BUF_SIZE(s))) {
-		return sprintf(buf, "Out of memory\n");
+		return scnprintf(buf, buff_len, "Out of memory\n");
 	}
 
 	/* Push back cpu slabs */
@@ -1944,8 +1948,8 @@ static ssize_t kmalloc_debug_create_read(struct file *file,
 		for (i = 0; i <= KMALLOC_SHIFT_HIGH; i++) {
 			s = (struct kmem_cache *)atomic64_read(
 					&kmalloc_debug_caches[type][i]);
-			if (s)
-				len += scnprintf(kbuf+len, KMALLOC_DEBUG_R_LEN - len - 1,
+			if (s && len + 1 < KMALLOC_DEBUG_R_LEN)
+				len += scnprintf(kbuf + len, KMALLOC_DEBUG_R_LEN - len - 1,
 						"%s\n", s->name);
 		}
 	}
@@ -1953,30 +1957,22 @@ static ssize_t kmalloc_debug_create_read(struct file *file,
 	for (type = KMALLOC_NORMAL; type < NR_KMALLOC_TYPES; type++) {
 		for (i = 0; i <= KMALLOC_SHIFT_HIGH; i++) {
 			s = kmalloc_caches[type][i];
-			if (s && (s->flags & SLAB_STORE_USER))
-				len += scnprintf(kbuf+len, KMALLOC_DEBUG_R_LEN - len - 1,
+			if (s && (s->flags & SLAB_STORE_USER) &&
+			    len + 1 < KMALLOC_DEBUG_R_LEN)
+				len += scnprintf(kbuf + len, KMALLOC_DEBUG_R_LEN - len - 1,
 						"%s\n", s->name);
 		}
 	}
 
-	if ((len > 0) && (kbuf[len - 1] != '\n'))
+	if (len > 0 && len < KMALLOC_DEBUG_R_LEN - 1 && kbuf[len - 1] != '\n')
 		kbuf[len++] = '\n';
 
-	if (len > *off)
-		len -= *off;
-	else {
-		kfree(kbuf);
-		return 0;
-	}
+	{
+		ssize_t ret = simple_read_from_buffer(buffer, count, off, kbuf, len);
 
-	if (copy_to_user(buffer, kbuf, (len < count ? len : count))) {
 		kfree(kbuf);
-		return -EFAULT;
+		return ret;
 	}
-	kfree(kbuf);
-
-	*off += (len < count ? len : count);
-	return (len < count ? len : count);
 }
 
 static inline int parser_kmalloc_cache_type(char *str)
@@ -2281,20 +2277,8 @@ static ssize_t kmalloc_debug_enable_read(struct file *file,
 	char kbuf[KD_VALUE_LEN] = {'0'};
 	int len;
 
-	len = scnprintf(kbuf, KD_VALUE_LEN - 1, "%d\n", kmalloc_debug_enable);
-	if (kbuf[len - 1] != '\n')
-		kbuf[len++] = '\n';
-
-	if (len > *off)
-		len -= *off;
-	else
-		return 0;
-
-	if (copy_to_user(buffer, kbuf + *off, (len < count ? len : count)))
-		return -EFAULT;
-
-	*off += (len < count ? len : count);
-	return (len < count ? len : count);
+	len = scnprintf(kbuf, KD_VALUE_LEN, "%d\n", kmalloc_debug_enable);
+	return simple_read_from_buffer(buffer, count, off, kbuf, len);
 }
 
 static __always_inline unsigned int kmalloc_size(unsigned int n)
@@ -2341,7 +2325,7 @@ static ssize_t kmalloc_used_read(struct file *file,
 			if (s)
 				slab_size += calculate_kmalloc_slab_size(s);
 
-			if (slab_size != 0)
+			if (slab_size != 0 && len + 1 < KMALLOC_USED_LEN)
 				len += scnprintf(&kbuf[len],
 						KMALLOC_USED_LEN - 1 - len, "%d%-19d %lu\n",
 						type_to_num(type),
@@ -2353,22 +2337,12 @@ static ssize_t kmalloc_used_read(struct file *file,
 		}
 	}
 
-	if ((len > 0) && (kbuf[len - 1] != '\n'))
+	if (len > 0 && len < KMALLOC_USED_LEN - 1 && kbuf[len - 1] != '\n')
 		kbuf[len++] = '\n';
 
-	if (len > *off)
-		len -= *off;
-	else {
-		vfree(kbuf);
-		return 0;
-	}
-
-	ret = copy_to_user(buffer, kbuf + *off, (len < count ? len : count));
+	ret = (int)simple_read_from_buffer(buffer, count, off, kbuf, len);
 	vfree(kbuf);
-	if (ret)
-		return -EFAULT;
-	*off += (len < count ? len : count);
-	return (len < count ? len : count);
+	return ret;
 }
 
 static const struct proc_ops kmalloc_used_ops = {
@@ -2517,7 +2491,11 @@ static int memleak_detect_thread(void *arg)
 	do {
 		char *dump_buff = NULL;
 
-		current->__state = TASK_INTERRUPTIBLE;
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (kthread_should_stop()) {
+			__set_current_state(TASK_RUNNING);
+			break;
+		}
 		ret = schedule_timeout(sleep_jiffies);
 		if (ret) {
 			sleep_jiffies = ret;
@@ -2620,28 +2598,15 @@ static inline void init_kmalloc_debug_caches(unsigned long flags)
 static ssize_t memleak_detect_thread_read(struct file *file,
 		char __user *buffer, size_t count, loff_t *off)
 {
-	char kbuf[16] = {'\0'};
-	int len = 0;
+	char kbuf[16];
+	int len;
 
-	if (!buffer || count <= 0)
+	if (!buffer || count == 0)
 		return -EINVAL;
 
-	if (count > 15)
-		count = 15;
-
-	len = scnprintf(kbuf, count, "%d\n", memleak_detect_task ? 1 : 0);
-	kbuf[len++] = '\0';
-
-	if (len > *off)
-		len -= *off;
-	else
-		return 0;
-
-	if (copy_to_user(buffer, kbuf, len))
-		return -EFAULT;
-
-	*off += len;
-	return len;
+	len = scnprintf(kbuf, sizeof(kbuf), "%d\n",
+			READ_ONCE(memleak_detect_task) ? 1 : 0);
+	return simple_read_from_buffer(buffer, count, off, kbuf, len);
 }
 
 static ssize_t memleak_detect_thread_write(struct file *file, const char __user *buff,
@@ -2751,8 +2716,10 @@ destroy_vmalloc_debug:
 		vmalloc_debug_exit();
 	}
 destroy_kmalloc_debug:
-	if (kmalloc_debug)
+	if (kmalloc_debug) {
 		destroy_kmalloc_debug();
+		disable_kmalloc_debug();
+	}
 fail_out:
 	proc_remove(memleak_detect_dir);
 	return ret;
@@ -2760,19 +2727,28 @@ fail_out:
 
 static void memleak_detect_exit(void)
 {
-	if (daemon_thread && memleak_detect_task) {
-		kthread_stop(memleak_detect_task);
-		memleak_detect_task = NULL;
-	}
+	struct task_struct *t;
 
+	/* Remove kmalloc proc nodes before stopping kthread so userspace cannot respawn it. */
 	if (kmalloc_debug)
 		destroy_kmalloc_debug();
 
-	if (vmalloc_debug) {
+	mutex_lock(&debug_mutex);
+	kmalloc_debug_enable = 0;
+	t = memleak_detect_task;
+	memleak_detect_task = NULL;
+	mutex_unlock(&debug_mutex);
+	if (t)
+		kthread_stop(t);
+
+	if (kmalloc_debug)
+		disable_kmalloc_debug();
+
+	if (vmalloc_debug)
 		vmalloc_debug_exit();
-	}
 
 	proc_remove(memleak_detect_dir);
+	memleak_detect_dir = NULL;
 }
 
 module_init(memleak_detect_init);

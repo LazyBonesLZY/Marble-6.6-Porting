@@ -281,3 +281,16 @@ index 3e05988..3134e0d 100644
  int qcom_secure_system_heap_prefetch(struct dma_buf_heap_prefetch_region *regions,
  				     size_t nr_regions);
  
+diff --git a/include/linux/soc/qcom/panel_event_notifier.h b/include/linux/soc/qcom/panel_event_notifier.h
+index 2c6d457..9f4d3b1 100644
+--- a/include/linux/soc/qcom/panel_event_notifier.h
++++ b/include/linux/soc/qcom/panel_event_notifier.h
+@@ -31,6 +31,7 @@ enum panel_event_notifier_client {
+ 	PANEL_EVENT_NOTIFIER_CLIENT_FINGERPRINT,
+ 	PANEL_EVENT_NOTIFIER_CLIENT_XIAOMI_TOUCH_PRIMARY,
+ 	PANEL_EVENT_NOTIFIER_CLIENT_XIAOMI_TOUCH_SECONDARY,
++	PANEL_EVENT_NOTIFIER_CLIENT_OPLUS_THEIA,
+ 	PANEL_EVENT_NOTIFIER_CLIENT_MAX
+ };
+ 
+

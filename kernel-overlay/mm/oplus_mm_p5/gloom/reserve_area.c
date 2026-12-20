@@ -163,21 +163,11 @@ static ssize_t va_feature_write(struct file *file,
 static ssize_t va_feature_read(struct file *file,
 		char __user *buffer, size_t count, loff_t *off)
 {
-	char kbuf[12] = {'0'};
+	char kbuf[16];
 	int len;
 
-	len = scnprintf(kbuf, sizeof(kbuf), "%#x\n", va_feature);
-
-	if (len > *off)
-		len -= *off;
-	else
-		return 0;
-
-	if (copy_to_user(buffer, kbuf + *off, (len < count ? len : count)))
-		return -EFAULT;
-
-	*off += (len < count ? len : count);
-	return (len < count ? len : count);
+	len = scnprintf(kbuf, sizeof(kbuf), "%#x\n", READ_ONCE(va_feature));
+	return simple_read_from_buffer(buffer, count, off, kbuf, len);
 }
 
 static const struct proc_ops proc_va_feature_ops = {

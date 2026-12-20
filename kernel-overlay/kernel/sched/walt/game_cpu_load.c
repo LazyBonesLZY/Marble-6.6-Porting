@@ -10,13 +10,16 @@
 #include <linux/hrtimer.h>
 #include <linux/irq_work.h>
 #include <linux/marble_sa.h>
+#include <linux/math64.h>
 #include <linux/pid.h>
 #include <linux/proc_fs.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/sched/topology.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/sysctl.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <trace/events/sched.h>
 #include <trace/hooks/cpuidle.h>
@@ -73,7 +76,7 @@ static void gcl_idle_enter(void *unused, int *state, struct cpuidle_device *dev)
 	if (cpu < 0 || cpu >= nr_cpu_ids)
 		return;
 	raw_spin_lock_irqsave(&gcl_lock, flags);
-	gcl_account_cpu_locked(cpu, ktime_get_ns());
+	gcl_account_cpu_locked(cpu, ktime_get_mono_fast_ns());
 	gcl_cpus[cpu].idle = true;
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
 }
@@ -89,7 +92,7 @@ static void gcl_idle_exit(void *unused, int state, struct cpuidle_device *dev)
 	if (cpu < 0 || cpu >= nr_cpu_ids)
 		return;
 	raw_spin_lock_irqsave(&gcl_lock, flags);
-	gcl_account_cpu_locked(cpu, ktime_get_ns());
+	gcl_account_cpu_locked(cpu, ktime_get_mono_fast_ns());
 	gcl_cpus[cpu].idle = false;
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
 }
@@ -103,7 +106,7 @@ static void gcl_fast_switch(void *unused, struct cpufreq_policy *policy,
 
 	if (!READ_ONCE(gcl_game_tgid) || !policy || !target_freq)
 		return;
-	now = ktime_get_ns();
+	now = ktime_get_mono_fast_ns();
 	raw_spin_lock_irqsave(&gcl_lock, flags);
 	for_each_cpu(cpu, policy->cpus) {
 		if (cpu >= nr_cpu_ids)
@@ -118,7 +121,7 @@ static void gcl_fast_switch(void *unused, struct cpufreq_policy *policy,
 static void gcl_snapshot(void)
 {
 	unsigned long flags;
-	u64 now = ktime_get_ns(), interval;
+	u64 now = ktime_get_mono_fast_ns(), interval;
 	int cpu;
 
 	raw_spin_lock_irqsave(&gcl_lock, flags);
@@ -260,7 +263,7 @@ static void game_on_sched_switch(void *unused, bool preempt, struct task_struct 
 	int i;
 
 	if (READ_ONCE(tlt_enabled)) {
-		now = ktime_get_ns();
+		now = ktime_get_mono_fast_ns();
 		raw_spin_lock_irqsave(&tlt_lock, flags);
 		for (i = 0; i < TLT_MAX_TASKS; i++) {
 			if (!tlt_slots[i].tid)
@@ -269,12 +272,12 @@ static void game_on_sched_switch(void *unused, bool preempt, struct task_struct 
 				u64 delta = now > tlt_slots[i].run_start_ns ?
 					    now - tlt_slots[i].run_start_ns : 0;
 				unsigned int cpu = task_cpu(prev);
-				unsigned int cur = cpufreq_quick_get(cpu);
-				unsigned int mx = cpufreq_quick_get_max(cpu);
+				unsigned long cap = arch_scale_cpu_capacity(cpu);
+				unsigned long freq_cap = arch_scale_freq_capacity(cpu);
 
-				if (cur && mx)
-					delta = div64_u64(delta * cur, mx);
-				delta = (delta * arch_scale_cpu_capacity(cpu)) >> SCHED_CAPACITY_SHIFT;
+				delta = mul_u64_u32_shr(delta,
+							(u32)((cap * freq_cap) >> SCHED_CAPACITY_SHIFT),
+							SCHED_CAPACITY_SHIFT);
 				tlt_slots[i].demand_ns += delta;
 				tlt_slots[i].run_start_ns = 0;
 			}
@@ -289,7 +292,7 @@ static void game_on_sched_switch(void *unused, bool preempt, struct task_struct 
 		u64 start, period, thresh, deadline = 0;
 
 		if (!now)
-			now = ktime_get_ns();
+			now = ktime_get_mono_fast_ns();
 		raw_spin_lock_irqsave(&ctb_lock, flags);
 		start = ctb_frame_start_ns;
 		period = ctb_period_ns;
@@ -313,18 +316,29 @@ static void game_on_sched_switch(void *unused, bool preempt, struct task_struct 
 
 void game_cpu_load_on_bind(pid_t game_tgid)
 {
+	u32 cur_f[NR_CPUS] = {}, max_f[NR_CPUS] = {};
 	unsigned long flags;
 	int cpu;
 
+	/* Query cpufreq outside raw_spinlock to avoid lock-nesting with cpufreq_driver_lock. */
+	for_each_possible_cpu(cpu) {
+		if (cpu < NR_CPUS) {
+			cur_f[cpu] = cpufreq_quick_get(cpu);
+			max_f[cpu] = cpufreq_quick_get_max(cpu);
+		}
+	}
+
 	raw_spin_lock_irqsave(&gcl_lock, flags);
 	WRITE_ONCE(gcl_game_tgid, game_tgid);
-	gcl_snap_ts = ktime_get_ns();
+	gcl_snap_ts = ktime_get_mono_fast_ns();
 	for_each_possible_cpu(cpu) {
+		if (cpu >= NR_CPUS)
+			continue;
 		gcl_cpus[cpu].last_ts = gcl_snap_ts;
 		gcl_cpus[cpu].busy_ns = 0;
 		gcl_cpus[cpu].util_ns = 0;
-		gcl_cpus[cpu].cur_freq = cpufreq_quick_get(cpu);
-		gcl_cpus[cpu].max_freq = cpufreq_quick_get_max(cpu);
+		gcl_cpus[cpu].cur_freq = cur_f[cpu];
+		gcl_cpus[cpu].max_freq = max_f[cpu];
 	}
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
 }
@@ -335,7 +349,7 @@ void game_cpu_load_on_frame(u64 period_ns)
 
 	gcl_snapshot();
 	raw_spin_lock_irqsave(&ctb_lock, flags);
-	ctb_frame_start_ns = ktime_get_ns();
+	ctb_frame_start_ns = ktime_get_mono_fast_ns();
 	if (period_ns)
 		ctb_period_ns = period_ns;
 	raw_spin_unlock_irqrestore(&ctb_lock, flags);
