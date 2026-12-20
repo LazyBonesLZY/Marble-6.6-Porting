@@ -222,7 +222,7 @@ diff --git a/kernel/sched/walt/mvp_locking.c b/kernel/sched/walt/mvp_locking.c
 index b3c43fe..737ef9c 100644
 --- a/kernel/sched/walt/mvp_locking.c
 +++ b/kernel/sched/walt/mvp_locking.c
-@@ -11,26 +11,23 @@ static void android_vh_alter_mutex_list_add(void *unused, struct mutex *lock,
+@@ -11,26 +11,26 @@ static void android_vh_alter_mutex_list_add(void *unused, struct mutex *lock,
  				struct mutex_waiter *waiter, struct list_head *list,
  				bool *already_on_list)
  {
@@ -238,7 +238,8 @@ index b3c43fe..737ef9c 100644
  		return;
  
 -	if (!lock || !waiter || !list)
-+	if (!lock || !waiter || !list || *already_on_list)
++	if (!lock || !waiter || !list || *already_on_list ||
++	    list != &lock->wait_list || waiter->ww_ctx)
  		return;
  
 -	if (!is_mvp(wts_waiter))
@@ -250,6 +251,8 @@ index b3c43fe..737ef9c 100644
 -		wts = (struct walt_task_struct *)
 -			((struct task_struct *)(pos->task)->android_vendor_data1);
 -		if (!is_mvp(wts)) {
++		if (pos->ww_ctx)
++			return;
 +		if (!pos->task || walt_get_mvp_task_prio(pos->task) < waiter_prio) {
  			list_add(&waiter->list, pos->list.prev);
  			*already_on_list = true;

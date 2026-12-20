@@ -1,0 +1,324 @@
+diff --git a/kernel/sched/walt/core_ctl.c b/kernel/sched/walt/core_ctl.c
+index 598e7dc..03c6011 100644
+--- a/kernel/sched/walt/core_ctl.c
++++ b/kernel/sched/walt/core_ctl.c
+@@ -1672,11 +1672,11 @@ static void try_to_resume(struct cluster_data *cluster, unsigned int need,
+ 	nr_pending = __try_to_resume(cluster, need, force_use_non_preferred,
+ 				     unpause_cpus, part_unpause_cpus);
+ 
+-	if (cluster->active_cpus + nr_pending == need)
+-		return;
+-
+-	force_use_non_preferred = true;
+-	__try_to_resume(cluster, need, force_use_non_preferred, unpause_cpus, part_unpause_cpus);
++	if (cluster->active_cpus + nr_pending != need) {
++		force_use_non_preferred = true;
++		__try_to_resume(cluster, need, force_use_non_preferred,
++				unpause_cpus, part_unpause_cpus);
++	}
+ 
+ 	try_to_partial_resume(cluster, unpause_cpus, part_unpause_cpus);
+ }
+diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
+index 415c0a1..aa7b481 100644
+--- a/kernel/sched/walt/walt_cfs.c
++++ b/kernel/sched/walt/walt_cfs.c
+@@ -1774,6 +1774,28 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
+ 		walt_cfs_deactivate_mvp_task(rq, p);
+ }
+ 
++static inline bool walt_cfs_task_throttled(struct task_struct *p)
++{
++#ifdef CONFIG_CFS_BANDWIDTH
++	struct cfs_rq *cfs_rq = cfs_rq_of(&p->se);
++
++	return cfs_rq && cfs_rq->throttle_count > 0;
++#else
++	return false;
++#endif
++}
++
++static struct walt_task_struct *walt_cfs_first_unthrottled_mvp(struct walt_rq *wrq)
++{
++	struct walt_task_struct *wts;
++
++	list_for_each_entry(wts, &wrq->mvp_tasks, mvp_list) {
++		if (!walt_cfs_task_throttled(wts_to_ts(wts)))
++			return wts;
++	}
++	return NULL;
++}
++
+ void walt_cfs_tick(struct rq *rq)
+ {
+ 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+@@ -1797,11 +1819,14 @@ void walt_cfs_tick(struct rq *rq)
+ 	}
+ 
+ 	/* A throttle transition with no pending MVP work need not reschedule. */
+-	if (rq->cfs.h_nr_running > 1 &&
+-	    ((changed && (running_mvp || !list_empty(&wrq->mvp_tasks))) ||
+-	     (running_mvp && !wrq->skip_mvp &&
+-	      wrq->mvp_tasks.next != &wts->mvp_list)))
+-		resched_curr(rq);
++	if (rq->cfs.h_nr_running > 1) {
++		struct walt_task_struct *first_mvp = walt_cfs_first_unthrottled_mvp(wrq);
++
++		if ((changed && (running_mvp || first_mvp != NULL)) ||
++		    (running_mvp && !wrq->skip_mvp &&
++		     first_mvp && first_mvp != wts))
++			resched_curr(rq);
++	}
+ 
+ 	raw_spin_unlock(&rq->__lock);
+ }
+@@ -1828,7 +1853,8 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
+ #ifdef CONFIG_MARBLE_SA_CORE
+ 	marble_p1_ddl_check_rq(rq);
+ #endif
+-	p_is_mvp = !list_empty(&wts_p->mvp_list) && wts_p->mvp_list.next;
++	p_is_mvp = !list_empty(&wts_p->mvp_list) && wts_p->mvp_list.next &&
++		   !walt_cfs_task_throttled(p);
+ 	curr_is_mvp = !list_empty(&wts_c->mvp_list) && wts_c->mvp_list.next;
+ 
+ 	changed = walt_cfs_update_mvp_throttle(rq, curr_is_mvp);
+@@ -1842,14 +1868,18 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
+ 		return;
+ 	}
+ 
+-	if (!curr_is_mvp) {
+-		if (p_is_mvp || (changed && !list_empty(&wrq->mvp_tasks)))
+-			goto preempt;
+-		return; /* CFS decides preemption */
+-	}
++	{
++		struct walt_task_struct *first_mvp = walt_cfs_first_unthrottled_mvp(wrq);
+ 
+-	resched = changed || wrq->mvp_tasks.next != &wts_c->mvp_list ||
+-		  wts_p->mvp_prio > wts_c->mvp_prio;
++		if (!curr_is_mvp) {
++			if (p_is_mvp || (changed && first_mvp != NULL))
++				goto preempt;
++			return; /* CFS decides preemption */
++		}
++
++		resched = changed || (first_mvp && first_mvp != wts_c) ||
++			  (p_is_mvp && wts_p->mvp_prio > wts_c->mvp_prio);
++	}
+ 
+ 	/*
+ 	 * current is no longer eligible to run. It must have been
+@@ -1911,21 +1941,31 @@ static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct
+ 		return;
+ 	}
+ 
+-	/* Return the first unthrottled task from MVP queue */
+-	mvp = NULL;
+-	list_for_each_entry(wts, &wrq->mvp_tasks, mvp_list) {
+-		struct task_struct *cand = wts_to_ts(wts);
+ #ifdef CONFIG_CFS_BANDWIDTH
+-		struct cfs_rq *cand_cfs = cfs_rq_of(&cand->se);
++	/*
++	 * In pick_next_task_fair()'s non-simple path, put_prev_entity() runs
++	 * after this hook and may throttle prev's quota-limited cfs_rq right
++	 * before set_next_entity() unconditionally selects *p. Let CFS handle
++	 * the quota boundary natively whenever prev belongs to a bandwidth-
++	 * limited cgroup hierarchy.
++	 */
++	if (!simple && prev) {
++		struct sched_entity *pse = &prev->se;
+ 
+-		if (cand_cfs && cand_cfs->throttle_count > 0)
+-			continue;
+-#endif
+-		mvp = cand;
+-		break;
++		for_each_sched_entity(pse) {
++			struct cfs_rq *pcfs = cfs_rq_of(pse);
++
++			if (pcfs && pcfs != &rq->cfs && pcfs->runtime_enabled)
++				return;
++		}
+ 	}
+-	if (!mvp)
++#endif
++
++	/* Return the first unthrottled task from MVP queue */
++	wts = walt_cfs_first_unthrottled_mvp(wrq);
++	if (!wts)
+ 		return;
++	mvp = wts_to_ts(wts);
+ 
+ 	*p = mvp;
+ 	*se = &mvp->se;
+diff --git a/kernel/sched/walt/walt_halt.c b/kernel/sched/walt/walt_halt.c
+index 66a2f1f..4f2a31e 100644
+--- a/kernel/sched/walt/walt_halt.c
++++ b/kernel/sched/walt/walt_halt.c
+@@ -251,24 +251,23 @@ static int __ref try_drain_rqs(void *data)
+ 	unsigned long flags;
+ 
+ 	while (!kthread_should_stop()) {
+-		raw_spin_lock_irqsave(&walt_drain_pending_lock, flags);
+-		if (cpumask_weight(cpus_ptr)) {
+-			cpumask_t local_cpus;
++		cpumask_t local_cpus;
+ 
+-			cpumask_copy(&local_cpus, cpus_ptr);
++		raw_spin_lock_irqsave(&walt_drain_pending_lock, flags);
++		if (cpumask_empty(cpus_ptr)) {
++			set_current_state(TASK_INTERRUPTIBLE);
+ 			raw_spin_unlock_irqrestore(&walt_drain_pending_lock, flags);
+-
+-			for_each_cpu(cpu, &local_cpus)
+-				cpu_drain_rq(cpu);
+-
+-			raw_spin_lock_irqsave(&walt_drain_pending_lock, flags);
+-			cpumask_andnot(cpus_ptr, cpus_ptr, &local_cpus);
+-
++			if (!kthread_should_stop())
++				schedule();
++			__set_current_state(TASK_RUNNING);
++			continue;
+ 		}
++		cpumask_copy(&local_cpus, cpus_ptr);
++		cpumask_clear(cpus_ptr);
+ 		raw_spin_unlock_irqrestore(&walt_drain_pending_lock, flags);
+-		set_current_state(TASK_INTERRUPTIBLE);
+-		schedule();
+-		set_current_state(TASK_RUNNING);
++
++		for_each_cpu(cpu, &local_cpus)
++			cpu_drain_rq(cpu);
+ 	}
+ 
+ 	return 0;
+diff --git a/kernel/sched/walt/walt_lb.c b/kernel/sched/walt/walt_lb.c
+index 885a112..97ae1f4 100644
+--- a/kernel/sched/walt/walt_lb.c
++++ b/kernel/sched/walt/walt_lb.c
+@@ -261,6 +261,21 @@ static inline bool _walt_can_migrate_task(struct task_struct *p, int dst_cpu,
+ 			return false;
+ 	}
+ 
++#ifdef CONFIG_CFS_BANDWIDTH
++	{
++		struct task_group *tg = task_group(p);
++
++		if (tg && tg->cfs_rq) {
++			struct cfs_rq *src_cfs = tg->cfs_rq[task_cpu(p)];
++			struct cfs_rq *dst_cfs = tg->cfs_rq[dst_cpu];
++
++			if ((src_cfs && src_cfs->throttle_count > 0) ||
++			    (dst_cfs && dst_cfs->throttle_count > 0))
++				return false;
++		}
++	}
++#endif
++
+ 	/* Don't detach task if dest cpu is halted */
+ 	if (cpu_halted(dst_cpu))
+ 		return false;
+@@ -460,8 +475,14 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
+ 				success = stop_one_cpu_nowait(src_cpu,
+ 						stop_walt_lb_active_migration,
+ 						src_rq, &src_rq->active_balance_work);
+-				if (!success)
++				if (!success) {
+ 					clear_reserved(dst_cpu);
++					raw_spin_lock_irqsave(&src_rq->__lock, flags);
++					src_rq->active_balance = 0;
++					src_wrq->push_task = NULL;
++					raw_spin_unlock_irqrestore(&src_rq->__lock, flags);
++					put_task_struct(p);
++				}
+ 
+ 				return 0; /* we did not pull any task here */
+ 			}
+@@ -822,10 +843,16 @@ void walt_lb_tick(struct rq *rq)
+ 	ret = stop_one_cpu_nowait(prev_cpu,
+ 			stop_walt_lb_active_migration, rq,
+ 			&rq->active_balance_work);
+-	if (!ret)
++	if (!ret) {
+ 		clear_reserved(new_cpu);
+-	else
++		raw_spin_lock_irqsave(&rq->__lock, flags);
++		rq->active_balance = 0;
++		prev_wrq->push_task = NULL;
++		raw_spin_unlock_irqrestore(&rq->__lock, flags);
++		put_task_struct(p);
++	} else {
+ 		wake_up_if_idle(new_cpu);
++	}
+ 
+ 	return;
+ 
+@@ -1051,6 +1078,9 @@ found_busy_cpu:
+ unlock:
+ 	raw_spin_lock(&this_rq->__lock);
+ rt_pulled:
++	if (!this_rq->cfs.h_nr_running && *pulled_task > 0)
++		*pulled_task = 0;
++
+ 	if (this_rq->cfs.h_nr_running && !*pulled_task)
+ 		*pulled_task = 1;
+ 
+@@ -1259,6 +1289,11 @@ void sched_walt_oscillate(unsigned int busy_cpu)
+ 		if (!success) {
+ 			no_oscillate_reason = 101;
+ 			clear_reserved(dst_cpu);
++			raw_spin_lock_irqsave(&src_rq->__lock, flags);
++			src_rq->active_balance = 0;
++			src_wrq->push_task = NULL;
++			raw_spin_unlock_irqrestore(&src_rq->__lock, flags);
++			put_task_struct(p);
+ 			goto out_fail;
+ 		} else {
+ 			wake_up_if_idle(dst_cpu);
+diff --git a/kernel/sched/walt/walt_storage_lb.c b/kernel/sched/walt/walt_storage_lb.c
+index ce1126c..24ca813 100644
+--- a/kernel/sched/walt/walt_storage_lb.c
++++ b/kernel/sched/walt/walt_storage_lb.c
+@@ -63,7 +63,7 @@ static bool move_task(int src_cpu, int dst_cpu, cpumask_t *dst_cpu_mask_to_avoid
+ 	struct rq *dst_rq = cpu_rq(dst_cpu);
+ 	struct rq *src_rq = cpu_rq(src_cpu);
+ 	struct walt_rq *src_wrq = &per_cpu(walt_rq, src_cpu);
+-	struct task_struct *p, *target_task;
++	struct task_struct *p, *target_task = NULL;
+ 	int ret, task_visited = 0;
+ 	bool moved = false;
+ 	unsigned long flags;
+@@ -83,6 +83,20 @@ static bool move_task(int src_cpu, int dst_cpu, cpumask_t *dst_cpu_mask_to_avoid
+ 
+ 		if (!cpumask_test_cpu(dst_cpu, p->cpus_ptr))
+ 			continue;
++#ifdef CONFIG_CFS_BANDWIDTH
++		{
++			struct task_group *tg = task_group(p);
++
++			if (tg && tg->cfs_rq) {
++				struct cfs_rq *src_cfs = tg->cfs_rq[src_cpu];
++				struct cfs_rq *dst_cfs = tg->cfs_rq[dst_cpu];
++
++				if ((src_cfs && src_cfs->throttle_count > 0) ||
++				    (dst_cfs && dst_cfs->throttle_count > 0))
++					continue;
++			}
++		}
++#endif
+ 
+ 		task_visited++;
+ 
+@@ -116,6 +130,11 @@ static bool move_task(int src_cpu, int dst_cpu, cpumask_t *dst_cpu_mask_to_avoid
+ 				src_rq, &src_rq->active_balance_work);
+ 		if (!ret) {
+ 			clear_reserved(dst_cpu);
++			raw_spin_lock_irqsave(&src_rq->__lock, flags);
++			src_rq->active_balance = 0;
++			src_wrq->push_task = NULL;
++			raw_spin_unlock_irqrestore(&src_rq->__lock, flags);
++			put_task_struct(target_task);
+ 			goto out;
+ 		} else {
+ 			cpumask_set_cpu(dst_cpu, dst_cpu_mask_to_avoid);

@@ -214,10 +214,21 @@ static struct memcg_hybs *hybs_ensure(struct mem_cgroup *memcg, gfp_t gfp)
 	atomic_set(&h->ub_ufs2zram_ratio, 100);
 	atomic_set(&h->refault_threshold, 50);
 
-	old = xa_cmpxchg_irq(&hybs_xa, id, NULL, h, gfp);
-	if (xa_is_err(old)) {
-		kmem_cache_free(hybs_cache, h);
-		return NULL;
+	{
+		XA_STATE(xas, &hybs_xa, id);
+		unsigned long xa_flags;
+
+		do {
+			xa_lock_irqsave(&hybs_xa, xa_flags);
+			old = xas_load(&xas);
+			if (!old)
+				xas_store(&xas, h);
+			xa_unlock_irqrestore(&hybs_xa, xa_flags);
+		} while (xas_nomem(&xas, gfp));
+		if (xas_error(&xas)) {
+			kmem_cache_free(hybs_cache, h);
+			return NULL;
+		}
 	}
 	if (old) {
 		kmem_cache_free(hybs_cache, h);
@@ -254,7 +265,9 @@ static void hybs_remove_by_id(unsigned int id)
 
 	if (!id)
 		return;
-	h = xa_erase_irq(&hybs_xa, id);
+	xa_lock_irqsave(&hybs_xa, flags);
+	h = __xa_erase(&hybs_xa, id);
+	xa_unlock_irqrestore(&hybs_xa, flags);
 	if (!h)
 		return;
 	spin_lock_irqsave(&hybs_score_lock, flags);
