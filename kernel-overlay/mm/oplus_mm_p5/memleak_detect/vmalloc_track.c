@@ -41,19 +41,41 @@ extern struct proc_dir_entry *memleak_detect_dir;
 #define VM_STACK_XA_MAX	16384U
 
 static DEFINE_XARRAY(vm_stack_xa);
-static atomic_t vm_stack_xa_cnt = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(vm_stack_ring_lock);
+static unsigned long *vm_stack_ring;
+static unsigned int vm_stack_ring_head;
 
 static inline void SET_VM_STACK_HASH(struct vm_struct *vm, u32 val)
 {
+	unsigned long key = (unsigned long)vm;
+	unsigned long flags, evicted;
 	void *old;
 
-	if (atomic_read(&vm_stack_xa_cnt) >= VM_STACK_XA_MAX &&
-	    !xa_load(&vm_stack_xa, (unsigned long)vm))
+	if (!key)
 		return;
-	old = xa_store(&vm_stack_xa, (unsigned long)vm, xa_mk_value(val),
+	spin_lock_irqsave(&vm_stack_ring_lock, flags);
+	if (!vm_stack_ring) {
+		spin_unlock_irqrestore(&vm_stack_ring_lock, flags);
+		return;
+	}
+	if (xa_load(&vm_stack_xa, key)) {
+		xa_store(&vm_stack_xa, key, xa_mk_value(val),
+			 GFP_NOWAIT | __GFP_NOWARN);
+		spin_unlock_irqrestore(&vm_stack_ring_lock, flags);
+		return;
+	}
+	evicted = vm_stack_ring[vm_stack_ring_head];
+	if (evicted)
+		xa_erase(&vm_stack_xa, evicted);
+	old = xa_store(&vm_stack_xa, key, xa_mk_value(val),
 		       GFP_NOWAIT | __GFP_NOWARN);
-	if (!xa_is_err(old) && !old)
-		atomic_inc(&vm_stack_xa_cnt);
+	if (!xa_is_err(old)) {
+		vm_stack_ring[vm_stack_ring_head] = key;
+		vm_stack_ring_head = (vm_stack_ring_head + 1) % VM_STACK_XA_MAX;
+	} else if (evicted) {
+		vm_stack_ring[vm_stack_ring_head] = 0;
+	}
+	spin_unlock_irqrestore(&vm_stack_ring_lock, flags);
 }
 static inline u32 GET_VM_STACK_HASH(struct vm_struct *vm)
 {
@@ -146,6 +168,20 @@ static ssize_t vmalloc_debug_enable_write(struct file *file,
 
 	mutex_lock(&vmalloc_debug_lock);
 	if (val) {
+		if (!vm_stack_ring) {
+			unsigned long *ring = kvcalloc(VM_STACK_XA_MAX,
+						       sizeof(*ring), GFP_KERNEL);
+			unsigned long flags;
+
+			if (!ring) {
+				mutex_unlock(&vmalloc_debug_lock);
+				return -ENOMEM;
+			}
+			spin_lock_irqsave(&vm_stack_ring_lock, flags);
+			vm_stack_ring = ring;
+			vm_stack_ring_head = 0;
+			spin_unlock_irqrestore(&vm_stack_ring_lock, flags);
+		}
 		if (!vmalloc_hooks_registered) {
 			ret = init_vmalloc_debug();
 			if (ret) {
@@ -156,10 +192,18 @@ static ssize_t vmalloc_debug_enable_write(struct file *file,
 		}
 		WRITE_ONCE(vmalloc_debug_enable, 1);
 	} else {
+		unsigned long *ring;
+		unsigned long flags;
+
 		WRITE_ONCE(vmalloc_debug_enable, 0);
 		synchronize_rcu();
+		spin_lock_irqsave(&vm_stack_ring_lock, flags);
 		xa_destroy(&vm_stack_xa);
-		atomic_set(&vm_stack_xa_cnt, 0);
+		ring = vm_stack_ring;
+		vm_stack_ring = NULL;
+		vm_stack_ring_head = 0;
+		spin_unlock_irqrestore(&vm_stack_ring_lock, flags);
+		kvfree(ring);
 	}
 	mutex_unlock(&vmalloc_debug_lock);
 
@@ -318,7 +362,17 @@ void vmalloc_debug_exit(void)
 		tracepoint_synchronize_unregister();
 	}
 	ml_depot_destory();
-	xa_destroy(&vm_stack_xa);
-	atomic_set(&vm_stack_xa_cnt, 0);
+	{
+		unsigned long *ring;
+		unsigned long flags;
+
+		spin_lock_irqsave(&vm_stack_ring_lock, flags);
+		xa_destroy(&vm_stack_xa);
+		ring = vm_stack_ring;
+		vm_stack_ring = NULL;
+		vm_stack_ring_head = 0;
+		spin_unlock_irqrestore(&vm_stack_ring_lock, flags);
+		kvfree(ring);
+	}
 }
 #endif /* _VMALLOC_DEBUG_ */

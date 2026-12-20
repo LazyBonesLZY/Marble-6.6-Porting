@@ -633,12 +633,12 @@ static void io_monitor_record(struct file *file, pgoff_t offset,
 
 	/* quick check */
 	if (file == NULL || monitor == NULL ||
-		monitor->status != IO_MONITOR_STATUS_START)
+		READ_ONCE(monitor->status) != IO_MONITOR_STATUS_START)
 		return;
 
 	target_tgid = (int)task_tgid_nr(current);
 	/* quick check */
-	if (target_tgid != monitor->tgid)
+	if (target_tgid != READ_ONCE(monitor->tgid))
 		return;
 
 	spin_lock(&monitor->m_lock);
@@ -838,11 +838,27 @@ static void trace_android_vh_do_read_fault_hook(void *data,
 	io_monitor_record(vmf->vma->vm_file, vmf->pgoff, 1, IO_MONITOR_TYPE_READ);
 }
 
-static void io_monitor_hook_register(void)
+static int io_monitor_hook_register(void)
 {
-	register_trace_android_vh_filemap_read(trace_android_vh_filemap_read_hook, NULL);
-	register_trace_android_vh_filemap_map_pages(trace_android_vh_filemap_map_pages_hook, NULL);
-	register_trace_android_vh_do_read_fault(trace_android_vh_do_read_fault_hook, NULL);
+	int ret;
+
+	ret = register_trace_android_vh_filemap_read(trace_android_vh_filemap_read_hook, NULL);
+	if (ret)
+		return ret;
+	ret = register_trace_android_vh_filemap_map_pages(trace_android_vh_filemap_map_pages_hook, NULL);
+	if (ret) {
+		unregister_trace_android_vh_filemap_read(trace_android_vh_filemap_read_hook, NULL);
+		tracepoint_synchronize_unregister();
+		return ret;
+	}
+	ret = register_trace_android_vh_do_read_fault(trace_android_vh_do_read_fault_hook, NULL);
+	if (ret) {
+		unregister_trace_android_vh_filemap_map_pages(trace_android_vh_filemap_map_pages_hook, NULL);
+		unregister_trace_android_vh_filemap_read(trace_android_vh_filemap_read_hook, NULL);
+		tracepoint_synchronize_unregister();
+		return ret;
+	}
+	return 0;
 }
 
 static void io_monitor_hook_unregister(void)
@@ -1082,6 +1098,8 @@ static bool frr_inited;
 
 static int __init file_read_record_init(void)
 {
+	int ret;
+
 	if (!frr_enable)
 		return 0;
 	if (!io_monitor_init())
@@ -1091,7 +1109,13 @@ static int __init file_read_record_init(void)
 		g_read_monitor = NULL;
 		return -ENOMEM;
 	}
-	io_monitor_hook_register();
+	ret = io_monitor_hook_register();
+	if (ret) {
+		oplus_frr_proc_remove();
+		io_monitor_free(g_read_monitor);
+		g_read_monitor = NULL;
+		return ret;
+	}
 	frr_inited = true;
 	pr_info("File Read Record init ok\n");
 	return 0;

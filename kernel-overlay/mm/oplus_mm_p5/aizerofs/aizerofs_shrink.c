@@ -509,15 +509,18 @@ put_group:
 int dbuf_cache_drop_by_path(char *path)
 {
 	struct aizerofs_dma_buf_cache *dbuf_cache;
+	int retries = 0;
 
 retry:
 	dbuf_cache = find_and_prep_destroy_dmabuf_cache_by_path(path);
 	if (!dbuf_cache) {
-		pr_err_ratelimited("%s failed to find dbuf_cache or another destroying is ongoing for %s\n",
+		pr_err_ratelimited("%s failed to find dbuf_cache for %s\n",
 			__func__, path);
 		return 0;
 	}
 	if (IS_ERR(dbuf_cache)) {
+		if (++retries >= 30)
+			return PTR_ERR(dbuf_cache);
 		/* wait for releasing */
 		schedule_timeout_uninterruptible(HZ / 15);
 		goto retry;
@@ -664,14 +667,13 @@ static struct aizerofs_dma_buf_cache *find_and_prep_destroy_dmabuf_cache_by_path
 			if (dbuf_cache->is_destroying) {
 				pr_err("ERROR!!!%s search %s during destoying\n", __func__, path);
 				spin_unlock(&dbuf_cache->lock);
-				dbuf_cache = NULL;
+				dbuf_cache = ERR_PTR(-EBUSY);
 			} else {
 				pr_info("%s for %s inode:%lx enter stage1\n", __func__, path,
 					(unsigned long)dbuf_cache->inode);
 				dbuf_cache->is_destroying = DESTROY_STAGE1;
-			}
-			if (dbuf_cache)
 				spin_unlock(&dbuf_cache->lock);
+			}
 			rcu_read_unlock();
 			return dbuf_cache;
 		}
@@ -705,14 +707,13 @@ static struct aizerofs_dma_buf_cache *find_and_prep_destroy_dmabuf_cache_by_inod
 			if (dbuf_cache->is_destroying) {
 				pr_err("ERROR!!!%s search %s during destoying\n", __func__, dbuf_cache->bin_path);
 				spin_unlock(&dbuf_cache->lock);
-				dbuf_cache = NULL;
+				dbuf_cache = ERR_PTR(-EBUSY);
 			} else {
 				pr_info("%s for %s inode:%lx enter stage1\n", __func__, dbuf_cache->bin_path,
 					(unsigned long)dbuf_cache->inode);
 				dbuf_cache->is_destroying = DESTROY_STAGE1;
-			}
-			if (dbuf_cache)
 				spin_unlock(&dbuf_cache->lock);
+			}
 			rcu_read_unlock();
 			return dbuf_cache;
 		}

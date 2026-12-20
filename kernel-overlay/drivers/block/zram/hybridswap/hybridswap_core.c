@@ -883,20 +883,20 @@ ssize_t hybridswap_stat_snap_show(struct device *dev, struct device_attribute *a
 			  "%-32s %12lld\n"
 			  "%-32s %12lld KB\n"
 			  "%-32s %12lld KB\n"
-			  "%-32s %12lld KB\n"
+			  "%-32s %12lld\n"
 			  "%-32s %12lld\n"
 			  "%-32s %12lld KB\n"
-			  "%-32s %12lld KB\n"
+			  "%-32s %12lld\n"
 			  "reclaim_in %lld\nreclaim_out %lld\nfault_in %lld\n"
 			  "bd_count %llu\nbd_reads %llu\nbd_writes %llu\n"
 			  "tracked_slots %lld\nquota_used %lld\n",
 			  "reclaimin_cnt:", rin,
 			  "reclaimin_bytes:", rin << (PAGE_SHIFT - 10),
 			  "reclaimin_bytes_daily:", q_used >> 10,
-			  "reclaimin_pages:", rin << (PAGE_SHIFT - 10),
+			  "reclaimin_pages:", rin,
 			  "batchout_cnt:", rout,
 			  "batchout_bytes:", rout << (PAGE_SHIFT - 10),
-			  "batchout_pages:", rout << (PAGE_SHIFT - 10),
+			  "batchout_pages:", rout,
 			  rin, rout, fin,
 			  bd_cnt, bd_rd, bd_wr,
 			  atomic64_read(&hybs_tracked_slots),

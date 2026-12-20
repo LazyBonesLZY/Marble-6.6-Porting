@@ -224,7 +224,9 @@ static int decompress(
 			copy_2x_as_x2_while_lt(dest_at, dest_from, dest_copy_end,
 					       R_COPY_MIN);
 		} else if (likely(offset >= (R_COPY_MIN >> 1) && fast_safe)) {
-			LZ4_memcpy(dest_at, dest_from, R_COPY_MIN);
+			LZ4_memcpy(dest_at, dest_from, R_COPY_MIN >> 1);
+			LZ4_memcpy(dest_at + (R_COPY_MIN >> 1),
+				   dest_from + (R_COPY_MIN >> 1), R_COPY_MIN >> 1);
 			dest_at += offset;
 			while_lt_copy_x(dest_at, dest_from, dest_copy_end, R_COPY_MIN);
 		} else {
