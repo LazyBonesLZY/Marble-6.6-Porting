@@ -30,6 +30,7 @@
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/seqlock.h>
+#include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/spinlock.h>
@@ -111,6 +112,7 @@ struct tctx_prop_overlay {
 	u32 total_size;
 	u32 total_pages;
 	u32 valid_pages;
+	struct file *shm_file;
 	struct page **pages;
 };
 
@@ -201,13 +203,13 @@ static void tctx_prop_overlay_release(struct kref *kref)
 
 	if (ovl->pages) {
 		for (i = 0; i < ovl->valid_pages; i++) {
-			if (ovl->pages[i]) {
-				ClearPageDirty(ovl->pages[i]);
-				__free_page(ovl->pages[i]);
-			}
+			if (ovl->pages[i])
+				put_page(ovl->pages[i]);
 		}
 		kfree(ovl->pages);
 	}
+	if (ovl->shm_file)
+		fput(ovl->shm_file);
 	kfree(ovl);
 }
 
@@ -431,11 +433,19 @@ static vm_fault_t tctx_prop_vma_fault(struct vm_fault *vmf)
 		return VM_FAULT_RETRY;
 #endif
 
-	if (unlikely(!ovl || vmf->pgoff >= ovl->total_pages))
+	if (unlikely(!ovl || !ovl->shm_file || vmf->pgoff >= ovl->total_pages))
 		return VM_FAULT_SIGBUS;
 
-	page = (vmf->pgoff < ovl->valid_pages) ? ovl->pages[vmf->pgoff] : tctx_zero_page;
-	get_page(page);
+	if (vmf->pgoff < ovl->valid_pages) {
+		page = ovl->pages[vmf->pgoff];
+		get_page(page);
+	} else {
+		page = shmem_read_mapping_page_gfp(ovl->shm_file->f_mapping,
+						   vmf->pgoff, GFP_KERNEL);
+		if (IS_ERR(page))
+			return VM_FAULT_OOM;
+		set_page_dirty(page);
+	}
 	lock_page(page);
 	vmf->page = page;
 	return VM_FAULT_LOCKED;
@@ -1059,6 +1069,15 @@ static int handle_add_prop_area(struct tctx_ctrl_session *sess,
 	ovl->total_pages = total_pages;
 	ovl->valid_pages = valid_pages;
 
+	ovl->shm_file = shmem_file_setup("properties_serial", req.total_size, VM_NORESERVE);
+	if (IS_ERR(ovl->shm_file)) {
+		ret = PTR_ERR(ovl->shm_file);
+		ovl->shm_file = NULL;
+		kref_put(&ovl->ref, tctx_prop_overlay_release);
+		return ret;
+	}
+	mapping_set_unevictable(ovl->shm_file->f_mapping);
+
 	if (valid_pages > 0) {
 		ovl->pages = kcalloc(valid_pages, sizeof(struct page *), GFP_KERNEL);
 		if (!ovl->pages) {
@@ -1068,13 +1087,14 @@ static int handle_add_prop_area(struct tctx_ctrl_session *sess,
 		udata = payload + sizeof(req);
 		remaining = req.valid_len;
 		for (i = 0; i < valid_pages; i++) {
-			struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+			struct page *pg = shmem_read_mapping_page_gfp(
+				ovl->shm_file->f_mapping, i, GFP_KERNEL);
 			void *kaddr;
 			u32 chunk;
 			u32 off;
 
-			if (!pg) {
-				ret = -ENOMEM;
+			if (IS_ERR(pg)) {
+				ret = PTR_ERR(pg);
 				break;
 			}
 			ovl->pages[i] = pg;
@@ -1097,7 +1117,7 @@ static int handle_add_prop_area(struct tctx_ctrl_session *sess,
 				ovl->content_hash *= 0x100000001b3ULL;
 			}
 			/* Match stock tmpfs prop_area smaps accounting (Shared_Dirty, 0 Shared_Clean). */
-			SetPageDirty(pg);
+			set_page_dirty(pg);
 		}
 		if (ret) {
 			kref_put(&ovl->ref, tctx_prop_overlay_release);
@@ -1477,7 +1497,6 @@ static int __init marble_task_ctx_init(void)
 	tctx_zero_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	if (!tctx_zero_page)
 		return -ENOMEM;
-	SetPageDirty(tctx_zero_page);
 
 	ret = register_trace_android_vh_check_file_open(tctx_on_file_open, NULL);
 	if (ret)
@@ -1510,7 +1529,6 @@ err_open:
 	unregister_trace_android_vh_check_file_open(tctx_on_file_open, NULL);
 	tracepoint_synchronize_unregister();
 err_zero:
-	ClearPageDirty(tctx_zero_page);
 	__free_page(tctx_zero_page);
 	tctx_zero_page = NULL;
 	return ret;
@@ -1526,7 +1544,6 @@ static void __exit marble_task_ctx_exit(void)
 	tracepoint_synchronize_unregister();
 	tctx_clear_all_tables();
 	if (tctx_zero_page) {
-		ClearPageDirty(tctx_zero_page);
 		__free_page(tctx_zero_page);
 		tctx_zero_page = NULL;
 	}
