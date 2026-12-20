@@ -13,9 +13,6 @@ p = argparse.ArgumentParser()
 p.add_argument("source", type=Path, help="merged kernel source, after applying the patches")
 a = p.parse_args()
 s = a.source.resolve()
-tmp = Path(__import__("os").environ.get("TMPDIR", ""))
-if not tmp or tmp == Path("/tmp") or Path("/tmp") in tmp.parents:
-    raise SystemExit("set TMPDIR to /home/lazybones/work-tmp/...; /tmp is forbidden")
 
 def text(rel):
     f = s / rel

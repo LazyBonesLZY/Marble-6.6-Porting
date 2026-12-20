@@ -13,69 +13,199 @@ source = modules / "qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_co
 actual = re.sub(r"(?m)^#include .*\n", "", source.read_text())
 shim = r"""
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
 typedef uint32_t u32;
 typedef unsigned long long u64;
 #define SDE_MODE_DPMS_ON 0
 #define SDE_MODE_DPMS_OFF 5
+#define MARBLE_DEVINFO_LCD 0
 #define READ_ONCE(x) (x)
+#define min(a, b) ((a) < (b) ? (a) : (b))
 #define DEFINE_MUTEX(name) int name
 #define DEFINE_SPINLOCK(name) int name
 #define spin_lock_irqsave(p,flags) do { assert(!*(p)); ++*(p); (flags)=0; } while (0)
 #define spin_unlock_irqrestore(p,flags) do { assert(*(p)==1 && (flags)==0); --*(p); } while (0)
 #define mutex_lock(p) do { assert(!*(p)); ++*(p); } while (0)
 #define mutex_unlock(p) do { assert(*(p)==1); --*(p); } while (0)
+struct seq_file { void *private; };
+struct proc_dir_entry { int live; };
+struct device_node { const char *name; };
+struct dsi_mode_info { u32 h_active, v_active, refresh_rate; u64 clk_rate_hz; };
+struct dsi_display_mode { struct dsi_mode_info timing; };
+struct dsi_panel_mi {
+    bool hbm_active, hbm_reg53, doze, lhbm;
+    u32 lhbm_nits, last_bl_lvl, doze_request;
+    u32 lhbm_alpha_size, lhbm_alpha_max, lhbm_alpha_or;
+    const u32 *lhbm_alpha;
+    int batch;
+};
 struct dsi_panel {
     bool panel_initialized;
     int power_mode;
+    int panel_lock;
     struct { bool esd_enabled; } esd_config;
+    struct { u32 brightness, bl_max_level; } bl_config;
+    struct { bool ext_bridge_mode; } host_config;
+    struct dsi_display_mode *cur_mode;
+    struct dsi_panel_mi mi;
 };
 struct drm_connector { int id; };
-struct dsi_display { struct dsi_panel *panel; const char *display_type; void *panel_node; };
-struct dsi_mode_info { u32 h_active, v_active, refresh_rate; u64 clk_rate_hz; };
+struct dsi_display_mi {
+    int lock;
+    void *worker;
+    int lhbm_work;
+    u32 lhbm_target;
+    bool fod_ui;
+};
+struct dsi_display {
+    struct dsi_panel *panel;
+    const char *display_type;
+    struct device_node *panel_node;
+    struct dsi_display_mi mi;
+    u64 panel_id, dyn_bit_clk, cached_clk_rate;
+    bool dyn_bit_clk_pending;
+    void *fw;
+};
 struct kobject { int live, attrs; };
 struct attribute { const char *name; unsigned mode; };
 struct kobj_attribute {
     struct attribute attr;
     ssize_t (*show)(struct kobject *, struct kobj_attribute *, char *);
-    ssize_t (*store)(struct kobject *, struct kobj_attribute *, const char *);
+    ssize_t (*store)(struct kobject *, struct kobj_attribute *, const char *, size_t);
 };
 #define __ATTR_RO(name) { .attr = {#name, 0444}, .show = name ## _show }
+#define __ATTR(_name, _mode, _show, _store) \
+    { .attr = {#_name, _mode}, .show = _show, .store = _store }
 struct attribute_group { struct attribute **attrs; };
-static struct kobject parent_obj, child_obj;
+static struct kobject parent_obj, child_obj, panel_obj;
 static struct kobject *kernel_kobj = &parent_obj;
-static int fail_create, fail_group, created, put, removed;
+static struct proc_dir_entry lcd_proc;
+static int fail_create, fail_group, created, put, removed, devinfo_live;
+static int kstrtobool(const char *s, bool *res)
+{
+    if (!s || !*s) return -EINVAL;
+    if (s[0] == '1' || s[0] == 'y' || s[0] == 'Y') { *res = true; return 0; }
+    if (s[0] == '0' || s[0] == 'n' || s[0] == 'N') { *res = false; return 0; }
+    return -EINVAL;
+}
+static int kstrtoint(const char *s, unsigned int base, int *res)
+{
+    char *end = NULL;
+    long v;
+    if (!s || !*s) return -EINVAL;
+    errno = 0;
+    v = strtol(s, &end, (int)base);
+    if (errno || end == s || (*end && *end != '\n') || v < INT_MIN || v > INT_MAX)
+        return -EINVAL;
+    *res = (int)v;
+    return 0;
+}
+static int kstrtou32(const char *s, unsigned int base, u32 *res)
+{
+    char *end = NULL;
+    unsigned long v;
+    if (!s || !*s || s[0] == '-') return -EINVAL;
+    errno = 0;
+    v = strtoul(s, &end, (int)base);
+    if (errno || end == s || (*end && *end != '\n') || v > UINT32_MAX)
+        return -EINVAL;
+    *res = (u32)v;
+    return 0;
+}
+static int dsi_panel_set_backlight(struct dsi_panel *panel, u32 lvl)
+{
+    panel->bl_config.brightness = lvl;
+    return 0;
+}
+static bool kthread_queue_work(void *worker, int *work) { return worker != NULL; }
+static int dsi_panel_mi_request_doze(struct dsi_panel *panel, u32 val)
+{
+    panel->mi.doze_request = val;
+    return 0;
+}
+static int dsi_panel_mi_flat_status(struct dsi_panel *panel, bool *enabled)
+{
+    *enabled = false;
+    return -EOPNOTSUPP;
+}
+static void marble_devinfo_print(struct seq_file *m, const char *ver,
+                                 const char *manu, const char *fw) {}
+static struct proc_dir_entry *marble_devinfo_register(int id,
+    int (*show)(struct seq_file *, void *), void *priv)
+{
+    assert(id == MARBLE_DEVINFO_LCD && show && priv && !devinfo_live);
+    devinfo_live = 1;
+    return &lcd_proc;
+}
+static void marble_devinfo_unregister(struct proc_dir_entry *entry)
+{
+    if (!entry) return;
+    assert(entry == &lcd_proc && devinfo_live == 1);
+    devinfo_live = 0;
+}
 static struct kobject *kobject_create_and_add(const char *name, struct kobject *parent)
 {
-    assert(!strcmp(name,"oplus_display") && parent==kernel_kobj && !child_obj.live);
-    if (fail_create) return NULL;
-    child_obj.live = 1;
-    ++created;
-    return &child_obj;
+    if (!strcmp(name, "oplus_display")) {
+        assert(parent == kernel_kobj && !child_obj.live);
+        if (fail_create) return NULL;
+        child_obj.live = 1;
+        ++created;
+        return &child_obj;
+    }
+    assert(!strcmp(name, "panel") && parent == &child_obj && child_obj.live && !panel_obj.live);
+    panel_obj.live = 1;
+    return &panel_obj;
 }
 static int sysfs_create_group(struct kobject *kobj, const struct attribute_group *group)
 {
+    if (kobj == &panel_obj) {
+        assert(panel_obj.live && !panel_obj.attrs);
+        assert(group->attrs[0] && !strcmp(group->attrs[0]->name, "dynamic_dsi_clock") &&
+               group->attrs[1] == NULL);
+        panel_obj.attrs = 1;
+        return 0;
+    }
     assert(kobj==&child_obj && child_obj.live && !child_obj.attrs);
     for (int i=0;i<3;i++) assert(group->attrs[i] && group->attrs[i]->mode==0444);
     assert(!strcmp(group->attrs[0]->name,"power_status") &&
            !strcmp(group->attrs[1]->name,"dump_info") &&
-           !strcmp(group->attrs[2]->name,"esd_status") && group->attrs[3]==NULL);
+           !strcmp(group->attrs[2]->name,"esd_status"));
+    int count = 0;
+    while (group->attrs[count]) {
+        assert(group->attrs[count]->mode == 0444 || group->attrs[count]->mode == 0660);
+        ++count;
+    }
+    assert(count == 20);
     if (fail_group) return -ENOMEM;
     return (child_obj.attrs = 1), 0;
 }
 static void sysfs_remove_group(struct kobject *kobj, const struct attribute_group *group)
 {
+    if (kobj == &panel_obj) {
+        assert(panel_obj.live && panel_obj.attrs);
+        panel_obj.attrs = 0;
+        return;
+    }
     assert(kobj==&child_obj && child_obj.live && child_obj.attrs);
     child_obj.attrs=0;
     ++removed;
 }
 static void kobject_put(struct kobject *kobj)
 {
+    if (kobj == &panel_obj) {
+        assert(panel_obj.live && !panel_obj.attrs);
+        panel_obj.live = 0;
+        return;
+    }
     assert(kobj==&child_obj && child_obj.live && !child_obj.attrs);
     child_obj.live=0; ++put;
 }
@@ -99,9 +229,11 @@ static void expected(struct kobj_attribute *f, const char *s)
 int main(void)
 {
     struct dsi_panel a={.power_mode=5}, b={.power_mode=5};
-    int node=0;
-    struct dsi_display primary={&a,"primary",&node}, second={&b,"secondary",&node};
-    struct dsi_display unbound={&a,"primary",NULL}, different={&a,"other",&node};
+    struct device_node node={ .name = "qcom,mdss_dsi_m16t_36_02_0a_dsc_vid" };
+    struct dsi_display primary={.panel=&a,.display_type="primary",.panel_node=&node};
+    struct dsi_display second={.panel=&b,.display_type="secondary",.panel_node=&node};
+    struct dsi_display unbound={.panel=&a,.display_type="primary",.panel_node=NULL};
+    struct dsi_display different={.panel=&a,.display_type="other",.panel_node=&node};
     struct dsi_mode_info first={1080,2400,120,1364000000ULL}, absent={0};
     struct drm_connector conn={1}, secondary_conn={2}, stale_conn={3};
     char text[256];
@@ -112,7 +244,7 @@ int main(void)
     assert(power_status_show(NULL,NULL,text)==-ENODEV);
     marble_oplus_display_bind(&unbound);
     marble_oplus_display_bind(&different);
-    assert(!child_obj.live && !created);
+    assert(!child_obj.live && !created && !devinfo_live);
     fail_create=1;
     marble_oplus_display_bind(&primary);
     assert(!child_obj.live && !created && !oplus_primary);
@@ -122,7 +254,7 @@ int main(void)
     fail_group=0;
     marble_oplus_display_bind(&primary);
     marble_oplus_display_bind(&primary);
-    assert(child_obj.attrs && oplus_primary==&primary && created==2);
+    assert(child_obj.attrs && panel_obj.attrs && devinfo_live==1 && oplus_primary==&primary && created==2);
     assert(dump_info_show(NULL,NULL,text)==-ENODATA);
     const char *states[]={"kernel power :0\n","kernel power :1\n","kernel power :2\n",
                            "kernel power :3\n","kernel power :4\n","kernel power :5\n"};
@@ -185,20 +317,20 @@ int main(void)
     expected(&esd_status_attr,"1\n");
     marble_oplus_display_unbind(&primary);
     assert(esd_status_show(NULL,NULL,text)==-ENODEV);
-    assert(!child_obj.live && created==put && removed==1 && !oplus_primary);
+    assert(!child_obj.live && !panel_obj.live && !devinfo_live && created==put && removed==1 && !oplus_primary);
     assert(dump_info_show(NULL,NULL,text)==-ENODEV);
     marble_oplus_display_bind(&primary);
     expected(&esd_status_attr,"0\n");
     assert(dump_info_show(NULL,NULL,text)==-ENODATA);
     marble_oplus_display_unbind(&primary);
-    assert(!child_obj.live && created==put && removed==2);
-    puts("PASS: original strings, six DPMS codes, secondary selection, unavailable modes, registration failure, real ESD capability and rebind");
+    assert(!child_obj.live && !panel_obj.live && !devinfo_live && created==put && removed==2);
+    puts("PASS: original strings, six DPMS codes, secondary selection, unavailable modes, registration failure, real ESD capability, panel subgroup, devinfo and rebind");
 }
 """
 with TemporaryDirectory(prefix="marble-oplus-display-host-") as work:
     p = Path(work) / "display-check.c"
     exe = Path(work) / "display-check"
-    p.write_text(shim + "\n#include <sys/types.h>\n" + actual + run)
+    p.write_text(shim + "\n" + actual + run)
     subprocess.run(shlex.split(os.environ.get("CC", "cc")) +
                    ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                     "-O2", "-fsanitize=undefined", "-fno-sanitize-recover=all",

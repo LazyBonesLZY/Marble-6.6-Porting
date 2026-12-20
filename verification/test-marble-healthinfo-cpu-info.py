@@ -23,17 +23,51 @@ PRE = r'''
 #include <limits.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+
+typedef uint64_t u64;
 
 #define NR 8
 #define __init
 #define late_initcall(fn)
+#define DEFINE_SPINLOCK(name) int name
+#define spin_lock_irqsave(p, flags) do { assert(!*(p)); ++*(p); (flags) = 0; } while (0)
+#define spin_unlock_irqrestore(p, flags) do { assert(*(p) == 1 && (flags) == 0); --*(p); } while (0)
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+
+static u64 div64_u64(u64 dividend, u64 divisor)
+{
+	assert(divisor != 0);
+	return dividend / divisor;
+}
+
+enum cpu_usage_stat {
+	CPUTIME_USER,
+	CPUTIME_NICE,
+	CPUTIME_SYSTEM,
+	CPUTIME_SOFTIRQ,
+	CPUTIME_IRQ,
+	CPUTIME_IDLE,
+	CPUTIME_IOWAIT,
+	CPUTIME_STEAL,
+	NR_STATS,
+};
+
+struct kernel_cpustat {
+	u64 cpustat[NR_STATS];
+};
+
+static struct kernel_cpustat mock_kcs[NR];
+#define kcpustat_cpu(cpu) (mock_kcs[(cpu)])
+
 struct seq_file { char text[NR * 16]; unsigned int pos; };
 struct proc_dir_entry { const char *name; unsigned int mode; };
-static struct proc_dir_entry dir, file;
+static struct proc_dir_entry dir, info_file, load_file;
 static int (*file_show)(struct seq_file *, void *);
-static bool fail_dir, fail_file, foreign_directory;
+static int (*load_show)(struct seq_file *, void *);
+static bool fail_dir, fail_file, fail_load_file, foreign_directory;
 static unsigned int removes;
 
 static struct proc_dir_entry *proc_mkdir(const char *name, struct proc_dir_entry *parent)
@@ -49,38 +83,51 @@ static struct proc_dir_entry *proc_mkdir(const char *name, struct proc_dir_entry
 static struct proc_dir_entry *proc_create_single(const char *name, unsigned int mode,
 	struct proc_dir_entry *parent, int (*show)(struct seq_file *, void *))
 {
-	assert(parent == &dir && parent->name && !file.name && !file_show);
-	assert(!strcmp(name, "cpu_info") && mode == 0444 && show);
-	if (fail_file)
+	assert(parent == &dir && parent->name && mode == 0444 && show);
+	if (!strcmp(name, "cpu_info")) {
+		assert(!info_file.name && !file_show);
+		if (fail_file)
+			return NULL;
+		info_file.name = name;
+		info_file.mode = mode;
+		file_show = show;
+		return &info_file;
+	}
+	assert(!strcmp(name, "cpu_loading") && info_file.name && !load_file.name && !load_show);
+	if (fail_load_file)
 		return NULL;
-	file.name = name;
-	file.mode = mode;
-	file_show = show;
-	return &file;
+	load_file.name = name;
+	load_file.mode = mode;
+	load_show = show;
+	return &load_file;
 }
 
 static void proc_remove(struct proc_dir_entry *parent)
 {
 	assert(!foreign_directory && parent == &dir && dir.name);
 	dir = (struct proc_dir_entry){ 0 };
-	file = (struct proc_dir_entry){ 0 };
+	info_file = (struct proc_dir_entry){ 0 };
+	load_file = (struct proc_dir_entry){ 0 };
 	file_show = NULL;
+	load_show = NULL;
 	++removes;
 }
 
-static unsigned int mask;
+static unsigned int mask, online_mask;
 static unsigned long caps[NR];
 static unsigned int policy_max[NR];
 static unsigned int getter_cpu[NR], getter_size;
-static unsigned int next_cpu(unsigned int i)
+static unsigned int next_cpu_in(unsigned int m, unsigned int i)
 {
-	while (i < NR && !(mask & (1U << i)))
+	while (i < NR && !(m & (1U << i)))
 		i++;
 	return i;
 }
 
-#define for_each_possible_cpu(cpu) for ((cpu) = next_cpu(0); \
-			 (cpu) < NR; (cpu) = next_cpu((cpu) + 1))
+#define for_each_possible_cpu(cpu) for ((cpu) = next_cpu_in(mask, 0); \
+			 (cpu) < NR; (cpu) = next_cpu_in(mask, (cpu) + 1))
+#define for_each_online_cpu(cpu) for ((cpu) = next_cpu_in(online_mask, 0); \
+			 (cpu) < NR; (cpu) = next_cpu_in(online_mask, (cpu) + 1))
 
 static unsigned long arch_scale_cpu_capacity(unsigned int cpu)
 {
@@ -118,6 +165,17 @@ static void check_format(const char *ref)
 	++trials;
 }
 
+static void check_loading(int expected_load)
+{
+	struct seq_file s = { 0 };
+	char ref[128];
+	snprintf(ref, sizeof(ref),
+		 "cur_cpuloading: %d\ncur_cpu_ctrl: true\ncur_cpu_logon: false\ncur_cpu_trig: false\n",
+		 expected_load);
+	assert(load_show(&s, NULL) == 0);
+	assert(!strcmp(s.text, ref));
+}
+
 static void check_model(void)
 {
 	unsigned int pos = 0, used = 0, order[NR];
@@ -147,7 +205,27 @@ int main(void)
 	fail_file = true;
 	assert(oplus_healthinfo_cpu_init() == -ENOMEM && !dir.name && removes == 1);
 	fail_file = false;
-	assert(oplus_healthinfo_cpu_init() == 0 && dir.name && file.mode == 0444 && file_show);
+	fail_load_file = true;
+	assert(oplus_healthinfo_cpu_init() == -ENOMEM && !dir.name && !file_show && removes == 2);
+	fail_load_file = false;
+	assert(oplus_healthinfo_cpu_init() == 0 && dir.name &&
+	       info_file.mode == 0444 && load_file.mode == 0444 &&
+	       file_show && load_show);
+
+	online_mask = 0x03;
+	mock_kcs[0].cpustat[CPUTIME_USER] = 100;
+	mock_kcs[0].cpustat[CPUTIME_IDLE] = 100;
+	mock_kcs[1].cpustat[CPUTIME_SYSTEM] = 100;
+	mock_kcs[1].cpustat[CPUTIME_IDLE] = 100;
+	check_loading(0);
+	mock_kcs[0].cpustat[CPUTIME_USER] += 75;
+	mock_kcs[0].cpustat[CPUTIME_IDLE] += 25;
+	mock_kcs[1].cpustat[CPUTIME_SYSTEM] += 25;
+	mock_kcs[1].cpustat[CPUTIME_IDLE] += 75;
+	check_loading(50);
+	mock_kcs[0].cpustat[CPUTIME_IDLE] += 50;
+	mock_kcs[1].cpustat[CPUTIME_IOWAIT] += 50;
+	check_loading(0);
 
 	mask = 0xff;
 	const unsigned long example_caps[NR] = { 384, 384, 384, 384, 800, 800, 800, 1024 };
@@ -186,7 +264,7 @@ int main(void)
 	}
 
 	assert(trials == 65542);
-	printf("%u exact-format CPU policy checks; ownership/failure rollback passed\n", trials);
+	printf("%u exact-format CPU policy checks + cpu_loading delta/rollback checks passed\n", trials);
 }
 '''
 
@@ -198,4 +276,4 @@ with tempfile.TemporaryDirectory(prefix="marble-healthcpu-fixture-") as scratch:
                     "-Wextra", "-Werror", "-Wno-unused-parameter",
                     "-fsanitize=undefined", "-fno-sanitize-recover=all",
                     str(source), "-o", str(executable)], check=True)
-    subprocess.run([executable], check=True)
+    subprocess.run([str(executable)], check=True)

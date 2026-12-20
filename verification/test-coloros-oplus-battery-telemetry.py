@@ -13,12 +13,14 @@ def grab(pattern,source=src):
 for node in ('battery_fcc','typec_cc_orientation','gauge_vbat'):
     assert 'static DEVICE_ATTR_RO(%s);' % node in src
     assert '&dev_attr_%s.attr,' % node in src
-for op in ('BC_BATTERY_STATUS_GET','BC_XM_STATUS_GET'):
+for op in ('BC_BATTERY_STATUS_GET','BC_USB_STATUS_GET','BC_XM_STATUS_GET'):
     seq=grab(r'\tcase '+op+r':\n\t\tpst = &bcdev->psy_list\[[^\n]+\n.*?\n\tcase [^\n]+')
     assert seq.count('oplus_chg_capture_reply(bcdev, resp_msg, len);')==1,op
     assert seq.index('validate_message(')<seq.index('oplus_chg_capture_reply(')<seq.rindex('ack_set = true;'),op
-header='\n'.join([grab(r'^#define '+op+r'\s+[^\n]+',hdr) for op in ('BC_BATTERY_STATUS_GET','BC_XM_STATUS_GET')] +
-    [grab(r'^enum (?:battery_property_id|xm_property_id) \{.*?^\};',hdr),
+header='\n'.join([grab(r'^#define '+op+r'\s+[^\n]+',hdr)
+                  for op in ('BC_BATTERY_STATUS_GET','BC_USB_STATUS_GET','BC_XM_STATUS_GET')] +
+    [grab(r'^enum battery_property_id \{.*?^\};',hdr),
+     grab(r'^enum usb_property_id \{.*?^\};',hdr),
      grab(r'^enum xm_property_id \{.*?^\};',hdr)])
 shim=r'''
 #include <assert.h>
@@ -38,6 +40,8 @@ shim=r'''
 #define PSY_TYPE_BATTERY 0
 #define PSY_TYPE_XM 1
 #define BIT(n) (1UL << (n))
+#define clamp_t(type, val, lo, hi) \
+	((type)(val) < (type)(lo) ? (type)(lo) : ((type)(val) > (type)(hi) ? (type)(hi) : (type)(val)))
 #define upper_32_bits(x) ((u32)((x) >> 32))
 #define lower_32_bits(x) ((u32)(x))
 #define pr_debug(...) do {} while (0)
@@ -62,7 +66,7 @@ struct device { void *data; };
 struct device_attribute;
 struct psy_state { struct device *psy; u32 prop_count, opcode_get; };
 struct battery_chg_dev {
-	struct device *dev, *oplus_battery_dev, *oplus_usb_dev;
+	struct device *dev, *oplus_battery_dev, *oplus_usb_dev, *oplus_common_dev;
 	struct class *oplus_battery_class;
 	struct psy_state psy_list[2];
 	int state_sem, rw_lock, ack;
@@ -145,10 +149,10 @@ static int wait_for_completion_timeout(int *p, int t)
 	assert(t == BC_WAIT_TIME_MS);
 	return *p;
 }
-static int class_failure, battery_failure, usb_failure, warnings, live_devices, unbound[2], unbind_count;
+static int class_failure, battery_failure, usb_failure, common_failure, warnings, live_devices, unbound[3], unbind_count;
 static struct class object;
-static struct device battery_child, usb_child;
-static void *oplus_battery_groups = &battery_child, *oplus_usb_groups = &usb_child;
+static struct device battery_child, usb_child, common_child;
+static void *oplus_battery_groups = &battery_child, *oplus_usb_groups = &usb_child, *oplus_common_groups = &common_child;
 static struct class *class_create(const char *name)
 {
 	assert(!strcmp(name, "oplus_chg") && !object.live);
@@ -173,11 +177,16 @@ static struct device *device_create_with_groups(const struct class *class, struc
 		if (battery_failure)
 			return ERR_PTR(-ENOMEM);
 		d=&battery_child;
-	} else {
-		assert(!strcmp(name,"usb") && groups == oplus_usb_groups && live_devices == 1);
+	} else if (!strcmp(name,"usb")) {
+		assert(groups == oplus_usb_groups && live_devices == 1);
 		if (usb_failure)
 			return ERR_PTR(-EEXIST);
 		d=&usb_child;
+	} else {
+		assert(!strcmp(name,"common") && groups == oplus_common_groups && live_devices >= 1);
+		if (common_failure)
+			return ERR_PTR(-EEXIST);
+		d=&common_child;
 	}
 	++live_devices;
 	d->data = data;
@@ -185,9 +194,10 @@ static struct device *device_create_with_groups(const struct class *class, struc
 }
 static void device_unregister(struct device *device)
 {
-	assert((device == &battery_child || device == &usb_child) && object.live && target->initialized);
-	assert(live_devices > 0 && unbind_count < 2);
-	unbound[unbind_count++] = device == &usb_child;
+	assert((device == &battery_child || device == &usb_child || device == &common_child) &&
+	       object.live && target->initialized);
+	assert(live_devices > 0 && unbind_count < 3);
+	unbound[unbind_count++] = device == &common_child ? 2 : (device == &usb_child ? 1 : 0);
 	--live_devices;
 }
 static void *dev_get_drvdata(struct device *device) { return device->data; }
@@ -226,16 +236,17 @@ int main(void)
 	class_failure=0; battery_failure=1;
 	oplus_battery_register(&provider);
 	assert(warnings==2 && !object.live && live_devices==0 && !provider.oplus_battery_dev && !txs);
-	battery_failure=0; usb_failure=1;
+	battery_failure=0; usb_failure=1; common_failure=1;
 	oplus_battery_register(&provider);
-	assert(warnings==3 && object.live && live_devices==1 && provider.oplus_battery_dev==&battery_child);
-	assert(!provider.oplus_usb_dev && !txs);
+	assert(warnings==4 && object.live && live_devices==1 && provider.oplus_battery_dev==&battery_child);
+	assert(!provider.oplus_usb_dev && !provider.oplus_common_dev && !txs);
 	oplus_battery_unregister(&provider);
-	assert(!object.live && live_devices==0 && unbind_count==1 && !unbound[0]);
+	assert(!object.live && live_devices==0 && unbind_count==1 && unbound[0]==0);
 	provider.oplus_battery_dev=NULL;
-	unbind_count=0; usb_failure=0;
+	unbind_count=0; usb_failure=0; common_failure=0;
 	oplus_battery_register(&provider);
-	assert(object.live && live_devices==2 && provider.oplus_usb_dev==&usb_child && !txs);
+	assert(object.live && live_devices==3 && provider.oplus_usb_dev==&usb_child &&
+	       provider.oplus_common_dev==&common_child && !txs);
 
 	const u32 raw[]={0,1,2,INT_MAX,1U<<31,UINT32_MAX};
 	for (unsigned i=0; i<sizeof(raw)/sizeof(raw[0]); ++i) {
@@ -246,7 +257,8 @@ int main(void)
 	const int errors[]={-ENODATA,-ENODATA,-ENODATA,-EIO,-ETIMEDOUT,-ENODATA};
 	for (mode=WRONG_PROPERTY; mode<=REMOTE_ERROR; ++mode) {
 		/* An old, formerly successful read cannot make a new missing response succeed. */
-		atomic_store(&provider.oplus_usb_reply,((u64)BIT(31)<<32)|1);
+		atomic_store(&provider.oplus_usb_reply,
+			     ((u64)(BIT(31) | (XM_PROP_CC_ORIENTATION + 1)) << 32) | 1);
 		expect_orientation(out,errors[mode-1]);
 		assert(!provider.rw_lock && !provider.state_sem);
 		memset(out,0x55,sizeof(out));
@@ -368,8 +380,9 @@ int main(void)
 	mode=OK;
 
 	oplus_battery_unregister(&provider);
-	assert(!object.live && live_devices==0 && unbind_count==2 && unbound[0] && !unbound[1]);
-	puts("PASS: 18 live-read/error cases, isolated cross-opcode replies, USB-only failure and unregister order; four battery metrics, all frozen error/limit checks and 8195 FCC conversion checks preserved; gauge_vbat 8192 conversion and 24 ordinary read/error checks");
+	assert(!object.live && live_devices==0 && unbind_count==3 &&
+	       unbound[0]==2 && unbound[1]==1 && unbound[2]==0);
+	puts("PASS: 18 live-read/error cases, isolated cross-opcode replies, USB/common failure and unregister order; battery metrics, frozen error/limit checks and 8195 FCC + 8192 gauge_vbat checks preserved");
 	return 0;
 }
 '''

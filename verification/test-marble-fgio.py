@@ -2,11 +2,18 @@
 """Static/host verification for the bounded Marble foreground-I/O patches."""
 from pathlib import Path
 import hashlib
+import os
 import subprocess
 import sys
 
 repo = Path(__file__).resolve().parents[1]
-clean = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else repo / "../work-tmp/marble-review-hH7EggEd/src"
+env_clean = os.environ.get("MARBLE_CLEAN_KERNEL_SRC")
+if len(sys.argv) > 1:
+    clean = Path(sys.argv[1]).resolve()
+elif env_clean:
+    clean = Path(env_clean).resolve()
+else:
+    raise SystemExit("usage: test-marble-fgio.py <clean_kernel_src> [patched_kernel_src]")
 staged = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None
 patch_dir = repo / "patches/kernel"
 patches = sorted(patch_dir.glob("marble-oplus-fgio-*.patch"))
