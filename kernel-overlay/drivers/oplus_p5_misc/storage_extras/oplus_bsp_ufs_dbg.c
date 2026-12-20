@@ -205,14 +205,16 @@ static void ufs_dbg_compl_cb(void *data, struct ufs_hba *hba,
 			     struct ufshcd_lrb *lrbp)
 {
 	struct ufs_dbg_pcpu *p;
+	unsigned long flags;
 	ktime_t now;
 	u64 delta = 0, prev_max;
 	bool is_slow = false;
 
-	p = get_cpu_ptr(&ufs_dbg_stats);
+	local_irq_save(flags);
+	p = this_cpu_ptr(&ufs_dbg_stats);
 	p->compl_cnt++;
 	if (!lrbp) {
-		put_cpu_ptr(&ufs_dbg_stats);
+		local_irq_restore(flags);
 		return;
 	}
 	if (lrbp->cmd)
@@ -248,7 +250,7 @@ static void ufs_dbg_compl_cb(void *data, struct ufs_hba *hba,
 
 		is_slow = delta >= UFS_SLOW_CMD_NS;
 	}
-	put_cpu_ptr(&ufs_dbg_stats);
+	local_irq_restore(flags);
 
 	if (delta) {
 		prev_max = (u64)atomic64_read(&ufs_max_lat_ns);

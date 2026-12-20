@@ -560,10 +560,8 @@ static void wonder_tx(struct ieee80211_hw *hw,
 	/* Assign the skb to the physical device for transmission */
 	skb->dev = pdev;
 
-	if (unlikely(!netif_running(pdev) || !netif_device_present(pdev))) {
-		vdev->stats.tx_dropped++;
+	if (unlikely(!netif_running(pdev) || !netif_device_present(pdev)))
 		goto drop;
-	}
 
 	/* Report fake TX status to adjust rate and AMSDU length */
 	wonder_txs_direct_report(hw, control ? control->sta : NULL, skb);

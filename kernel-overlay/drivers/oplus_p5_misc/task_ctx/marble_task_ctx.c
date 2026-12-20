@@ -668,9 +668,33 @@ static int tctx_prio_user_entry(struct kretprobe_instance *ri, struct pt_regs *r
 	return tctx_prio_should_hide(regs, PRIO_USER) ? 0 : 1;
 }
 
+static int tctx_setprio_user_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct pt_regs *uregs;
+
+	if (!tctx_prio_should_hide(regs, PRIO_USER))
+		return 1;
+	/* Force an immediate side-effect-free -EINVAL inside setpriority(); ret rewrites to -ESRCH. */
+	uregs = (struct pt_regs *)regs->regs[0];
+	uregs->regs[0] = (u64)(long)-1;
+	return 0;
+}
+
 static int tctx_ioprio_user_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	return tctx_prio_should_hide(regs, IOPRIO_WHO_USER) ? 0 : 1;
+}
+
+static int tctx_ioprio_set_user_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct pt_regs *uregs;
+
+	if (!tctx_prio_should_hide(regs, IOPRIO_WHO_USER))
+		return 1;
+	/* Force an immediate side-effect-free -EINVAL inside ioprio_set(); ret rewrites to -ESRCH. */
+	uregs = (struct pt_regs *)regs->regs[0];
+	uregs->regs[0] = (u64)(long)-1;
+	return 0;
 }
 
 static int tctx_prio_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -688,7 +712,7 @@ static struct kretprobe tctx_prio_krps[] = {
 	},
 	{
 		.kp.symbol_name = "__arm64_sys_setpriority",
-		.entry_handler = tctx_prio_user_entry,
+		.entry_handler = tctx_setprio_user_entry,
 		.handler = tctx_prio_ret,
 		.maxactive = 128,
 	},
@@ -700,7 +724,7 @@ static struct kretprobe tctx_prio_krps[] = {
 	},
 	{
 		.kp.symbol_name = "__arm64_sys_ioprio_set",
-		.entry_handler = tctx_ioprio_user_entry,
+		.entry_handler = tctx_ioprio_set_user_entry,
 		.handler = tctx_prio_ret,
 		.maxactive = 128,
 	},

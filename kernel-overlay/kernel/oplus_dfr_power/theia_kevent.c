@@ -199,12 +199,17 @@ static void theia_async_work_fn(struct work_struct *work)
 	kfree(ev);
 }
 
+static DEFINE_SPINLOCK(theia_wq_lock);
+
 int theia_send_event_atomic(enum theia_event_id id, unsigned int log_info,
 			    const char *extra_info)
 {
 	struct theia_async_event *ev;
+	unsigned long flags;
+	bool queued = false;
+	int err = -ENODEV;
 
-	if (atomic_read(&theia_exiting) || !theia_wq)
+	if (atomic_read(&theia_exiting) || !READ_ONCE(theia_wq))
 		return -ENODEV;
 
 	ev = kzalloc(sizeof(*ev), GFP_ATOMIC);
@@ -221,10 +226,16 @@ int theia_send_event_atomic(enum theia_event_id id, unsigned int log_info,
 		}
 	}
 	INIT_WORK(&ev->work, theia_async_work_fn);
-	if (!queue_work(theia_wq, &ev->work)) {
+	spin_lock_irqsave(&theia_wq_lock, flags);
+	if (!atomic_read(&theia_exiting) && theia_wq) {
+		queued = queue_work(theia_wq, &ev->work);
+		err = queued ? 0 : -EBUSY;
+	}
+	spin_unlock_irqrestore(&theia_wq_lock, flags);
+	if (!queued) {
 		kfree(ev->extra_info);
 		kfree(ev);
-		return -EBUSY;
+		return err;
 	}
 	return 0;
 }
@@ -232,17 +243,26 @@ EXPORT_SYMBOL_GPL(theia_send_event_atomic);
 
 int theia_kevent_init(void)
 {
+	struct workqueue_struct *wq;
+	unsigned long flags;
 	int ret;
 
-	atomic_set(&theia_exiting, 0);
-	theia_wq = alloc_workqueue("theia_kevent_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
-	if (!theia_wq)
+	wq = alloc_workqueue("theia_kevent_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
+	if (!wq)
 		return -ENOMEM;
+
+	spin_lock_irqsave(&theia_wq_lock, flags);
+	atomic_set(&theia_exiting, 0);
+	theia_wq = wq;
+	spin_unlock_irqrestore(&theia_wq_lock, flags);
 
 	ret = genl_register_family(&theia_genl_family);
 	if (ret) {
-		destroy_workqueue(theia_wq);
+		spin_lock_irqsave(&theia_wq_lock, flags);
+		atomic_set(&theia_exiting, 1);
 		theia_wq = NULL;
+		spin_unlock_irqrestore(&theia_wq_lock, flags);
+		destroy_workqueue(wq);
 		pr_err("genl_register_family failed: %d\n", ret);
 		return ret;
 	}
@@ -251,11 +271,18 @@ int theia_kevent_init(void)
 
 void theia_kevent_exit(void)
 {
+	struct workqueue_struct *wq;
+	unsigned long flags;
+
+	spin_lock_irqsave(&theia_wq_lock, flags);
 	atomic_set(&theia_exiting, 1);
-	if (theia_wq) {
-		flush_workqueue(theia_wq);
-		destroy_workqueue(theia_wq);
-		theia_wq = NULL;
+	wq = theia_wq;
+	theia_wq = NULL;
+	spin_unlock_irqrestore(&theia_wq_lock, flags);
+
+	if (wq) {
+		flush_workqueue(wq);
+		destroy_workqueue(wq);
 	}
 	genl_unregister_family(&theia_genl_family);
 	mutex_lock(&theia_nl_mutex);

@@ -266,12 +266,14 @@ static struct sk_buff *build_dns_rsp(struct sk_buff *skb, int l3_off,
 	skb_set_transport_header(rsp, l4_off);
 
 	if (rsp->protocol == htons(ETH_P_IP)) {
-		struct iphdr *iph = ip_hdr(rsp);
-		__be32 tmp = iph->saddr;
+		struct iphdr *iph;
+		__be32 tmp;
 		u32 tot_len;
 
 		if ((unsigned int)l3_off + sizeof(*iph) > rsp->len)
 			goto err_free;
+		iph = ip_hdr(rsp);
+		tmp = iph->saddr;
 		tot_len = ntohs(iph->tot_len);
 		if (tot_len > U16_MAX - ans_len ||
 		    (unsigned int)l3_off + tot_len + ans_len > rsp->len)
@@ -281,12 +283,14 @@ static struct sk_buff *build_dns_rsp(struct sk_buff *skb, int l3_off,
 		iph->tot_len = htons(tot_len + ans_len);
 		ip_send_check(iph);
 	} else {
-		struct ipv6hdr *ip6h = ipv6_hdr(rsp);
-		struct in6_addr tmp = ip6h->saddr;
+		struct ipv6hdr *ip6h;
+		struct in6_addr tmp;
 		u32 plen;
 
 		if ((unsigned int)l3_off + sizeof(*ip6h) > rsp->len)
 			goto err_free;
+		ip6h = ipv6_hdr(rsp);
+		tmp = ip6h->saddr;
 		plen = ntohs(ip6h->payload_len);
 		if (plen > U16_MAX - ans_len ||
 		    (unsigned int)l3_off + sizeof(*ip6h) + plen + ans_len > rsp->len)
