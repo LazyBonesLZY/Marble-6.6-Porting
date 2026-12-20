@@ -58,12 +58,24 @@ EXPORT_SYMBOL_GPL(walt_unregister_fbg_ops);
 
 void walt_fbg_kick_cpu(int cpu, unsigned int walt_flags)
 {
+	struct rq *rq;
+	unsigned long flags;
+
 	if (unlikely(READ_ONCE(walt_disabled) || cpu < 0 || cpu >= nr_cpu_ids))
 		return;
-	rcu_read_lock_sched();
+	rq = cpu_rq(cpu);
+	/*
+	 * waltgov_update_freq() accesses wrq/wg_cpu under cpu_rq(cpu)->__lock
+	 * and acquires wg_policy->update_lock with raw_spin_lock() assuming
+	 * IRQs are already disabled (same contract as cpufreq_walt boost_store
+	 * and walt_irq_work). Calling waltgov_run_callback() with IRQs enabled
+	 * self-deadlocks when walt_irq_work IPI preempts this CPU and re-enters
+	 * waltgov_update_freq() while holding rq->__lock.
+	 */
+	raw_spin_lock_irqsave(&rq->__lock, flags);
 	if (cpu_online(cpu))
-		waltgov_run_callback(cpu_rq(cpu), walt_flags | WALT_CPUFREQ_FBG_BIT);
-	rcu_read_unlock_sched();
+		waltgov_run_callback(rq, walt_flags | WALT_CPUFREQ_FBG_BIT);
+	raw_spin_unlock_irqrestore(&rq->__lock, flags);
 }
 EXPORT_SYMBOL_GPL(walt_fbg_kick_cpu);
 

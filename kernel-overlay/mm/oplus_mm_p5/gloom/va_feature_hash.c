@@ -75,11 +75,13 @@ void pid_va_feature_hash_deinit(void)
 
 void oplus_gloom_va_feature_add_hash(pid_t pid, struct va_metadata *data)
 {
-	spin_lock_irq(&pidhash_lock);
+	unsigned long flags;
+
+	spin_lock_irqsave(&pidhash_lock, flags);
 	hlist_add_head_rcu(&data->pid_chain,
 		&pid_va_feature_hash[pid_va_feature_hashfn(pid, task_active_pid_ns(current))]);
 	atomic_inc(&gloom_entry_count);
-	spin_unlock_irq(&pidhash_lock);
+	spin_unlock_irqrestore(&pidhash_lock, flags);
 }
 
 struct va_metadata *oplus_gloom_va_feature_search_hash(pid_t pid)
@@ -100,11 +102,12 @@ struct va_metadata *oplus_gloom_va_feature_search_hash(pid_t pid)
 void oplus_gloom_va_feature_delete_hash_and_trigger_event(pid_t pid, struct mm_struct *mm)
 {
 	struct va_metadata *data;
+	unsigned long flags;
 	int flag = 0;
 
 	if (likely(!atomic_read(&gloom_entry_count)))
 		return;
-	spin_lock_irq(&pidhash_lock);
+	spin_lock_irqsave(&pidhash_lock, flags);
 	hlist_for_each_entry_rcu(data,
 			&pid_va_feature_hash[pid_va_feature_hashfn(pid, task_active_pid_ns(current))],
 			pid_chain) {
@@ -116,7 +119,7 @@ void oplus_gloom_va_feature_delete_hash_and_trigger_event(pid_t pid, struct mm_s
 		atomic_dec_if_positive(&gloom_entry_count);
 		break;
 	}
-	spin_unlock_irq(&pidhash_lock);
+	spin_unlock_irqrestore(&pidhash_lock, flags);
 
 	if (1 == flag) {
 		trigger_svm_oom_event(data, mm, false, false);
