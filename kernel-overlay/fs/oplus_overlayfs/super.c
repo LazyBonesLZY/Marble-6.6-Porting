@@ -1558,7 +1558,7 @@ static void ovl_kill_sb(struct super_block *sb)
 	kill_anon_super(sb);
 }
 
-struct file_system_type ovl_fs_type = {
+struct file_system_type oplus_ovl_fs_type = {
 	.owner			= THIS_MODULE,
 	.name			= "oplus_overlay",
 	.init_fs_context	= ovl_init_fs_context,
@@ -1589,7 +1589,7 @@ static int __init ovl_init(void)
 
 	err = ovl_aio_request_cache_init();
 	if (!err) {
-		err = register_filesystem(&ovl_fs_type);
+		err = register_filesystem(&oplus_ovl_fs_type);
 		if (!err)
 			return 0;
 
@@ -1602,7 +1602,7 @@ static int __init ovl_init(void)
 
 static void __exit ovl_exit(void)
 {
-	unregister_filesystem(&ovl_fs_type);
+	unregister_filesystem(&oplus_ovl_fs_type);
 
 	/*
 	 * Make sure all delayed rcu free inodes are flushed before we

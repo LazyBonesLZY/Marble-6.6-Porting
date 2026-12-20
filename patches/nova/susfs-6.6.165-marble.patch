@@ -193,7 +193,7 @@ index a8ea6be87..b3e75cf1b 100644
  	free_bprm(bprm);
  
 diff --git a/fs/namei.c b/fs/namei.c
-index f4bc7a88d..435ae1af9 100644
+index f4bc7a8..2614f40 100644
 --- a/fs/namei.c
 +++ b/fs/namei.c
 @@ -41,10 +41,21 @@
@@ -337,7 +337,7 @@ index f4bc7a88d..435ae1af9 100644
  	if (IS_ERR(dentry))
  		return dentry;
  	if (unlikely(!d_in_lookup(dentry))) {
-@@ -1698,6 +1766,12 @@ static struct dentry *__lookup_slow(const struct qstr *name,
+@@ -1698,6 +1766,12 @@ again:
  			if (!error) {
  				d_invalidate(dentry);
  				dput(dentry);
@@ -350,7 +350,7 @@ index f4bc7a88d..435ae1af9 100644
  				goto again;
  			}
  			dput(dentry);
-@@ -1711,6 +1785,19 @@ static struct dentry *__lookup_slow(const struct qstr *name,
+@@ -1711,6 +1785,19 @@ again:
  			dentry = old;
  		}
  	}
@@ -408,7 +408,7 @@ index f4bc7a88d..435ae1af9 100644
  
  	return walk_component(nd, WALK_TRAILING);
  }
-@@ -3465,15 +3569,39 @@ static struct dentry *lookup_open(struct nameidata *nd, struct file *file,
+@@ -3465,15 +3569,41 @@ static struct dentry *lookup_open(struct nameidata *nd, struct file *file,
  	int error, create_error = 0;
  	umode_t mode = op->mode;
  	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(wq);
@@ -437,6 +437,8 @@ index f4bc7a88d..435ae1af9 100644
  		if (!dentry) {
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
 +			if (found_sus_path) {
++				if (open_flag & O_CREAT)
++					return ERR_PTR(-ENOENT);
 +				dentry = d_alloc_parallel(dir, &susfs_fake_qstr_name, &wq);
 +				goto skip_orig_flow;
 +			}
@@ -448,7 +450,7 @@ index f4bc7a88d..435ae1af9 100644
  			if (IS_ERR(dentry))
  				return dentry;
  		}
-@@ -3572,6 +3700,9 @@ static const char *open_last_lookups(struct nameidata *nd,
+@@ -3572,6 +3702,9 @@ static const char *open_last_lookups(struct nameidata *nd,
  	bool got_write = false;
  	struct dentry *dentry;
  	const char *res;
@@ -458,7 +460,7 @@ index f4bc7a88d..435ae1af9 100644
  
  	nd->flags |= op->intent;
  
-@@ -3802,9 +3933,32 @@ static int do_tmpfile(struct nameidata *nd, unsigned flags,
+@@ -3802,9 +3935,32 @@ static int do_tmpfile(struct nameidata *nd, unsigned flags,
  		const struct open_flags *op,
  		struct file *file)
  {
@@ -491,7 +493,7 @@ index f4bc7a88d..435ae1af9 100644
  	if (unlikely(error))
  		return error;
  	error = mnt_want_write(path.mnt);
-@@ -3818,24 +3972,61 @@ static int do_tmpfile(struct nameidata *nd, unsigned flags,
+@@ -3818,24 +3974,61 @@ out2:
  	mnt_drop_write(path.mnt);
  out:
  	path_put(&path);
@@ -553,7 +555,7 @@ index f4bc7a88d..435ae1af9 100644
  	struct file *file;
  	int error;
  
-@@ -3852,10 +4043,33 @@ static struct file *path_openat(struct nameidata *nd,
+@@ -3852,10 +4045,33 @@ static struct file *path_openat(struct nameidata *nd,
  		while (!(error = link_path_walk(s, nd)) &&
  		       (s = open_last_lookups(nd, file, op)) != NULL)
  			;
@@ -587,7 +589,7 @@ index f4bc7a88d..435ae1af9 100644
  	if (likely(!error)) {
  		if (likely(file->f_mode & FMODE_OPENED))
  			return file;
-@@ -5164,6 +5378,11 @@ int readlink_copy(char __user *buffer, int buflen, const char *link)
+@@ -5164,6 +5380,11 @@ out:
   *
   * Does not call security hook.
   */
@@ -599,7 +601,7 @@ index f4bc7a88d..435ae1af9 100644
  int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  {
  	struct inode *inode = d_inode(dentry);
-@@ -5173,7 +5392,18 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
+@@ -5173,7 +5394,18 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  
  	if (unlikely(!(inode->i_opflags & IOP_DEFAULT_READLINK))) {
  		if (unlikely(inode->i_op->readlink))
@@ -607,7 +609,7 @@ index f4bc7a88d..435ae1af9 100644
 +		{
 +			if (SUSFS_IS_INODE_OPEN_REDIRECT(inode)) {
 +				res = susfs_open_redirect_spoof_vfs_readlink(inode, buffer, buflen);
-+				if (!res)
++				if (res >= 0)
 +					return res;
 +			}
 +			return inode->i_op->readlink(dentry, buffer, buflen);
@@ -618,14 +620,14 @@ index f4bc7a88d..435ae1af9 100644
  
  		if (!d_is_symlink(dentry))
  			return -EINVAL;
-@@ -5189,6 +5419,15 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
+@@ -5189,6 +5421,15 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  		if (IS_ERR(link))
  			return PTR_ERR(link);
  	}
 +#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 +	if (SUSFS_IS_INODE_OPEN_REDIRECT(inode)) {
 +		res = susfs_open_redirect_spoof_vfs_readlink(inode, buffer, buflen);
-+		if (!res) {
++		if (res >= 0) {
 +			do_delayed_call(&done);
 +			return res;
 +		}
@@ -635,7 +637,7 @@ index f4bc7a88d..435ae1af9 100644
  	do_delayed_call(&done);
  	return res;
 diff --git a/fs/namespace.c b/fs/namespace.c
-index 0bee8792b..b99996a57 100644
+index 0bee879..fb1bb50 100644
 --- a/fs/namespace.c
 +++ b/fs/namespace.c
 @@ -32,12 +32,22 @@
@@ -926,7 +928,7 @@ index 0bee8792b..b99996a57 100644
  	new = copy_tree(old, old->mnt.mnt_root, copy_flags);
  	if (IS_ERR(new)) {
  		namespace_unlock();
-@@ -5155,3 +5370,43 @@ static int __init init_fs_namespace_sysctls(void)
+@@ -5155,3 +5370,44 @@ static int __init init_fs_namespace_sysctls(void)
  fs_initcall(init_fs_namespace_sysctls);
  
  #endif /* CONFIG_SYSCTL */
@@ -959,19 +961,20 @@ index 0bee8792b..b99996a57 100644
 +
 +	lock_mount_hash();
 +	for (; mnt && mnt->mnt_parent && mnt != mnt->mnt_parent && mnt->mnt_id >= DEFAULT_KSU_MNT_ID; mnt = mnt->mnt_parent) { }
-+	mntget(&mnt->mnt);
-+	if (!mnt->mnt.mnt_root || IS_ERR(mnt->mnt.mnt_root)) {
-+		mntput(&mnt->mnt);
++	if (!mnt || !mnt->mnt.mnt_root || IS_ERR(mnt->mnt.mnt_root)) {
++		mntget(vfsmnt);
++		dget(vfsmnt->mnt_root);
 +		unlock_mount_hash();
 +		return vfsmnt;
 +	}
++	mntget(&mnt->mnt);
 +	dget(mnt->mnt.mnt_root);
 +	unlock_mount_hash();
 +	return &mnt->mnt;
 +}
 +#endif // #ifdef CONFIG_KSU_SUSFS
 diff --git a/fs/notify/fdinfo.c b/fs/notify/fdinfo.c
-index 1aa7de550..19a20061e 100644
+index 1aa7de5..feb4a70 100644
 --- a/fs/notify/fdinfo.c
 +++ b/fs/notify/fdinfo.c
 @@ -12,6 +12,9 @@
@@ -1029,7 +1032,7 @@ index 1aa7de550..19a20061e 100644
  {
  	struct inotify_inode_mark *inode_mark;
  	struct inode *inode;
-@@ -88,6 +111,61 @@ static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)
+@@ -88,6 +111,32 @@ static void inotify_fdinfo(struct seq_file *m, struct fsnotify_mark *mark)
  	inode_mark = container_of(mark, struct inotify_inode_mark, fsn_mark);
  	inode = igrab(fsnotify_conn_inode(mark->connector));
  	if (inode) {
@@ -1052,41 +1055,12 @@ index 1aa7de550..19a20061e 100644
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 +
 +#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-+		if (likely(susfs_is_current_proc_umounted())) {
-+			struct mount *mnt = real_mount(file->f_path.mnt);
-+			if (mnt->mnt_id >= DEFAULT_KSU_MNT_ID) {
-+				struct path path;
-+				char *pathname = kmalloc(PAGE_SIZE, GFP_KERNEL);
-+				char *dpath;
-+				if (!pathname) {
-+					goto orig_flow;
-+				}
-+				dpath = d_path(&file->f_path, pathname, PAGE_SIZE);
-+				if (!dpath) {
-+					goto out_kfree;
-+				}
-+				if (kern_path(dpath, 0, &path)) {
-+					goto out_kfree;
-+				}
-+				if (!d_backing_inode(path.dentry)) {
-+					goto out_path_put;
-+				}
-+				seq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 ",
-+						inode_mark->wd, d_backing_inode(path.dentry)->i_ino, d_backing_inode(path.dentry)->i_sb->s_dev,
-+						inotify_mark_user_mask(mark));
-+				show_mark_fhandle(m, d_backing_inode(path.dentry));
-+				seq_putc(m, '\n');
-+				path_put(&path);
-+				kfree(pathname);
-+				iput(inode);
-+				return;
-+out_path_put:
-+				path_put(&path);
-+out_kfree:
-+				kfree(pathname);
-+			}
-+		}
-+orig_flow:
++		/*
++		 * Avoid calling kern_path() under fsnotify_group_lock(group) (mark_mutex)
++		 * or resolving d_path(&file->f_path) on anon_inode:inotify; inode is
++		 * already obtained directly from fsnotify_conn_inode(mark->connector).
++		 */
++		(void)file;
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
  		seq_printf(m, "inotify wd:%x ino:%lx sdev:%x mask:%x ignored_mask:0 ",
  			   inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,
@@ -1235,7 +1209,7 @@ index 2e244ada1..ca76c06d0 100644
  		seq_puts(m, saved_boot_config);
  	return 0;
 diff --git a/fs/proc/fd.c b/fs/proc/fd.c
-index ab37819bc..bf1d5bb40 100644
+index ab37819..d59fdb0 100644
 --- a/fs/proc/fd.c
 +++ b/fs/proc/fd.c
 @@ -15,11 +15,22 @@
@@ -1294,7 +1268,7 @@ index ab37819bc..bf1d5bb40 100644
 +				goto orig_flow;
 +			}
 +			dpath = d_path(&file->f_path, pathname, PAGE_SIZE);
-+			if (!dpath) {
++			if (IS_ERR_OR_NULL(dpath)) {
 +				goto out_kfree;
 +			}
 +			if (kern_path(dpath, 0, &path)) {
@@ -1334,7 +1308,7 @@ index ab37819bc..bf1d5bb40 100644
  	show_fd_locks(m, file, files);
  	if (seq_has_overflowed(m))
 diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
-index a01c628d5..7a3bb8c8e 100644
+index a01c628..161a606 100644
 --- a/fs/proc/task_mmu.c
 +++ b/fs/proc/task_mmu.c
 @@ -23,6 +23,9 @@
@@ -1429,15 +1403,14 @@ index a01c628d5..7a3bb8c8e 100644
  		last_vma_end = vma->vm_end;
  
  		/*
-@@ -1173,8 +1226,15 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
+@@ -1173,8 +1226,14 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
  
  			/* Case 4 above */
  			if (vma->vm_end > last_vma_end) {
 +#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-+				if (!vma->vm_file || !(SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))) {
++				if (!vma->vm_file || !(SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))))
 +					smap_gather_stats(vma, &mss, last_vma_end);
-+					last_vma_end = vma->vm_end;
-+				}
++				last_vma_end = vma->vm_end;
 +#else
  				smap_gather_stats(vma, &mss, last_vma_end);
  				last_vma_end = vma->vm_end;
@@ -1445,7 +1418,7 @@ index a01c628d5..7a3bb8c8e 100644
  			}
  		}
  	} for_each_vma(vmi, vma);
-@@ -1952,6 +2012,9 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
+@@ -1952,6 +2011,9 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
  	while (count && (start_vaddr < end_vaddr)) {
  		int len;
  		unsigned long end;
@@ -1455,14 +1428,17 @@ index a01c628d5..7a3bb8c8e 100644
  
  		pm.pos = 0;
  		end = (start_vaddr + PAGEMAP_WALK_SIZE) & PAGEMAP_WALK_MASK;
-@@ -1961,7 +2024,15 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
+@@ -1961,7 +2023,18 @@ static ssize_t pagemap_read(struct file *file, char __user *buf,
  		ret = mmap_read_lock_killable(mm);
  		if (ret)
  			goto out_free;
 +#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-+		vma = vma_lookup(mm, start_vaddr);
-+		if (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
-+			goto bypass_orig_flow;
++		for (vma = find_vma(mm, start_vaddr);
++		     vma && vma->vm_start < end;
++		     vma = find_vma(mm, vma->vm_end)) {
++			if (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
++				goto bypass_orig_flow;
++		}
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
  		ret = walk_page_range(mm, start_vaddr, end, &pagemap_ops, &pm);
 +#ifdef CONFIG_KSU_SUSFS_SUS_MAP
@@ -1714,10 +1690,10 @@ index fe59ddc02..626051805 100644
  }
  
 diff --git a/fs/readdir.c b/fs/readdir.c
-index c8c46e294..c5fde5d6b 100644
+index c8c46e2..45ed8dc 100644
 --- a/fs/readdir.c
 +++ b/fs/readdir.c
-@@ -21,9 +21,16 @@
+@@ -21,9 +21,36 @@
  #include <linux/unistd.h>
  #include <linux/compat.h>
  #include <linux/uaccess.h>
@@ -1728,13 +1704,33 @@ index c8c46e294..c5fde5d6b 100644
  #include <asm/unaligned.h>
  
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
++#include <linux/cred.h>
 +extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);
++static int filldir_ino_match(struct inode *inode, void *data)
++{
++	return inode->i_ino == *(unsigned long *)data;
++}
++static inline bool susfs_filldir_skip_ino(struct super_block *sb, u64 ino)
++{
++	unsigned long _ino = ino;
++	struct inode *inode;
++	bool hidden;
++
++	if (current_uid().val % 100000 < 10000)
++		return false;
++	inode = ilookup5_nowait(sb, _ino, filldir_ino_match, &_ino);
++	if (!inode)
++		return false;
++	hidden = susfs_is_inode_sus_path(inode);
++	iput(inode);
++	return hidden;
++}
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 +
  /*
   * Some filesystems were never converted to '->iterate_shared()'
   * and their directory iterators want the inode lock held for
-@@ -173,6 +180,9 @@ struct old_linux_dirent {
+@@ -173,6 +200,9 @@ struct old_linux_dirent {
  struct readdir_callback {
  	struct dir_context ctx;
  	struct old_linux_dirent __user * dirent;
@@ -1744,36 +1740,18 @@ index c8c46e294..c5fde5d6b 100644
  	int result;
  };
  
-@@ -183,6 +193,9 @@ static bool fillonedir(struct dir_context *ctx, const char *name, int namlen,
- 		container_of(ctx, struct readdir_callback, ctx);
- 	struct old_linux_dirent __user * dirent;
- 	unsigned long d_ino;
-+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+	struct inode *inode;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
- 
- 	if (buf->result)
- 		return false;
-@@ -194,6 +207,18 @@ static bool fillonedir(struct dir_context *ctx, const char *name, int namlen,
+@@ -194,6 +224,10 @@ static bool fillonedir(struct dir_context *ctx, const char *name, int namlen,
  		buf->result = -EOVERFLOW;
  		return false;
  	}
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+	inode = ilookup(buf->sb, ino);
-+	if (!inode) {
-+		goto orig_flow;
-+	}
-+	if (susfs_is_inode_sus_path(inode)) {
-+		iput(inode);
++	if (susfs_filldir_skip_ino(buf->sb, ino))
 +		return true;
-+	}
-+	iput(inode);
-+orig_flow:
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
  	buf->result++;
  	dirent = buf->dirent;
  	if (!user_write_access_begin(dirent,
-@@ -226,6 +251,10 @@ SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
+@@ -226,6 +260,10 @@ SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
  	if (!f.file)
  		return -EBADF;
  
@@ -1784,7 +1762,7 @@ index c8c46e294..c5fde5d6b 100644
  	error = iterate_dir(f.file, &buf.ctx);
  	if (buf.result)
  		error = buf.result;
-@@ -250,6 +279,9 @@ struct linux_dirent {
+@@ -250,6 +288,9 @@ struct linux_dirent {
  struct getdents_callback {
  	struct dir_context ctx;
  	struct linux_dirent __user * current_dir;
@@ -1794,37 +1772,19 @@ index c8c46e294..c5fde5d6b 100644
  	int prev_reclen;
  	int count;
  	int error;
-@@ -265,6 +297,9 @@ static bool filldir(struct dir_context *ctx, const char *name, int namlen,
- 	int reclen = ALIGN(offsetof(struct linux_dirent, d_name) + namlen + 2,
- 		sizeof(long));
- 	int prev_reclen;
-+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+	struct inode *inode;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
- 
- 	buf->error = verify_dirent_name(name, namlen);
- 	if (unlikely(buf->error))
-@@ -280,6 +315,19 @@ static bool filldir(struct dir_context *ctx, const char *name, int namlen,
+@@ -280,6 +321,11 @@ static bool filldir(struct dir_context *ctx, const char *name, int namlen,
  	prev_reclen = buf->prev_reclen;
  	if (prev_reclen && signal_pending(current))
  		return false;
 +
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+	inode = ilookup(buf->sb, ino);
-+	if (!inode) {
-+		goto orig_flow;
-+	}
-+	if (susfs_is_inode_sus_path(inode)) {
-+		iput(inode);
++	if (susfs_filldir_skip_ino(buf->sb, ino))
 +		return true;
-+	}
-+	iput(inode);
-+orig_flow:
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
  	dirent = buf->current_dir;
  	prev = (void __user *) dirent - prev_reclen;
  	if (!user_write_access_begin(prev, reclen + prev_reclen))
-@@ -319,6 +367,10 @@ SYSCALL_DEFINE3(getdents, unsigned int, fd,
+@@ -319,6 +365,10 @@ SYSCALL_DEFINE3(getdents, unsigned int, fd,
  	if (!f.file)
  		return -EBADF;
  
@@ -1835,7 +1795,7 @@ index c8c46e294..c5fde5d6b 100644
  	error = iterate_dir(f.file, &buf.ctx);
  	if (error >= 0)
  		error = buf.error;
-@@ -338,6 +390,9 @@ SYSCALL_DEFINE3(getdents, unsigned int, fd,
+@@ -338,6 +388,9 @@ SYSCALL_DEFINE3(getdents, unsigned int, fd,
  struct getdents_callback64 {
  	struct dir_context ctx;
  	struct linux_dirent64 __user * current_dir;
@@ -1845,37 +1805,19 @@ index c8c46e294..c5fde5d6b 100644
  	int prev_reclen;
  	int count;
  	int error;
-@@ -352,6 +407,9 @@ static bool filldir64(struct dir_context *ctx, const char *name, int namlen,
- 	int reclen = ALIGN(offsetof(struct linux_dirent64, d_name) + namlen + 1,
- 		sizeof(u64));
- 	int prev_reclen;
-+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+	struct inode *inode;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
- 
- 	buf->error = verify_dirent_name(name, namlen);
- 	if (unlikely(buf->error))
-@@ -362,6 +420,19 @@ static bool filldir64(struct dir_context *ctx, const char *name, int namlen,
+@@ -362,6 +415,11 @@ static bool filldir64(struct dir_context *ctx, const char *name, int namlen,
  	prev_reclen = buf->prev_reclen;
  	if (prev_reclen && signal_pending(current))
  		return false;
 +
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+	inode = ilookup(buf->sb, ino);
-+	if (!inode) {
-+		goto orig_flow;
-+	}
-+	if (susfs_is_inode_sus_path(inode)) {
-+		iput(inode);
++	if (susfs_filldir_skip_ino(buf->sb, ino))
 +		return true;
-+	}
-+	iput(inode);
-+orig_flow:
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
  	dirent = buf->current_dir;
  	prev = (void __user *)dirent - prev_reclen;
  	if (!user_write_access_begin(prev, reclen + prev_reclen))
-@@ -402,6 +473,10 @@ SYSCALL_DEFINE3(getdents64, unsigned int, fd,
+@@ -402,6 +460,10 @@ SYSCALL_DEFINE3(getdents64, unsigned int, fd,
  	if (!f.file)
  		return -EBADF;
  
@@ -1886,7 +1828,7 @@ index c8c46e294..c5fde5d6b 100644
  	error = iterate_dir(f.file, &buf.ctx);
  	if (error >= 0)
  		error = buf.error;
-@@ -430,6 +505,9 @@ struct compat_old_linux_dirent {
+@@ -430,6 +492,9 @@ struct compat_old_linux_dirent {
  struct compat_readdir_callback {
  	struct dir_context ctx;
  	struct compat_old_linux_dirent __user *dirent;
@@ -1896,36 +1838,18 @@ index c8c46e294..c5fde5d6b 100644
  	int result;
  };
  
-@@ -441,6 +519,9 @@ static bool compat_fillonedir(struct dir_context *ctx, const char *name,
- 		container_of(ctx, struct compat_readdir_callback, ctx);
- 	struct compat_old_linux_dirent __user *dirent;
- 	compat_ulong_t d_ino;
-+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+	struct inode *inode;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
- 
- 	if (buf->result)
- 		return false;
-@@ -452,6 +533,18 @@ static bool compat_fillonedir(struct dir_context *ctx, const char *name,
+@@ -452,6 +517,10 @@ static bool compat_fillonedir(struct dir_context *ctx, const char *name,
  		buf->result = -EOVERFLOW;
  		return false;
  	}
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+	inode = ilookup(buf->sb, ino);
-+	if (!inode) {
-+		goto orig_flow;
-+	}
-+	if (susfs_is_inode_sus_path(inode)) {
-+		iput(inode);
++	if (susfs_filldir_skip_ino(buf->sb, ino))
 +		return true;
-+	}
-+	iput(inode);
-+orig_flow:
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
  	buf->result++;
  	dirent = buf->dirent;
  	if (!user_write_access_begin(dirent,
-@@ -484,6 +577,10 @@ COMPAT_SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
+@@ -484,6 +553,10 @@ COMPAT_SYSCALL_DEFINE3(old_readdir, unsigned int, fd,
  	if (!f.file)
  		return -EBADF;
  
@@ -1936,7 +1860,7 @@ index c8c46e294..c5fde5d6b 100644
  	error = iterate_dir(f.file, &buf.ctx);
  	if (buf.result)
  		error = buf.result;
-@@ -502,6 +599,9 @@ struct compat_linux_dirent {
+@@ -502,6 +575,9 @@ struct compat_linux_dirent {
  struct compat_getdents_callback {
  	struct dir_context ctx;
  	struct compat_linux_dirent __user *current_dir;
@@ -1946,36 +1870,18 @@ index c8c46e294..c5fde5d6b 100644
  	int prev_reclen;
  	int count;
  	int error;
-@@ -517,6 +617,9 @@ static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen
- 	int reclen = ALIGN(offsetof(struct compat_linux_dirent, d_name) +
- 		namlen + 2, sizeof(compat_long_t));
- 	int prev_reclen;
-+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+	struct inode *inode;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
- 
- 	buf->error = verify_dirent_name(name, namlen);
- 	if (unlikely(buf->error))
-@@ -532,6 +635,18 @@ static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen
+@@ -532,6 +608,10 @@ static bool compat_filldir(struct dir_context *ctx, const char *name, int namlen
  	prev_reclen = buf->prev_reclen;
  	if (prev_reclen && signal_pending(current))
  		return false;
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+	inode = ilookup(buf->sb, ino);
-+	if (!inode) {
-+		goto orig_flow;
-+	}
-+	if (susfs_is_inode_sus_path(inode)) {
-+		iput(inode);
++	if (susfs_filldir_skip_ino(buf->sb, ino))
 +		return true;
-+	}
-+	iput(inode);
-+orig_flow:
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
  	dirent = buf->current_dir;
  	prev = (void __user *) dirent - prev_reclen;
  	if (!user_write_access_begin(prev, reclen + prev_reclen))
-@@ -570,6 +685,10 @@ COMPAT_SYSCALL_DEFINE3(getdents, unsigned int, fd,
+@@ -570,6 +650,10 @@ COMPAT_SYSCALL_DEFINE3(getdents, unsigned int, fd,
  	if (!f.file)
  		return -EBADF;
  
@@ -1987,7 +1893,7 @@ index c8c46e294..c5fde5d6b 100644
  	if (error >= 0)
  		error = buf.error;
 diff --git a/fs/stat.c b/fs/stat.c
-index 69402e932..b5135fd11 100644
+index 69402e9..d4e989d 100644
 --- a/fs/stat.c
 +++ b/fs/stat.c
 @@ -20,12 +20,27 @@
@@ -2018,7 +1924,7 @@ index 69402e932..b5135fd11 100644
  /**
   * generic_fillattr - Fill in the basic attributes from the inode struct
   * @idmap:		idmap of the mount the inode was found from
-@@ -135,10 +150,53 @@ int vfs_getattr_nosec(const struct path *path, struct kstat *stat,
+@@ -135,10 +150,52 @@ int vfs_getattr_nosec(const struct path *path, struct kstat *stat,
  				  STATX_ATTR_VERITY);
  
  	idmap = mnt_idmap(path->mnt);
@@ -2026,12 +1932,11 @@ index 69402e932..b5135fd11 100644
 +	if (susfs_is_current_app_uid()) {
 +		bool is_fuse = false;
 +		if (susfs_is_inode_sus_kstat(d_backing_inode(path->dentry), &is_fuse)) {
-+			if (!is_fuse) {
-+				stat->mnt_id = real_mount(path->mnt)->mnt_id;
-+				stat->result_mask |= STATX_SUS_KSTAT;
-+			}
 +			stat->mnt_id = real_mount(path->mnt)->mnt_id;
-+			stat->result_mask |= STATX_SUS_KSTAT_FUSE;
++			if (!is_fuse)
++				stat->result_mask |= STATX_SUS_KSTAT;
++			else
++				stat->result_mask |= STATX_SUS_KSTAT_FUSE;
 +		}
 +	}
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
@@ -2072,7 +1977,7 @@ index 69402e932..b5135fd11 100644
  
  	generic_fillattr(idmap, request_mask, inode, stat);
  	return 0;
-@@ -200,6 +258,10 @@ int vfs_fstat(int fd, struct kstat *stat)
+@@ -200,6 +257,10 @@ int vfs_fstat(int fd, struct kstat *stat)
  	if (!f.file)
  		return -EBADF;
  	error = vfs_getattr(&f.file->f_path, stat, STATX_BASIC_STATS, 0);
@@ -2083,7 +1988,7 @@ index 69402e932..b5135fd11 100644
  	fdput(f);
  	return error;
  }
-@@ -240,6 +302,18 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
+@@ -240,6 +301,18 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
  	unsigned int lookup_flags = getname_statx_lookup_flags(flags);
  	int error;
  
@@ -2102,7 +2007,7 @@ index 69402e932..b5135fd11 100644
  	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |
  		      AT_STATX_SYNC_TYPE))
  		return -EINVAL;
-@@ -253,7 +327,16 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
+@@ -253,7 +326,16 @@ retry:
  	if (error)
  		goto out_path;
  
@@ -2278,10 +2183,10 @@ index 22686f4c7..761c62db1 100644
  	 * Always return at least 1 from get_anon_bdev.
 diff --git a/fs/susfs.c b/fs/susfs.c
 new file mode 100644
-index 000000000..3b84b9d56
+index 0000000..1068ed6
 --- /dev/null
 +++ b/fs/susfs.c
-@@ -0,0 +1,2559 @@
+@@ -0,0 +1,2565 @@
 +#include <linux/version.h>
 +#include <linux/cred.h>
 +#include <linux/fs.h>
@@ -2422,7 +2327,7 @@ index 000000000..3b84b9d56
 +		}
 +	}
 +
-+	entry = kzalloc(sizeof(*entry), GFP_ATOMIC);
++	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 +	if (!entry) {
 +		err = -ENOMEM;
 +		goto unlock;
@@ -2976,8 +2881,8 @@ index 000000000..3b84b9d56
 +	if (!is_uid_filter_set_before)
 +		is_uid_filter_set_before = true;
 +	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
-+	synchronize_rcu();
-+	kfree_rcu(old_bitmap, rcu);
++	if (old_bitmap)
++		kfree_rcu(old_bitmap, rcu);
 +
 +	SUSFS_LOGI("the sus path uid filter is set\n");
 +	err = 0;
@@ -3050,8 +2955,8 @@ index 000000000..3b84b9d56
 +	rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
 +	new_bitmap = NULL;
 +	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
-+	synchronize_rcu();
-+	kfree_rcu(old_bitmap, rcu);
++	if (old_bitmap)
++		kfree_rcu(old_bitmap, rcu);
 +
 +	SUSFS_LOGI("the uids of the sus path uid filter are resolved again\n");
 +
@@ -3857,8 +3762,10 @@ index 000000000..3b84b9d56
 +	}
 +
 +	if (is_first_dup_found) {
-+		hash_for_each_possible_safe(OPEN_REDIRECT_HLIST, tmp_entry_redirected, tmp_hlist_node, node, redirected_inode->i_ino) {
-+			if (!strcmp(tmp_entry_redirected->info.target_pathname, info.redirected_pathname)) {
++		hash_for_each_possible_safe(OPEN_REDIRECT_HLIST, tmp_entry_redirected, tmp_hlist_node, node, tmp_entry_target->redirected_ino) {
++			if (tmp_entry_redirected->reversed_lookup_only &&
++			    !strcmp(tmp_entry_redirected->info.target_pathname, tmp_entry_target->info.redirected_pathname) &&
++			    !strcmp(tmp_entry_redirected->info.redirected_pathname, tmp_entry_target->info.target_pathname)) {
 +				is_second_dup_found = true;
 +				hash_del_rcu(&tmp_entry_redirected->node);
 +				break;
@@ -3960,18 +3867,19 @@ index 000000000..3b84b9d56
 +		{
 +			SUSFS_LOGI("spoof path '%s' to '%s'\n",
 +					entry->info.target_pathname, entry->info.redirected_pathname);
-+			if (strlen(entry->info.redirected_pathname) >= buflen) {
++			int len = strlen(entry->info.redirected_pathname);
++			if (buflen <= 0 || len >= buflen) {
 +				SUSFS_LOGE("buflen not big enough\n");
 +				srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
-+				return -ENAMETOOLONG;
++				return buflen <= 0 ? -EINVAL : -ENAMETOOLONG;
 +			}
-+			if (copy_to_user(buffer, entry->info.redirected_pathname, strlen(entry->info.redirected_pathname))) {
++			if (copy_to_user(buffer, entry->info.redirected_pathname, len)) {
 +				SUSFS_LOGE("copy_to_user() failed\n");
 +				srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
 +				return -EFAULT;
 +			}
 +			srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
-+			return 0;
++			return len;
 +		}
 +	}
 +	srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
@@ -4357,8 +4265,8 @@ index 000000000..3b84b9d56
 +	if (!is_uid_filter_set_before)
 +		is_uid_filter_set_before = true;
 +	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
-+	synchronize_rcu();
-+	kfree_rcu(old_bitmap, rcu);
++	if (old_bitmap)
++		kfree_rcu(old_bitmap, rcu);
 +
 +	SUSFS_LOGI("the priority uid filter is set\n");
 +	err = 0;
@@ -4431,8 +4339,8 @@ index 000000000..3b84b9d56
 +	rcu_assign_pointer(priority_uid_filter_bitmap, new_bitmap);
 +	new_bitmap = NULL;
 +	mutex_unlock(&susfs_mutex_lock_priority_uid_filter);
-+	synchronize_rcu();
-+	kfree_rcu(old_bitmap, rcu);
++	if (old_bitmap)
++		kfree_rcu(old_bitmap, rcu);
 +
 +	SUSFS_LOGI("the uids of the priority uid filter are resolved again\n");
 +
@@ -4478,14 +4386,15 @@ index 000000000..3b84b9d56
 +		app_id > SUSFS_UID_FILTER_MAX_UID)
 +		return false;
 +
-+	/* no need rcu_read_lock() and rcu_read_unlock() here as caller already holds it */
++	rcu_read_lock();
 +	bitmap = rcu_dereference(priority_uid_filter_bitmap);
 +	if (likely(bitmap)) {
 +		if (test_bit(app_id - SUSFS_UID_FILTER_MIN_UID, bitmap->bits)) {
-+			//SUSFS_LOGI("uid '%u' is filtered\n", uid);
++			rcu_read_unlock();
 +			return true;
 +		}
 +	}
++	rcu_read_unlock();
 +
 +	return false;
 +}
@@ -4709,6 +4618,7 @@ index 000000000..3b84b9d56
 +	if (!wd->inode) {
 +		SUSFS_LOGE("wd->inode is NULL\n");
 +		path_put(&wd->kpath);
++		memset(&wd->kpath, 0, sizeof(wd->kpath));
 +		return -ENOENT;
 +	}
 +	ihold(wd->inode);
@@ -4719,6 +4629,7 @@ index 000000000..3b84b9d56
 +		iput(wd->inode);
 +		wd->inode = NULL;
 +		path_put(&wd->kpath);
++		memset(&wd->kpath, 0, sizeof(wd->kpath));
 +		return ret;
 +	}
 +	SUSFS_LOGI("watching %s\n", wd->path);
@@ -4832,7 +4743,7 @@ index 000000000..3b84b9d56
 +}
 +
 +/* susfs_init */
-+void susfs_init(void) {\
++void susfs_init(void) {
 +	SUSFS_LOGI("Initializing susfs_extra_works\n");
 +	INIT_WORK(&susfs_extra_works, susfs_run_extra_works);
 +	SUSFS_LOGI("susfs is initialized! version: " SUSFS_VERSION " \n");
@@ -5397,7 +5308,7 @@ index ca06b867e..c0e50c70b 100644
  	if (copy_to_user(name, &tmp, sizeof(tmp)))
  		return -EFAULT;
 diff --git a/mm/memory.c b/mm/memory.c
-index 7ed973292..c59cce398 100644
+index 7ed9732..a048364 100644
 --- a/mm/memory.c
 +++ b/mm/memory.c
 @@ -82,6 +82,9 @@
@@ -5410,25 +5321,30 @@ index 7ed973292..c59cce398 100644
  
  #include <trace/events/kmem.h>
  #include <trace/hooks/mm.h>
-@@ -6557,8 +6560,18 @@ int __access_remote_vm(struct mm_struct *mm, unsigned long addr, void *buf,
- 		int bytes, offset;
- 		void *maddr;
- 		struct vm_area_struct *vma = NULL;
+@@ -6574,6 +6577,10 @@ int __access_remote_vm(struct mm_struct *mm, unsigned long addr, void *buf,
+ 				continue;
+ 			}
+ 
 +#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-+		struct page *page = NULL;
-+
-+		if (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
-+			break;
-+
-+		page = get_user_page_vma_remote(mm, addr,
-+							     gup_flags, &vma);
-+#else
- 		struct page *page = get_user_page_vma_remote(mm, addr,
- 							     gup_flags, &vma);
++			if (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
++				break;
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
  
- 		if (IS_ERR_OR_NULL(page)) {
- 			/* We might need to expand the stack to access it */
+ 			/*
+ 			 * Check if this is a VM_IO | VM_PFNMAP VMA, which
+@@ -6588,6 +6595,12 @@ int __access_remote_vm(struct mm_struct *mm, unsigned long addr, void *buf,
+ 			if (bytes <= 0)
+ 				break;
+ 		} else {
++#ifdef CONFIG_KSU_SUSFS_SUS_MAP
++			if (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))) {
++				put_page(page);
++				break;
++			}
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+ 			bytes = len;
+ 			offset = addr & (PAGE_SIZE-1);
+ 			if (bytes > PAGE_SIZE-offset)
 diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
 index 653b92f6d..bb0719383 100644
 --- a/scripts/kallsyms.c
@@ -6097,7 +6013,7 @@ index 031a3fe48..866f4b184 100644
  	audit_log_format(ab, " tclass=%s", tclass);
  
 diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
-index 72d914887..10cd07ce8 100644
+index 72d9148..c12ac14 100644
 --- a/security/selinux/hooks.c
 +++ b/security/selinux/hooks.c
 @@ -107,6 +107,11 @@
@@ -6169,7 +6085,7 @@ index 72d914887..10cd07ce8 100644
 +			if (value) {
 +				const char *str = value;
 +
-+				if (str[size - 1] == '\0')
++				if (size > 0 && str[size - 1] == '\0')
 +					audit_size = size - 1;
 +				else
 +					audit_size = size;
@@ -6271,7 +6187,7 @@ index 72d914887..10cd07ce8 100644
  static int selinux_inode_getxattr(struct dentry *dentry, const char *name)
  {
  	const struct cred *cred = current_cred();
-@@ -6768,6 +6925,152 @@ static int selinux_setprocattr(const char *name, void *value, size_t size)
+@@ -6768,6 +6925,152 @@ abort_change:
  	return error;
  }
  
@@ -6322,7 +6238,7 @@ index 72d914887..10cd07ce8 100644
 +
 +				/* We strip a nul only if it is at the end, otherwise the
 +				 * context contains a nul and we should audit that */
-+				if (str[size - 1] == '\0')
++				if (size > 0 && str[size - 1] == '\0')
 +					audit_size = size - 1;
 +				else
 +					audit_size = size;
