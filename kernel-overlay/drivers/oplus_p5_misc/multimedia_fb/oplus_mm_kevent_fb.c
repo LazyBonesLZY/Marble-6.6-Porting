@@ -75,10 +75,12 @@ static struct relation_event_limit g_relate[] = {
 	{10046, 0, 1000, {10008, 0, 0, 0, 0, 0, 0}},
 };
 
+#define MM_FB_MAX_PENDING		64U
 static DEFINE_MUTEX(mm_kevent_lock);
 static LIST_HEAD(mm_kevent_list);
 static LIST_HEAD(mm_pending_list);
 static DEFINE_SPINLOCK(mm_pending_lock);
+static unsigned int mm_pending_count;
 static unsigned int mm_kevent_len;
 static struct limit_upload_frq g_limit;
 static char fid[MM_FB_CAUSENAME_SIZE] = "0";
@@ -263,7 +265,11 @@ static void mm_fb_pending_work(struct work_struct *work)
 	bool found = false;
 
 	spin_lock_irqsave(&mm_pending_lock, flags);
-	list_del_init(&pend->node);
+	if (!list_empty(&pend->node)) {
+		list_del_init(&pend->node);
+		if (mm_pending_count)
+			mm_pending_count--;
+	}
 	spin_unlock_irqrestore(&mm_pending_lock, flags);
 
 	if (!new_ev) {
@@ -366,7 +372,7 @@ int upload_mm_fb_kevent_limit(mm_fb_param *param)
 	ev->first = ktime_get();
 	ev->last = ev->first;
 	ev->last_upload = ev->first;
-	ev->rate_limit_ms = (int)param->limit_ms;
+	ev->rate_limit_ms = param->limit_ms > INT_MAX ? INT_MAX : (int)param->limit_ms;
 	memcpy(ev->name, param->fn_ln, name_len);
 	ev->name[name_len] = '\0';
 	memcpy(ev->payload, param->payload, pay_len);
@@ -383,7 +389,15 @@ int upload_mm_fb_kevent_limit(mm_fb_param *param)
 		kfree(pend);
 		return -ENODEV;
 	}
+	if (mm_pending_count >= MM_FB_MAX_PENDING) {
+		spin_unlock_irqrestore(&mm_pending_lock, flags);
+		kfree(ev->payload);
+		kfree(ev);
+		kfree(pend);
+		return -ENOSPC;
+	}
 	list_add_tail(&pend->node, &mm_pending_list);
+	mm_pending_count++;
 	queue_delayed_work(mm_kevent_wq, &pend->dwork,
 			   param->delay_s > 0 ?
 			   min_t(unsigned int, param->delay_s, 3600U) * HZ : 0);
@@ -516,6 +530,9 @@ static ssize_t mm_fb_write(struct file *file, const char __user *buf,
 			tags[TAG_LEVEL] = FB_ERROR;
 		if (tags[TAG_LIMIT] == 0)
 			tags[TAG_LIMIT] = MM_FB_HAL_LIMIT_S;
+		else
+			tags[TAG_LIMIT] = min_t(unsigned int, tags[TAG_LIMIT],
+						INT_MAX / 1000U);
 
 		param->module = OPLUS_MM_DIRVER_FB_EVENT_AUDIO;
 		param->event_id = tags[TAG_ID];
@@ -630,6 +647,8 @@ static void __exit mm_fb_kevent_deinit(void)
 						struct mm_kevent_pending, node);
 		if (pend) {
 			list_del_init(&pend->node);
+			if (mm_pending_count)
+				mm_pending_count--;
 			/* Non-blocking cancel under lock avoids UAF with worker kfree(pend). */
 			cancelled = cancel_delayed_work(&pend->dwork);
 		}

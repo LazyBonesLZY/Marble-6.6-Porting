@@ -77,6 +77,7 @@ struct theia_screen_state {
 	unsigned int timeout_ms;
 	unsigned int error_count;
 	char error_id[64];
+	spinlock_t err_lock;
 	struct timer_list timer;
 	struct work_struct err_work;
 };
@@ -88,6 +89,7 @@ static struct theia_screen_state g_black = {
 	.get_log = 1,
 	.timeout_ms = DEFAULT_SCREEN_TIMEOUT_MS,
 	.error_id = "null",
+	.err_lock = __SPIN_LOCK_UNLOCKED(g_black.err_lock),
 };
 
 static struct theia_screen_state g_bright = {
@@ -97,6 +99,7 @@ static struct theia_screen_state g_bright = {
 	.get_log = 1,
 	.timeout_ms = DEFAULT_SCREEN_TIMEOUT_MS,
 	.error_id = "null",
+	.err_lock = __SPIN_LOCK_UNLOCKED(g_bright.err_lock),
 };
 
 static struct timer_list g_recovery_timer;
@@ -186,7 +189,8 @@ static void theia_notify_waiters(int event_code)
 	wake_up_interruptible(&g_event_wq);
 }
 
-static void theia_emit_screen_event(bool is_black, struct theia_screen_state *st)
+static void theia_emit_screen_event(bool is_black, struct theia_screen_state *st,
+				    const char *err_id, unsigned int err_cnt)
 {
 	u64 now = ktime_to_ms(ktime_get());
 	u64 prev = (u64)atomic64_read(&g_last_event_ms);
@@ -209,18 +213,18 @@ static void theia_emit_screen_event(bool is_black, struct theia_screen_state *st
 	snprintf(logmap, 512,
 		 "logmap{logType:%s;error_id:%s;error_count:%u;systemserver_pid:%d;stages:%s}",
 		 is_black ? PWKKEY_BLACK_DCS_LOGTYPE : PWKKEY_BRIGHT_DCS_LOGTYPE,
-		 st->error_id, st->error_count, systemserver_pid, stages);
+		 err_id, err_cnt, systemserver_pid, stages);
 
 	if (is_black)
 		trace_black_screen_monitor(theia_now_ms(), SYSTEM_ID,
 					   PWKKEY_DCS_TAG, PWKKEY_DCS_EVENTID,
-					   PWKKEY_BLACK_DCS_LOGTYPE, st->error_id,
-					   st->error_count, systemserver_pid, stages);
+					   PWKKEY_BLACK_DCS_LOGTYPE, err_id,
+					   err_cnt, systemserver_pid, stages);
 	else
 		trace_bright_screen_monitor(theia_now_ms(), SYSTEM_ID,
 					    PWKKEY_DCS_TAG, PWKKEY_DCS_EVENTID,
-					    PWKKEY_BRIGHT_DCS_LOGTYPE, st->error_id,
-					    st->error_count, systemserver_pid, stages);
+					    PWKKEY_BRIGHT_DCS_LOGTYPE, err_id,
+					    err_cnt, systemserver_pid, stages);
 
 	theia_send_event(is_black ? THEIA_EVENT_BLACK_SCREEN : THEIA_EVENT_BRIGHT_SCREEN,
 			 st->get_log, systemserver_pid, logmap);
@@ -234,16 +238,27 @@ static void theia_screen_err_work(struct work_struct *work, bool is_black)
 {
 	struct theia_screen_state *st = container_of(work, struct theia_screen_state, err_work);
 	struct timespec64 ts;
+	char err_id[64];
+	unsigned int err_cnt = 0;
+	bool emit = false;
+	unsigned long flags;
 
+	ktime_get_real_ts64(&ts);
+	spin_lock_irqsave(&st->err_lock, flags);
 	if (st->error_count == 0) {
-		ktime_get_real_ts64(&ts);
 		snprintf(st->error_id, sizeof(st->error_id), "%d.%lld.%ld",
 			 systemserver_pid, (long long)ts.tv_sec, ts.tv_nsec);
 	}
 	if (st->error_count < MAX_ERROR_COUNT) {
 		st->error_count++;
-		theia_emit_screen_event(is_black, st);
+		err_cnt = st->error_count;
+		strscpy(err_id, st->error_id, sizeof(err_id));
+		emit = true;
 	}
+	spin_unlock_irqrestore(&st->err_lock, flags);
+
+	if (emit)
+		theia_emit_screen_event(is_black, st, err_id, err_cnt);
 	if (st->is_panic)
 		mod_timer(&g_recovery_timer, jiffies + msecs_to_jiffies(RECOVERY_TIMEOUT_MS));
 
@@ -335,12 +350,16 @@ EXPORT_SYMBOL_GPL(set_pwk_flag);
 
 static void cancel_screen_timer(struct theia_screen_state *st, const char *reason)
 {
+	unsigned long flags;
+
 	timer_delete(&g_black.timer);
 	timer_delete(&g_bright.timer);
+	spin_lock_irqsave(&st->err_lock, flags);
 	if (st->error_count) {
 		st->error_count = 0;
 		strscpy(st->error_id, "null", sizeof(st->error_id));
 	}
+	spin_unlock_irqrestore(&st->err_lock, flags);
 	if (READ_ONCE(timer_started)) {
 		theia_record_stage(reason);
 		WRITE_ONCE(timer_started, false);

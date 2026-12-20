@@ -12,6 +12,7 @@
 #include <linux/kernel.h>
 #include <linux/kobject.h>
 #include <linux/module.h>
+#include <linux/slab.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/string.h>
 #include <linux/sysfs.h>
@@ -183,7 +184,8 @@ static const struct pmic_pon_trigger_mapping pmic_reset_trigger_map[] = {
 
 static struct kobject *pmic_info_kobj;
 
-static const void *get_pmic_history(bool *is_gen3)
+static const void *get_pmic_history(bool *is_gen3,
+				    struct PMICGen3HistoryKernelStruct *nvmem_buf)
 {
 	size_t smem_size = 0;
 	const void *ptr = NULL;
@@ -192,13 +194,11 @@ static const void *get_pmic_history(bool *is_gen3)
 	if (is_gen3)
 		*is_gen3 = false;
 
-	if (oplus_pmic_nvmem_has_history()) {
-		ptr = oplus_pmic_nvmem_get_history(&smem_size);
-		if (ptr && smem_size >= sizeof(struct PMICGen3HistoryKernelStruct)) {
-			if (is_gen3)
-				*is_gen3 = true;
-			return ptr;
-		}
+	if (nvmem_buf && oplus_pmic_nvmem_get_history(nvmem_buf, &smem_size) &&
+	    smem_size >= sizeof(*nvmem_buf)) {
+		if (is_gen3)
+			*is_gen3 = true;
+		return nvmem_buf;
 	}
 
 #if IS_ENABLED(CONFIG_QCOM_SMEM)
@@ -399,42 +399,52 @@ static void format_pon_log(const struct PmicGen3PonStateStruct *log,
 static ssize_t pmic_history_magic_show(struct kobject *kobj,
 				       struct kobj_attribute *attr, char *buf)
 {
+	struct PMICGen3HistoryKernelStruct *nvmem_buf;
 	bool is_gen3 = false;
-	const void *ptr = get_pmic_history(&is_gen3);
+	const void *ptr;
+	ssize_t ret;
 
-	if (!ptr)
-		return sysfs_emit(buf, "NULL\n");
-
-	if (is_gen3) {
+	nvmem_buf = kzalloc(sizeof(*nvmem_buf), GFP_KERNEL);
+	ptr = get_pmic_history(&is_gen3, nvmem_buf);
+	if (!ptr) {
+		ret = sysfs_emit(buf, "NULL\n");
+	} else if (is_gen3) {
 		const struct PMICGen3HistoryKernelStruct *h = ptr;
 
-		return sysfs_emit(buf, "%.8s\n", h->pmic_magic);
+		ret = sysfs_emit(buf, "%.8s\n", h->pmic_magic);
 	} else {
 		const struct PMICHistoryKernelStruct *h = ptr;
 
-		return sysfs_emit(buf, "%.8s\n", h->pmic_magic);
+		ret = sysfs_emit(buf, "%.8s\n", h->pmic_magic);
 	}
+	kfree(nvmem_buf);
+	return ret;
 }
 static struct kobj_attribute pmic_history_magic_attr = __ATTR_RO(pmic_history_magic);
 
 static ssize_t pmic_history_count_show(struct kobject *kobj,
 				       struct kobj_attribute *attr, char *buf)
 {
+	struct PMICGen3HistoryKernelStruct *nvmem_buf;
 	bool is_gen3 = false;
-	const void *ptr = get_pmic_history(&is_gen3);
+	const void *ptr;
+	ssize_t ret;
 
-	if (!ptr)
-		return sysfs_emit(buf, "NULL\n");
-
-	if (is_gen3) {
+	nvmem_buf = kzalloc(sizeof(*nvmem_buf), GFP_KERNEL);
+	ptr = get_pmic_history(&is_gen3, nvmem_buf);
+	if (!ptr) {
+		ret = sysfs_emit(buf, "NULL\n");
+	} else if (is_gen3) {
 		const struct PMICGen3HistoryKernelStruct *h = ptr;
 
-		return sysfs_emit(buf, "%llu\n", h->log_count);
+		ret = sysfs_emit(buf, "%llu\n", h->log_count);
 	} else {
 		const struct PMICHistoryKernelStruct *h = ptr;
 
-		return sysfs_emit(buf, "%llu\n", h->log_count);
+		ret = sysfs_emit(buf, "%llu\n", h->log_count);
 	}
+	kfree(nvmem_buf);
+	return ret;
 }
 static struct kobj_attribute pmic_history_count_attr = __ATTR_RO(pmic_history_count);
 
@@ -544,6 +554,7 @@ static ssize_t poff_reason_gen3_emit(const struct PMICGen3HistoryKernelStruct *h
 			int skip = 0;
 			u16 l2 = 0;
 			u8 rtype = log.data0;
+			bool found_trigger = false;
 
 			format_pon_log(&log, line, sizeof(line));
 			len += sysfs_emit_at(buf, len,
@@ -563,10 +574,12 @@ static ssize_t poff_reason_gen3_emit(const struct PMICGen3HistoryKernelStruct *h
 			}
 			if (find_pon_log(PMIC_PON_STATE_RESET,
 					 PMIC_PON_EVENT_RESET_TRIGGER_RECEIVED,
-					 skip, rec, &log) != -1)
+					 skip, rec, &log) != -1) {
 				l2 = ((u16)log.data1 << 8) | log.data0;
+				found_trigger = true;
+			}
 			len += sysfs_emit_at(buf, len, "0x%04X|%s,", l2, line);
-			if (l2)
+			if (found_trigger)
 				format_pon_log(&log, line, sizeof(line));
 			else
 				strscpy(line, "can't find RESET_TRIGGER",
@@ -585,27 +598,40 @@ static ssize_t poff_reason_gen3_emit(const struct PMICGen3HistoryKernelStruct *h
 static ssize_t poff_reason_show(struct kobject *kobj,
 				struct kobj_attribute *attr, char *buf)
 {
+	struct PMICGen3HistoryKernelStruct *nvmem_buf;
 	bool is_gen3 = false;
-	const void *ptr = get_pmic_history(&is_gen3);
+	const void *ptr;
+	ssize_t ret;
 
+	nvmem_buf = kzalloc(sizeof(*nvmem_buf), GFP_KERNEL);
+	ptr = get_pmic_history(&is_gen3, nvmem_buf);
 	if (!ptr)
-		return sysfs_emit(buf, "PMIC|0|0x00|0x0000|NULL\n");
+		ret = sysfs_emit(buf, "PMIC|0|0x00|0x0000|NULL\n");
+	else if (is_gen3)
+		ret = poff_reason_gen3_emit(ptr, buf);
+	else
+		ret = poff_reason_gen2_show(ptr, buf);
 
-	if (is_gen3)
-		return poff_reason_gen3_emit(ptr, buf);
-	return poff_reason_gen2_show(ptr, buf);
+	kfree(nvmem_buf);
+	return ret;
 }
 static struct kobj_attribute poff_reason_attr = __ATTR_RO(poff_reason);
 
 static ssize_t pon_reason_show(struct kobject *kobj,
 			       struct kobj_attribute *attr, char *buf)
 {
+	struct PMICGen3HistoryKernelStruct *nvmem_buf;
 	bool is_gen3 = false;
-	const void *ptr = get_pmic_history(&is_gen3);
+	const void *ptr;
 	int len = 0;
+	ssize_t ret;
 
-	if (!ptr)
-		return sysfs_emit(buf, "PMIC|0|0x000000000000\n");
+	nvmem_buf = kzalloc(sizeof(*nvmem_buf), GFP_KERNEL);
+	ptr = get_pmic_history(&is_gen3, nvmem_buf);
+	if (!ptr) {
+		ret = sysfs_emit(buf, "PMIC|0|0x000000000000\n");
+		goto out;
+	}
 
 	if (is_gen3) {
 		const struct PMICGen3HistoryKernelStruct *h = ptr;
@@ -614,8 +640,10 @@ static ssize_t pon_reason_show(struct kobject *kobj,
 		u64 count = h->log_count;
 		u64 idx;
 
-		if (!count || count > MAX_HISTORY_COUNT)
-			return sysfs_emit(buf, "PMIC|0|0x000000000000\n");
+		if (!count || count > MAX_HISTORY_COUNT) {
+			ret = sysfs_emit(buf, "PMIC|0|0x000000000000\n");
+			goto out;
+		}
 
 		for (idx = 0; idx < count; idx++) {
 			if (find_pon_log(PMIC_PON_STATE_OFF,
@@ -633,7 +661,7 @@ static ssize_t pon_reason_show(struct kobject *kobj,
 						     idx, count);
 			}
 		}
-		return len;
+		ret = len;
 	} else {
 		const struct PMICHistoryKernelStruct *h = ptr;
 		const struct PMICRecordKernelStruct *rec = &h->pmic_record[0];
@@ -669,24 +697,31 @@ static ssize_t pon_reason_show(struct kobject *kobj,
 						     h->log_count);
 			}
 		}
-		return len ? len : sysfs_emit(buf, "PMIC|0|0x000000000000\n");
+		ret = len ? len : sysfs_emit(buf, "PMIC|0|0x000000000000\n");
 	}
+out:
+	kfree(nvmem_buf);
+	return ret;
 }
 static struct kobj_attribute pon_reason_attr = __ATTR_RO(pon_reason);
 
 static ssize_t ocp_status_show(struct kobject *kobj,
 			       struct kobj_attribute *attr, char *buf)
 {
-	const struct PMICOcplogRecordStruct *ocp;
+	struct PMICGen3HistoryKernelStruct *nvmem_buf;
+	struct PMICOcplogRecordStruct *ocp;
 	bool is_gen3 = false;
 	const void *ptr;
 	int len = 0;
+	ssize_t ret;
 	u8 i;
 
 	if (oplus_pmic_nvmem_has_ocp()) {
-		ocp = oplus_pmic_nvmem_get_ocp();
-		if (!ocp)
+		ocp = kzalloc(sizeof(*ocp), GFP_KERNEL);
+		if (!ocp || !oplus_pmic_nvmem_get_ocp(ocp)) {
+			kfree(ocp);
 			return sysfs_emit(buf, "PMIC|0|0x000000000000\n");
+		}
 
 		for (i = 0; i < OCP_MAX_RECORDS; i++) {
 			len += sysfs_emit_at(buf, len,
@@ -694,12 +729,16 @@ static ssize_t ocp_status_show(struct kobject *kobj,
 					     i, ocp->ocp_record[i].ppid,
 					     ocp->ocp_record[i].mode_at_ocp);
 		}
+		kfree(ocp);
 		return len;
 	}
 
-	ptr = get_pmic_history(&is_gen3);
-	if (!ptr)
+	nvmem_buf = kzalloc(sizeof(*nvmem_buf), GFP_KERNEL);
+	ptr = get_pmic_history(&is_gen3, nvmem_buf);
+	if (!ptr) {
+		kfree(nvmem_buf);
 		return sysfs_emit(buf, "PMIC|0|0x000000000000\n");
+	}
 
 	if (is_gen3) {
 		const struct PMICGen3HistoryKernelStruct *h = ptr;
@@ -731,23 +770,30 @@ static ssize_t ocp_status_show(struct kobject *kobj,
 		}
 	}
 
-	return len ? len : sysfs_emit(buf, "PMIC|0|0x000000000000\n");
+	ret = len ? len : sysfs_emit(buf, "PMIC|0|0x000000000000\n");
+	kfree(nvmem_buf);
+	return ret;
 }
 static struct kobj_attribute ocp_status_attr = __ATTR_RO(ocp_status);
 
 static ssize_t batt_remove_show(struct kobject *kobj,
 				struct kobj_attribute *attr, char *buf)
 {
+	struct PMICGen3HistoryKernelStruct *nvmem_buf;
 	const struct PMICGen3HistoryKernelStruct *h;
 	struct PmicGen3PonStateStruct log;
 	bool is_gen3 = false;
 	bool xvdd = false;
 	bool s3_reset = false;
+	ssize_t ret;
 	u64 i;
 
-	h = get_pmic_history(&is_gen3);
-	if (!h || !is_gen3 || h->log_count > MAX_HISTORY_COUNT)
+	nvmem_buf = kzalloc(sizeof(*nvmem_buf), GFP_KERNEL);
+	h = get_pmic_history(&is_gen3, nvmem_buf);
+	if (!h || !is_gen3 || h->log_count > MAX_HISTORY_COUNT) {
+		kfree(nvmem_buf);
 		return sysfs_emit(buf, "0\n");
+	}
 
 	for (i = 0; i < h->log_count; i++) {
 		if (find_pon_log(PMIC_PON_STATE_MAX,
@@ -760,7 +806,9 @@ static ssize_t batt_remove_show(struct kobject *kobj,
 		}
 	}
 
-	return sysfs_emit(buf, "%x\n", (xvdd && !s3_reset) ? 1U : 0U);
+	ret = sysfs_emit(buf, "%x\n", (xvdd && !s3_reset) ? 1U : 0U);
+	kfree(nvmem_buf);
+	return ret;
 }
 static struct kobj_attribute batt_remove_attr = __ATTR_RO(batt_remove);
 

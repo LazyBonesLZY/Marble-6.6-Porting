@@ -133,10 +133,19 @@ static void oplus_check_hung_cb(void *ignore, struct task_struct *t,
 		}
 		if (READ_ONCE(panic_on_hung))
 			panic("oplus hung_task: key task %s blocked", t->comm);
-	} else if (READ_ONCE(hung_warnings) > 0) {
-		hung_warnings--;
-		pr_warn("task %s:%d blocked >%lu s\n", t->comm, t->pid, timeout);
-		sched_show_task(t);
+	} else {
+		bool do_warn = false;
+
+		spin_lock(&hung_lock);
+		if (hung_warnings > 0) {
+			hung_warnings--;
+			do_warn = true;
+		}
+		spin_unlock(&hung_lock);
+		if (do_warn) {
+			pr_warn("task %s:%d blocked >%lu s\n", t->comm, t->pid, timeout);
+			sched_show_task(t);
+		}
 	}
 
 	touch_nmi_watchdog();

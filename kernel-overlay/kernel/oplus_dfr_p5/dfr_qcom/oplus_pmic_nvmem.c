@@ -72,18 +72,23 @@ bool oplus_pmic_nvmem_has_history(void)
 	return valid;
 }
 
-const void *oplus_pmic_nvmem_get_history(size_t *out_size)
+bool oplus_pmic_nvmem_get_history(struct PMICGen3HistoryKernelStruct *out,
+				  size_t *out_size)
 {
-	const void *ret = NULL;
+	bool valid;
+
+	if (!out)
+		return false;
 
 	mutex_lock(&nvmem_data_lock);
-	if (nvmem_history_valid) {
-		ret = &pmic_nvmem_history;
+	valid = nvmem_history_valid;
+	if (valid) {
+		*out = pmic_nvmem_history;
 		if (out_size)
 			*out_size = sizeof(pmic_nvmem_history);
 	}
 	mutex_unlock(&nvmem_data_lock);
-	return ret;
+	return valid;
 }
 
 bool oplus_pmic_nvmem_has_ocp(void)
@@ -96,15 +101,19 @@ bool oplus_pmic_nvmem_has_ocp(void)
 	return valid;
 }
 
-const struct PMICOcplogRecordStruct *oplus_pmic_nvmem_get_ocp(void)
+bool oplus_pmic_nvmem_get_ocp(struct PMICOcplogRecordStruct *out)
 {
-	const struct PMICOcplogRecordStruct *ret = NULL;
+	bool valid;
+
+	if (!out)
+		return false;
 
 	mutex_lock(&nvmem_data_lock);
-	if (nvmem_ocp_valid)
-		ret = &pmic_ocp_state;
+	valid = nvmem_ocp_valid;
+	if (valid)
+		*out = pmic_ocp_state;
 	mutex_unlock(&nvmem_data_lock);
-	return ret;
+	return valid;
 }
 
 static int pmic_pon_log_read_entry(struct pmic_pon_log_dev *pon_dev,

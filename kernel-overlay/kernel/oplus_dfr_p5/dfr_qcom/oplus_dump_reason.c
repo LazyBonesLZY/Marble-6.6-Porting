@@ -134,19 +134,34 @@ static void dump_save_stack_trace(struct dump_info *target)
 	}
 }
 
+static void parse_function_name_to_buf(unsigned long function_address,
+				       char *buf, size_t len)
+{
+	char *plus;
+
+	if (!buf || !len)
+		return;
+	if (!function_address) {
+		buf[0] = '\0';
+		return;
+	}
+	sprint_symbol(buf, function_address);
+	buf[len - 1] = '\0';
+	plus = strchr(buf, '+');
+	if (plus)
+		*plus = '\0';
+}
+
 char *parse_function_builtin_return_address(unsigned long function_address)
 {
 	unsigned long flags;
-	char *plus;
 
 	if (!function_address)
 		return NULL;
 
 	raw_spin_lock_irqsave(&caller_name_lock, flags);
-	sprint_symbol(caller_function_name, function_address);
-	plus = strchr(caller_function_name, '+');
-	if (plus)
-		*plus = '\0';
+	parse_function_name_to_buf(function_address, caller_function_name,
+				   sizeof(caller_function_name));
 	raw_spin_unlock_irqrestore(&caller_name_lock, flags);
 
 	return caller_function_name;
@@ -191,12 +206,16 @@ static int panic_save_dump_reason(struct notifier_block *this,
 				  unsigned long event, void *buf)
 {
 	unsigned long entries[2] = { 0 };
-	char *func_name = NULL;
+	char func_name[sizeof(caller_function_name)];
+	char *func_ptr = NULL;
 
-	if (stack_trace_save(entries, ARRAY_SIZE(entries), 1) > 0 && entries[0])
-		func_name = parse_function_builtin_return_address(entries[0]);
+	if (stack_trace_save(entries, ARRAY_SIZE(entries), 1) > 0 && entries[0]) {
+		parse_function_name_to_buf(entries[0], func_name,
+					   sizeof(func_name));
+		func_ptr = func_name;
+	}
 
-	save_dump_reason_to_smem((char *)buf, func_name);
+	save_dump_reason_to_smem((char *)buf, func_ptr);
 	return NOTIFY_DONE;
 }
 

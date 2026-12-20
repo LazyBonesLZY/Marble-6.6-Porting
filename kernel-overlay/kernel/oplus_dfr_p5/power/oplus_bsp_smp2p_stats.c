@@ -6,9 +6,9 @@
 #define pr_fmt(fmt) "oplus_smp2p_stats: " fmt
 
 #include <linux/module.h>
-#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
@@ -22,7 +22,7 @@ struct smp2p_stat_entry {
 	u32 type;
 };
 
-static DEFINE_MUTEX(smp2p_lock);
+static DEFINE_SPINLOCK(smp2p_lock);
 static struct smp2p_stat_entry stats_arr[SMP2P_STAT_ARRAY_SIZE];
 static unsigned int stats_count;
 static bool stats_on = true;
@@ -31,11 +31,12 @@ static struct proc_dir_entry *smp2p_dir;
 bool update_smp2p_stats_info(unsigned int local_pid, unsigned int remote_pid, u32 type);
 bool update_smp2p_stats_info(unsigned int local_pid, unsigned int remote_pid, u32 type)
 {
+	unsigned long flags;
 	unsigned int i;
 
-	mutex_lock(&smp2p_lock);
+	spin_lock_irqsave(&smp2p_lock, flags);
 	if (!stats_on) {
-		mutex_unlock(&smp2p_lock);
+		spin_unlock_irqrestore(&smp2p_lock, flags);
 		return false;
 	}
 	for (i = 0; i < stats_count; i++) {
@@ -43,12 +44,12 @@ bool update_smp2p_stats_info(unsigned int local_pid, unsigned int remote_pid, u3
 		    stats_arr[i].remote_pid == remote_pid &&
 		    stats_arr[i].type == type) {
 			stats_arr[i].cnt++;
-			mutex_unlock(&smp2p_lock);
+			spin_unlock_irqrestore(&smp2p_lock, flags);
 			return true;
 		}
 	}
 	if (stats_count >= SMP2P_STAT_ARRAY_SIZE) {
-		mutex_unlock(&smp2p_lock);
+		spin_unlock_irqrestore(&smp2p_lock, flags);
 		return false;
 	}
 	stats_arr[stats_count].local_pid = local_pid;
@@ -56,30 +57,37 @@ bool update_smp2p_stats_info(unsigned int local_pid, unsigned int remote_pid, u3
 	stats_arr[stats_count].type = type;
 	stats_arr[stats_count].cnt = 1;
 	stats_count++;
-	mutex_unlock(&smp2p_lock);
+	spin_unlock_irqrestore(&smp2p_lock, flags);
 	return true;
 }
 EXPORT_SYMBOL_GPL(update_smp2p_stats_info);
 
 static int stats_show(struct seq_file *m, void *v)
 {
-	unsigned int i;
+	struct smp2p_stat_entry snap[SMP2P_STAT_ARRAY_SIZE];
+	unsigned long flags;
+	unsigned int count, i;
+	bool enabled;
 
-	mutex_lock(&smp2p_lock);
-	if (!stats_on) {
+	spin_lock_irqsave(&smp2p_lock, flags);
+	enabled = stats_on;
+	count = stats_count;
+	if (enabled && count)
+		memcpy(snap, stats_arr, count * sizeof(snap[0]));
+	spin_unlock_irqrestore(&smp2p_lock, flags);
+
+	if (!enabled) {
 		seq_puts(m, "<smp2p statistics disabled>\n");
-		mutex_unlock(&smp2p_lock);
 		return 0;
 	}
 	seq_puts(m, "<smp2p statistics>\n");
 	seq_puts(m, "<set 0 to clear history data>\n");
 	seq_puts(m, "local_pid  remote_pid  type   cnt\n");
-	for (i = 0; i < stats_count; i++) {
+	for (i = 0; i < count; i++) {
 		seq_printf(m, "%-10u %-10u  %-5x  %u\n",
-			   stats_arr[i].local_pid, stats_arr[i].remote_pid,
-			   stats_arr[i].type, stats_arr[i].cnt);
+			   snap[i].local_pid, snap[i].remote_pid,
+			   snap[i].type, snap[i].cnt);
 	}
-	mutex_unlock(&smp2p_lock);
 	return 0;
 }
 
@@ -92,6 +100,7 @@ static ssize_t stats_write(struct file *file, const char __user *buff,
 			   size_t len, loff_t *data)
 {
 	char buf[16];
+	unsigned long flags;
 	unsigned int val;
 	int ret;
 	size_t n = min_t(size_t, len, sizeof(buf) - 1);
@@ -103,10 +112,10 @@ static ssize_t stats_write(struct file *file, const char __user *buff,
 	if (ret)
 		return ret;
 	if (!val) {
-		mutex_lock(&smp2p_lock);
+		spin_lock_irqsave(&smp2p_lock, flags);
 		memset(stats_arr, 0, sizeof(stats_arr));
 		stats_count = 0;
-		mutex_unlock(&smp2p_lock);
+		spin_unlock_irqrestore(&smp2p_lock, flags);
 	}
 	return len;
 }
@@ -121,9 +130,13 @@ static const struct proc_ops stats_fops = {
 
 static int switch_show(struct seq_file *m, void *v)
 {
-	mutex_lock(&smp2p_lock);
-	seq_printf(m, "%d\n", stats_on ? 1 : 0);
-	mutex_unlock(&smp2p_lock);
+	unsigned long flags;
+	bool enabled;
+
+	spin_lock_irqsave(&smp2p_lock, flags);
+	enabled = stats_on;
+	spin_unlock_irqrestore(&smp2p_lock, flags);
+	seq_printf(m, "%d\n", enabled ? 1 : 0);
 	return 0;
 }
 
@@ -136,6 +149,7 @@ static ssize_t switch_write(struct file *file, const char __user *buff,
 			    size_t len, loff_t *data)
 {
 	char buf[16];
+	unsigned long flags;
 	bool val;
 	int ret;
 	size_t n = min_t(size_t, len, sizeof(buf) - 1);
@@ -146,9 +160,9 @@ static ssize_t switch_write(struct file *file, const char __user *buff,
 	ret = kstrtobool(strim(buf), &val);
 	if (ret)
 		return ret;
-	mutex_lock(&smp2p_lock);
+	spin_lock_irqsave(&smp2p_lock, flags);
 	stats_on = val;
-	mutex_unlock(&smp2p_lock);
+	spin_unlock_irqrestore(&smp2p_lock, flags);
 	return len;
 }
 

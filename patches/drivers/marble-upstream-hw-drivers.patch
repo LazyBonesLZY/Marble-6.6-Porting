@@ -210,7 +210,15 @@
  }
 --- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
 +++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
-@@ -478,6 +478,107 @@
+@@ -28,6 +28,7 @@ struct marble_oplus_timing {
+  *   oplus_display_state_lock (spinlock) is leaf-only: never sleep under it
+  *   and never acquire any display mutex under it.
+  */
++static DEFINE_MUTEX(oplus_display_bind_lock);
+ static DEFINE_MUTEX(oplus_display_lifecycle);
+ static DEFINE_SPINLOCK(oplus_display_state_lock);
+ static struct kobject *oplus_display_kobj;
+@@ -478,6 +479,107 @@ void marble_oplus_display_esd_irq(struct dsi_display *display,
  	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
  }
  
@@ -318,7 +326,7 @@
  static struct attribute *oplus_display_attrs[] = {
  	&power_status_attr.attr,
  	&dump_info_attr.attr,
-@@ -491,6 +586,13 @@
+@@ -491,6 +593,13 @@ static struct attribute *oplus_display_attrs[] = {
  	&panel_serial_number_attr.attr,
  	&panel_id_attr.attr,
  	&dynamic_dsi_clock_attr.attr,
@@ -332,43 +340,54 @@
  	&mipi_hopping_attr.attr,
  	NULL,
  };
-@@ -580,32 +682,36 @@
+@@ -533,6 +642,7 @@ void marble_oplus_display_bind(struct dsi_display *display)
+ 	if (!primary && strcmp(display->display_type, "secondary"))
+ 		return;
+ 
++	mutex_lock(&oplus_display_bind_lock);
+ 	mutex_lock(&oplus_display_lifecycle);
+ 	if (!primary) {
+ 		spin_lock_irqsave(&oplus_display_state_lock, flags);
+@@ -580,13 +690,16 @@ void marble_oplus_display_bind(struct dsi_display *display)
+ 	}
+ done:
+ 	mutex_unlock(&oplus_display_lifecycle);
++	mutex_unlock(&oplus_display_bind_lock);
+ }
+ 
  void marble_oplus_display_unbind(struct dsi_display *display)
  {
  	struct kobject *kobj = NULL, *panel_kobj = NULL;
 +	struct proc_dir_entry *lcd_entry = NULL;
  	unsigned long flags;
  
++	mutex_lock(&oplus_display_bind_lock);
  	mutex_lock(&oplus_display_lifecycle);
  	spin_lock_irqsave(&oplus_display_state_lock, flags);
  	if (oplus_primary == display) {
- 		oplus_primary_timing.valid = false;
- 		oplus_primary_esd_connector = NULL;
- 		oplus_primary = NULL;
- 		kobj = oplus_display_kobj;
- 		oplus_display_kobj = NULL;
- 		panel_kobj = oplus_display_panel_kobj;
- 		oplus_display_panel_kobj = NULL;
- 	}
+@@ -601,10 +714,14 @@ void marble_oplus_display_unbind(struct dsi_display *display)
  	if (oplus_secondary == display)
  		oplus_secondary = NULL;
  	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
-+	if (kobj) {
-+		lcd_entry = oplus_lcd_entry;
-+		oplus_lcd_entry = NULL;
-+	}
-+	mutex_unlock(&oplus_display_lifecycle);
- 
+-
  	if (kobj) {
 -		marble_devinfo_unregister(oplus_lcd_entry);
--		oplus_lcd_entry = NULL;
++		lcd_entry = oplus_lcd_entry;
+ 		oplus_lcd_entry = NULL;
++	}
++	mutex_unlock(&oplus_display_lifecycle);
++
++	if (kobj) {
 +		marble_devinfo_unregister(lcd_entry);
  		if (panel_kobj) {
  			sysfs_remove_group(panel_kobj, &oplus_display_panel_group);
  			kobject_put(panel_kobj);
- 		}
+@@ -612,7 +729,7 @@ void marble_oplus_display_unbind(struct dsi_display *display)
  		sysfs_remove_group(kobj, &oplus_display_group);
  		kobject_put(kobj);
  	}
 -	mutex_unlock(&oplus_display_lifecycle);
++	mutex_unlock(&oplus_display_bind_lock);
  }
+ 
+ void marble_oplus_display_mode(struct dsi_display *display,

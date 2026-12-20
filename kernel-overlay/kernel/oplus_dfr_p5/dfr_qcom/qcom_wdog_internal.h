@@ -111,8 +111,9 @@ void oplus_pmic_monitor_exit(void);
 int oplus_pmic_nvmem_init(void);
 void oplus_pmic_nvmem_exit(void);
 bool oplus_pmic_nvmem_has_history(void);
-const void *oplus_pmic_nvmem_get_history(size_t *out_size);
+bool oplus_pmic_nvmem_get_history(struct PMICGen3HistoryKernelStruct *out,
+				  size_t *out_size);
 bool oplus_pmic_nvmem_has_ocp(void);
-const struct PMICOcplogRecordStruct *oplus_pmic_nvmem_get_ocp(void);
+bool oplus_pmic_nvmem_get_ocp(struct PMICOcplogRecordStruct *out);
 
 #endif /* _OPLUS_DFR_QCOM_WDOG_INTERNAL_H */

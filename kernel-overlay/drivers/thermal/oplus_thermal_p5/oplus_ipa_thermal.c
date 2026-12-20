@@ -52,9 +52,16 @@ static inline s64 mul_frac(s64 x, s64 y)
 
 static inline s64 div_frac(s64 x, s32 y)
 {
+	u64 ux;
+
 	if (y == 0)
 		return 0;
-	return div_s64(x << FRAC_BITS, y);
+	if (x > (S64_MAX >> FRAC_BITS))
+		x = S64_MAX >> FRAC_BITS;
+	else if (x < (S64_MIN >> FRAC_BITS))
+		x = S64_MIN >> FRAC_BITS;
+	ux = (u64)x << FRAC_BITS;
+	return div_s64((s64)ux, y);
 }
 
 static const char *const shell_zone_candidates[] = {
