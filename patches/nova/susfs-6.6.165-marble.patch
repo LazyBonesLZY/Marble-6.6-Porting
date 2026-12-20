@@ -283,24 +283,25 @@ index f4bc7a8..2614f40 100644
  
  	/*
  	 * Rename seqlock is not required here because in the off chance
-@@ -1640,6 +1681,16 @@ static struct dentry *lookup_fast(struct nameidata *nd)
+@@ -1640,6 +1681,17 @@ static struct dentry *lookup_fast(struct nameidata *nd)
  	 */
  	if (nd->flags & LOOKUP_RCU) {
  		dentry = __d_lookup_rcu(parent, &nd->last, &nd->next_seq);
 +#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-+		if (is_nd_state_lookup_last_and_open_last && dentry && !IS_ERR(dentry) && dentry->d_inode &&
-+			susfs_is_inode_sus_path(dentry->d_inode))
-+		{
-+			if (d_in_lookup(dentry))
-+				d_lookup_done(dentry);
-+			// no dput() here, __d_lookup_rcu() does not take the dentry->d_lockref.count
-+			dentry = NULL;
++		if (is_nd_state_lookup_last_and_open_last && dentry && !IS_ERR(dentry)) {
++			struct inode *sus_inode = d_inode_rcu(dentry);
++			if (sus_inode && susfs_is_inode_sus_path(sus_inode)) {
++				if (d_in_lookup(dentry))
++					d_lookup_done(dentry);
++				// no dput() here, __d_lookup_rcu() does not take the dentry->d_lockref.count
++				dentry = NULL;
++			}
 +		}
 +#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
  		if (unlikely(!dentry)) {
  			if (!try_to_unlazy(nd))
  				return ERR_PTR(-ECHILD);
-@@ -1663,6 +1714,16 @@ static struct dentry *lookup_fast(struct nameidata *nd)
+@@ -1663,6 +1715,16 @@ static struct dentry *lookup_fast(struct nameidata *nd)
  			status = d_revalidate(dentry, nd->flags);
  	} else {
  		dentry = __d_lookup(parent, &nd->last);
@@ -317,7 +318,7 @@ index f4bc7a8..2614f40 100644
  		if (unlikely(!dentry))
  			return NULL;
  		status = d_revalidate(dentry, nd->flags);
-@@ -1684,12 +1745,19 @@ static struct dentry *__lookup_slow(const struct qstr *name,
+@@ -1684,12 +1746,19 @@ static struct dentry *__lookup_slow(const struct qstr *name,
  	struct dentry *dentry, *old;
  	struct inode *inode = dir->d_inode;
  	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(wq);
@@ -337,7 +338,7 @@ index f4bc7a8..2614f40 100644
  	if (IS_ERR(dentry))
  		return dentry;
  	if (unlikely(!d_in_lookup(dentry))) {
-@@ -1698,6 +1766,12 @@ again:
+@@ -1698,6 +1767,12 @@ again:
  			if (!error) {
  				d_invalidate(dentry);
  				dput(dentry);
@@ -350,7 +351,7 @@ index f4bc7a8..2614f40 100644
  				goto again;
  			}
  			dput(dentry);
-@@ -1711,6 +1785,19 @@ again:
+@@ -1711,6 +1786,19 @@ again:
  			dentry = old;
  		}
  	}
@@ -370,7 +371,7 @@ index f4bc7a8..2614f40 100644
  	return dentry;
  }
  
-@@ -2012,6 +2099,11 @@ static const char *walk_component(struct nameidata *nd, int flags)
+@@ -2012,6 +2100,11 @@ static const char *walk_component(struct nameidata *nd, int flags)
  	if (IS_ERR(dentry))
  		return ERR_CAST(dentry);
  	if (unlikely(!dentry)) {
@@ -382,7 +383,7 @@ index f4bc7a8..2614f40 100644
  		dentry = lookup_slow(&nd->last, nd->path.dentry, nd->flags);
  		if (IS_ERR(dentry))
  			return ERR_CAST(dentry);
-@@ -2279,6 +2371,15 @@ static int link_path_walk(const char *name, struct nameidata *nd)
+@@ -2279,6 +2372,15 @@ static int link_path_walk(const char *name, struct nameidata *nd)
  		const char *link;
  		u64 hash_len;
  		int type;
@@ -398,7 +399,7 @@ index f4bc7a8..2614f40 100644
  
  		idmap = mnt_idmap(nd->path.mnt);
  		err = may_lookup(idmap, nd);
-@@ -2468,6 +2569,9 @@ static inline const char *lookup_last(struct nameidata *nd)
+@@ -2468,6 +2570,9 @@ static inline const char *lookup_last(struct nameidata *nd)
  {
  	if (nd->last_type == LAST_NORM && nd->last.name[nd->last.len])
  		nd->flags |= LOOKUP_FOLLOW | LOOKUP_DIRECTORY;
@@ -408,7 +409,7 @@ index f4bc7a8..2614f40 100644
  
  	return walk_component(nd, WALK_TRAILING);
  }
-@@ -3465,15 +3569,41 @@ static struct dentry *lookup_open(struct nameidata *nd, struct file *file,
+@@ -3465,15 +3570,41 @@ static struct dentry *lookup_open(struct nameidata *nd, struct file *file,
  	int error, create_error = 0;
  	umode_t mode = op->mode;
  	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(wq);
@@ -450,7 +451,7 @@ index f4bc7a8..2614f40 100644
  			if (IS_ERR(dentry))
  				return dentry;
  		}
-@@ -3572,6 +3702,9 @@ static const char *open_last_lookups(struct nameidata *nd,
+@@ -3572,6 +3703,9 @@ static const char *open_last_lookups(struct nameidata *nd,
  	bool got_write = false;
  	struct dentry *dentry;
  	const char *res;
@@ -460,7 +461,7 @@ index f4bc7a8..2614f40 100644
  
  	nd->flags |= op->intent;
  
-@@ -3802,9 +3935,32 @@ static int do_tmpfile(struct nameidata *nd, unsigned flags,
+@@ -3802,9 +3936,32 @@ static int do_tmpfile(struct nameidata *nd, unsigned flags,
  		const struct open_flags *op,
  		struct file *file)
  {
@@ -493,7 +494,7 @@ index f4bc7a8..2614f40 100644
  	if (unlikely(error))
  		return error;
  	error = mnt_want_write(path.mnt);
-@@ -3818,24 +3974,61 @@ out2:
+@@ -3818,24 +3975,61 @@ out2:
  	mnt_drop_write(path.mnt);
  out:
  	path_put(&path);
@@ -555,7 +556,7 @@ index f4bc7a8..2614f40 100644
  	struct file *file;
  	int error;
  
-@@ -3852,10 +4045,33 @@ static struct file *path_openat(struct nameidata *nd,
+@@ -3852,10 +4046,33 @@ static struct file *path_openat(struct nameidata *nd,
  		while (!(error = link_path_walk(s, nd)) &&
  		       (s = open_last_lookups(nd, file, op)) != NULL)
  			;
@@ -589,7 +590,7 @@ index f4bc7a8..2614f40 100644
  	if (likely(!error)) {
  		if (likely(file->f_mode & FMODE_OPENED))
  			return file;
-@@ -5164,6 +5380,11 @@ out:
+@@ -5164,6 +5381,11 @@ out:
   *
   * Does not call security hook.
   */
@@ -601,7 +602,7 @@ index f4bc7a8..2614f40 100644
  int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  {
  	struct inode *inode = d_inode(dentry);
-@@ -5173,7 +5394,18 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
+@@ -5173,7 +5395,18 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  
  	if (unlikely(!(inode->i_opflags & IOP_DEFAULT_READLINK))) {
  		if (unlikely(inode->i_op->readlink))
@@ -620,7 +621,7 @@ index f4bc7a8..2614f40 100644
  
  		if (!d_is_symlink(dentry))
  			return -EINVAL;
-@@ -5189,6 +5421,15 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
+@@ -5189,6 +5422,15 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  		if (IS_ERR(link))
  			return PTR_ERR(link);
  	}
@@ -1710,7 +1711,7 @@ index c8c46e2..45ed8dc 100644
 +{
 +	return inode->i_ino == *(unsigned long *)data;
 +}
-+static inline bool susfs_filldir_skip_ino(struct super_block *sb, u64 ino)
++static __always_inline bool susfs_filldir_skip_ino(struct super_block *sb, u64 ino)
 +{
 +	unsigned long _ino = ino;
 +	struct inode *inode;
@@ -2186,7 +2187,7 @@ new file mode 100644
 index 0000000..1068ed6
 --- /dev/null
 +++ b/fs/susfs.c
-@@ -0,0 +1,2565 @@
+@@ -0,0 +1,2604 @@
 +#include <linux/version.h>
 +#include <linux/cred.h>
 +#include <linux/fs.h>
@@ -2430,6 +2431,12 @@ index 0000000..1068ed6
 +		goto out_copy_to_user;
 +	}
 +
++	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname)) ||
++	    *info.target_pathname == '\0') {
++		info.err = -EINVAL;
++		goto out_copy_to_user;
++	}
++
 +	info.err = kern_path(info.target_pathname, LOOKUP_FOLLOW, &path);
 +	if (info.err) {
 +		SUSFS_LOGE("failed opening file '%s'\n", info.target_pathname);
@@ -2480,7 +2487,8 @@ index 0000000..1068ed6
 +		goto out_copy_to_user;
 +	}
 +
-+	if (*info.target_pathname == '\0') {
++	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname)) ||
++	    *info.target_pathname == '\0') {
 +		SUSFS_LOGE("target_pathname cannot be empty\n");
 +		info.err = -EINVAL;
 +		goto out_copy_to_user;
@@ -3137,7 +3145,8 @@ index 0000000..1068ed6
 +		goto out_copy_to_user;
 +	}
 +
-+	if (*info.target_pathname == '\0') {
++	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname)) ||
++	    *info.target_pathname == '\0') {
 +		info.err = -EINVAL;
 +		goto out_copy_to_user;
 +	}
@@ -3252,6 +3261,12 @@ index 0000000..1068ed6
 +		goto out_copy_to_user;
 +	}
 +
++	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname)) ||
++	    *info.target_pathname == '\0') {
++		info.err = -EINVAL;
++		goto out_copy_to_user;
++	}
++
 +	new_entry = kzalloc(sizeof(struct st_susfs_sus_kstat_hlist), GFP_KERNEL);
 +	if (!new_entry) {
 +		info.err = -ENOMEM;
@@ -3347,7 +3362,8 @@ index 0000000..1068ed6
 +out_spoof_kstat:
 +	rcu_read_lock();
 +	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
-+		if (entry->target_dev == target_dev &&
++		if (entry->target_ino == target_ino &&
++			entry->target_dev == target_dev &&
 +			entry->is_fuse == is_fuse)
 +		{
 +			SUSFS_LOGI("spoofing kstat for vfs_getattr_nosec, target_ino: %lu, target_dev: %u\n",
@@ -3416,7 +3432,8 @@ index 0000000..1068ed6
 +out_spoof_kstat:
 +	rcu_read_lock();
 +	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
-+		if (entry->target_dev == target_dev &&
++		if (entry->target_ino == target_ino &&
++			entry->target_dev == target_dev &&
 +			entry->is_fuse == is_fuse)
 +		{
 +			SUSFS_LOGI("spoofing kstat for show_map_vma, target_ino: %lu, target_dev: %u\n", target_ino, target_dev);
@@ -3438,7 +3455,8 @@ index 0000000..1068ed6
 +
 +	rcu_read_lock();
 +	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_inode->i_ino) {
-+		if (entry->target_dev == inode->i_sb->s_dev)
++		if (entry->target_ino == target_inode->i_ino &&
++			entry->target_dev == inode->i_sb->s_dev)
 +		{
 +			SUSFS_LOGI("spoofing kstat for vfs_statfs, target_ino: %lu, target_dev: %u\n", target_inode->i_ino, target_inode->i_sb->s_dev);
 +			memcpy(buf, &entry->spoofed_kstatfs, sizeof(struct kstatfs));
@@ -3455,7 +3473,8 @@ index 0000000..1068ed6
 +
 +	rcu_read_lock();
 +	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
-+		if (entry->target_dev == *out_target_dev)
++		if (entry->target_ino == *out_target_ino &&
++			entry->target_dev == *out_target_dev)
 +		{
 +			SUSFS_LOGI("spoofing kstat for inotify_fdinfo, target_ino: %lu, target_dev: %u\n", *out_target_ino, *out_target_dev);
 +			*out_target_ino = entry->info.spoofed_ino;
@@ -3472,7 +3491,8 @@ index 0000000..1068ed6
 +
 +	rcu_read_lock();
 +	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
-+		if (entry->target_dev == target_dev)
++		if (entry->target_ino == *out_target_ino &&
++			entry->target_dev == target_dev)
 +		{
 +			SUSFS_LOGI("spoofing kstat for proc_fd_seq_show, target_ino: %lu, target_dev: %u\n", *out_target_ino, target_dev);
 +			*out_target_mnt_id = entry->spoofed_mnt_id;
@@ -3496,6 +3516,12 @@ index 0000000..1068ed6
 +
 +	if (copy_from_user(&info, (struct st_susfs_uname __user*)*user_info, sizeof(info))) {
 +		info.err = -EFAULT;
++		goto out_copy_to_user;
++	}
++
++	if (!memchr(info.release, '\0', sizeof(info.release)) ||
++	    !memchr(info.version, '\0', sizeof(info.version))) {
++		info.err = -EINVAL;
 +		goto out_copy_to_user;
 +	}
 +
@@ -3592,7 +3618,9 @@ index 0000000..1068ed6
 +		goto out_copy_to_user;
 +	}
 +
-+	if (*info->fake_cmdline_or_bootconfig == '\0') {
++	if (!memchr(info->fake_cmdline_or_bootconfig, '\0',
++		    sizeof(info->fake_cmdline_or_bootconfig)) ||
++	    *info->fake_cmdline_or_bootconfig == '\0') {
 +		info->err = -EINVAL;
 +		goto out_copy_to_user;
 +	}
@@ -3664,11 +3692,13 @@ index 0000000..1068ed6
 +		goto out_copy_to_user;
 +	}
 +
-+        if (*info.target_pathname == '\0') {
-+                info.err = -EINVAL;
-+		SUSFS_LOGE("empty target_pathname\n");
-+                goto out_copy_to_user;
-+        }
++	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname)) ||
++	    !memchr(info.redirected_pathname, '\0', sizeof(info.redirected_pathname)) ||
++	    *info.target_pathname == '\0' || *info.redirected_pathname == '\0') {
++		info.err = -EINVAL;
++		SUSFS_LOGE("invalid target_pathname or redirected_pathname\n");
++		goto out_copy_to_user;
++	}
 +
 +	if (info.uid_scheme < UID_NON_APP_PROC || info.uid_scheme > UID_UMOUNTED_PROC) {
 +		info.err = -EINVAL;
@@ -3819,6 +3849,7 @@ index 0000000..1068ed6
 +
 +	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
 +		if (!entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
 +			entry->target_dev == inode->i_sb->s_dev)
 +		{
 +			switch(entry->info.uid_scheme) {
@@ -3863,6 +3894,7 @@ index 0000000..1068ed6
 +
 +	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
 +		if (entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
 +			entry->target_dev == inode->i_sb->s_dev)
 +		{
 +			SUSFS_LOGI("spoof path '%s' to '%s'\n",
@@ -3892,6 +3924,7 @@ index 0000000..1068ed6
 +
 +	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
 +		if (entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
 +			entry->target_dev == inode->i_sb->s_dev)
 +		{
 +			SUSFS_LOGI("spoof path '%s' to '%s'\n",
@@ -3921,6 +3954,7 @@ index 0000000..1068ed6
 +
 +	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
 +		if (entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
 +			entry->target_dev == inode->i_sb->s_dev)
 +		{
 +			SUSFS_LOGI("spoof maps ino/dev/name for redirected path: '%s'\n",
@@ -3944,6 +3978,12 @@ index 0000000..1068ed6
 +
 +	if (copy_from_user(&info, (struct st_susfs_sus_map __user*)*user_info, sizeof(info))) {
 +		info.err = -EFAULT;
++		goto out_copy_to_user;
++	}
++
++	if (!memchr(info.target_pathname, '\0', sizeof(info.target_pathname)) ||
++	    *info.target_pathname == '\0') {
++		info.err = -EINVAL;
 +		goto out_copy_to_user;
 +	}
 +
@@ -5363,7 +5403,7 @@ index 653b92f6d..bb0719383 100644
  	exit(1);
  }
  
-@@ -87,6 +88,582 @@ static char *sym_name(const struct sym_entry *s)
+@@ -87,6 +88,586 @@ static char *sym_name(const struct sym_entry *s)
  
  static bool is_ignored_symbol(const char *name, char type)
  {
@@ -5378,6 +5418,7 @@ index 653b92f6d..bb0719383 100644
 +		"__kcfi_typeid_escape_to_root_for_adb_root",
 +		"__kcfi_typeid_getenforce",
 +		"__kcfi_typeid_is_ksu_domain",
++		"__kcfi_typeid_ksu_init",
 +		"__kcfi_typeid_ksu_init_symbol_resolver",
 +		"__kcfi_typeid_ksu_ksud_exit",
 +		"__kcfi_typeid_ksu_ksud_init",
@@ -5485,6 +5526,7 @@ index 653b92f6d..bb0719383 100644
 +		"feature_names",
 +		"filenametr_cmp",
 +		"filenametr_hash",
++		"filldir_ino_match",
 +		"find_kernel_symbol_exact",
 +		"find_kernel_symbol_exact_cb",
 +		"fops_proxy",
@@ -5592,6 +5634,7 @@ index 653b92f6d..bb0719383 100644
 +		"ksu_handle_sys_reboot",
 +		"ksu_handle_umount",
 +		"ksu_handle_vfs_fstat",
++		"ksu_init",
 +		"ksu_init_symbol_resolver",
 +		"ksu_install_fd",
 +		"ksu_install_fd_tw_func",
@@ -5830,6 +5873,7 @@ index 653b92f6d..bb0719383 100644
 +		"susfs_fake_bootconfig_value",
 +		"susfs_fake_cmdline_or_bootconfig_seqlock",
 +		"susfs_fake_qstr_name",
++		"susfs_filldir_skip_ino",
 +		"susfs_fsnotify_group",
 +		"susfs_get_current_sid",
 +		"susfs_get_enabled_features",
@@ -5946,7 +5990,7 @@ index 653b92f6d..bb0719383 100644
  	if (type == 'u' || type == 'n')
  		return true;
  
-@@ -815,6 +1392,7 @@ int main(int argc, char **argv)
+@@ -815,6 +1396,7 @@ int main(int argc, char **argv)
  			{"absolute-percpu", no_argument, &absolute_percpu, 1},
  			{"base-relative",   no_argument, &base_relative,   1},
  			{"lto-clang",       no_argument, &lto_clang,       1},

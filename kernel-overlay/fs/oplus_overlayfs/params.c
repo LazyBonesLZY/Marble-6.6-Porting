@@ -727,6 +727,7 @@ int ovl_init_fs_context(struct fs_context *fc)
 	ofs->config.nfs_export		= ovl_nfs_export_def;
 	ofs->config.xino		= ovl_xino_def();
 	ofs->config.metacopy		= ovl_metacopy_def;
+	ofs->config.override_creds	= ovl_override_creds_def;
 
 	fc->s_fs_info		= ofs;
 	fc->fs_private		= ctx;
