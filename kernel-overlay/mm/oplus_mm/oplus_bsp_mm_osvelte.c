@@ -626,7 +626,7 @@ static struct miscdevice osv_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "osvelte",
 	.fops = &osv_fops,
-	.mode = 0662,
+	.mode = 0660,
 };
 
 /* ---------------- /proc/osvelte/ ---------------- */

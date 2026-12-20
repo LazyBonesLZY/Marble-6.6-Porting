@@ -437,8 +437,9 @@ static unsigned long bp_shrink_count(struct shrinker *s,
 	wm = bp_effective_wm(bp);
 	reserve = wm > 0 ? (wm + BP_LOWORDER_WMASK) : 0;
 	surplus = bp_total_pages(bp) - reserve;
-	total = READ_ONCE(cma_cached_pages) +
-		(surplus > 0 ? (unsigned long)surplus : 0);
+	total = (surplus > 0 ? (unsigned long)surplus : 0);
+	if ((sc->gfp_mask & __GFP_FS) && gfpflags_allow_blocking(sc->gfp_mask))
+		total += READ_ONCE(cma_cached_pages);
 	return total;
 }
 
@@ -458,10 +459,12 @@ static unsigned long bp_shrink_scan(struct shrinker *s,
 	    (bp->prefill_tsk && current == bp->prefill_tsk))
 		return 0;
 
-	/* Free CMA recycle cache first under pressure. */
-	freed += bp_shrink_cma_cache(to_scan);
-	if (freed >= to_scan)
-		return freed;
+	/* Free CMA recycle cache only when caller permits blocking FS/mutex locks. */
+	if ((sc->gfp_mask & __GFP_FS) && gfpflags_allow_blocking(sc->gfp_mask)) {
+		freed += bp_shrink_cma_cache(to_scan);
+		if (freed >= to_scan)
+			return freed;
+	}
 
 	wm = bp_effective_wm(bp);
 	reserve = wm > 0 ? (wm + BP_LOWORDER_WMASK) : 0;
@@ -646,6 +649,7 @@ static void vh_cma_alloc_bypass(void *unused, struct cma *cma,
 	if (*bypass || !atomic_read(&bp_active) || !READ_ONCE(cma_cache_enable))
 		return;
 	if (!cma || !count || count > READ_ONCE(cma_max_block_pages) ||
+	    ((gfp_mask & __GFP_ZERO) && count > 16) ||
 	    !bp_cma_name_allowed(cma->name) || align >= BITS_PER_LONG)
 		return;
 
@@ -706,7 +710,7 @@ static void vh_cma_release_bypass(void *unused, struct cma *cma,
 	if (READ_ONCE(cma_cached_pages) + count > max_pages)
 		return;
 
-	entry = kmalloc(sizeof(*entry), GFP_NOWAIT);
+	entry = kmalloc(sizeof(*entry), GFP_ATOMIC | __GFP_NOWARN);
 	if (!entry)
 		return;
 	entry->cma = cma;

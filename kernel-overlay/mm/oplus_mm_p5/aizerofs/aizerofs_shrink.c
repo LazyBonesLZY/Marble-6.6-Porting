@@ -147,7 +147,7 @@ int aizerofs_handle_get_param_idx(unsigned long arg)
 
 	/* get param_idx */
 	mutex_lock(&dbuf_cache_param_idr_mutex);
-	param_data->idx = idr_alloc(&dbuf_cache_param_idr, param_data, 0, 0, GFP_KERNEL);
+	param_data->idx = idr_alloc(&dbuf_cache_param_idr, param_data, 0, 4096, GFP_KERNEL);
 	if (param_data->idx < 0) {
 		mutex_unlock(&dbuf_cache_param_idr_mutex);
 		ret = param_data->idx;
@@ -261,7 +261,7 @@ again:
 	if (!m)
 		return;
 
-	if (enable_fsnotify) {
+	if (m->mark) {
 		fsnotify_destroy_mark(m->mark, m->mark->group);
 		fsnotify_put_group(m->mark->group);
 		fsnotify_put_mark(m->mark);
@@ -277,19 +277,98 @@ static DECLARE_WORK(deferred_remove_marks, free_marks);
 
 static void async_free_mark(struct fsnotify_mark *mark)
 {
-	struct async_free_marks *m = kzalloc(sizeof(*m), GFP_KERNEL | __GFP_NOFAIL);
+	struct async_free_marks *m;
+	unsigned long flags;
 
-	spin_lock(&marks_list_lock);
+	if (!mark)
+		return;
+	m = kzalloc(sizeof(*m), GFP_NOWAIT | __GFP_NOWARN);
+	if (!m && preemptible())
+		m = kzalloc(sizeof(*m), GFP_KERNEL);
+	if (!m) {
+		pr_err("aizerofs: async_free_mark alloc failed\n");
+		return;
+	}
+
+	spin_lock_irqsave(&marks_list_lock, flags);
 	m->mark = mark;
 	list_add_tail(&m->node, &marks);
 	queue_work(system_power_efficient_wq, &deferred_remove_marks);
-	spin_unlock(&marks_list_lock);
+	spin_unlock_irqrestore(&marks_list_lock, flags);
 }
 
 static DEFINE_MUTEX(dbuf_cache_fsnotify_mutex);
+static LIST_HEAD(fsnotify_ev_list);
+static DEFINE_SPINLOCK(fsnotify_ev_lock);
+
+struct async_fsnotify_event {
+	struct list_head node;
+	struct inode *inode;
+	bool is_dir;
+};
+
+static void aizerofs_fsnotify_work_fn(struct work_struct *work)
+{
+	for (;;) {
+		struct async_fsnotify_event *ev = NULL;
+		struct aizerofs_dma_buf_cache *dbuf_cache;
+		struct inode *inode;
+		bool is_dir;
+		unsigned long flags;
+		int retries = 0;
+
+		spin_lock_irqsave(&fsnotify_ev_lock, flags);
+		if (!list_empty(&fsnotify_ev_list)) {
+			ev = list_first_entry(&fsnotify_ev_list,
+					      struct async_fsnotify_event, node);
+			list_del(&ev->node);
+		}
+		spin_unlock_irqrestore(&fsnotify_ev_lock, flags);
+		if (!ev)
+			break;
+
+		inode = ev->inode;
+		is_dir = ev->is_dir;
+		kfree(ev);
+
+		mutex_lock(&dbuf_cache_fsnotify_mutex);
+		do {
+			dbuf_cache = find_and_prep_destroy_dmabuf_cache_by_inode(inode);
+			if (!dbuf_cache)
+				break;
+			if (IS_ERR(dbuf_cache)) {
+				if (++retries >= 30)
+					break;
+				schedule_timeout_uninterruptible(HZ / 15);
+				continue;
+			}
+			dmabuf_cache_shrink(0, PAGE_COUNTER_MAX, dbuf_cache);
+			AIZEROFS_BUG_ON(dbuf_cache->remained_pages);
+			dmabuf_cache_destroy(dbuf_cache);
+		} while (is_dir);
+		mutex_unlock(&dbuf_cache_fsnotify_mutex);
+
+		if (is_dir) {
+			struct fsnotify_inode_data *inode_data;
+
+			mutex_lock(&dir_inode_mutex);
+			list_for_each_entry(inode_data, &dir_inode_list, list) {
+				if (inode_data->parent_inode == inode) {
+					async_free_mark(inode_data->mark);
+					list_del(&inode_data->list);
+					kfree(inode_data);
+					break;
+				}
+			}
+			mutex_unlock(&dir_inode_mutex);
+		}
+		iput(inode);
+	}
+}
+static DECLARE_WORK(deferred_fsnotify_work, aizerofs_fsnotify_work_fn);
 
 /*
- * We drop dbuf cache and metadata when file is opened in write mode.
+ * Offload cache shrink & RCU teardown out of fsnotify's SRCU/VFS callback.
  */
 static int aizerofs_fsnotify_handle_event(
 		struct fsnotify_group *group,
@@ -300,7 +379,8 @@ static int aizerofs_fsnotify_handle_event(
 {
 	struct inode *inode;
 	struct path *path;
-	struct aizerofs_dma_buf_cache *dbuf_cache;
+	struct async_fsnotify_event *ev;
+	unsigned long flags;
 	bool is_dir;
 
 	if (!(mask & (FS_OPEN_WRITE | FS_DELETE_SELF | FS_MOVE_SELF)))
@@ -308,63 +388,41 @@ static int aizerofs_fsnotify_handle_event(
 
 	if (mask & FS_OPEN_WRITE) {
 		path = (struct path *)data;
-		AIZEROFS_BUG_ON(!path);
-		inode = path->dentry->d_inode;
+		if (!path || !path->dentry)
+			return 0;
+		inode = d_inode(path->dentry);
 	} else {
 		inode = (struct inode *)data;
 	}
-	AIZEROFS_BUG_ON(!inode);
+	if (!inode)
+		return 0;
 	is_dir = S_ISDIR(inode->i_mode);
 
-	pr_info("%s:%d  FS_OPEN_WRITE:%d FS_DELETE_SELF:%d FS_MOVE_SELF:%d inode:%lx\n",
-		__func__, __LINE__, mask & FS_OPEN_WRITE ? 1 : 0,
-		mask & FS_DELETE_SELF ? 1 : 0, mask & FS_MOVE_SELF ? 1 : 0,
-		(unsigned long)inode);
+	ev = kzalloc(sizeof(*ev), GFP_NOWAIT | __GFP_NOWARN);
+	if (!ev) {
+		struct aizerofs_dma_buf_cache *c;
 
-	mutex_lock(&dbuf_cache_fsnotify_mutex);
-retry:
-	do {
-		dbuf_cache = find_and_prep_destroy_dmabuf_cache_by_inode(inode);
-		if (!dbuf_cache) {
-			if (is_dir)
-				break;
-
-			pr_err("%s failed to find dbuf_cache or another destroying is ongoing\n", __func__);
-			mutex_unlock(&dbuf_cache_fsnotify_mutex);
-			return -ENOENT;
-		}
-		if (IS_ERR(dbuf_cache)) {
-			/* wait for releasing */
-			schedule_timeout_uninterruptible(HZ / 15);
-			goto retry;
-		}
-
-		dmabuf_cache_shrink(0, PAGE_COUNTER_MAX, dbuf_cache);
-		/* arrive here, remained pages should have been zero */
-		AIZEROFS_BUG_ON(dbuf_cache->remained_pages);
-		dmabuf_cache_destroy(dbuf_cache);
-	} while (is_dir);
-	mutex_unlock(&dbuf_cache_fsnotify_mutex);
-
-	if (is_dir) {
-		struct fsnotify_inode_data *inode_data;
-		mutex_lock(&dir_inode_mutex);
-		list_for_each_entry(inode_data, &dir_inode_list, list) {
-			if (inode_data->parent_inode == inode) {
-				/* destroy mark */
-				pr_debug("%s:%d  put mark:%lx and group:%lx \n", __func__, __LINE__,
-						(unsigned long)inode_data->mark, (unsigned long)inode_data->mark->group);
-				async_free_mark(inode_data->mark);
-				/* free inode_data */
-				list_del(&inode_data->list);
-				pr_debug("%s:%d free inode_data:%lx \n", __func__, __LINE__, (unsigned long)inode_data);
-				kfree(inode_data);
-				break;
+		rcu_read_lock();
+		list_for_each_entry_rcu(c, &dbuf_cache_list, list) {
+			if (c->inode == inode || c->parent_inode == inode) {
+				spin_lock(&c->lock);
+				c->flags |= DBUF_CACHE_DEFERRED_DESTROY;
+				spin_unlock(&c->lock);
 			}
 		}
-		mutex_unlock(&dir_inode_mutex);
+		rcu_read_unlock();
+		return 0;
 	}
-
+	if (!igrab(inode)) {
+		kfree(ev);
+		return 0;
+	}
+	ev->inode = inode;
+	ev->is_dir = is_dir;
+	spin_lock_irqsave(&fsnotify_ev_lock, flags);
+	list_add_tail(&ev->node, &fsnotify_ev_list);
+	spin_unlock_irqrestore(&fsnotify_ev_lock, flags);
+	queue_work(system_unbound_wq, &deferred_fsnotify_work);
 	return 0;
 }
 
@@ -394,7 +452,7 @@ static int aizerofs_register_fsnotify_mark(void *data,
 	else
 		dbuf_cache = (struct aizerofs_dma_buf_cache *)data;
 
-	mark = kzalloc(sizeof(struct fsnotify_mark), GFP_KERNEL | __GFP_NOFAIL);
+	mark = kzalloc(sizeof(struct fsnotify_mark), GFP_KERNEL);
 	if (!mark) {
 		pr_err("aizerofs: failed to alloc mark\n");
 		return -ENOMEM;
@@ -881,9 +939,13 @@ static inline int register_fsnotify_for_parent_dir(
 			}
 		}
 	}
-	inode_data = kzalloc(sizeof(struct fsnotify_inode_data), GFP_KERNEL | __GFP_NOFAIL);
+	inode_data = kzalloc(sizeof(struct fsnotify_inode_data), GFP_KERNEL);
+	if (!inode_data) {
+		iput(parent_inode);
+		mutex_unlock(&dir_inode_mutex);
+		return -ENOMEM;
+	}
 	pr_debug("%s:%d  alloc inode_data:%lx \n", __func__, __LINE__, (unsigned long)inode_data);
-	AIZEROFS_BUG_ON(!inode_data);
 	inode_data->parent_inode = parent_inode;
 	list_add_tail(&inode_data->list, &dir_inode_list);
 
@@ -955,17 +1017,26 @@ static struct aizerofs_dma_buf_cache *create_dbuf_cache(char *path,
 	unsigned int nr_pages;
 	struct aizerofs_dma_buf_cache *dbuf_cache;
 
-	if (!path)
+	if (!path || size <= 0)
 		return NULL;
 
 	/* create new dbuf_cache */
-	dbuf_cache = kzalloc(sizeof(*dbuf_cache), GFP_KERNEL | __GFP_NOFAIL);
-	memset(dbuf_cache, 0, sizeof(*dbuf_cache));
+	dbuf_cache = kzalloc(sizeof(*dbuf_cache), GFP_KERNEL);
+	if (!dbuf_cache)
+		return NULL;
 
 	/* add data to dbuf_cache */
 	nr_pages = DIV_ROUND_UP(size, PAGE_SIZE);
+	if (!nr_pages) {
+		kfree(dbuf_cache);
+		return NULL;
+	}
 	dbuf_cache->pages = __vmalloc_array(nr_pages, sizeof(struct page *),
-							GFP_KERNEL | __GFP_NOFAIL);
+							GFP_KERNEL);
+	if (!dbuf_cache->pages) {
+		kfree(dbuf_cache);
+		return NULL;
+	}
 	dbuf_cache->pos = pos;
 	dbuf_cache->total_pages = nr_pages;
 	strscpy(dbuf_cache->bin_path, path, sizeof(dbuf_cache->bin_path));
@@ -1059,11 +1130,12 @@ bool handle_dbuf_cache_release(struct dma_buf *dmabuf)
 
 		atomic64_inc(&aizerofs_perf_stat.kill_stat[AIZEROFS_RELEASE_HIT_KILL_WITH_AIO]);
 	} else {
-		if (dbuf_cache->flags & DBUF_CACHE_THREAD_IO_ERR || dbuf_cache->flags & DBUF_CACHE_DEFERRED_DESTROY) {
+		if (dbuf_cache->flags & (DBUF_CACHE_THREAD_IO_ERR | DBUF_CACHE_DEFERRED_DESTROY)) {
 			int i;
 			struct system_heap_buffer *buffer = dmabuf->priv;
 			struct sg_table *table;
 			struct scatterlist *sg;
+			bool do_destroy = false;
 
 			if (dbuf_cache->flags & DBUF_CACHE_DEFERRED_DESTROY)
 				dbuf_cache->is_destroying = DESTROY_STAGE1;
@@ -1082,16 +1154,19 @@ bool handle_dbuf_cache_release(struct dma_buf *dmabuf)
 			pr_info("%s:%d(destroy) for %s remained_pages:%ld total_pages:%ld allocated_pages:%ld read_pages:%ld stop_io_worker:%d\n",
 				__func__, __LINE__, dbuf_cache->bin_path, dbuf_cache->remained_pages, dbuf_cache->total_pages,
 				dbuf_cache->allocated_pages, dbuf_cache->read_pages, dbuf_cache->stop_io_worker);
+			if ((dbuf_cache->flags & DBUF_CACHE_DEFERRED_DESTROY) &&
+			    dbuf_cache->is_destroying == DESTROY_STAGE1)
+				do_destroy = true;
 			dbuf_cache->dbuf = NULL;
 			dbuf_cache->read_pages = 0;
 			dbuf_cache->allocated_pages = 0;
 			dbuf_cache->remained_pages = 0;
 			memset(dbuf_cache->pages, 0, dbuf_cache->total_pages * sizeof(struct page *));
-			dbuf_cache->flags &= ~DBUF_CACHE_THREAD_IO_ERR;
-			/* for drop metadata */
-			dbuf_cache->flags &= ~DBUF_CACHE_DISABLE_SHRINK;
+			dbuf_cache->flags &= ~(DBUF_CACHE_THREAD_IO_ERR |
+					       DBUF_CACHE_DISABLE_SHRINK |
+					       DBUF_CACHE_DEFERRED_DESTROY);
 			spin_unlock(&dbuf_cache->lock);
-			if (dbuf_cache->flags & DBUF_CACHE_DEFERRED_DESTROY) {
+			if (do_destroy) {
 				mutex_lock(&dbuf_cache_fsnotify_mutex);
 				dmabuf_cache_destroy(dbuf_cache);
 				mutex_unlock(&dbuf_cache_fsnotify_mutex);
@@ -1107,8 +1182,10 @@ bool handle_dbuf_cache_release(struct dma_buf *dmabuf)
 		dbuf_cache->dbuf = NULL;
 		dbuf_cache->flags &= ~DBUF_CACHE_DISABLE_SHRINK;
 		/* we have only one NUMA node */
-		mod_node_page_state(page_pgdat(dbuf_cache->pages[0]),
-				NR_KERNEL_MISC_RECLAIMABLE, dbuf_cache->total_pages);
+		if (dbuf_cache->total_pages > 0 && dbuf_cache->pages &&
+		    dbuf_cache->pages[0])
+			mod_node_page_state(page_pgdat(dbuf_cache->pages[0]),
+					NR_KERNEL_MISC_RECLAIMABLE, dbuf_cache->total_pages);
 		spin_unlock(&dbuf_cache->lock);
 	}
 
@@ -1153,9 +1230,19 @@ struct aizerofs_dma_buf_cache *find_or_create_dbuf_cache(unsigned long *len)
 		}
 
 		aizerofs_handle_put_param_idx(param_idx);
-		if (dbuf_cache->cred)
-			put_cred(dbuf_cache->cred);
-		dbuf_cache->cred = prepare_kernel_cred(current);
+		{
+			struct cred *new_cred = prepare_kernel_cred(current);
+
+			if (!new_cred) {
+				spin_lock(&dbuf_cache->lock);
+				dbuf_cache->flags &= ~DBUF_CACHE_DISABLE_SHRINK;
+				spin_unlock(&dbuf_cache->lock);
+				return ERR_PTR(-ENOMEM);
+			}
+			if (dbuf_cache->cred)
+				put_cred(dbuf_cache->cred);
+			dbuf_cache->cred = new_cred;
+		}
 		queue_work(system_power_efficient_wq, &dbuf_cache->io_worker);
 	}
 
@@ -1170,12 +1257,16 @@ void dbuf_cache_add_pages(struct aizerofs_dma_buf_cache *dbuf_cache,
 	int j;
 	unsigned long nr;
 
-	if (!dbuf_cache)
+	if (!dbuf_cache || !page)
 		return;
 
 	/* All pages from sglist of dma-buf are added to dbuf_cache->pages */
 	spin_lock(&dbuf_cache->lock);
 	nr = compound_nr(page);
+	if (idx >= dbuf_cache->total_pages || nr > dbuf_cache->total_pages - idx) {
+		spin_unlock(&dbuf_cache->lock);
+		return;
+	}
 	if (!dbuf_cache->pages[idx]) {
 		for (j = 0; j < nr; j++)
 			dbuf_cache->pages[idx + j] = page + j;
@@ -1194,8 +1285,10 @@ void dbuf_cache_init_dbuf(struct aizerofs_dma_buf_cache *dbuf_cache,
 	/* reset/record dbuf_cache->dbuf */
 	spin_lock(&dbuf_cache->lock);
 	dbuf_cache->dbuf = dbuf;
-	mod_node_page_state(page_pgdat(dbuf_cache->pages[0]),
-			NR_KERNEL_MISC_RECLAIMABLE, -dbuf_cache->remained_pages);
+	if (dbuf_cache->remained_pages > 0 && dbuf_cache->pages &&
+	    dbuf_cache->pages[0])
+		mod_node_page_state(page_pgdat(dbuf_cache->pages[0]),
+				NR_KERNEL_MISC_RECLAIMABLE, -dbuf_cache->remained_pages);
 	spin_unlock(&dbuf_cache->lock);
 }
 EXPORT_SYMBOL_GPL(dbuf_cache_init_dbuf);
@@ -1339,6 +1432,10 @@ unsigned long dmabuf_cache_shrink(gfp_t gfp_mask, unsigned long nr_to_scan,
 				head = compound_head(page);
 				order = compound_order(head);
 				nr = compound_nr(head);
+				if (!nr || nr > dbuf_cache->remained_pages) {
+					spin_unlock(&dbuf_cache->lock);
+					break;
+				}
 
 				for (idx = last_valid_idx - nr + 1; idx <= last_valid_idx; idx++)
 					dbuf_cache->pages[idx] = NULL;
@@ -1503,4 +1600,15 @@ void dmabuf_cache_exit(void)
 	}
 	dmabuf_caches_destroy_all();
 	flush_work(&deferred_remove_marks);
+	flush_work(&deferred_fsnotify_work);
+	{
+		struct aizerofs_param_data *param_data;
+		int id;
+
+		mutex_lock(&dbuf_cache_param_idr_mutex);
+		idr_for_each_entry(&dbuf_cache_param_idr, param_data, id)
+			kfree(param_data);
+		idr_destroy(&dbuf_cache_param_idr);
+		mutex_unlock(&dbuf_cache_param_idr_mutex);
+	}
 }

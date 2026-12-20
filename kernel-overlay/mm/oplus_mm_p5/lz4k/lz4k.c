@@ -72,7 +72,7 @@ static int __lz4k_compress(struct lz4k_ctx *ctx, const u8 *src,
 {
 	int ret;
 
-	if (!ctx || !ctx->comp_mem || !src || !dst || !dlen || !*dlen)
+	if (!ctx || !ctx->comp_mem || !src || !dst || !dlen || !*dlen || slen > 65535U)
 		return -EINVAL;
 	ret = lz4k_compress(ctx->comp_mem, src, dst, slen, *dlen);
 	if (ret <= 0)

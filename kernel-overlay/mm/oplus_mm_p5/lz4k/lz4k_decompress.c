@@ -96,32 +96,31 @@ static bool literal_decompress(
 	const BYTE *const source_end,
 	const BYTE *const dest_end)
 {
-	const BYTE *const source_copy_end = *source_at + lit_length;
-	BYTE *const dest_copy_end = *dest_at + lit_length;
+	const BYTE *source_copy_end;
+	BYTE *dest_copy_end;
+
+	if (unlikely(lit_length > (size_t)(source_end - *source_at) ||
+		     lit_length > (size_t)(dest_end - *dest_at)))
+		return false;
+	source_copy_end = *source_at + lit_length;
+	dest_copy_end = *dest_at + lit_length;
 	/* literals to be copied are small */
 	if (likely(lit_length <= NR_COPY_MIN)) {
-		if (likely(*source_at <= source_end - NR_COPY_MIN))
+		if (likely((size_t)(source_end - *source_at) >= NR_COPY_MIN &&
+			   (size_t)(dest_end - *dest_at) >= NR_COPY_MIN))
 			LZ4_memcpy(*dest_at, *source_at, NR_COPY_MIN);
-		else if (source_copy_end <= source_end)
-			LZ4_memcpy(*dest_at, *source_at, lit_length);
 		else
-			return false;
-
+			LZ4_memcpy(*dest_at, *source_at, lit_length);
 	} else { /* more literals need to be copied */
 		/* check if there are enough space for copying without out of bounds access */
-		if (likely(source_copy_end <= source_end - NR_COPY_MIN &&
-			   dest_copy_end <= dest_end - NR_COPY_MIN)) {
+		if (likely((size_t)(source_end - source_copy_end) >= NR_COPY_MIN &&
+			   (size_t)(dest_end - dest_copy_end) >= NR_COPY_MIN)) {
 			LZ4_memcpy(*dest_at, *source_at, NR_COPY_MIN);
 			copy_x_while_lt(*dest_at,
 					*source_at,
 					dest_copy_end, NR_COPY_MIN);
-			/* if (*dest_at + NR_COPY_MIN < dest_copy_end){
-				LZ4_memcpy(*dest_at += NR_COPY_MIN, *source_at += NR_COPY_MIN, NR_COPY_MIN);
-			} */
-		} else if (source_copy_end <= source_end && dest_copy_end <= dest_end) {
+		} else {
 			LZ4_memcpy(*dest_at, *source_at, lit_length);
-		} else { /* source_copy_end > source_end || dest_copy_end > dest_end */
-			return false;
 		}
 	} /* if (lit_length <= NR_COPY_MIN) */
 	*source_at = source_copy_end;
@@ -161,11 +160,9 @@ static bool dest_repeat_slow(
 	const BYTE *const dest_copy_end,
 	const BYTE *const dest_end)
 {
-	if (offset > 1 && dest_copy_end <= dest_end - R_COPY_SAFE_2X) {
+	if (offset > 1 && (size_t)(dest_end - dest_copy_end) >= R_COPY_SAFE_2X) {
 		dest_repeat_overlap(offset, dest_at, dest_from, dest_copy_end);
 	} else {
-		if (unlikely(dest_copy_end > dest_end))
-			return false;
 		if (offset == 1) {
 			m_set(dest_at, *dest_from, match_length);
 		} else {
@@ -186,49 +183,54 @@ static int decompress(
 	const U32 off_log2)
 {
 	const U32 match_log2 = TOKEN_BITS_MAX - (off_log2 + lit_log2);
-	const BYTE *const source_end_minus_x = source_end - TOKEN_BYTES_MAX;
 	BYTE *dest_at = dest;
-	while (likely(source_at <= source_end_minus_x)) {
-		const U32 token = (*(U32 *)(source_at)) & MASK_3B;
+	while (likely((size_t)(source_end - source_at) >= TOKEN_BYTES_MAX)) {
+		const U32 token = (U32)source_at[0] |
+				  ((U32)source_at[1] << 8) |
+				  ((U32)source_at[2] << 16);
 		const U32 offset = token & mask(off_log2);
 		U32 lit_length = token >> (off_log2 + match_log2),
 			      match_length = ((token >> off_log2) & mask(match_log2)) +
 					    REPEAT_MIN;
 		const BYTE *dest_from = 0;
 		BYTE *dest_copy_end = 0;
-		const BYTE *dest_safe_end = 0;
+		bool fast_safe;
 		source_at += TOKEN_BYTES_MAX;
 		/* get literal length and decompress */
 		if (unlikely(lit_length == mask(lit_log2))) {
 			source_at = get_size(&lit_length, source_at, source_end);
+			if (unlikely(!source_at))
+				return -1;
 		}
 		if (!literal_decompress(&source_at, &dest_at, lit_length, source_end, dest_end))
 			return -1;
 		/* get match length and decompress */
 		if (unlikely(match_length == mask(match_log2) + REPEAT_MIN)) {
 			source_at = get_size(&match_length, source_at, source_end);
+			if (unlikely(!source_at))
+				return -1;
 		}
-		dest_from = dest_at - offset;
-		if (unlikely(dest_from < dest))
+		if (unlikely(offset == 0))
+			return end_of_block(lit_length, match_length, source_at,
+					    source_end, dest, dest_at);
+		if (unlikely(offset > (size_t)(dest_at - dest) ||
+			     match_length > (size_t)(dest_end - dest_at)))
 			return -1;
+		dest_from = dest_at - offset;
 		dest_copy_end = dest_at + match_length;
-		dest_safe_end = dest_end - R_COPY_SAFE_2X;
+		fast_safe = (size_t)(dest_end - dest_copy_end) >= R_COPY_SAFE_2X;
 		/* need offset >= R_COPY_MIN, since every time copy R_COPY_MIN Bytes */
-		if (likely(offset >= R_COPY_MIN && dest_copy_end <= dest_safe_end)) {
+		if (likely(offset >= R_COPY_MIN && fast_safe)) {
 			copy_2x_as_x2_while_lt(dest_at, dest_from, dest_copy_end,
 					       R_COPY_MIN);
-		} else if (likely(offset >= (R_COPY_MIN >> 1) &&
-				  dest_copy_end <= dest_safe_end)) {
+		} else if (likely(offset >= (R_COPY_MIN >> 1) && fast_safe)) {
 			LZ4_memcpy(dest_at, dest_from, R_COPY_MIN);
 			dest_at += offset;
 			while_lt_copy_x(dest_at, dest_from, dest_copy_end, R_COPY_MIN);
-		} else if (likely(offset > 0)) {
+		} else {
 			if (!dest_repeat_slow(match_length, offset, dest_at, dest_from,
 			     dest_copy_end, dest_end))
 				return -1;
-		} else { /* offset == 0: EOB, last literal */
-			return end_of_block(lit_length, match_length, source_at,
-					    source_end, dest, dest_at);
 		}
 		dest_at = dest_copy_end;
 	}
@@ -241,9 +243,14 @@ int lz4k_decompress(
 	unsigned source_max,
 	unsigned dest_max)
 {
+	const BYTE *volatile source_end;
+	const BYTE *volatile dest_end;
+
+	if (unlikely(!source || !dest || !source_max || !dest_max))
+		return -1;
 	/* preventing compiler optimizations */
-	const BYTE *volatile source_end = (const BYTE*)source + source_max;
-	const BYTE *volatile dest_end = (BYTE*)dest + dest_max;
+	source_end = (const BYTE*)source + source_max;
+	dest_end = (BYTE*)dest + dest_max;
 
 	return decompress((const BYTE*)source, (BYTE*)dest, source_end, dest_end,
 			NR_4KB_LOG2, BLOCK_4KB_LOG2);

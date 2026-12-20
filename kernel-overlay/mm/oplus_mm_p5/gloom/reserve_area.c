@@ -37,40 +37,46 @@ void get_unmapped_area_from_fragment_pool_handler(void *data, struct mm_struct *
 {
 	struct va_metadata *va_metadata_tmp = NULL;
 	pid_t pid = current->group_leader->pid;
+	unsigned long rnd = 0;
+	int feat = 0;
+	bool found = false;
 
 	/* search in the pid hash table to find metadata */
 	rcu_read_lock();
 	va_metadata_tmp = oplus_gloom_va_feature_search_hash(pid);
-
 	if (va_metadata_tmp) {
-		if ((va_metadata_tmp->va_feature & ANTI_FRAGMENT_AREA) &&
-			(info->high_limit == mm->mmap_base)) {
-			struct vm_unmapped_area_info info_b;
-			unsigned long address = 0;
-
-			switch (info->length) {
-			case 4096: case 8192: case 16384: case 32768:
-			case 65536: case 131072: case 262144:
-				info_b = *info;
-				info_b.high_limit = va_metadata_tmp->va_feature_rnd - (SIZE_10M * (ilog2(info->length) - 12));
-				info_b.low_limit = va_metadata_tmp->va_feature_rnd - (SIZE_10M * 7);
-				info_b.flags = VM_UNMAPPED_AREA_TOPDOWN;
-				/* address = unmapped_area_topdown(&info_b); in kernel-5.10, this function is static */
-				address = vm_unmapped_area(&info_b);
-				if (!offset_in_page(address)) {
-					*addr = address;
-					rcu_read_unlock();
-					return;
-				}
-				break;
-			default:
-				break;
-			}
-			*addr = 0;
-		}
-	} else
-		*addr = 0;
+		feat = va_metadata_tmp->va_feature;
+		rnd = va_metadata_tmp->va_feature_rnd;
+		found = true;
+	}
 	rcu_read_unlock();
+
+	if (!found) {
+		*addr = 0;
+		return;
+	}
+	if ((feat & ANTI_FRAGMENT_AREA) && (info->high_limit == mm->mmap_base)) {
+		struct vm_unmapped_area_info info_b;
+		unsigned long address = 0;
+
+		switch (info->length) {
+		case 4096: case 8192: case 16384: case 32768:
+		case 65536: case 131072: case 262144:
+			info_b = *info;
+			info_b.high_limit = rnd - (SIZE_10M * (ilog2(info->length) - 12));
+			info_b.low_limit = rnd - (SIZE_10M * 7);
+			info_b.flags = VM_UNMAPPED_AREA_TOPDOWN;
+			address = vm_unmapped_area(&info_b);
+			if (!offset_in_page(address)) {
+				*addr = address;
+				return;
+			}
+			break;
+		default:
+			break;
+		}
+		*addr = 0;
+	}
 }
 
 void get_unmapped_area_exclude_reserved_zone_handler(void *data, struct mm_struct *mm,
@@ -95,20 +101,21 @@ void get_unmapped_area_include_reserved_zone_handler(void *data, struct mm_struc
 {
 	struct va_metadata *va_metadata_tmp = NULL;
 	pid_t pid = current->group_leader->pid;
+	bool has_reserve = false;
 
 	/* search in the pid hash table to find metadata */
 	rcu_read_lock();
 	va_metadata_tmp = oplus_gloom_va_feature_search_hash(pid);
-
-	if (va_metadata_tmp) {
-		if ((va_metadata_tmp->va_feature & RESERVE_AREA) && offset_in_page(*addr)) {
-			info->flags = VM_UNMAPPED_AREA_TOPDOWN;
-			info->low_limit = max(PAGE_SIZE, PAGE_SIZE);
-			info->high_limit = mm->mmap_base;
-			*addr = vm_unmapped_area(info);
-		}
-	}
+	if (va_metadata_tmp && (va_metadata_tmp->va_feature & RESERVE_AREA))
+		has_reserve = true;
 	rcu_read_unlock();
+
+	if (has_reserve && offset_in_page(*addr)) {
+		info->flags = VM_UNMAPPED_AREA_TOPDOWN;
+		info->low_limit = PAGE_SIZE;
+		info->high_limit = mm->mmap_base;
+		*addr = vm_unmapped_area(info);
+	}
 }
 
 /* delete the hash item when process exit, add vendor hook in exit_mm() */

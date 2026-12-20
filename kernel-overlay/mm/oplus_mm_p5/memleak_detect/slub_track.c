@@ -127,8 +127,17 @@ struct kd_loc_track {
 	.size = __size,						\
 }
 
+#ifdef CONFIG_64BIT
+#define get_track_hash(track) ((u32)((track)->when >> 32))
+#define set_track_hash(track, hash) \
+	((track)->when = (((unsigned long)(u32)((hash) ? (hash) : 1U)) << 32) | \
+			 ((u32)(track)->when))
+#define get_track_age(now, track) ((unsigned long)((u32)(now) - (u32)(track)->when))
+#else
 #define get_track_hash(track) ((u32)((track)->when))
-#define set_track_hash(track, hash) ((track)->when = hash)
+#define set_track_hash(track, hash) ((track)->when = ((hash) ? (hash) : 1U))
+#define get_track_age(now, track) (0UL)
+#endif
 
 /* to make consistent with slab.h */
 struct static_key_false slub_debug_enabled = { .key = STATIC_KEY_INIT_TRUE,  };
@@ -1084,7 +1093,7 @@ static noinline void print_track(const char *s, struct track *t,
 		return;
 
 	pr_err("INFO: %s in %pS age=%lu cpu=%u pid=%d\n",
-			s, (void *)t->addr, pr_time - t->when, t->cpu, t->pid);
+			s, (void *)t->addr, get_track_age(pr_time, t), t->cpu, t->pid);
 #ifdef CONFIG_STACKDEPOT
 	handle = READ_ONCE(t->handle);
 	if (handle)
@@ -1477,7 +1486,10 @@ static inline void dec_slabs_node(struct kmem_cache *s, int node, int objects)
 
 static int kd_location_cmp(const void *la, const void *lb)
 {
-	return ((struct kd_location *)lb)->count - ((struct kd_location *)la)->count;
+	unsigned long ca = ((const struct kd_location *)la)->count;
+	unsigned long cb = ((const struct kd_location *)lb)->count;
+
+	return (cb > ca) ? 1 : ((cb < ca) ? -1 : 0);
 }
 
 static void kd_location_swap(void *la, void *lb, int size)
@@ -1529,7 +1541,7 @@ static int kd_add_location(struct kd_loc_track *t, struct kmem_cache *s,
 	if (get_track_hash(track) == 0)
 		return -EINVAL;
 
-	age = jiffies - track->when;
+	age = get_track_age(jiffies, track);
 	start = -1;
 	end = t->count;
 
@@ -1938,8 +1950,10 @@ static struct kmem_cache *create_kmalloc_debug_caches(size_t size,
 		return NULL;
 	index = kmalloc_index(size);
 
-	if ((!index) || (index < KMALLOC_SHIFT_LOW) ||
-			(index > KMALLOC_SHIFT_HIGH)) {
+	if (!index || index > KMALLOC_SHIFT_HIGH ||
+	    (index < KMALLOC_SHIFT_LOW &&
+	     !(index == 1 && KMALLOC_MIN_SIZE <= 32) &&
+	     !(index == 2 && KMALLOC_MIN_SIZE <= 64))) {
 		pr_warn("kmalloc debug cache create failed size %lu index %d\n",
 				size, index);
 		return NULL;
@@ -2514,22 +2528,19 @@ static inline int enable_kmalloc_debug(void)
 {
 	int ret;
 
-#ifdef CONFIG_MEMCG_KMEM
-	if (kmalloc_caches[KMALLOC_NORMAL][KMALLOC_SHIFT_LOW]
-			== kmalloc_caches[KMALLOC_CGROUP][KMALLOC_SHIFT_LOW])
-		static_branch_disable(&memcg_kmem_enabled_key);
-#endif
-
 	ret = register_trace_android_vh_save_track_hash(save_track_hash_hook,
 			NULL);
-	if (ret)
-		pr_err("rgister save_track_hash_hook failed, rc:%d\n", ret);
+	if (ret) {
+		pr_err("register save_track_hash_hook failed, rc:%d\n", ret);
+		return ret;
+	}
 
 	ret = register_trace_android_vh_kmalloc_slab(kmalloc_slab_hook, NULL);
 	if (ret) {
 		unregister_trace_android_vh_save_track_hash(save_track_hash_hook,
 				NULL);
-		pr_err("regsiter kmalloc_slab_hook failed, rc:%d\n", ret);
+		tracepoint_synchronize_unregister();
+		pr_err("register kmalloc_slab_hook failed, rc:%d\n", ret);
 	}
 
 	pr_err("enable_kmalloc_debug return %d\n", ret);
@@ -2618,23 +2629,31 @@ static inline void init_kmalloc_debug_caches(unsigned long flags)
 
 			s = create_kmalloc_debug_caches(kmalloc_debug_info[i].size,
 					flags, type);
+			if (!s)
+				break;
+			atomic64_set(&kmalloc_debug_caches[type][i], (unsigned long)s);
 
 			/*
 			 * Caches that are not of the two-to-the-power-of size.
 			 * These have to be created immediately after the
 			 * earlier power of two caches
 			 */
-			if (KMALLOC_MIN_SIZE <= 32 && !kmalloc_caches[type][1] && i == 6)
-				s = create_kmalloc_debug_caches(kmalloc_debug_info[1].size,
-						flags, type);
-			if (KMALLOC_MIN_SIZE <= 64 && !kmalloc_caches[type][2] && i == 7)
-				s = create_kmalloc_debug_caches(kmalloc_debug_info[2].size,
-						flags, type);
+			if (KMALLOC_MIN_SIZE <= 32 &&
+			    !atomic64_read(&kmalloc_debug_caches[type][1]) && i == 6) {
+				struct kmem_cache *s1 = create_kmalloc_debug_caches(
+						kmalloc_debug_info[1].size, flags, type);
 
-			if (!s)
-				break;
+				if (s1)
+					atomic64_set(&kmalloc_debug_caches[type][1], (unsigned long)s1);
+			}
+			if (KMALLOC_MIN_SIZE <= 64 &&
+			    !atomic64_read(&kmalloc_debug_caches[type][2]) && i == 7) {
+				struct kmem_cache *s2 = create_kmalloc_debug_caches(
+						kmalloc_debug_info[2].size, flags, type);
 
-			atomic64_set(&kmalloc_debug_caches[type][i], (unsigned long)s);
+				if (s2)
+					atomic64_set(&kmalloc_debug_caches[type][2], (unsigned long)s2);
+			}
 		}
 	}
 
@@ -2744,8 +2763,10 @@ static int __init memleak_detect_init(void)
 		}
 
 		ret = enable_kmalloc_debug();
-		if (ret)
+		if (ret) {
+			destroy_kmalloc_debug();
 			goto fail_out;
+		}
 	}
 
 	if (vmalloc_debug) {

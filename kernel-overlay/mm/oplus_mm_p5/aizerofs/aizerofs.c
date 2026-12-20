@@ -704,25 +704,32 @@ static struct attribute_group aizerofs_attr_group = {
 #endif /* CONFIG_AIZEROFS_DEBUG_SYS_ABI */
 
 DEFINE_STATIC_KEY_FALSE(aizerofs_enable);
+static DEFINE_MUTEX(aizerofs_enable_lock);
 static bool last_enabled = false;
 static int aizerofs_enabled_store(const char *val,
 		const struct kernel_param *kp)
 {
 	bool now_enabled;
-	int rc = param_set_bool(val, kp);
-	if (rc < 0)
+	int rc;
+
+	mutex_lock(&aizerofs_enable_lock);
+	rc = param_set_bool(val, kp);
+	if (rc < 0) {
+		mutex_unlock(&aizerofs_enable_lock);
 		return rc;
+	}
 
 	now_enabled = enabled;
 	if (last_enabled != now_enabled) {
 		last_enabled = now_enabled;
-		if (enabled) {
+		if (now_enabled) {
 			static_branch_enable(&aizerofs_enable);
 		} else {
 			static_branch_disable(&aizerofs_enable);
 			dmabuf_caches_destroy_all();
 		}
 	}
+	mutex_unlock(&aizerofs_enable_lock);
 
 	return 0;
 }

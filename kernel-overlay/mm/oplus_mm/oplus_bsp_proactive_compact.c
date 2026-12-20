@@ -99,7 +99,7 @@ static int frag_open(struct inode *inode, struct file *file)
 
 static ssize_t frag_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
 {
-	char text[128], *str;
+	char text[128];
 	unsigned long val;
 
 	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) && !uid_eq(current_uid(), KUIDT_INIT(1000)))
@@ -111,22 +111,40 @@ static ssize_t frag_write(struct file *file, const char __user *buf, size_t coun
 	if (memchr(text, '\0', count))
 		return -EINVAL;
 	text[count] = '\0';
-	str = strim(text);
+	{
+		char *cursor = strim(text);
+		char *tok;
+		unsigned int new_order = READ_ONCE(g_compaction_hpage_order);
+		unsigned int new_proact = READ_ONCE(g_compaction_proactiveness);
+		bool matched = false;
 
-	if ((str = strstr(text, "compaction_hpage_order=")) != NULL) {
-		if (kstrtoul(str + strlen("compaction_hpage_order="), 10, &val) ||
-		    val >= NR_PAGE_ORDERS)
+		while ((tok = strsep(&cursor, " \t\n,;")) != NULL) {
+			if (!*tok)
+				continue;
+			if (!strncmp(tok, "compaction_hpage_order=",
+				     strlen("compaction_hpage_order="))) {
+				if (kstrtoul(tok + strlen("compaction_hpage_order="), 10, &val) ||
+				    val >= NR_PAGE_ORDERS)
+					return -EINVAL;
+				new_order = (unsigned int)val;
+				matched = true;
+			} else if (!strncmp(tok, "compaction_proactiveness=",
+					    strlen("compaction_proactiveness="))) {
+				if (kstrtoul(tok + strlen("compaction_proactiveness="), 10, &val) ||
+				    val > 100)
+					return -EINVAL;
+				new_proact = (unsigned int)val;
+				matched = true;
+			} else {
+				return -EINVAL;
+			}
+		}
+		if (!matched)
 			return -EINVAL;
-		WRITE_ONCE(g_compaction_hpage_order, (unsigned int)val);
+		WRITE_ONCE(g_compaction_hpage_order, new_order);
+		WRITE_ONCE(g_compaction_proactiveness, new_proact);
 		return count;
 	}
-	if ((str = strstr(text, "compaction_proactiveness=")) != NULL) {
-		if (kstrtoul(str + strlen("compaction_proactiveness="), 10, &val) || val > 100)
-			return -EINVAL;
-		WRITE_ONCE(g_compaction_proactiveness, (unsigned int)val);
-		return count;
-	}
-	return -EINVAL;
 }
 
 static const struct proc_ops frag_ops = {

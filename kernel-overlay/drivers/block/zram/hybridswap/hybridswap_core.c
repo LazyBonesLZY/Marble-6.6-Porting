@@ -61,6 +61,7 @@ struct memcg_hybs {
 	refcount_t usage;
 	struct rcu_head rcu;
 	struct list_head score_node;
+	bool dead;
 	atomic64_t app_score;
 	atomic_t ub_mem2zram_ratio;
 	atomic_t ub_zram2ufs_ratio;
@@ -232,6 +233,10 @@ static void hybs_score_insert(struct memcg_hybs *h)
 	s64 score = atomic64_read(&h->app_score);
 
 	spin_lock_irqsave(&hybs_score_lock, flags);
+	if (h->dead) {
+		spin_unlock_irqrestore(&hybs_score_lock, flags);
+		return;
+	}
 	list_for_each(pos, &hybs_score_list) {
 		struct memcg_hybs *cur = list_entry(pos, struct memcg_hybs, score_node);
 
@@ -253,6 +258,7 @@ static void hybs_remove_by_id(unsigned int id)
 	if (!h)
 		return;
 	spin_lock_irqsave(&hybs_score_lock, flags);
+	h->dead = true;
 	list_del_init(&h->score_node);
 	spin_unlock_irqrestore(&hybs_score_lock, flags);
 	hybs_put(h);
@@ -261,7 +267,7 @@ static void hybs_remove_by_id(unsigned int id)
 static void vh_memcg_online(void *unused, struct cgroup_subsys_state *css,
 			    struct mem_cgroup *memcg)
 {
-	struct memcg_hybs *h = hybs_ensure(memcg, GFP_NOWAIT | __GFP_NOWARN);
+	struct memcg_hybs *h = hybs_ensure(memcg, __GFP_HIGH | __GFP_NOWARN);
 
 	if (h) {
 		hybs_score_insert(h);
@@ -334,7 +340,7 @@ EXPORT_SYMBOL_GPL(free_zram_is_ok);
 
 int hybridswap_meta_alloc(struct zram *zram, size_t num_pages)
 {
-	u16 *ids;
+	u16 *ids, *old;
 
 	ids = vzalloc(array_size(num_pages, sizeof(*ids)));
 	if (!ids) {
@@ -342,51 +348,76 @@ int hybridswap_meta_alloc(struct zram *zram, size_t num_pages)
 		return -ENOMEM;
 	}
 	mutex_lock(&hybs_zram_lock);
-	vfree(zram->slot_memcg);
-	zram->slot_memcg = ids;
+	old = rcu_replace_pointer(zram->slot_memcg, ids,
+				  lockdep_is_held(&hybs_zram_lock));
 	rcu_assign_pointer(g_hybs_zram, zram);
 	mutex_unlock(&hybs_zram_lock);
+	if (old) {
+		synchronize_rcu();
+		vfree(old);
+	}
 	return 0;
 }
 
 void hybridswap_meta_free(struct zram *zram)
 {
 	bool detached = false;
+	u16 *old;
 
 	mutex_lock(&hybs_zram_lock);
-	vfree(zram->slot_memcg);
-	zram->slot_memcg = NULL;
+	old = rcu_replace_pointer(zram->slot_memcg, NULL,
+				  lockdep_is_held(&hybs_zram_lock));
 	if (rcu_dereference_protected(g_hybs_zram, lockdep_is_held(&hybs_zram_lock)) == zram) {
 		RCU_INIT_POINTER(g_hybs_zram, NULL);
 		detached = true;
 	}
 	mutex_unlock(&hybs_zram_lock);
-	if (detached)
+	if (detached || old)
 		synchronize_rcu();
+	vfree(old);
 }
 
 void hybridswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg)
 {
 	struct memcg_hybs *h;
-	unsigned int id;
+	u16 *slots;
+	unsigned int id, old_id = 0;
 
-	if (!zram || !zram->slot_memcg || !memcg || !atomic_read(&hybs_ready))
+	if (!zram || !memcg || !atomic_read(&hybs_ready))
 		return;
 	if (index >= (zram->disksize >> PAGE_SHIFT))
 		return;
 	id = (unsigned int)READ_ONCE(memcg->id.id);
 	if (!id || id > U16_MAX)
 		return;
-	h = hybs_ensure(memcg, GFP_NOWAIT | __GFP_NOWARN);
+
+	rcu_read_lock();
+	slots = rcu_dereference(zram->slot_memcg);
+	if (!slots) {
+		rcu_read_unlock();
+		return;
+	}
+	h = hybs_ensure(memcg, __GFP_HIGH | __GFP_NOWARN);
 	if (!h) {
+		rcu_read_unlock();
 		hybs_record_err(2, index, (int)id);
 		return;
 	}
-	if (zram->slot_memcg[index])
-		hybridswap_untrack(zram, index);
-	zram->slot_memcg[index] = (u16)id;
+	old_id = READ_ONCE(slots[index]);
+	WRITE_ONCE(slots[index], (u16)id);
+	rcu_read_unlock();
+
+	if (old_id) {
+		struct memcg_hybs *old_h = hybs_get_by_id(old_id);
+
+		if (old_h) {
+			atomic64_dec_if_positive(&old_h->zram_stored_pages);
+			hybs_put(old_h);
+		}
+	} else {
+		atomic64_inc(&hybs_tracked_slots);
+	}
 	atomic64_inc(&h->zram_stored_pages);
-	atomic64_inc(&hybs_tracked_slots);
 	hybs_put(h);
 }
 
@@ -394,15 +425,24 @@ void hybridswap_untrack(struct zram *zram, u32 index)
 {
 	unsigned int id;
 	struct memcg_hybs *h;
+	u16 *slots;
 
-	if (!zram || !zram->slot_memcg)
+	if (!zram)
 		return;
 	if (index >= (zram->disksize >> PAGE_SHIFT))
 		return;
-	id = zram->slot_memcg[index];
+	rcu_read_lock();
+	slots = rcu_dereference(zram->slot_memcg);
+	if (!slots) {
+		rcu_read_unlock();
+		return;
+	}
+	id = READ_ONCE(slots[index]);
+	if (id)
+		WRITE_ONCE(slots[index], 0);
+	rcu_read_unlock();
 	if (!id)
 		return;
-	zram->slot_memcg[index] = 0;
 	h = hybs_get_by_id(id);
 	if (h) {
 		atomic64_dec_if_positive(&h->zram_stored_pages);
@@ -475,7 +515,8 @@ static void vh_slowpath_end(void *unused, gfp_t *gfp_mask, unsigned int order,
 	 * low-memory pressure.
 	 */
 	if (order > 0 || !gfp_mask || !(*gfp_mask & __GFP_KSWAPD_RECLAIM) ||
-	    !gfpflags_allow_blocking(*gfp_mask) || !preemptible())
+	    !gfpflags_allow_blocking(*gfp_mask) || !preemptible() ||
+	    (current->flags & (PF_MEMALLOC | PF_MEMALLOC_NOFS | PF_MEMALLOC_NOIO)))
 		return;
 	if (!free_zram_is_ok() || !hybs_memory_pressure_high())
 		return;
@@ -1105,6 +1146,15 @@ err_h2:
 err_h1:
 	unregister_trace_android_vh_mem_cgroup_css_online(vh_memcg_online, NULL);
 	tracepoint_synchronize_unregister();
+	{
+		unsigned long idx;
+		struct memcg_hybs *h;
+
+		xa_for_each(&hybs_xa, idx, h)
+			hybs_remove_by_id((unsigned int)idx);
+		xa_destroy(&hybs_xa);
+		rcu_barrier();
+	}
 err_kth:
 	kthread_stop(hybs_nodes[0].tsk);
 	hybs_nodes[0].tsk = NULL;

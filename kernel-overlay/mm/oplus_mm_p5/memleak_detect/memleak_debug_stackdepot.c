@@ -10,6 +10,7 @@
 #include <linux/mm.h>
 #include <linux/percpu.h>
 #include <linux/printk.h>
+#include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/stacktrace.h>
 #include <linux/string.h>
@@ -190,52 +191,55 @@ unsigned int ml_depot_fetch_stack(ml_depot_stack_handle_t handle,
 		unsigned long **entries)
 {
 	union ml_handle_parts parts = { .handle = handle };
+	void **slabs;
 	void *slab;
 	size_t offset = parts.offset << STACK_ALLOC_ALIGN;
 	struct ml_stack_record *stack;
+	unsigned int nr = 0;
 
 	*entries = NULL;
-	if (atomic_read(&ml_stack_depot_inited) == 0) {
-		pr_err("ml_stack_depot_inited is not inited\n");
-		return 0;
-	}
-
-	if (parts.slabindex > ml_depot_index) {
-		WARN(1, "slab index %d out of bounds (%d) for stack id %08x\n",
-				parts.slabindex, ml_depot_index, handle);
-		return 0;
-	}
-	slab = ml_stack_slabs[parts.slabindex];
+	rcu_read_lock();
+	if (atomic_read(&ml_stack_depot_inited) == 0)
+		goto out;
+	slabs = READ_ONCE(ml_stack_slabs);
+	if (!slabs || parts.slabindex >= STACK_ALLOC_MAX_SLABS ||
+	    parts.slabindex > READ_ONCE(ml_depot_index) ||
+	    offset + sizeof(*stack) > STACK_ALLOC_SIZE)
+		goto out;
+	slab = smp_load_acquire(&slabs[parts.slabindex]);
 	if (!slab)
-		return 0;
+		goto out;
 	stack = slab + offset;
-
 	*entries = stack->entries;
-	return stack->size;
+	nr = stack->size;
+out:
+	rcu_read_unlock();
+	return nr;
 }
 
 static struct ml_stack_record *ml_depot_find_stack(ml_depot_stack_handle_t handle)
 {
 	union ml_handle_parts parts = { .handle = handle };
+	void **slabs;
 	void *slab;
 	size_t offset = parts.offset << STACK_ALLOC_ALIGN;
-	struct ml_stack_record *stack;
+	struct ml_stack_record *stack = NULL;
 
-	if (atomic_read(&ml_stack_depot_inited) == 0) {
-		pr_err("ml_stack_depot_inited is not inited\n");
-		return NULL;
-	}
-
-	if (parts.slabindex > ml_depot_index) {
-		WARN(1, "slab index %d out of bounds (%d) for stack id %08x\n",
-				parts.slabindex, ml_depot_index, handle);
-		return NULL;
-	}
-	slab = ml_stack_slabs[parts.slabindex];
+	rcu_read_lock();
+	if (atomic_read(&ml_stack_depot_inited) == 0)
+		goto out;
+	slabs = READ_ONCE(ml_stack_slabs);
+	if (!slabs || parts.slabindex >= STACK_ALLOC_MAX_SLABS ||
+	    parts.slabindex > READ_ONCE(ml_depot_index) ||
+	    offset + sizeof(*stack) > STACK_ALLOC_SIZE)
+		goto out;
+	slab = smp_load_acquire(&slabs[parts.slabindex]);
 	if (!slab)
-		return NULL;
-	stack = slab + offset;
-	return (struct ml_stack_record *)stack;
+		goto out;
+	stack = (struct ml_stack_record *)(slab + offset);
+out:
+	rcu_read_unlock();
+	return stack;
 }
 /**
  * stack_depot_save - Save a stack trace from an array
@@ -265,22 +269,35 @@ ml_depot_stack_handle_t ml_depot_save_stack(unsigned long *entries,
 		goto fast_exit;
 
 	hash = ml_hash_stack(entries, nr_entries);
-	bucket = &ml_stack_table[hash & STACK_HASH_MASK];
 
-	/*
-	 * Fast path: look the stack trace up without locking.
-	 * The smp_load_acquire() here pairs with smp_store_release() to
-	 * |bucket| below.
-	 */
-	found = ml_find_stack(smp_load_acquire(bucket), entries,
-			nr_entries, hash);
+	rcu_read_lock();
+	{
+		struct ml_stack_record **tbl = READ_ONCE(ml_stack_table);
+
+		if (atomic_read(&ml_stack_depot_inited) == 0 ||
+		    !tbl || !READ_ONCE(ml_stack_slabs)) {
+			rcu_read_unlock();
+			goto fast_exit;
+		}
+		bucket = &tbl[hash & STACK_HASH_MASK];
+		/*
+		 * Fast path: look the stack trace up without locking.
+		 * The smp_load_acquire() here pairs with smp_store_release() to
+		 * |bucket| below.
+		 */
+		found = ml_find_stack(smp_load_acquire(bucket), entries,
+				nr_entries, hash);
+		if (found)
+			retval = found->handle.handle;
+	}
+	rcu_read_unlock();
 	if (found)
-		goto exit;
+		goto fast_exit;
 
 	/*
 	 * Check if the current or the next stack slab need to be initialized.
-	 * If so, allocate the memory - we won't be able to do that under the
-	 * lock.
+	 * If so, allocate the memory outside RCU read-side and spinlock so
+	 * blocking GFP flags never sleep in atomic context.
 	 *
 	 * The smp_load_acquire() here pairs with smp_store_release() to
 	 * |ml_next_slab_inited| in ml_depot_alloc_stack() and ml_init_stack_slab().
@@ -291,46 +308,55 @@ ml_depot_stack_handle_t ml_depot_save_stack(unsigned long *entries,
 		 * requirements. Keep the flags related to allocation in atomic
 		 * contexts and I/O.
 		 */
+		bool can_block = gfpflags_allow_blocking(alloc_flags);
+
 		alloc_flags &= ~GFP_ZONEMASK;
 		alloc_flags &= (GFP_ATOMIC | GFP_KERNEL);
+		if (!can_block)
+			alloc_flags &= ~__GFP_KSWAPD_RECLAIM;
 		alloc_flags |= __GFP_NOWARN;
 		page = alloc_pages(alloc_flags, STACK_ALLOC_ORDER);
 		if (page)
 			prealloc = page_address(page);
 	}
 
+	rcu_read_lock();
 	spin_lock_irqsave(&ml_depot_lock, flags);
-	found = ml_find_stack(*bucket, entries, nr_entries, hash);
-	if (!found) {
-		struct ml_stack_record *new =
-			ml_depot_alloc_stack(entries, nr_entries,
-					hash, &prealloc, alloc_flags);
-		if (new) {
-			new->next = *bucket;
+	if (atomic_read(&ml_stack_depot_inited) != 0 &&
+	    READ_ONCE(ml_stack_table) && READ_ONCE(ml_stack_slabs)) {
+		bucket = &ml_stack_table[hash & STACK_HASH_MASK];
+		found = ml_find_stack(*bucket, entries, nr_entries, hash);
+		if (!found) {
+			struct ml_stack_record *new =
+				ml_depot_alloc_stack(entries, nr_entries,
+						hash, &prealloc, alloc_flags);
+			if (new) {
+				new->next = *bucket;
+				/*
+				 * This smp_store_release() pairs with
+				 * smp_load_acquire() from |bucket| above.
+				 */
+				smp_store_release(bucket, new);
+				found = new;
+			}
+		} else if (prealloc) {
 			/*
-			 * This smp_store_release() pairs with
-			 * smp_load_acquire() from |bucket| above.
+			 * We didn't need to store this stack trace, but let's keep
+			 * the preallocated memory for the future.
 			 */
-			smp_store_release(bucket, new);
-			found = new;
+			WARN_ON(!ml_init_stack_slab(&prealloc));
 		}
-	} else if (prealloc) {
-		/*
-		 * We didn't need to store this stack trace, but let's keep
-		 * the preallocated memory for the future.
-		 */
-		WARN_ON(!ml_init_stack_slab(&prealloc));
+		if (found)
+			retval = found->handle.handle;
 	}
 	spin_unlock_irqrestore(&ml_depot_lock, flags);
+	rcu_read_unlock();
 
 	if (prealloc) {
 		/* Nobody used this memory, ok to free it. */
 		free_pages((unsigned long)prealloc, STACK_ALLOC_ORDER);
 	}
 
-exit:
-	if (found)
-		retval = found->handle.handle;
 fast_exit:
 	return retval;
 }
@@ -547,8 +573,9 @@ void ml_depot_destory(void)
 	spin_unlock_irqrestore(&ml_depot_lock, flags);
 	mutex_unlock(&ml_depot_init_mutex);
 
-	/* Remove /proc/.../stack_hash before freeing depot memory (and outside mutex). */
+	/* Remove /proc/.../stack_hash and wait for RCU readers before freeing slabs. */
 	proc_remove(ent);
+	synchronize_rcu();
 
 	if (slabs) {
 		for (i = 0; i < STACK_ALLOC_MAX_SLABS; i++) {

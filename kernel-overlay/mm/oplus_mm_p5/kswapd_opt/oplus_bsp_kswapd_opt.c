@@ -24,6 +24,7 @@
 #include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/sched/topology.h>
+#include <linux/sched/task.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
 #include <trace/hooks/mm.h>
@@ -260,10 +261,20 @@ static void apply_kswapd_affinity(bool restore_all)
 	if (cpumask_empty(&mask))
 		return;
 
-	pgdat_kswapd_lock(pgdat);
-	if (pgdat->kswapd)
-		set_cpus_allowed_ptr(pgdat->kswapd, &mask);
-	pgdat_kswapd_unlock(pgdat);
+	{
+		struct task_struct *kswapd;
+
+		pgdat_kswapd_lock(pgdat);
+		kswapd = pgdat->kswapd;
+		if (kswapd)
+			get_task_struct(kswapd);
+		pgdat_kswapd_unlock(pgdat);
+
+		if (kswapd) {
+			set_cpus_allowed_ptr(kswapd, &mask);
+			put_task_struct(kswapd);
+		}
+	}
 }
 
 static int cpu_mode_show(struct seq_file *m, void *v)

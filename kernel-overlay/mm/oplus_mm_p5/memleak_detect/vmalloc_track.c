@@ -157,6 +157,7 @@ static ssize_t vmalloc_debug_enable_write(struct file *file,
 		WRITE_ONCE(vmalloc_debug_enable, 1);
 	} else {
 		WRITE_ONCE(vmalloc_debug_enable, 0);
+		synchronize_rcu();
 		xa_destroy(&vm_stack_xa);
 		atomic_set(&vm_stack_xa_cnt, 0);
 	}

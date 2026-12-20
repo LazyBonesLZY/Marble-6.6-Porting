@@ -485,17 +485,26 @@ static void vh_drain_all_pages_bypass(void *unused, gfp_t gfp_mask,
 				      unsigned long did_some_progress,
 				      bool *bypass)
 {
+	static unsigned long last_pcp_drain_jiffies;
+	unsigned long now = jiffies;
+	unsigned long prev;
+
 	if (*bypass || !READ_ONCE(enable_pcp_opt))
 		return;
 	/*
-	 * Bypass cross-CPU PCP drain only on routine order-0 allocations;
-	 * always allow draining for high-order, CMA, or reserve-level paths.
+	 * Rate-limit cross-CPU PCP drain bypass on order-0 paths that are
+	 * making reclaim progress; never bypass when reclaim made zero progress
+	 * or when the cooldown has expired, preventing premature OOMs.
 	 */
-	if (order == 0 && migratetype != MIGRATE_CMA &&
-	    !(alloc_flags & ALLOC_RESERVES) && !(gfp_mask & __GFP_NOFAIL)) {
+	prev = READ_ONCE(last_pcp_drain_jiffies);
+	if (order == 0 && did_some_progress > 0 &&
+	    migratetype != MIGRATE_CMA &&
+	    !(alloc_flags & ALLOC_RESERVES) && !(gfp_mask & __GFP_NOFAIL) &&
+	    prev && time_before(now, prev + HZ / 10)) {
 		*bypass = true;
 		atomic64_inc(&pcp_drain_bypassed);
 	} else {
+		WRITE_ONCE(last_pcp_drain_jiffies, now ? now : 1UL);
 		atomic64_inc(&pcp_drain_allowed);
 	}
 }

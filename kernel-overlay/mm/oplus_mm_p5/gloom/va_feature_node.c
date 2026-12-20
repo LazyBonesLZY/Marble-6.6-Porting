@@ -186,21 +186,28 @@ static ssize_t proc_va_feature_write(struct file *file, const char __user *buf,
 
 	mm = get_task_mm(current);
 	if (mm) {
-		unsigned long old_mmap_base = mm->mmap_base;
-
 		if (va_metadata_p->va_feature & ANTI_FRAGMENT_AREA) {
+			unsigned long old_mmap_base, new_mmap_base;
 			unsigned long rnd = 0UL;
 
+			if (mmap_write_lock_killable(mm)) {
+				mmput(mm);
+				kfree(va_metadata_p);
+				return -EINTR;
+			}
+			old_mmap_base = mm->mmap_base;
 			get_random_bytes(&rnd, sizeof(rnd));
 			va_metadata_p->va_feature_rnd = (ANTI_FRAGMENT_AREA_BASE_SIZE +
 							(rnd % ANTI_FRAGMENT_AREA_MASK));
 			va_metadata_p->va_feature_rnd &= ANTI_FRAGMENT_AREA_ALIGN;
 
 			special_arch_pick_mmap_layout(mm);
+			new_mmap_base = mm->mmap_base;
+			mmap_write_unlock(mm);
 
 			pr_info("%s (%d): rnd val is 0x%lx, mmap_base 0x%lx -> 0x%lx\n",
 					current->group_leader->comm, current->pid,
-					va_metadata_p->va_feature_rnd, old_mmap_base, mm->mmap_base);
+					va_metadata_p->va_feature_rnd, old_mmap_base, new_mmap_base);
 		}
 		mmput(mm);
 	}

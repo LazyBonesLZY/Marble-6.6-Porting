@@ -126,6 +126,13 @@ static BYTE *dest_non_repeat(
 	const U32 lit_length = (U32)(r - nr0);
 	const U32 nr_mask = mask(nr_log2),
 		r_log2 = TOKEN_BITS_MAX - (off_log2 + nr_log2);
+	const U32 hdr_bytes = (lit_length < nr_mask) ?
+		TOKEN_BYTES_MAX : (TOKEN_BYTES_MAX + size_bytes_count(lit_length - nr_mask));
+	const size_t fast_slop = ((size_t)(lit_length ? lit_length : 1) + NR_COPY_MIN - 1) &
+				 ~(size_t)(NR_COPY_MIN - 1);
+
+	if (unlikely((size_t)(dest_end - dest_at) < (size_t)hdr_bytes + (size_t)lit_length))
+		return NULL;
 	if (likely(lit_length < nr_mask)) {
 		token |= (lit_length << (off_log2 + r_log2));
 		LZ4_memcpy(dest_at, &token, TOKEN_BYTES_MAX);
@@ -135,24 +142,37 @@ static BYTE *dest_non_repeat(
 		token |= (nr_mask << (off_log2 + r_log2));
 		dest_at = dest_token_then_bytes_left(dest_at, token, bytes_left);
 	} /* if (lit_length<nr_mask) */
-	copy_x_while_total(dest_at, nr0, lit_length, NR_COPY_MIN);
+	if (likely((size_t)(dest_end - dest_at) >= fast_slop))
+		copy_x_while_total(dest_at, nr0, lit_length, NR_COPY_MIN);
+	else
+		LZ4_memcpy(dest_at, nr0, lit_length);
 	dest_at += lit_length;
 	return dest_at;
 }
 
 inline static BYTE *dest_r_bytes_left(
 	BYTE *dest_at,
+	BYTE *const dest_end,
 	U32 match_length,
 	const U32 nr_log2,
 	const U32 off_log2)
 {
 	const U32 r_mask = mask(TOKEN_BITS_MAX - (off_log2 + nr_log2));
-	return likely(match_length - REPEAT_MIN < r_mask) ?
-		dest_at : dest_size_bytes(dest_at, match_length - REPEAT_MIN - r_mask);
+	U32 rem;
+
+	if (unlikely(!dest_at))
+		return NULL;
+	if (likely(match_length - REPEAT_MIN < r_mask))
+		return dest_at;
+	rem = match_length - REPEAT_MIN - r_mask;
+	if (unlikely((size_t)(dest_end - dest_at) < (size_t)size_bytes_count(rem)))
+		return NULL;
+	return dest_size_bytes(dest_at, rem);
 }
 
 static BYTE *dest_repeat(
 	BYTE *dest_at,
+	BYTE *const dest_end,
 	U32 token,
 	U32 match_length,
 	const U32 nr_log2,
@@ -160,11 +180,16 @@ static BYTE *dest_repeat(
 {
 	const U32 r_mask = mask(TOKEN_BITS_MAX - (off_log2 + nr_log2));
 	if (likely(match_length - REPEAT_MIN < r_mask)) {
+		if (unlikely((size_t)(dest_end - dest_at) < TOKEN_BYTES_MAX))
+			return NULL;
 		token |= ((match_length - REPEAT_MIN) << off_log2);
 		LZ4_memcpy(dest_at, &token, TOKEN_BYTES_MAX);
 		dest_at += TOKEN_BYTES_MAX;
 	} else {
 		U32 bytes_left = match_length - REPEAT_MIN - r_mask;
+		if (unlikely((size_t)(dest_end - dest_at) <
+			     (size_t)TOKEN_BYTES_MAX + (size_t)size_bytes_count(bytes_left)))
+			return NULL;
 		token |= (r_mask << off_log2);
 		dest_at = dest_token_then_bytes_left(dest_at, token, bytes_left);
 	}
@@ -183,7 +208,7 @@ inline static BYTE *dest_tuple(
 {
 	update_token(match_length, &token, nr_log2, off_log2);
 	dest_at = dest_non_repeat(dest_at, dest_end, token, nr0, r, nr_log2, off_log2);
-	return dest_r_bytes_left(dest_at, match_length, nr_log2, off_log2);
+	return dest_r_bytes_left(dest_at, dest_end, match_length, nr_log2, off_log2);
 }
 
 static const BYTE *repeat_end(
@@ -254,11 +279,13 @@ static int compress_64k(
 		r_end = repeat_end(q, r, source_end_safe, source_end);
 		match_length = (U32)(r_end - r);
 		if (unlikely(nr0 == r))
-			dest_at = dest_repeat(dest_at, token, match_length,
+			dest_at = dest_repeat(dest_at, dest_end, token, match_length,
 					    NR_LOG2, OFF_LOG2);
 		else
 			dest_at = dest_tuple(dest_at, dest_end, token, nr0, r, match_length,
 					    NR_LOG2, OFF_LOG2);
+		if (unlikely(!dest_at))
+			return -1;
 		if (unlikely((r += match_length) > source_end_safe))
 			return dest_tail2(dest_at, dest_end, dest, r, source_end,
 					 NR_LOG2, OFF_LOG2);
@@ -274,8 +301,15 @@ int lz4k_compress(
 	unsigned source_max,
 	unsigned dest_max)
 {
+	if (unlikely(!state || !source || !dest || !source_max || !dest_max ||
+		     source_max > 65535U))
+		return -1;
 	m_set(state, 0, 1U << (HT_LOG2+1));
 	*((BYTE*)dest) = 0;
+	if (unlikely(source_max < NR_COPY_MIN))
+		return dest_tail((BYTE*)dest, (BYTE*)dest + dest_max, (const BYTE*)dest,
+				 (const BYTE*)source, (const BYTE*)source + source_max,
+				 NR_4KB_LOG2, BLOCK_4KB_LOG2);
 	return compress_64k((U16*)state, (const BYTE*)source,
 			(const BYTE*)source + source_max, (BYTE*)dest, (BYTE*)dest + dest_max);
 }

@@ -75,11 +75,21 @@ void pid_va_feature_hash_deinit(void)
 
 void oplus_gloom_va_feature_add_hash(pid_t pid, struct va_metadata *data)
 {
+	struct hlist_head *head;
+	struct va_metadata *cur;
 	unsigned long flags;
 
 	spin_lock_irqsave(&pidhash_lock, flags);
-	hlist_add_head_rcu(&data->pid_chain,
-		&pid_va_feature_hash[pid_va_feature_hashfn(pid, task_active_pid_ns(current))]);
+	head = &pid_va_feature_hash[pid_va_feature_hashfn(pid, task_active_pid_ns(current))];
+	hlist_for_each_entry(cur, head, pid_chain) {
+		if (cur->nr == pid) {
+			hlist_replace_rcu(&cur->pid_chain, &data->pid_chain);
+			spin_unlock_irqrestore(&pidhash_lock, flags);
+			kfree_rcu(cur, rcu);
+			return;
+		}
+	}
+	hlist_add_head_rcu(&data->pid_chain, head);
 	atomic_inc(&gloom_entry_count);
 	spin_unlock_irqrestore(&pidhash_lock, flags);
 }
@@ -101,29 +111,30 @@ struct va_metadata *oplus_gloom_va_feature_search_hash(pid_t pid)
 
 void oplus_gloom_va_feature_delete_hash_and_trigger_event(pid_t pid, struct mm_struct *mm)
 {
-	struct va_metadata *data;
+	struct va_metadata *data, *first_match = NULL;
+	struct hlist_node *tmp;
 	unsigned long flags;
-	int flag = 0;
 
 	if (likely(!atomic_read(&gloom_entry_count)))
 		return;
 	spin_lock_irqsave(&pidhash_lock, flags);
-	hlist_for_each_entry_rcu(data,
+	hlist_for_each_entry_safe(data, tmp,
 			&pid_va_feature_hash[pid_va_feature_hashfn(pid, task_active_pid_ns(current))],
 			pid_chain) {
 		if (data->nr != pid)
 			continue;
 
-		flag = 1;
 		hlist_del_rcu(&data->pid_chain);
 		atomic_dec_if_positive(&gloom_entry_count);
-		break;
+		if (!first_match)
+			first_match = data;
+		else
+			kfree_rcu(data, rcu);
 	}
 	spin_unlock_irqrestore(&pidhash_lock, flags);
 
-	if (1 == flag) {
-		trigger_svm_oom_event(data, mm, false, false);
-		kfree_rcu(data, rcu);
+	if (first_match) {
+		trigger_svm_oom_event(first_match, mm, false, false);
+		kfree_rcu(first_match, rcu);
 	}
-	return;
 }

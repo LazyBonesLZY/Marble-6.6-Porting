@@ -75,7 +75,6 @@ static atomic_long_t ux_alloc_hits = ATOMIC_LONG_INIT(0);
 static atomic_long_t ux_alloc_fails = ATOMIC_LONG_INIT(0);
 static bool ux_pool_enabled;
 static bool fillthread_enabled = true;
-static struct per_cpu_pages __percpu *normal_pcp_base;
 static struct proc_dir_entry *ux_proc_entry;
 
 static bool enable = true;
@@ -334,10 +333,7 @@ static void vh_alloc_pages_reclaim_bypass(void *unused, gfp_t gfp_mask, int orde
 	if (!page)
 		return;
 
-	if (!page_count(page)) {
-		/* Clear __GFP_DIRECT_RECLAIM: vendor hook runs with preemption disabled. */
-		prep_new_page(page, order, gfp_mask & ~__GFP_DIRECT_RECLAIM, ALLOC_WMARK_LOW);
-	} else {
+	{
 		unsigned int nr = 1U << order;
 		unsigned int i;
 
@@ -372,6 +368,9 @@ static void vh_free_unref_page_bypass(void *unused, struct page *page, int order
 		return;
 	if (READ_ONCE(pools[idx]->count[migratetype]) >= READ_ONCE(pools[idx]->high[migratetype]))
 		return;
+	/* Normalize every pooled page to refcount == 1 with valid post_alloc state. */
+	prep_new_page(page, order,
+		      pools[idx]->gfp_mask & ~(__GFP_ZERO | __GFP_DIRECT_RECLAIM), 0);
 	pool_add_page(pools[idx], page, migratetype);
 	*bypass = true;
 }
@@ -420,34 +419,6 @@ static void vh_unreserve_highatomic_bypass(void *unused, bool force, struct zone
 {
 	if (!force && zone->nr_reserved_highatomic <= (SZ_16M >> PAGE_SHIFT))
 		*skip_unreserve = true;
-}
-
-static void vh_rmqueue_bulk_bypass(void *unused, unsigned int order,
-				   struct per_cpu_pages *pcp, int migratetype,
-				   struct list_head *list)
-{
-	struct page *page;
-
-	/*
-	 * Runs under pcp->lock: never wake kthreads inline (lock inversion with
-	 * rq->lock), and restrict to order-0 exact migratetype ZONE_NORMAL pages.
-	 */
-	if (order != 0 || migratetype < 0 || migratetype >= POOL_MT_SIZE ||
-	    !READ_ONCE(ux_pool_enabled))
-		return;
-	if (!normal_pcp_base || pcp != this_cpu_ptr(normal_pcp_base))
-		return;
-	if (!current_is_key_task())
-		return;
-	page = pool_remove_page_ex(pools[0], migratetype, false, true);
-	if (page) {
-		atomic_long_inc(&ux_alloc_hits);
-		set_page_count(page, 0);
-		list_add_tail(&page->pcp_list, list);
-		pcp->count += 1;
-	} else {
-		atomic_long_inc(&ux_alloc_fails);
-	}
 }
 
 static unsigned long ux_total_pool_pages(void)
@@ -560,11 +531,8 @@ static void ux_drain_pools(void)
 		for (j = 0; j < POOL_MT_SIZE; j++) {
 			struct page *page;
 
-			while ((page = pool_remove_page(pools[i], j)) != NULL) {
-				if (!page_count(page))
-					set_page_count(page, 1);
+			while ((page = pool_remove_page(pools[i], j)) != NULL)
 				__free_pages(page, pools[i]->order);
-			}
 		}
 		kfree(pools[i]);
 		pools[i] = NULL;
@@ -574,13 +542,9 @@ static void ux_drain_pools(void)
 static int __init marble_uxmem_init(void)
 {
 	int i, j, ret;
-	pg_data_t *pgdat = NODE_DATA(0);
 
 	if (!enable)
 		return 0;
-
-	if (pgdat && populated_zone(&pgdat->node_zones[ZONE_NORMAL]))
-		normal_pcp_base = pgdat->node_zones[ZONE_NORMAL].per_cpu_pageset;
 
 	for (i = 0; i < NUM_ORDERS; i++) {
 		pools[i] = kzalloc(sizeof(*pools[i]), GFP_KERNEL);
@@ -626,15 +590,12 @@ static int __init marble_uxmem_init(void)
 	ret = register_trace_android_vh_unreserve_highatomic_bypass(vh_unreserve_highatomic_bypass, NULL);
 	if (ret)
 		goto err_h5;
-	ret = register_trace_android_vh_rmqueue_bulk_bypass(vh_rmqueue_bulk_bypass, NULL);
-	if (ret)
-		goto err_h6;
 	ret = register_trace_android_vh_si_meminfo_adjust(vh_si_meminfo_adjust, NULL);
 	if (ret)
-		goto err_h7;
+		goto err_h6;
 	ret = register_trace_android_vh_si_mem_available_adjust(vh_si_mem_available_adjust, NULL);
 	if (ret)
-		goto err_h8;
+		goto err_h7;
 
 	if (oplus_mem_proc_dir) {
 		ux_proc_entry = proc_create("ux_page_pool", 0660, oplus_mem_proc_dir, &ux_proc_ops);
@@ -644,10 +605,8 @@ static int __init marble_uxmem_init(void)
 	wakeup_fillthread();
 	return 0;
 
-err_h8:
-	unregister_trace_android_vh_si_meminfo_adjust(vh_si_meminfo_adjust, NULL);
 err_h7:
-	unregister_trace_android_vh_rmqueue_bulk_bypass(vh_rmqueue_bulk_bypass, NULL);
+	unregister_trace_android_vh_si_meminfo_adjust(vh_si_meminfo_adjust, NULL);
 err_h6:
 	unregister_trace_android_vh_unreserve_highatomic_bypass(vh_unreserve_highatomic_bypass, NULL);
 err_h5:
@@ -680,7 +639,6 @@ static void __exit marble_uxmem_exit(void)
 	WRITE_ONCE(ux_pool_enabled, false);
 	unregister_trace_android_vh_si_mem_available_adjust(vh_si_mem_available_adjust, NULL);
 	unregister_trace_android_vh_si_meminfo_adjust(vh_si_meminfo_adjust, NULL);
-	unregister_trace_android_vh_rmqueue_bulk_bypass(vh_rmqueue_bulk_bypass, NULL);
 	unregister_trace_android_vh_unreserve_highatomic_bypass(vh_unreserve_highatomic_bypass, NULL);
 	unregister_trace_android_vh_should_alloc_pages_retry(vh_should_alloc_pages_retry, NULL);
 	unregister_trace_android_vh_kvmalloc_node_use_vmalloc(vh_kvmalloc_use_vmalloc, NULL);

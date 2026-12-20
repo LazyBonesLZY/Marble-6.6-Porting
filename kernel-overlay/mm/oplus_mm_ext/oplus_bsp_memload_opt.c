@@ -166,6 +166,7 @@ static void page_referenced_look_around(struct page_vma_mapped_walk *pvmw,
 
 	pte = pvmw->pte - (pvmw->address - start) / PAGE_SIZE;
 	arch_enter_lazy_mmu_mode();
+	rcu_read_lock();
 
 	for (i = 0, addr = start; addr != end && i < (int)(look_pages * 2);
 	     i++, addr += PAGE_SIZE) {
@@ -204,6 +205,7 @@ static void page_referenced_look_around(struct page_vma_mapped_walk *pvmw,
 			folio_set_referenced(folio);
 	}
 
+	rcu_read_unlock();
 	arch_leave_lazy_mmu_mode();
 	atomic64_inc(&lookaround_batches);
 }

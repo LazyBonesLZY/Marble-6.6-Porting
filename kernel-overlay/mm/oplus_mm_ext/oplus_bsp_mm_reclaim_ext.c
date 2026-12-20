@@ -353,6 +353,8 @@ static long pr_run_cmd(struct process_reclaim_cmd *cmd, bool is_compat,
 {
 	char cmdline[PR_CMD_LEN];
 	char type_buf[12] = { 0 };
+	const char __user *ucmd_in;
+	void __user *uvec_out;
 	struct iovec *vec;
 	struct task_struct *tsk;
 	size_t vec_bytes;
@@ -364,14 +366,16 @@ static long pr_run_cmd(struct process_reclaim_cmd *cmd, bool is_compat,
 		return -EPERM;
 	if (!READ_ONCE(process_reclaim_enable))
 		return -EPERM;
-	if (!cmd->cnt || !cmd->max_cnt || !cmd->cmd ||
+	ucmd_in = cmd->cmd;
+	uvec_out = cmd->vec;
+	if (!cmd->cnt || !cmd->max_cnt || !ucmd_in ||
 	    cmd->cnt >= PR_CMD_LEN || cmd->max_cnt > UIO_MAXIOV * 2)
 		return -EINVAL;
 	if (check_mul_overflow((size_t)cmd->max_cnt, sizeof(*vec), &vec_bytes))
 		return -EOVERFLOW;
 
 	memset(cmdline, 0, sizeof(cmdline));
-	if (copy_from_user(cmdline, cmd->cmd, cmd->cnt))
+	if (copy_from_user(cmdline, ucmd_in, cmd->cnt))
 		return -EFAULT;
 	cmdline[cmd->cnt] = '\0';
 	if (sscanf(strim(cmdline), "%d %11s", &pid, type_buf) != 2 || pid <= 0)
@@ -405,7 +409,7 @@ static long pr_run_cmd(struct process_reclaim_cmd *cmd, bool is_compat,
 	mutex_unlock(&pr_mutex);
 
 	if (ret > 0) {
-		void __user *uvec = cmd->vec;
+		void __user *uvec = uvec_out;
 
 #ifdef CONFIG_COMPAT
 		if (is_compat) {
@@ -441,7 +445,7 @@ static long pr_run_cmd(struct process_reclaim_cmd *cmd, bool is_compat,
 #ifdef CONFIG_COMPAT
 		if (is_compat) {
 			struct compat_process_reclaim_cmd ccmd = {
-				.vec = ptr_to_compat(cmd->vec),
+				.vec = ptr_to_compat(uvec_out),
 				.cnt = cmd->cnt,
 				.max_cnt = cmd->max_cnt,
 				.readahead = cmd->readahead,
@@ -481,15 +485,25 @@ static long pr_compat_ioctl(struct file *file, unsigned int unused_cmd,
 			    unsigned long arg)
 {
 	struct compat_process_reclaim_cmd ccmd;
-	struct process_reclaim_cmd cmd;
+	struct process_reclaim_cmd cmd = { 0 };
+	compat_uptr_t uptr;
+	u32 cnt, max_cnt;
+	s32 readahead;
+	compat_ulong_t last_addr;
 
 	if (copy_from_user(&ccmd, (void __user *)arg, sizeof(ccmd)))
 		return -EFAULT;
-	cmd.vec = compat_ptr(ccmd.vec);
-	cmd.cnt = ccmd.cnt;
-	cmd.max_cnt = ccmd.max_cnt;
-	cmd.readahead = ccmd.readahead;
-	cmd.last_addr = ccmd.last_addr;
+	uptr = ccmd.vec;
+	cnt = ccmd.cnt;
+	max_cnt = ccmd.max_cnt;
+	readahead = ccmd.readahead;
+	last_addr = ccmd.last_addr;
+
+	cmd.vec = compat_ptr(uptr);
+	cmd.cnt = cnt;
+	cmd.max_cnt = max_cnt;
+	cmd.readahead = readahead;
+	cmd.last_addr = last_addr;
 	return pr_run_cmd(&cmd, true, arg);
 }
 #endif
@@ -780,6 +794,7 @@ static void vh_init_adjust_zone_wmark(void *unused, struct zone *zone,
 		return;
 	delta = efk >> (PAGE_SHIFT - 10);
 	delta = div64_ul(delta * zone_managed_pages(zone), lowmem_pages);
+	delta = min(delta, zone_managed_pages(zone) / 4);
 	zone->_watermark[WMARK_LOW] += delta;
 	zone->_watermark[WMARK_HIGH] += delta;
 }
