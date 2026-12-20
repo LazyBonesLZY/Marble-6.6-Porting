@@ -1673,7 +1673,7 @@ static int __init fb_init(void)
 	};
 	struct proc_dir_entry *entry;
 	unsigned long i;
-	int ret;
+	int ret = -ENOMEM;
 
 	for (i = 0; i < MAX_NUM_FBG_ID; i++)
 		groups[i].period = DEFAULT_PERIOD;
@@ -1705,7 +1705,7 @@ static int __init fb_init(void)
 	return 0;
 fail:
 	fb_cleanup();
-	return -ENOMEM;
+	return ret ? ret : -ENOMEM;
 }
 
 module_init(fb_init);

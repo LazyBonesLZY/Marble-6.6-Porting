@@ -667,7 +667,7 @@ static int __init msa_init(void)
 {
 	struct proc_dir_entry *dir, *audio;
 	unsigned int i;
-	int ret;
+	int ret = -ENOMEM;
 
 	msa_root = proc_mkdir("oplus_scheduler", NULL);
 	if (!msa_root)
@@ -722,7 +722,7 @@ fail_proc:
 	WRITE_ONCE(marble_sa.enabled, 0);
 	proc_remove(msa_root);
 	msa_root = NULL;
-	return -ENOMEM;
+	return ret ? ret : -ENOMEM;
 }
 
 static void __exit msa_exit(void)

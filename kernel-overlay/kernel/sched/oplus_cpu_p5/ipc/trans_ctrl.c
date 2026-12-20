@@ -40,6 +40,7 @@
 #include <linux/sched/clock.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 #include <trace/hooks/binder.h>
 #include <uapi/linux/android/binder.h>
@@ -60,6 +61,7 @@ struct obs_target_state {
 	const struct binder_proc *proc;
 	pid_t pid;
 	pid_t bg_thread_pid;
+	u64 start_time;
 };
 
 struct obs_bg_entry {
@@ -76,6 +78,7 @@ struct obs_proc_entry {
 	const struct binder_proc *proc;
 	pid_t pid;
 	pid_t bg_thread_pid;
+	u64 start_time;
 };
 
 /* Default-safe: contention monitoring starts off; passive O(1) async check on. */
@@ -188,12 +191,13 @@ static bool obs_is_system_server_binder(const struct binder_proc *proc)
 static void obs_proc_track_update_locked(const struct binder_proc *proc,
 					 pid_t pid, pid_t bg_tid)
 {
+	u64 start_time = (proc && proc->tsk) ? proc->tsk->start_time : 0;
 	struct obs_proc_entry *e;
 
 	if (!obs_proc_pool)
 		return;
 	hash_for_each_possible(obs_proc_ht, e, node, (u32)pid) {
-		if (e->used && e->pid == pid) {
+		if (e->used && e->pid == pid && e->start_time == start_time) {
 			e->proc = proc;
 			if (bg_tid)
 				e->bg_thread_pid = bg_tid;
@@ -207,12 +211,19 @@ static void obs_proc_track_update_locked(const struct binder_proc *proc,
 	e->used = true;
 	e->proc = proc;
 	e->pid = pid;
+	e->start_time = start_time;
 	e->bg_thread_pid = bg_tid;
 	hash_add(obs_proc_ht, &e->node, (u32)pid);
 }
 
+static inline u64 obs_proc_start_time(const struct binder_proc *proc)
+{
+	return (proc && proc->tsk) ? proc->tsk->start_time : 0;
+}
+
 static void obs_record_target(const struct binder_proc *proc)
 {
+	u64 start_time = obs_proc_start_time(proc);
 	unsigned long flags;
 	bool updated = false;
 
@@ -220,9 +231,11 @@ static void obs_record_target(const struct binder_proc *proc)
 		return;
 
 	spin_lock_irqsave(&obs_state_lock, flags);
-	if (obs_target.proc != proc || obs_target.pid != proc->pid) {
+	if (obs_target.proc != proc || obs_target.pid != proc->pid ||
+	    obs_target.start_time != start_time) {
 		obs_target.proc = proc;
 		obs_target.pid = proc->pid;
+		obs_target.start_time = start_time;
 		obs_target.bg_thread_pid = 0;
 		obs_proc_track_update_locked(proc, proc->pid, 0);
 		updated = true;
@@ -235,6 +248,7 @@ static void obs_record_target(const struct binder_proc *proc)
 
 static bool obs_proc_matches_target(const struct binder_proc *proc)
 {
+	u64 start_time = obs_proc_start_time(proc);
 	unsigned long flags;
 	bool match;
 
@@ -242,7 +256,8 @@ static bool obs_proc_matches_target(const struct binder_proc *proc)
 		return false;
 
 	spin_lock_irqsave(&obs_state_lock, flags);
-	match = obs_target.proc == proc && obs_target.pid == proc->pid;
+	match = obs_target.proc == proc && obs_target.pid == proc->pid &&
+		obs_target.start_time == start_time;
 	spin_unlock_irqrestore(&obs_state_lock, flags);
 
 	return match && obs_is_system_server_binder(proc);
@@ -251,6 +266,7 @@ static bool obs_proc_matches_target(const struct binder_proc *proc)
 static void obs_maybe_record_bg_thread(const struct binder_proc *proc,
 				       const struct task_struct *task)
 {
+	u64 start_time = obs_proc_start_time(proc);
 	unsigned long flags;
 	pid_t recorded = 0;
 
@@ -259,6 +275,7 @@ static void obs_maybe_record_bg_thread(const struct binder_proc *proc,
 
 	spin_lock_irqsave(&obs_state_lock, flags);
 	if (obs_target.proc == proc && obs_target.pid == proc->pid &&
+	    obs_target.start_time == start_time &&
 	    !obs_target.bg_thread_pid) {
 		obs_target.bg_thread_pid = task->pid;
 		obs_proc_track_update_locked(proc, proc->pid, task->pid);
@@ -447,7 +464,7 @@ static void obs_vh_binder_alloc_new_buf(void *unused, size_t size,
 	if (!READ_ONCE(obs_control_enable))
 		return;
 
-	now = sched_clock();
+	now = ktime_get_mono_fast_ns();
 	last = (u64)atomic64_read(&obs_last_mem_scan_ns);
 	if (now - last < OBS_CHECK_CYCLE_NS)
 		return;

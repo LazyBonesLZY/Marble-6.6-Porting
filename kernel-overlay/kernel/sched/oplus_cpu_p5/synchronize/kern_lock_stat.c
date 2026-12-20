@@ -187,13 +187,26 @@ static inline int lk_task_group(struct task_struct *p)
 bool lk_has_ux_waiter(const void *lock)
 {
 	struct lk_wait_bucket *b = &lk_wait_table[hash_ptr(lock, LK_WAIT_BITS)];
+	u64 now = ktime_get_mono_fast_ns();
 	unsigned long flags;
 	bool found = false;
 	int i;
 
 	raw_spin_lock_irqsave(&b->guard, flags);
 	for (i = 0; i < LK_WAIT_SLOTS; i++) {
-		if (b->slots[i].lock == lock && b->slots[i].ux_or_rt) {
+		struct lk_wait_slot *s = &b->slots[i];
+
+		if (s->lock != lock)
+			continue;
+		if (s->start_ns && now > s->start_ns &&
+		    now - s->start_ns > LK_WAIT_STALE_NS) {
+			s->lock = NULL;
+			s->task = NULL;
+			s->start_ns = 0;
+			s->ux_or_rt = false;
+			continue;
+		}
+		if (s->ux_or_rt) {
 			found = true;
 			break;
 		}

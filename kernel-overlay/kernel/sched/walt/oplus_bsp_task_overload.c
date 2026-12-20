@@ -208,7 +208,7 @@ static int __init marble_ov_init(void)
 {
 	struct proc_dir_entry *parent = marble_sa_proc_root();
 	struct proc_dir_entry *e;
-	int ret;
+	int ret = -ENOMEM;
 
 	ov_dir = proc_mkdir("task_overload", parent);
 	if (!ov_dir)
@@ -237,7 +237,7 @@ static int __init marble_ov_init(void)
 err:
 	proc_remove(ov_dir);
 	ov_dir = NULL;
-	return -ENOMEM;
+	return ret ? ret : -ENOMEM;
 }
 
 static void __exit marble_ov_exit(void)

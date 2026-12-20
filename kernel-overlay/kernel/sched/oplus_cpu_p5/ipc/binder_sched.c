@@ -268,7 +268,7 @@ int obs_ux_flag_set(pid_t pid, int enable)
 {
 	struct task_struct *task;
 	struct obs_ux_entry *e;
-	pid_t tgid;
+	pid_t tgid, gpid;
 	u64 start_time;
 	char comm[TASK_COMM_LEN];
 	unsigned long flags;
@@ -287,13 +287,14 @@ int obs_ux_flag_set(pid_t pid, int enable)
 		rcu_read_unlock();
 		return -ESRCH;
 	}
+	gpid = task_pid_nr(task);
 	tgid = task->tgid;
 	start_time = task->start_time;
 	strscpy(comm, task->comm, sizeof(comm));
 	rcu_read_unlock();
 
 	spin_lock_irqsave(&obs_ux_lock, flags);
-	e = obs_ux_find_locked(pid, 0);
+	e = obs_ux_find_locked(gpid, 0);
 	if (enable == OBS_ASYNC_UX_DISABLE) {
 		if (e)
 			obs_ux_remove_slot_locked(e);
@@ -318,8 +319,8 @@ int obs_ux_flag_set(pid_t pid, int enable)
 			obs_ux_remove_slot_locked(e);
 		}
 		e->used = true;
-		e->pid = pid;
-		hash_add(obs_ux_ht, &e->node, (u32)pid);
+		e->pid = gpid;
+		hash_add(obs_ux_ht, &e->node, (u32)gpid);
 	}
 	e->tgid = tgid;
 	e->start_time = start_time;
@@ -329,13 +330,15 @@ int obs_ux_flag_set(pid_t pid, int enable)
 
 	if (READ_ONCE(obs_sched_debug) & OBS_LOG_SET_ASYNC_UX)
 		pr_info_ratelimited("ux_flag set pid=%d tgid=%d comm=%s enable=%d\n",
-				    pid, tgid, comm, enable);
+				    gpid, tgid, comm, enable);
 	return 0;
 }
 
 int obs_ux_flag_clear(pid_t pid)
 {
 	struct obs_ux_entry *e;
+	struct task_struct *task;
+	pid_t gpid = pid;
 	unsigned long flags;
 
 	if (pid <= 0 || pid > PID_MAX_LIMIT)
@@ -343,8 +346,14 @@ int obs_ux_flag_clear(pid_t pid)
 	if (!obs_ux_pool)
 		return -ENODEV;
 
+	rcu_read_lock();
+	task = find_task_by_vpid(pid);
+	if (task)
+		gpid = task_pid_nr(task);
+	rcu_read_unlock();
+
 	spin_lock_irqsave(&obs_ux_lock, flags);
-	e = obs_ux_find_locked(pid, 0);
+	e = obs_ux_find_locked(gpid, 0);
 	if (e)
 		obs_ux_remove_slot_locked(e);
 	spin_unlock_irqrestore(&obs_ux_lock, flags);
@@ -368,10 +377,22 @@ int obs_ux_flag_get_task(struct task_struct *task)
 	return enable;
 }
 
+struct obs_ux_snap {
+	pid_t pid;
+	pid_t tgid;
+	u64 start_time;
+	int enable;
+	bool dead;
+	int prio;
+	char comm[TASK_COMM_LEN];
+};
+
 void obs_ux_flag_dump_seq(struct seq_file *m)
 {
+	struct obs_ux_snap *snap;
 	unsigned long flags;
-	unsigned int i;
+	unsigned int i, n = 0;
+	bool any_dead = false;
 	int printed = 0;
 
 	if (!obs_ux_pool) {
@@ -379,28 +400,66 @@ void obs_ux_flag_dump_seq(struct seq_file *m)
 		return;
 	}
 
-	rcu_read_lock();
+	snap = kvmalloc_array(OBS_UX_MAX, sizeof(*snap), GFP_KERNEL);
+	if (!snap) {
+		seq_puts(m, "none\n");
+		return;
+	}
+
 	spin_lock_irqsave(&obs_ux_lock, flags);
 	for (i = 0; i < OBS_UX_MAX; i++) {
 		struct obs_ux_entry *e = &obs_ux_pool[i];
-		struct task_struct *t;
-		int prio;
 
 		if (!e->used)
 			continue;
-		t = find_task_by_vpid(e->pid);
-		if (!t || t->start_time != e->start_time) {
-			obs_ux_remove_slot_locked(e);
-			continue;
-		}
-		prio = marble_sa_ux_prio(t);
-		seq_printf(m, "pid=%d tgid=%d comm=%s enable=%d ux_prio=%d\n",
-			   e->pid, e->tgid, t->comm, e->enable, prio);
-		printed++;
+		snap[n].pid = e->pid;
+		snap[n].tgid = e->tgid;
+		snap[n].start_time = e->start_time;
+		snap[n].enable = e->enable;
+		snap[n].dead = false;
+		n++;
 	}
 	spin_unlock_irqrestore(&obs_ux_lock, flags);
+
+	rcu_read_lock();
+	for (i = 0; i < n; i++) {
+		struct task_struct *t =
+			pid_task(find_pid_ns(snap[i].pid, &init_pid_ns), PIDTYPE_PID);
+
+		if (!t || t->start_time != snap[i].start_time) {
+			snap[i].dead = true;
+			any_dead = true;
+			continue;
+		}
+		snap[i].prio = marble_sa_ux_prio(t);
+		strscpy(snap[i].comm, t->comm, sizeof(snap[i].comm));
+	}
 	rcu_read_unlock();
 
+	if (any_dead) {
+		spin_lock_irqsave(&obs_ux_lock, flags);
+		for (i = 0; i < n; i++) {
+			struct obs_ux_entry *e;
+
+			if (!snap[i].dead)
+				continue;
+			e = obs_ux_find_locked(snap[i].pid, snap[i].start_time);
+			if (e)
+				obs_ux_remove_slot_locked(e);
+		}
+		spin_unlock_irqrestore(&obs_ux_lock, flags);
+	}
+
+	for (i = 0; i < n; i++) {
+		if (snap[i].dead)
+			continue;
+		seq_printf(m, "pid=%d tgid=%d comm=%s enable=%d ux_prio=%d\n",
+			   snap[i].pid, snap[i].tgid, snap[i].comm,
+			   snap[i].enable, snap[i].prio);
+		printed++;
+	}
+
+	kvfree(snap);
 	if (!printed)
 		seq_puts(m, "none\n");
 }

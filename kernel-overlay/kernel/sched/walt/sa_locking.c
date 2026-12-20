@@ -70,29 +70,50 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 	if (!owner_pid)
 		return false;
 
-	raw_spin_lock_irqsave(&sa_inh_lock, flags);
-	for (i = 0; i < SA_INH_WAYS; i++) {
-		if (bucket[i].used && bucket[i].lock == lock && bucket[i].type == type) {
+	{
+		struct pid *evict_pid = NULL;
+		u64 evict_start = 0;
+
+		raw_spin_lock_irqsave(&sa_inh_lock, flags);
+		for (i = 0; i < SA_INH_WAYS; i++) {
+			if (bucket[i].used && bucket[i].lock == lock && bucket[i].type == type) {
+				if (bucket[i].owner_pid == owner_pid &&
+				    bucket[i].owner_start == owner->start_time) {
+					raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
+					put_pid(owner_pid);
+					return false;
+				}
+				evict_pid = bucket[i].owner_pid;
+				evict_start = bucket[i].owner_start;
+				free_slot = &bucket[i];
+				break;
+			}
+			if (!free_slot && !bucket[i].used)
+				free_slot = &bucket[i];
+		}
+		if (!free_slot) {
 			raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
 			put_pid(owner_pid);
 			return false;
 		}
-		if (!free_slot && !bucket[i].used)
-			free_slot = &bucket[i];
-	}
-	if (!free_slot) {
-		raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
-		put_pid(owner_pid);
-		return false;
-	}
-	free_slot->used = true;
-	free_slot->lock = lock;
-	free_slot->owner_pid = owner_pid;
-	free_slot->owner_start = owner->start_time;
-	free_slot->type = (u8)type;
-	raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
+		free_slot->used = true;
+		free_slot->lock = lock;
+		free_slot->owner_pid = owner_pid;
+		free_slot->owner_start = owner->start_time;
+		free_slot->type = (u8)type;
+		if (evict_pid) {
+			struct task_struct *old_owner = pid_task(evict_pid, PIDTYPE_PID);
 
-	marble_sa_set_inherit_ux(owner, type, prio, depth);
+			if (old_owner && old_owner->start_time == evict_start)
+				marble_sa_unset_inherit_ux(old_owner, type);
+		}
+		marble_sa_set_inherit_ux(owner, type, prio, depth);
+		raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
+
+		if (evict_pid)
+			put_pid(evict_pid);
+	}
+
 	return true;
 }
 
@@ -106,6 +127,7 @@ static void sa_inh_release(const void *lock, enum msa_inherit_type type,
 	bool found = false;
 	int i;
 
+	rcu_read_lock();
 	raw_spin_lock_irqsave(&sa_inh_lock, flags);
 	for (i = 0; i < SA_INH_WAYS; i++) {
 		if (!bucket[i].used || bucket[i].lock != lock || bucket[i].type != type)
@@ -118,22 +140,22 @@ static void sa_inh_release(const void *lock, enum msa_inherit_type type,
 		found = true;
 		break;
 	}
-	raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
+	if (found && owner_pid) {
+		if (hint_owner && task_pid(hint_owner) == owner_pid &&
+		    hint_owner->start_time == start) {
+			marble_sa_unset_inherit_ux(hint_owner, type);
+		} else {
+			struct task_struct *t = pid_task(owner_pid, PIDTYPE_PID);
 
-	if (!found || !owner_pid)
-		return;
-	if (hint_owner && task_pid(hint_owner) == owner_pid &&
-	    hint_owner->start_time == start) {
-		marble_sa_unset_inherit_ux(hint_owner, type);
-		put_pid(owner_pid);
-		return;
+			if (t && t->start_time == start)
+				marble_sa_unset_inherit_ux(t, type);
+		}
 	}
-	rcu_read_lock();
-	hint_owner = pid_task(owner_pid, PIDTYPE_PID);
-	if (hint_owner && hint_owner->start_time == start)
-		marble_sa_unset_inherit_ux(hint_owner, type);
+	raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
 	rcu_read_unlock();
-	put_pid(owner_pid);
+
+	if (found && owner_pid)
+		put_pid(owner_pid);
 }
 
 static void sa_mutex_wait_start(void *unused, struct mutex *lock)

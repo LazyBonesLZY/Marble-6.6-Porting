@@ -448,7 +448,7 @@ static const struct proc_ops grt_ctrl_ops = {
 int game_rt_task_init(struct proc_dir_entry *root)
 {
 	struct proc_dir_entry *e;
-	int ret;
+	int ret = -ENOMEM;
 
 	rt_num_e = proc_create_data("rt_num", 0660, root, &grt_ops, (void *)GRT_RT_NUM);
 	if (!rt_num_e)
@@ -523,7 +523,7 @@ err_heavy:
 err_rt:
 	proc_remove(rt_num_e);
 	rt_num_e = NULL;
-	return -ENOMEM;
+	return ret ? ret : -ENOMEM;
 }
 
 void game_rt_task_exit(void)

@@ -147,7 +147,9 @@ static void steal_clear_all(void)
 
 		put_pid(id);
 		if (p) {
+			raw_spin_lock_irqsave(&steal_lock, flags);
 			WRITE_ONCE(marble_p1_ext(p)->rwsem_flags, 0);
+			raw_spin_unlock_irqrestore(&steal_lock, flags);
 			put_task_struct(p);
 		}
 	}
@@ -260,8 +262,8 @@ static ssize_t gyr_write(struct file *file, const char __user *buf, size_t count
 		put_pid(id);
 		if (!p)
 			return -ESRCH;
-		WRITE_ONCE(marble_p1_ext(p)->rwsem_flags, enable ? MSA_RWSEM_DIRECT_RSTEAL : 0);
 		raw_spin_lock_irqsave(&steal_lock, flags);
+		WRITE_ONCE(marble_p1_ext(p)->rwsem_flags, enable ? MSA_RWSEM_DIRECT_RSTEAL : 0);
 		for (i = 0; i < steal_nr; i++)
 			if (steal_pids[i] == pid)
 				break;

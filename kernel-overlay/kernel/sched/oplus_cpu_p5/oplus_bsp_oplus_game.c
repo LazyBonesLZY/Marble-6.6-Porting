@@ -112,8 +112,10 @@ static int og_apply_limit_locked(bool is_max, char *text)
 			return -EINVAL;
 		}
 		s = &og_qos[first];
+		down_read(&pol->rwsem);
 		clamped = is_max ? (val ? min(val, pol->cpuinfo.max_freq) : pol->cpuinfo.max_freq)
 				 : min(val, s->max_khz ? min(pol->max, s->max_khz) : pol->max);
+		up_read(&pol->rwsem);
 		if (!s->pol) {
 			s->pol = pol;
 		} else {

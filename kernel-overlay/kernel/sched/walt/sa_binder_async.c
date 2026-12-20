@@ -9,7 +9,9 @@
 #include <linux/atomic.h>
 #include <linux/hash.h>
 #include <linux/marble_sa.h>
+#include <linux/pid.h>
 #include <linux/proc_fs.h>
+#include <linux/sched/task.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/timekeeping.h>
@@ -46,7 +48,7 @@ static struct proc_dir_entry *binder_dir;
 #define SB_ASYNC_WAYS	4
 
 struct sb_async_slot {
-	struct task_struct *task;
+	struct pid *pid;
 	u64 start_time;
 	u64 grant_ns;
 	u8 count;
@@ -56,70 +58,137 @@ struct sb_async_slot {
 static DEFINE_RAW_SPINLOCK(sb_async_lock);
 static struct sb_async_slot sb_async_tbl[1U << SB_ASYNC_BITS][SB_ASYNC_WAYS];
 
+static void sb_async_unset_pid(struct pid *pid, u64 start_time, u8 cnt)
+{
+	struct task_struct *t;
+
+	if (!pid)
+		return;
+	if (cnt) {
+		rcu_read_lock();
+		t = pid_task(pid, PIDTYPE_PID);
+		if (t && t->start_time == start_time) {
+			while (cnt-- > 0)
+				marble_sa_unset_inherit_ux(t, MSA_INH_BINDER_ASYNC);
+		}
+		rcu_read_unlock();
+	}
+	put_pid(pid);
+}
+
 static bool sb_async_grant(struct task_struct *task, u8 prio, u8 depth)
 {
-	struct sb_async_slot *bucket = sb_async_tbl[hash_ptr(task, SB_ASYNC_BITS)];
+	struct pid *tpid;
+	struct sb_async_slot *bucket;
 	struct sb_async_slot *slot = NULL;
 	struct sb_async_slot *stale = NULL;
+	struct pid *evict_pid = NULL;
+	u64 evict_start = 0;
+	u8 evict_cnt = 0;
+	bool keep_ref = false;
 	u64 now = ktime_get_mono_fast_ns();
 	unsigned long flags;
 	int i;
 
+	rcu_read_lock();
+	tpid = get_pid(task_pid(task));
+	rcu_read_unlock();
+	if (!tpid)
+		return false;
+	bucket = sb_async_tbl[hash_ptr(tpid, SB_ASYNC_BITS)];
+
 	raw_spin_lock_irqsave(&sb_async_lock, flags);
 	for (i = 0; i < SB_ASYNC_WAYS; i++) {
-		if (bucket[i].used && bucket[i].task == task &&
+		if (bucket[i].used && bucket[i].pid == tpid &&
 		    bucket[i].start_time == task->start_time) {
 			slot = &bucket[i];
 			break;
 		}
 		if (!slot && !bucket[i].used)
 			slot = &bucket[i];
-		else if (bucket[i].used &&
+		else if (bucket[i].used && now > bucket[i].grant_ns &&
 			 now - bucket[i].grant_ns > 30ULL * NSEC_PER_SEC &&
 			 (!stale || bucket[i].grant_ns < stale->grant_ns))
 			stale = &bucket[i];
 	}
 	if (!slot && stale) {
+		evict_pid = stale->pid;
+		evict_start = stale->start_time;
+		evict_cnt = stale->count;
 		slot = stale;
+		slot->pid = NULL;
 		slot->count = 0;
+		slot->used = false;
 	}
 	if (!slot || slot->count >= 15) {
 		raw_spin_unlock_irqrestore(&sb_async_lock, flags);
+		put_pid(tpid);
 		return false;
 	}
-	slot->used = true;
-	slot->task = task;
+	if (!slot->used) {
+		slot->pid = tpid;
+		slot->used = true;
+		keep_ref = true;
+	}
 	slot->start_time = task->start_time;
 	slot->grant_ns = now;
 	slot->count++;
+	if (evict_pid && evict_cnt) {
+		struct task_struct *old_t;
+
+		rcu_read_lock();
+		old_t = pid_task(evict_pid, PIDTYPE_PID);
+		if (old_t && old_t->start_time == evict_start) {
+			while (evict_cnt-- > 0)
+				marble_sa_unset_inherit_ux(old_t, MSA_INH_BINDER_ASYNC);
+		}
+		rcu_read_unlock();
+	}
 	marble_sa_set_inherit_ux(task, MSA_INH_BINDER_ASYNC, prio, depth);
 	raw_spin_unlock_irqrestore(&sb_async_lock, flags);
+
+	if (!keep_ref)
+		put_pid(tpid);
+	if (evict_pid)
+		put_pid(evict_pid);
 	return true;
 }
 
 static void sb_async_release(struct task_struct *task, bool drain_all)
 {
-	struct sb_async_slot *bucket = sb_async_tbl[hash_ptr(task, SB_ASYNC_BITS)];
+	struct pid *tpid;
+	struct sb_async_slot *bucket;
+	struct pid *rel_pid = NULL;
 	unsigned long flags;
 	u8 to_unset = 0;
 	int i;
 
+	rcu_read_lock();
+	tpid = task_pid(task);
+	if (!tpid) {
+		rcu_read_unlock();
+		return;
+	}
+	bucket = sb_async_tbl[hash_ptr(tpid, SB_ASYNC_BITS)];
+
 	raw_spin_lock_irqsave(&sb_async_lock, flags);
 	for (i = 0; i < SB_ASYNC_WAYS; i++) {
-		if (!bucket[i].used || bucket[i].task != task ||
+		if (!bucket[i].used || bucket[i].pid != tpid ||
 		    bucket[i].start_time != task->start_time)
 			continue;
 		if (drain_all) {
 			to_unset = bucket[i].count;
 			bucket[i].count = 0;
 			bucket[i].used = false;
-			bucket[i].task = NULL;
+			rel_pid = bucket[i].pid;
+			bucket[i].pid = NULL;
 		} else if (bucket[i].count > 0) {
 			to_unset = 1;
 			bucket[i].count--;
 			if (bucket[i].count == 0) {
 				bucket[i].used = false;
-				bucket[i].task = NULL;
+				rel_pid = bucket[i].pid;
+				bucket[i].pid = NULL;
 			}
 		}
 		break;
@@ -127,6 +196,10 @@ static void sb_async_release(struct task_struct *task, bool drain_all)
 	while (to_unset-- > 0)
 		marble_sa_unset_inherit_ux(task, MSA_INH_BINDER_ASYNC);
 	raw_spin_unlock_irqrestore(&sb_async_lock, flags);
+	rcu_read_unlock();
+
+	if (rel_pid)
+		put_pid(rel_pid);
 }
 
 static inline u8 mbux_prio(u64 oem)
@@ -206,22 +279,20 @@ static void sb_binder_special_task(void *unused, struct binder_transaction *t,
 static void sb_binder_set_priority(void *unused, struct binder_transaction *t,
 				   struct task_struct *task)
 {
-	struct task_struct *from;
-	int prio;
-	u8 depth;
+	int prio = -1;
+	u8 depth = MSA_INH_DEPTH_MAX;
 
 	if (!t || !task || !READ_ONCE(marble_sa.enabled) || !READ_ONCE(sync_ux_enable))
 		return;
 	if ((t->flags & TF_ONE_WAY) || (t->android_oem_data1 & MBUX_SYNC_INHERITED))
 		return;
-	if (!t->from || !t->from->task)
-		return;
-	from = t->from->task;
-	prio = marble_sa_ux_prio(from);
-	if (prio < 0)
-		return;
-	depth = marble_sa_inherit_depth(from);
-	if (depth >= MSA_INH_DEPTH_MAX)
+	spin_lock(&t->lock);
+	if (t->from && t->from->task) {
+		prio = marble_sa_ux_prio(t->from->task);
+		depth = marble_sa_inherit_depth(t->from->task);
+	}
+	spin_unlock(&t->lock);
+	if (prio < 0 || depth >= MSA_INH_DEPTH_MAX)
 		return;
 	t->android_oem_data1 |= MBUX_SYNC_INHERITED;
 	marble_sa_set_inherit_ux(task, MSA_INH_BINDER, (u8)prio, depth);
@@ -402,6 +473,8 @@ err_proc:
 
 void sa_binder_async_exit(void)
 {
+	struct sb_async_slot batch[SB_ASYNC_WAYS];
+	unsigned int b, w, n;
 	unsigned long flags;
 
 	proc_remove(binder_dir);
@@ -414,9 +487,19 @@ void sa_binder_async_exit(void)
 	unregister_trace_android_vh_alloc_oem_binder_struct(sb_alloc_oem_binder_struct, NULL);
 	tracepoint_synchronize_unregister();
 
-	raw_spin_lock_irqsave(&sb_async_lock, flags);
-	memset(sb_async_tbl, 0, sizeof(sb_async_tbl));
-	raw_spin_unlock_irqrestore(&sb_async_lock, flags);
+	for (b = 0; b < (1U << SB_ASYNC_BITS); b++) {
+		n = 0;
+		raw_spin_lock_irqsave(&sb_async_lock, flags);
+		for (w = 0; w < SB_ASYNC_WAYS; w++) {
+			if (sb_async_tbl[b][w].used && sb_async_tbl[b][w].pid)
+				batch[n++] = sb_async_tbl[b][w];
+			memset(&sb_async_tbl[b][w], 0, sizeof(sb_async_tbl[b][w]));
+		}
+		raw_spin_unlock_irqrestore(&sb_async_lock, flags);
+
+		while (n-- > 0)
+			sb_async_unset_pid(batch[n].pid, batch[n].start_time, batch[n].count);
+	}
 }
 
 struct proc_dir_entry *marble_sa_binder_proc_dir(void)

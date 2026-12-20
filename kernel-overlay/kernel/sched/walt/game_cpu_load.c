@@ -522,8 +522,8 @@ static long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		hfs_head++;
 		if (hfs_head - hfs_tail > HFS_RING_SIZE)
 			hfs_tail = hfs_head - HFS_RING_SIZE;
+		sysctl_epoll_notify++;
 		raw_spin_unlock_irqrestore(&hfs_lock, flags);
-		WRITE_ONCE(sysctl_epoll_notify, READ_ONCE(sysctl_epoll_notify) + 1);
 		proc_sys_poll_notify(&hfs_poll_notify);
 		if (tmp.mode == HYBRID_FRAME_PRODUCE || tmp.mode == HYBRID_SCHED_FRAME)
 			game_opt_on_external_frame(ktime_get_ns(), tmp.end, false);
@@ -542,7 +542,9 @@ static long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return copy_to_user((void __user *)arg, &tmp, sizeof(tmp)) ? -EFAULT : 0;
 	}
 	if (cmd == CMD_ID_FRAME_HYBRID_WAKE) {
-		WRITE_ONCE(sysctl_epoll_notify, READ_ONCE(sysctl_epoll_notify) + 1);
+		raw_spin_lock_irqsave(&hfs_lock, flags);
+		sysctl_epoll_notify++;
+		raw_spin_unlock_irqrestore(&hfs_lock, flags);
 		proc_sys_poll_notify(&hfs_poll_notify);
 		return 0;
 	}
@@ -672,7 +674,7 @@ static bool gcl_hooks_on;
 int game_cpu_load_init(struct proc_dir_entry *root)
 {
 	struct proc_dir_entry *e;
-	int ret;
+	int ret = -ENOMEM;
 
 	INIT_WORK(&tt_sig_work, tt_sig_work_fn);
 	init_irq_work(&tt_irq_work, tt_irq_fn);
@@ -759,7 +761,7 @@ err:
 	proc_remove(gamt_e);
 	proc_remove(gcl_e);
 	tt_e = tlt_e = hfs_e = chb_dir = gamt_e = gcl_e = NULL;
-	return -ENOMEM;
+	return ret ? ret : -ENOMEM;
 }
 
 void game_cpu_load_exit(void)

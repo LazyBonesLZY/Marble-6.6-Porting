@@ -52,7 +52,7 @@ static s32 arb_clamp_value(struct freq_constraints *qos, enum freq_qos_req_type 
 
 				if (first < NR_CPUS)
 					therm = READ_ONCE(arb_thermal_max[first]);
-				cap = min_t(s32, (s32)pol->cpuinfo.max_freq, therm);
+				cap = min_t(s32, (s32)READ_ONCE(pol->cpuinfo.max_freq), therm);
 				cpufreq_cpu_put(pol);
 				break;
 			}

@@ -689,10 +689,21 @@ EXPORT_SYMBOL_GPL(marble_sa_read_ux_tl);
 
 void marble_sa_reset_ux_tl(void)
 {
-	int cpu;
+	int cpu, i;
 
-	for_each_possible_cpu(cpu)
-		memset(&per_cpu(msa_ux_tl, cpu), 0, sizeof(struct msa_ux_tl_cpu));
+	for_each_possible_cpu(cpu) {
+		struct msa_ux_tl_cpu *tl = &per_cpu(msa_ux_tl, cpu);
+
+		for (i = 0; i < MSA_TL_MAX; i++) {
+			WRITE_ONCE(tl->enqueues[i], 0);
+			WRITE_ONCE(tl->dequeues[i], 0);
+			WRITE_ONCE(tl->ticks[i], 0);
+			WRITE_ONCE(tl->runtime_ns[i], 0);
+			WRITE_ONCE(tl->vruntime_credit_ns[i], 0);
+		}
+		for (i = 0; i < MSA_IM_HIT_MAX; i++)
+			WRITE_ONCE(tl->im_hits[i], 0);
+	}
 }
 EXPORT_SYMBOL_GPL(marble_sa_reset_ux_tl);
 
