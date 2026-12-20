@@ -58,7 +58,7 @@ static void game_stop(void)
 static void game_expire(struct work_struct *work)
 {
 	mutex_lock(&game_lock);
-	if (active && ktime_get_ns() >= until)
+	if (ready && active && ktime_get_ns() >= until)
 		game_stop();
 	mutex_unlock(&game_lock);
 }
@@ -333,17 +333,18 @@ static void game_cleanup(void)
 	mutex_lock(&game_lock);
 	ready = false;
 	mutex_unlock(&game_lock);
+	proc_remove(root);
+	root = NULL;
+	cancel_delayed_work_sync(&expiry);
+	mutex_lock(&game_lock);
+	game_bind(0, false);
+	mutex_unlock(&game_lock);
+	cancel_delayed_work_sync(&expiry);
 	game_frame_detect_exit();
 	game_yield_rwsem_exit();
 	game_cpu_load_exit();
 	game_rt_task_exit();
 	marble_game_qos_exit();
-	proc_remove(root);
-	root = NULL;
-	mutex_lock(&game_lock);
-	game_bind(0, false);
-	mutex_unlock(&game_lock);
-	cancel_delayed_work_sync(&expiry);
 }
 
 static int __init game_init(void)

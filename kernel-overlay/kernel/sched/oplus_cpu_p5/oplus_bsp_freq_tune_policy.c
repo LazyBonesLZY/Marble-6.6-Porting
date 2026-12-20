@@ -34,6 +34,28 @@ static bool ftp_privileged(void)
 	       uid_eq(current_uid(), KUIDT_INIT(1000));
 }
 
+static bool ftp_has_opp(unsigned int cpu, unsigned long freq)
+{
+	struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
+	struct cpufreq_frequency_table *pos;
+	bool found = false;
+
+	if (!pol)
+		return false;
+	down_read(&pol->rwsem);
+	if (pol->freq_table_sorted != CPUFREQ_TABLE_UNSORTED && pol->freq_table) {
+		cpufreq_for_each_valid_entry(pos, pol->freq_table) {
+			if (pos->frequency == freq) {
+				found = true;
+				break;
+			}
+		}
+	}
+	up_read(&pol->rwsem);
+	cpufreq_cpu_put(pol);
+	return found;
+}
+
 static int ftp_set_inefficient(unsigned int cpu, unsigned long freq, bool *we_set)
 {
 	struct cpufreq_policy *pol = cpufreq_cpu_get(cpu);
@@ -141,6 +163,15 @@ static ssize_t ftp_write(struct file *file, const char __user *buf,
 		staged[n].freq = freq;
 		n++;
 	}
+
+	if (!n)
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		if (ftp_has_opp(staged[i].cpu, staged[i].freq))
+			break;
+	}
+	if (i == n)
+		return -EINVAL;
 
 	mutex_lock(&ftp_lock);
 	ftp_clear_all_locked();

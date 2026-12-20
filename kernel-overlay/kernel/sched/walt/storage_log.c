@@ -267,11 +267,20 @@ err_mem:
 
 static void __exit storage_exit(void)
 {
+	unsigned long flags;
+	char *buf;
+
 	unregister_trace_block_rq_complete(record_io, NULL);
 	tracepoint_synchronize_unregister();
 	proc_remove(storage_dir);
-	vfree(sbuf_mem);
+	spin_lock_irqsave(&sbuf_lock, flags);
+	buf = sbuf_mem;
 	sbuf_mem = NULL;
+	sbuf_head = 0;
+	sbuf_tail = 0;
+	sbuf_used = 0;
+	spin_unlock_irqrestore(&sbuf_lock, flags);
+	vfree(buf);
 }
 
 module_init(storage_init);

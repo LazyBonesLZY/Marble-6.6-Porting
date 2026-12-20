@@ -1639,11 +1639,19 @@ static const struct proc_ops fb_config_ops = {
 };
 
 static struct proc_dir_entry *fb_dir;
+static bool fbg_freq_ready;
+static bool fbg_sysctl_ready;
 
 static void fb_cleanup(void)
 {
-	fbg_sysctl_exit();
-	fbg_freq_exit();
+	if (fbg_sysctl_ready) {
+		fbg_sysctl_exit();
+		fbg_sysctl_ready = false;
+	}
+	if (fbg_freq_ready) {
+		fbg_freq_exit();
+		fbg_freq_ready = false;
+	}
 	cfbt_cx_stop_locked();
 	marble_sa_clear_all_pref_cluster();
 	proc_remove(fb_dir);
@@ -1675,6 +1683,7 @@ static int __init fb_init(void)
 	unsigned long i;
 	int ret = -ENOMEM;
 
+	stopping = false;
 	for (i = 0; i < MAX_NUM_FBG_ID; i++)
 		groups[i].period = DEFAULT_PERIOD;
 	hrtimer_init(&fb_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
@@ -1699,9 +1708,11 @@ static int __init fb_init(void)
 	ret = fbg_freq_init(fb_dir);
 	if (ret)
 		goto fail;
+	fbg_freq_ready = true;
 	ret = fbg_sysctl_init();
 	if (ret)
 		goto fail;
+	fbg_sysctl_ready = true;
 	return 0;
 fail:
 	fb_cleanup();

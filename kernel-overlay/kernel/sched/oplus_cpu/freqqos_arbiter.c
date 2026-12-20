@@ -36,9 +36,12 @@ enum arb_node {
 static s32 arb_clamp_value(struct freq_constraints *qos, enum freq_qos_req_type type,
 			   s32 value)
 {
-	unsigned int cpu;
+	unsigned int cpu, c;
 	s32 therm = FREQ_QOS_MAX_DEFAULT_VALUE;
+	s32 user_max = FREQ_QOS_MAX_DEFAULT_VALUE;
+	s32 user_min = 0;
 	s32 cap = FREQ_QOS_MAX_DEFAULT_VALUE;
+	s32 floor = 0;
 	s32 out = value;
 
 	if (qos) {
@@ -48,11 +51,15 @@ static s32 arb_clamp_value(struct freq_constraints *qos, enum freq_qos_req_type 
 			if (!pol)
 				continue;
 			if (&pol->constraints == qos) {
-				unsigned int first = cpumask_first(pol->related_cpus);
-
-				if (first < NR_CPUS)
-					therm = READ_ONCE(arb_thermal_max[first]);
-				cap = min_t(s32, (s32)READ_ONCE(pol->cpuinfo.max_freq), therm);
+				for_each_cpu(c, pol->related_cpus) {
+					if (c >= NR_CPUS)
+						continue;
+					therm = min(therm, READ_ONCE(arb_thermal_max[c]));
+					user_max = min(user_max, READ_ONCE(arb_max_freq[c]));
+					user_min = max(user_min, READ_ONCE(arb_min_freq[c]));
+				}
+				cap = min3((s32)READ_ONCE(pol->cpuinfo.max_freq), therm, user_max);
+				floor = min_t(s32, max_t(s32, 0, user_min), cap);
 				cpufreq_cpu_put(pol);
 				break;
 			}
@@ -69,6 +76,11 @@ static s32 arb_clamp_value(struct freq_constraints *qos, enum freq_qos_req_type 
 	} else {
 		if (value < 0 && value != PM_QOS_DEFAULT_VALUE)
 			out = 0;
+		if (floor > 0 && (out == PM_QOS_DEFAULT_VALUE || out < floor)) {
+			if (out != PM_QOS_DEFAULT_VALUE)
+				atomic64_inc(&arb_clamp_cnt);
+			out = floor;
+		}
 		if (out != PM_QOS_DEFAULT_VALUE && out > cap) {
 			atomic64_inc(&arb_clamp_cnt);
 			out = cap;
@@ -214,14 +226,17 @@ static ssize_t arb_write(struct file *f, const char __user *buf, size_t n, loff_
 			mutex_unlock(&arb_lock);
 			return -EINVAL;
 		}
-		if (node == ARB_THERMAL_MAX)
+		if (node == ARB_THERMAL_MAX) {
 			arb_thermal_max[cpu] = val ? (s32)val : FREQ_QOS_MAX_DEFAULT_VALUE;
-		else if (node == ARB_MAX)
+			arb_max_freq[cpu] = min_t(s32, arb_max_freq[cpu], arb_thermal_max[cpu]);
+			arb_min_freq[cpu] = min_t(s32, arb_min_freq[cpu], arb_thermal_max[cpu]);
+		} else if (node == ARB_MAX) {
 			/* Never let userspace max exceed configured thermal ceiling. */
 			arb_max_freq[cpu] = min_t(s32, val ? (s32)val : FREQ_QOS_MAX_DEFAULT_VALUE,
 						  arb_thermal_max[cpu]);
-		else
+		} else {
 			arb_min_freq[cpu] = min_t(s32, (s32)val, arb_thermal_max[cpu]);
+		}
 	}
 	mutex_unlock(&arb_lock);
 	return n;

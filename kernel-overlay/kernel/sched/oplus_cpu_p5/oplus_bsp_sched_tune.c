@@ -20,7 +20,6 @@
 
 struct stune_cpu_state {
 	int runnable_cnt;
-	int boost_sum;
 	u64 enqueues;
 	u64 dequeues;
 };
@@ -56,9 +55,8 @@ static void stune_on_enqueue(struct task_struct *p, int cpu)
 		return;
 	boost = READ_ONCE(stune_global_boost);
 	st = &per_cpu(stune_cpu, cpu);
-	st->runnable_cnt++;
-	st->boost_sum += boost;
-	st->enqueues++;
+	WRITE_ONCE(st->runnable_cnt, READ_ONCE(st->runnable_cnt) + 1);
+	WRITE_ONCE(st->enqueues, READ_ONCE(st->enqueues) + 1);
 	if (boost) {
 		unsigned long flags;
 		struct stune_task_slot *slot = &stune_task_map[hash_32((u32)p->pid, 8)];
@@ -80,17 +78,14 @@ static void stune_on_dequeue(struct task_struct *p, int cpu)
 	struct stune_cpu_state *st;
 	unsigned long flags;
 	struct stune_task_slot *slot;
-	int boost = 0;
+	int cnt;
 
 	if (!p || cpu < 0 || cpu >= nr_cpu_ids)
-		return;
-	if (!READ_ONCE(stune_enable) && !atomic_read(&stune_map_used))
 		return;
 	if (atomic_read(&stune_map_used)) {
 		slot = &stune_task_map[hash_32((u32)p->pid, 8)];
 		raw_spin_lock_irqsave(&stune_map_lock, flags);
 		if (slot->used && slot->pid == p->pid) {
-			boost = slot->boost;
 			slot->used = false;
 			atomic_add_unless(&stune_map_used, -1, 0);
 		}
@@ -99,10 +94,10 @@ static void stune_on_dequeue(struct task_struct *p, int cpu)
 	if (!READ_ONCE(stune_enable))
 		return;
 	st = &per_cpu(stune_cpu, cpu);
-	if (st->runnable_cnt > 0)
-		st->runnable_cnt--;
-	st->boost_sum = max(0, st->boost_sum - boost);
-	st->dequeues++;
+	cnt = READ_ONCE(st->runnable_cnt);
+	if (cnt > 0)
+		WRITE_ONCE(st->runnable_cnt, cnt - 1);
+	WRITE_ONCE(st->dequeues, READ_ONCE(st->dequeues) + 1);
 }
 
 static const struct marble_stune_ops marble_stune_hooks = {
@@ -191,10 +186,15 @@ static ssize_t stune_write(struct file *f, const char __user *buf, size_t n, lof
 			return -EINVAL;
 		WRITE_ONCE(stune_enable, (unsigned int)val);
 		if (!val) {
+			int cpu;
+
+			synchronize_rcu();
 			raw_spin_lock_irqsave(&stune_map_lock, flags);
 			memset(stune_task_map, 0, sizeof(stune_task_map));
 			atomic_set(&stune_map_used, 0);
 			raw_spin_unlock_irqrestore(&stune_map_lock, flags);
+			for_each_possible_cpu(cpu)
+				WRITE_ONCE(per_cpu(stune_cpu, cpu).runnable_cnt, 0);
 		}
 	} else {
 		if (val < -100 || val > 100)
