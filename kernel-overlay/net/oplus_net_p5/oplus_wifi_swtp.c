@@ -105,6 +105,8 @@ static irqreturn_t swtp_irq_handler(int irq, void *data)
 	struct swtp_state *swtp = data;
 	unsigned long flags;
 	u32 mode = SWTP_DO_TX_POWER;
+	u32 new_type;
+	int target_irq;
 	int i;
 
 	spin_lock_irqsave(&swtp->lock, flags);
@@ -119,7 +121,8 @@ static irqreturn_t swtp_irq_handler(int irq, void *data)
 
 	swtp->eint_type[i] = (swtp->eint_type[i] == IRQ_TYPE_LEVEL_LOW) ?
 			     IRQ_TYPE_LEVEL_HIGH : IRQ_TYPE_LEVEL_LOW;
-	irq_set_irq_type(swtp->irq[i], swtp->eint_type[i]);
+	new_type = swtp->eint_type[i];
+	target_irq = swtp->irq[i];
 	swtp->pin_state[i] = (swtp->pin_state[i] == SWTP_EINT_PIN_PLUG_IN) ?
 			     SWTP_EINT_PIN_PLUG_OUT : SWTP_EINT_PIN_PLUG_IN;
 
@@ -131,6 +134,8 @@ static irqreturn_t swtp_irq_handler(int irq, void *data)
 	}
 	WRITE_ONCE(swtp->tx_power_mode, mode);
 	spin_unlock_irqrestore(&swtp->lock, flags);
+
+	irq_set_irq_type(target_irq, new_type);
 
 	if (!READ_ONCE(swtp->unloading))
 		schedule_work(&swtp->notify_work);
@@ -213,8 +218,9 @@ static void swtp_probe_dt(void)
 			continue;
 		g_swtp.gpio[i] = gpio;
 		g_swtp.eint_type[i] = ints[1] ? ints[1] : IRQ_TYPE_LEVEL_LOW;
-		ret = request_irq(irq, swtp_irq_handler, IRQF_TRIGGER_NONE,
-				  swtp_irq_names[i], &g_swtp);
+		ret = request_threaded_irq(irq, NULL, swtp_irq_handler,
+					   IRQF_ONESHOT | IRQF_TRIGGER_NONE,
+					   swtp_irq_names[i], &g_swtp);
 		if (!ret) {
 			g_swtp.irq[i] = irq;
 			g_swtp.dt_bound = true;

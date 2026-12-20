@@ -317,13 +317,14 @@ static unsigned int oplus_rx_thread_info_output_hook(void *priv, struct sk_buff 
 		return NF_ACCEPT;
 
 	if (!READ_ONCE(s_last_tgid) && !READ_ONCE(s_last_pid)) {
-		info_msg.uid = (u32)READ_ONCE(s_game_uid);
-		info_msg.tgid = (u32)current->tgid;
-		info_msg.pid = (u32)current->pid;
-		WRITE_ONCE(s_last_tgid, current->tgid);
-		WRITE_ONCE(s_last_pid, current->pid);
-		oplus_game_first_send_netlink_msg(OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
-						  &info_msg, sizeof(info_msg));
+		if (cmpxchg(&s_last_tgid, 0, current->tgid) == 0) {
+			WRITE_ONCE(s_last_pid, current->pid);
+			info_msg.uid = (u32)READ_ONCE(s_game_uid);
+			info_msg.tgid = (u32)current->tgid;
+			info_msg.pid = (u32)current->pid;
+			oplus_game_first_send_netlink_msg(OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
+							  &info_msg, sizeof(info_msg));
+		}
 	} else if (READ_ONCE(s_last_tgid) != current->tgid ||
 		   READ_ONCE(s_last_pid) != current->pid) {
 		WRITE_ONCE(s_last_tgid, current->tgid);

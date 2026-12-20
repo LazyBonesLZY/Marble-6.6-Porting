@@ -42,8 +42,12 @@ static int wonder_netdev_event(struct notifier_block *nb, unsigned long event, v
 	switch (event) {
 	case NETDEV_DOWN:
 		wonder_info("Physical device %s is down. Triggering recovery.\n", dev->name);
-		if (wonder->vdev)
-			netif_stop_queue(wonder->vdev);
+		{
+			struct net_device *vdev = READ_ONCE(wonder->vdev);
+
+			if (vdev)
+				netif_stop_queue(vdev);
+		}
 		schedule_work(&wonder->pdev_down_work);
 		break;
 	default:

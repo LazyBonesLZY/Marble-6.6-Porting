@@ -624,6 +624,10 @@ static void dpi_handle_match(struct sk_buff *skb, int dir)
 				if (!add_socket_to_tree(sn, now)) {
 					update_socket_stats(skb, dir, sn, now);
 					notify_dpi_event_locked(existing, 1);
+				} else {
+					hash_del(&sn->list_node);
+					s_socket_count--;
+					kfree(sn);
 				}
 				spin_unlock_bh(&s_dpi_lock);
 				return;
@@ -643,10 +647,14 @@ static void dpi_handle_match(struct sk_buff *skb, int dir)
 		if (!add_socket_to_tree(sn, now)) {
 			update_socket_stats(skb, dir, sn, now);
 			notify_dpi_event_locked(sn->data.dpi_result, 1);
-		}
 #ifdef CONFIG_ANDROID_VENDOR_OEM_DATA
-		WRITE_ONCE(sk->android_oem_data1, sn->data.dpi_result);
+			WRITE_ONCE(sk->android_oem_data1, sn->data.dpi_result);
 #endif
+		} else {
+			hash_del(&sn->list_node);
+			s_socket_count--;
+			kfree(sn);
+		}
 	}
 	spin_unlock_bh(&s_dpi_lock);
 }
@@ -990,10 +998,13 @@ int oplus_dpi_module_init(void)
 	int ret;
 
 	WRITE_ONCE(s_dpi_unloading, false);
+	timer_setup(&s_timeout_timer, dpi_timeout_cb, TIMER_DEFERRABLE);
 	s_dpi_sysctl_hdr = register_net_sysctl(&init_net, "net/oplus_dpi",
 					       dpi_sysctl_table);
-	if (!s_dpi_sysctl_hdr)
+	if (!s_dpi_sysctl_hdr) {
+		timer_delete_sync(&s_timeout_timer);
 		return -ENOMEM;
+	}
 
 	ret = nf_register_net_hooks(&init_net, dpi_nf_ops,
 				    ARRAY_SIZE(dpi_nf_ops));
@@ -1017,7 +1028,6 @@ int oplus_dpi_module_init(void)
 	if (ret)
 		goto err_r3;
 
-	timer_setup(&s_timeout_timer, dpi_timeout_cb, TIMER_DEFERRABLE);
 	return 0;
 
 err_r3:
@@ -1032,6 +1042,7 @@ err_nf:
 err_sysctl:
 	unregister_net_sysctl_table(s_dpi_sysctl_hdr);
 	s_dpi_sysctl_hdr = NULL;
+	timer_delete_sync(&s_timeout_timer);
 	return ret;
 }
 

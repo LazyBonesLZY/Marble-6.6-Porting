@@ -46,6 +46,7 @@ struct wonder_data {
 	unsigned int config_filters;
 	bool tx_stop;
 	bool hw_registered;
+	bool rx_handler_registered;
 	struct wondertap_data wondertap_data;
 	struct work_struct pdev_down_work;
 	struct notifier_block netdev_notifier;

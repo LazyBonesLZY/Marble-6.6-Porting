@@ -389,6 +389,8 @@ static int log_stream_match(struct sk_buff *skb, int dir,
 
 	if (skb->protocol != htons(ETH_P_IP))
 		goto out_app;
+	if (skb_network_offset(skb) < 0)
+		goto out_app;
 	iph = skb_header_pointer(skb, skb_network_offset(skb),
 				 sizeof(iph_buf), &iph_buf);
 	if (!iph || iph->protocol != IPPROTO_TCP)

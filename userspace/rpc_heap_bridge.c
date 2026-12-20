@@ -13,7 +13,7 @@ int DmabufSetName(void *allocator, unsigned int fd, const char *name) {
     char truncated[32];
     unsigned int n = 0;
     int result;
-    if (!allocator) return -22;
+    if (!allocator || !name) return -22;
     while (n < 31 && name[n]) {
         truncated[n] = name[n];
         ++n;

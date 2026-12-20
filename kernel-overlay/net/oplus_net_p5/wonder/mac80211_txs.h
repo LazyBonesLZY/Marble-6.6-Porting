@@ -8,9 +8,11 @@
 #ifndef __WONDER_MAC80211_TXS_H__
 #define __WONDER_MAC80211_TXS_H__
 
+#include <linux/spinlock.h>
 #include <net/mac80211.h>
 
 struct txs_queue {
+	spinlock_t lock;
 	struct ieee80211_tx_status *base;
 	struct ieee80211_tx_info *tx_info;
 	u32 len;

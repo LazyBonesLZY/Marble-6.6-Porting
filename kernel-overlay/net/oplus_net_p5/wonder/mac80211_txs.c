@@ -157,18 +157,21 @@ int wonder_txs_queue_init(void)
 	struct txs_queue *ts = get_txs_queue();
 
 #define DEFAULT_TX_STATUS_LEN 1024
+	spin_lock_init(&ts->lock);
 	ts->len = DEFAULT_TX_STATUS_LEN;
 	ts->read = 0;
 	ts->write = 0;
 	ts->desc_sz = sizeof(struct ieee80211_tx_status);
 	ts->base = vzalloc(ts->desc_sz * ts->len);
 	if (!ts->base) {
+		ts->len = 0;
 		return -ENOMEM;
 	}
 	ts->tx_info = vzalloc(sizeof(struct ieee80211_tx_info) * ts->len);
 	if (!ts->tx_info) {
 		vfree(ts->base);
-		memset(ts, 0, sizeof(*ts));
+		ts->base = NULL;
+		ts->len = 0;
 		return -ENOMEM;
 	}
 	for (i = 0; i < ts->len; i++) {
@@ -183,13 +186,21 @@ int wonder_txs_queue_init(void)
 void wonder_txs_queue_exit(void)
 {
 	struct txs_queue *ts = get_txs_queue();
-	if (ts->base) {
-		vfree(ts->base);
-	}
-	if (ts->tx_info) {
-		vfree(ts->tx_info);
-	}
-	memset(ts, 0, sizeof(*ts));
+	struct ieee80211_tx_status *base;
+	struct ieee80211_tx_info *tx_info;
+
+	spin_lock_bh(&ts->lock);
+	base = ts->base;
+	tx_info = ts->tx_info;
+	ts->base = NULL;
+	ts->tx_info = NULL;
+	ts->len = 0;
+	ts->read = 0;
+	ts->write = 0;
+	spin_unlock_bh(&ts->lock);
+
+	vfree(base);
+	vfree(tx_info);
 }
 
 /**
@@ -205,15 +216,26 @@ void wonder_txs_queue_exit(void)
 int wonder_txs_enqueue(struct ieee80211_sta *sta, struct sk_buff *skb)
 {
 	struct txs_queue *ts = get_txs_queue();
-	struct ieee80211_tx_status *status = wonder_txs_get_status(ts);
-	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-	struct ieee80211_tx_rate *rate = &info->control.rates[0];
+	struct ieee80211_tx_status *status;
+	struct ieee80211_tx_info *skb_info = IEEE80211_SKB_CB(skb);
+	struct ieee80211_tx_rate *rate = &skb_info->control.rates[0];
+	struct ieee80211_tx_info *info;
+	s8 rate_idx = rate->idx;
+	u16 rate_flags = rate->flags;
 
+	spin_lock_bh(&ts->lock);
+	if (!ts->base || !ts->tx_info || !ts->len) {
+		spin_unlock_bh(&ts->lock);
+		return -ENOBUFS;
+	}
+	status = wonder_txs_get_status(ts);
 	if (status == NULL) {
+		spin_unlock_bh(&ts->lock);
 		return -ENOBUFS;
 	}
 	/* assign tx_info */
 	info = status->info;
+	memset(info, 0, sizeof(*info));
 	info->flags = IEEE80211_TX_STAT_ACK;
 	info->status.ack_signal = -30;
 	info->status.ampdu_len = 1;
@@ -221,10 +243,11 @@ int wonder_txs_enqueue(struct ieee80211_sta *sta, struct sk_buff *skb)
 	info->status.flags |=
 			IEEE80211_TX_STATUS_ACK_SIGNAL_VALID;
 	info->status.rates[0].count = 1;
-	info->status.rates[0].idx = rate->idx;
-	info->status.rates[0].flags = rate->flags;
+	info->status.rates[0].idx = rate_idx;
+	info->status.rates[0].flags = rate_flags;
 	/* Assign tx_status */
 	status->sta = sta;
+	spin_unlock_bh(&ts->lock);
 	return 0;
 }
 
@@ -239,19 +262,30 @@ int wonder_txs_enqueue(struct ieee80211_sta *sta, struct sk_buff *skb)
 int wonder_txs_dequeue(struct ieee80211_hw *hw)
 {
 	struct txs_queue *ts = get_txs_queue();
-	struct ieee80211_tx_status *status;
-	int cnt = queue_get_read_count(ts);
-	int i;
+	int processed = 0;
 
-	if (!cnt) {
-		return 0;
-	}
-	for (i = 0 ; i < cnt; i++) {
-		status = (struct ieee80211_tx_status *)queue_get_read_base(ts);
-		ieee80211_tx_status_ext(hw, status);
+	for (;;) {
+		struct ieee80211_tx_status local_status;
+		struct ieee80211_tx_info local_info;
+		struct ieee80211_tx_status *slot;
+
+		spin_lock_bh(&ts->lock);
+		if (!ts->base || !ts->tx_info || !ts->len ||
+		    queue_get_read_count(ts) == 0) {
+			spin_unlock_bh(&ts->lock);
+			break;
+		}
+		slot = (struct ieee80211_tx_status *)queue_get_read_base(ts);
+		local_status = *slot;
+		local_info = *slot->info;
 		queue_update_read(ts);
+		spin_unlock_bh(&ts->lock);
+
+		local_status.info = &local_info;
+		ieee80211_tx_status_ext(hw, &local_status);
+		processed++;
 	}
-	return cnt;
+	return processed;
 }
 
 /**

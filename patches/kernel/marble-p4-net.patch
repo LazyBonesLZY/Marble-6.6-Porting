@@ -48,15 +48,15 @@ index 28590d76..82c70075 100644
  obj-y				+= oplus_net/
 +obj-y				+= oplus_net_ext/
 diff --git a/net/wireless/oplus_wificapcenter.c b/net/wireless/oplus_wificapcenter.c
-index ea9df152..f89a337f 100644
+index ea9df15..2bf3484 100644
 --- a/net/wireless/oplus_wificapcenter.c
 +++ b/net/wireless/oplus_wificapcenter.c
-@@ -1,110 +1,494 @@
+@@ -1,110 +1,496 @@
  // SPDX-License-Identifier: GPL-2.0-only
 -/* Read-only subset of OPlus WCC v1, backed by cfg80211 on Marble. */
 +/* OPlus WCC v1 capability queries, backed by cfg80211 on Marble (QCA6490). */
  #include <linux/module.h>
-+#include <linux/rcupdate.h>
++#include <linux/rwsem.h>
 +#include <linux/slab.h>
  #include "core.h"
  
@@ -125,24 +125,26 @@ index ea9df152..f89a337f 100644
 +static u32 wcc_async_portid;
 +static bool wcc_sync_registered;
 +static bool wcc_async_registered;
-+static struct oplus_wfd_wlan_ops_t __rcu *wcc_wlan_ops;
++static DECLARE_RWSEM(wcc_wlan_ops_sem);
++static struct oplus_wfd_wlan_ops_t *wcc_wlan_ops;
 +
 +void register_oplus_wfd_wlan_ops(struct oplus_wfd_wlan_ops_t *ops);
 +void unregister_oplus_wfd_wlan_ops(struct oplus_wfd_wlan_ops_t *ops);
 +
 +void register_oplus_wfd_wlan_ops(struct oplus_wfd_wlan_ops_t *ops)
 +{
-+	rcu_assign_pointer(wcc_wlan_ops, ops);
-+	synchronize_rcu();
++	down_write(&wcc_wlan_ops_sem);
++	wcc_wlan_ops = ops;
++	up_write(&wcc_wlan_ops_sem);
 +}
 +EXPORT_SYMBOL_GPL(register_oplus_wfd_wlan_ops);
 +
 +void unregister_oplus_wfd_wlan_ops(struct oplus_wfd_wlan_ops_t *ops)
 +{
-+	if (rcu_access_pointer(wcc_wlan_ops) == ops) {
-+		rcu_assign_pointer(wcc_wlan_ops, NULL);
-+		synchronize_rcu();
-+	}
++	down_write(&wcc_wlan_ops_sem);
++	if (wcc_wlan_ops == ops)
++		wcc_wlan_ops = NULL;
++	up_write(&wcc_wlan_ops_sem);
 +}
 +EXPORT_SYMBOL_GPL(unregister_oplus_wfd_wlan_ops);
 +
@@ -355,8 +357,8 @@ index ea9df152..f89a337f 100644
 +	if (!freqs)
 +		return -ENOMEM;
 +
-+	rcu_read_lock();
-+	ops = rcu_dereference(wcc_wlan_ops);
++	down_read(&wcc_wlan_ops_sem);
++	ops = wcc_wlan_ops;
 +	if (ops && ops->get_supported_channels) {
 +		int cnt = 0;
 +
@@ -372,7 +374,7 @@ index ea9df152..f89a337f 100644
 -	rtnl_unlock();
 -	if (len < 0)
 -		return len;
-+	rcu_read_unlock();
++	up_read(&wcc_wlan_ops_sem);
  
 -	reply = genlmsg_new(nla_total_size(len), GFP_KERNEL);
 -	if (!reply)
@@ -403,8 +405,8 @@ index ea9df152..f89a337f 100644
 -		nlmsg_free(reply);
 -		return -EMSGSIZE;
 +
-+	rcu_read_lock();
-+	ops = rcu_dereference(wcc_wlan_ops);
++	down_read(&wcc_wlan_ops_sem);
++	ops = wcc_wlan_ops;
 +	if (ops && ops->get_avoid_channels) {
 +		int cnt = 0;
 +
@@ -419,7 +421,7 @@ index ea9df152..f89a337f 100644
  	}
 -	genlmsg_end(reply, hdr);
 -	return genlmsg_reply(reply, info);
-+	rcu_read_unlock();
++	up_read(&wcc_wlan_ops_sem);
 +
 +	if (len < 0)
 +		len = wcc_with_wlan0_wiphy(info, wcc_avoid_cb, freqs);
@@ -437,13 +439,13 @@ index ea9df152..f89a337f 100644
 +	bool handled = false;
 +	int ret;
 +
-+	rcu_read_lock();
-+	ops = rcu_dereference(wcc_wlan_ops);
++	down_read(&wcc_wlan_ops_sem);
++	ops = wcc_wlan_ops;
 +	if (ops && ops->get_dbs_capacity) {
 +		cap = ops->get_dbs_capacity();
 +		handled = true;
 +	}
-+	rcu_read_unlock();
++	up_read(&wcc_wlan_ops_sem);
 +
 +	if (!handled) {
 +		ret = wcc_with_wlan0_wiphy(info, wcc_dbs_cb, &cap);
@@ -464,13 +466,13 @@ index ea9df152..f89a337f 100644
 +	if (band >= 3)
 +		return -EINVAL;
 +
-+	rcu_read_lock();
-+	ops = rcu_dereference(wcc_wlan_ops);
++	down_read(&wcc_wlan_ops_sem);
++	ops = wcc_wlan_ops;
 +	if (ops && ops->get_phy_capacity) {
 +		ctx.cap = (u32)ops->get_phy_capacity((int)band);
 +		handled = true;
 +	}
-+	rcu_read_unlock();
++	up_read(&wcc_wlan_ops_sem);
 +
 +	if (!handled) {
 +		ret = wcc_with_wlan0_wiphy(info, wcc_phy_cb, &ctx);
@@ -486,13 +488,13 @@ index ea9df152..f89a337f 100644
 +	struct oplus_wfd_wlan_ops_t *ops;
 +	int ret = -EOPNOTSUPP;
 +
-+	rcu_read_lock();
-+	ops = rcu_dereference(wcc_wlan_ops);
++	down_read(&wcc_wlan_ops_sem);
++	ops = wcc_wlan_ops;
 +	if (ops && ops->remove_he_ie_from_probe_request) {
 +		ops->remove_he_ie_from_probe_request((int)remove);
 +		ret = 0;
 +	}
-+	rcu_read_unlock();
++	up_read(&wcc_wlan_ops_sem);
 +	return ret;
  }
  
@@ -508,20 +510,23 @@ index ea9df152..f89a337f 100644
 -	if (!attr || !info->snd_portid || (notify && query) ||
 -	    genlmsg_len(info->genlhdr) != nla_total_size(nla_len(attr)))
 +	if (!info || !info->genlhdr || !info->snd_portid)
- 		return -EINVAL;
--	if (notify) {
--		if (nla_len(notify) && nla_len(notify) != sizeof(u32))
++		return -EINVAL;
 +	attr = genlmsg_data(info->genlhdr);
 +	rem = genlmsg_len(info->genlhdr);
 +	if (!nla_ok(attr, rem) || rem != nla_total_size(nla_len(attr)))
-+		return -EINVAL;
+ 		return -EINVAL;
+-	if (notify) {
+-		if (nla_len(notify) && nla_len(notify) != sizeof(u32))
 +
 +	if (nla_type(attr) == OPLUS_WIFI_CAP_CENTER_NOTIFY_PID) {
 +		if (nla_len(attr) && nla_len(attr) != sizeof(u32))
-+			return -EINVAL;
+ 			return -EINVAL;
+-		/* Only trust the actual sender, not a PID from the message. */
+-		wcc_portid = info->snd_portid;
 +		wcc_sync_portid = info->snd_portid;
-+		return 0;
-+	}
+ 		return 0;
+ 	}
+-	if (nla_len(query) != sizeof(u32))
 +	if (wcc_sync_portid != info->snd_portid)
 +		return -EPERM;
 +
@@ -536,10 +541,8 @@ index ea9df152..f89a337f 100644
 +	}
 +	case OPLUS_SAMPLE_SYNC_GET_NO_RESP:
 +		if (nla_len(attr) < (int)(4 * sizeof(u32)))
- 			return -EINVAL;
--		/* Only trust the actual sender, not a PID from the message. */
--		wcc_portid = info->snd_portid;
- 		return 0;
++			return -EINVAL;
++		return 0;
 +	case OPLUS_SYNC_REMOVE_HE_IE_FROM_PROBE_REQUEST:
 +		if (nla_len(attr) != sizeof(u32))
 +			return -EINVAL;
@@ -562,8 +565,7 @@ index ea9df152..f89a337f 100644
 +		return wcc_handle_avoid_channels(info);
 +	default:
 +		return -EINVAL;
- 	}
--	if (nla_len(query) != sizeof(u32))
++	}
 +}
 +
 +static int wcc_async(struct sk_buff *skb, struct genl_info *info)
@@ -605,7 +607,7 @@ index ea9df152..f89a337f 100644
  	{
  		.cmd = OPLUS_WIFI_CAP_CENTER_SYNC_CMD,
  		.flags = GENL_ADMIN_PERM,
-@@ -112,27 +496,61 @@ static const struct genl_ops wcc_ops[] = {
+@@ -112,27 +498,62 @@ static const struct genl_ops wcc_ops[] = {
  	},
  };
  
@@ -673,6 +675,7 @@ index ea9df152..f89a337f 100644
 +		genl_unregister_family(&wcc_sync_family);
 +		wcc_sync_registered = false;
 +	}
-+	rcu_assign_pointer(wcc_wlan_ops, NULL);
-+	synchronize_rcu();
++	down_write(&wcc_wlan_ops_sem);
++	wcc_wlan_ops = NULL;
++	up_write(&wcc_wlan_ops_sem);
  }

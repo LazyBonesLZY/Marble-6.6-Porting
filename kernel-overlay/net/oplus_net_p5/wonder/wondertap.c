@@ -100,50 +100,57 @@ int wondertap_init(struct wondertap_data *wondertap,
 		goto out;
 	}
 
+	memset(&params, 0, sizeof(params));
+	eth_random_addr(wondertap->mac_addr);
+	params.channel = wondertap->cached_freq;
+	params.tx_rate = wondertap->cached_tx_rate;
+	params.amsdu_enable = _params->amsdu_enable;
+	params.ampdu_enable = _params->ampdu_enable;
+	memcpy(params.bssid, wondertap->cached_bssid, ETH_ALEN);
+	memcpy(params.mac_addr, wondertap->mac_addr, ETH_ALEN);
+	strscpy(params.country_code, wondertap->cached_country_code,
+		sizeof(params.country_code));
+
+	if (_params->rate_adaptation_enable) {
+		params.rate_adaptation_enable = _params->rate_adaptation_enable;
+		params.tx_rate_mask.max_preamble = wondertap->cached_tx_rate.preamble;
+		params.tx_rate_mask.max_bw = wondertap->cached_tx_rate.bw;
+		params.tx_rate_mask.max_nss = wondertap->cached_tx_rate.nss;
+		params.tx_rate_mask.max_mcs = wondertap->cached_tx_rate.mcs;
+	}
+
 	mutex_lock(&wondertap_ops_lock);
-	if (wondertap_ops && wondertap_ops->init) {
-		memset(&params, 0, sizeof(params));
-		eth_random_addr(wondertap->mac_addr);
-		params.channel = wondertap->cached_freq;
-		params.tx_rate = wondertap->cached_tx_rate;
-		params.amsdu_enable = _params->amsdu_enable;
-		params.ampdu_enable = _params->ampdu_enable;
-		memcpy(params.bssid, wondertap->cached_bssid, ETH_ALEN);
-		memcpy(params.mac_addr, wondertap->mac_addr, ETH_ALEN);
-		strscpy(params.country_code, wondertap->cached_country_code,
-			sizeof(params.country_code));
-
-		if (_params->rate_adaptation_enable) {
-			params.rate_adaptation_enable = _params->rate_adaptation_enable;
-			params.tx_rate_mask.max_preamble = wondertap->cached_tx_rate.preamble;
-			params.tx_rate_mask.max_bw = wondertap->cached_tx_rate.bw;
-			params.tx_rate_mask.max_nss = wondertap->cached_tx_rate.nss;
-			params.tx_rate_mask.max_mcs = wondertap->cached_tx_rate.mcs;
-		}
-
-		wondertap_dump_init_params(&params);
-		for (retry = 0; retry <= 3; retry++) {
-			ret = wondertap_ops->init(&wondertap->vendor_handle, &params);
-			if (ret == 0)
-				break;
-
-			if (retry < 3) {
-				wonder_warn("Vendor init failed: %d. Retrying...(retry %d)\n",
-					    ret, retry + 1);
-				msleep(400);
-			}
-		}
-		if (ret == 0) {
-			wondertap->state = WONDERTAP_STATE_UP;
-			wonder_info("Vendor init successful. State set to UP.\n");
-		} else {
-			wonder_error("Vendor init failed: %d\n", ret);
-		}
-	} else {
+	if (!wondertap_ops || !wondertap_ops->init) {
+		mutex_unlock(&wondertap_ops_lock);
 		wonder_error("Vendor operation 'init' is not implemented\n");
 		ret = -EOPNOTSUPP;
+		goto out;
 	}
 	mutex_unlock(&wondertap_ops_lock);
+
+	wondertap_dump_init_params(&params);
+	for (retry = 0; retry <= 3; retry++) {
+		mutex_lock(&wondertap_ops_lock);
+		if (wondertap_ops && wondertap_ops->init)
+			ret = wondertap_ops->init(&wondertap->vendor_handle, &params);
+		else
+			ret = -EOPNOTSUPP;
+		mutex_unlock(&wondertap_ops_lock);
+		if (ret == 0 || ret == -EOPNOTSUPP)
+			break;
+
+		if (retry < 3) {
+			wonder_warn("Vendor init failed: %d. Retrying...(retry %d)\n",
+				    ret, retry + 1);
+			msleep(400);
+		}
+	}
+	if (ret == 0) {
+		wondertap->state = WONDERTAP_STATE_UP;
+		wonder_info("Vendor init successful. State set to UP.\n");
+	} else {
+		wonder_error("Vendor init failed: %d\n", ret);
+	}
 
 out:
 	mutex_unlock(&wondertap->lock);
@@ -155,6 +162,10 @@ void wondertap_deinit(struct wondertap_data *wondertap)
 	struct wondertap_deinit_params params;
 
 	mutex_lock(&wondertap->lock);
+	if (!wondertap_is_up(wondertap)) {
+		mutex_unlock(&wondertap->lock);
+		return;
+	}
 	mutex_lock(&wondertap_ops_lock);
 	if (wondertap_ops && wondertap_ops->deinit) {
 		memset(&params, 0, sizeof(params));

@@ -45,7 +45,13 @@ int ioctl(int fd, unsigned int cmd, void *arg)
     if ((cmd & 0xffffff00U) != 0x5400U)
         return forward_ioctl(fd, cmd, arg);
     matched = target_fd(fd);
-    if (matched < 0) return -1; /* fail closed, preserve readlink errno */
+    if (matched < 0) {
+        if (shim_errno == 13 && cmd != 0x5400U) {
+            shim_errno = saved;
+            return forward_ioctl(fd, cmd, arg);
+        }
+        return -1; /* fail closed, preserve readlink errno */
+    }
     shim_errno = saved;
     if (!matched) return forward_ioctl(fd, cmd, arg);
     if (cmd != 0x5400U && cmd != 0x5401U) return fail(95);

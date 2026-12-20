@@ -576,7 +576,8 @@ static int oem_qmi_probe(struct platform_device *pdev)
 	if (!ctrl)
 		return -EINVAL;
 
-	ret = qmi_handle_init(&ctrl->uim_qmi, sizeof(struct uim_power_up_req_v01),
+	ret = qmi_handle_init(&ctrl->uim_qmi,
+			      max_t(size_t, sizeof(struct uim_power_up_req_v01), 64),
 			      &uim_lookup_ops, NULL);
 	if (!ret) {
 		ctrl->uim_inited = true;
@@ -609,14 +610,6 @@ static int oem_qmi_remove(struct platform_device *pdev)
 
 	if (!ctrl)
 		return 0;
-	if (ctrl->oem_inited) {
-		qmi_handle_release(&ctrl->oem_qmi);
-		ctrl->oem_inited = false;
-	}
-	if (ctrl->uim_inited) {
-		qmi_handle_release(&ctrl->uim_qmi);
-		ctrl->uim_inited = false;
-	}
 	mutex_lock(&ctrl->lock);
 	ctrl->oem_connected = false;
 	ctrl->uim_connected = false;
@@ -625,6 +618,14 @@ static int oem_qmi_remove(struct platform_device *pdev)
 	ctrl->de_oem_dir = NULL;
 	ctrl->de_uim_dir = NULL;
 	mutex_unlock(&ctrl->lock);
+	if (ctrl->oem_inited) {
+		qmi_handle_release(&ctrl->oem_qmi);
+		ctrl->oem_inited = false;
+	}
+	if (ctrl->uim_inited) {
+		qmi_handle_release(&ctrl->uim_qmi);
+		ctrl->uim_inited = false;
+	}
 	return 0;
 }
 
@@ -706,7 +707,11 @@ static void __exit oem_qmi_exit(void)
 	platform_driver_unregister(&oem_qmi_driver);
 	debugfs_remove_recursive(g_qmi_debug_dir);
 	g_qmi_debug_dir = NULL;
-	kfree(ctrl);
+	if (ctrl) {
+		mutex_lock(&ctrl->lock);
+		mutex_unlock(&ctrl->lock);
+		kfree(ctrl);
+	}
 }
 
 module_init(oem_qmi_init);

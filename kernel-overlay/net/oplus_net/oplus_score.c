@@ -17,12 +17,14 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/netdevice.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/netlink.h>
 #include <linux/skbuff.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/sysctl.h>
@@ -187,6 +189,7 @@ static struct genl_family oplus_score_genl_family = {
 };
 
 static int oplus_score_send_netlink_msg(int msg_type, const void *payload, int payload_len);
+static int uplink_get_array_index_by_link_index(u32 link_index);
 
 static s32 oplus_get_smooth_score(int link, int flag)
 {
@@ -262,6 +265,7 @@ static void oplus_score_calc_and_report(void)
 		s32 uplink_smooth_score, downlink_smooth_score;
 		int uplink_report = 0, downlink_report = 0;
 		int downlink_rate = 0;
+		int u_idx;
 
 		spin_lock_bh(&downlink_score_lock);
 		if (downlink_score_info[i].link_index == 0) {
@@ -279,26 +283,27 @@ static void oplus_score_calc_and_report(void)
 		spin_unlock_bh(&downlink_score_lock);
 
 		spin_lock_bh(&uplink_score_lock);
-		if (uplink_score_info[i].link_index == 0 ||
-		    uplink_score_info[i].link_index != downlink_index) {
+		u_idx = uplink_get_array_index_by_link_index(downlink_index);
+		if (u_idx < 0 || u_idx >= MAX_LINK_NUM ||
+		    uplink_score_info[u_idx].link_index != downlink_index) {
 			spin_unlock_bh(&uplink_score_lock);
 			continue;
 		}
-		uplink_index = uplink_score_info[i].link_index;
-		uplink_packets = uplink_score_info[i].uplink_packets;
-		uplink_retrans_packets = uplink_score_info[i].uplink_retrans_packets;
+		uplink_index = uplink_score_info[u_idx].link_index;
+		uplink_packets = uplink_score_info[u_idx].uplink_packets;
+		uplink_retrans_packets = uplink_score_info[u_idx].uplink_retrans_packets;
 		uplink_total_packets = uplink_packets + uplink_retrans_packets;
-		uplink_srtt = uplink_score_info[i].uplink_srtt;
-		uplink_score_info[i].uplink_packets = 0;
-		uplink_score_info[i].uplink_retrans_packets = 0;
-		if (uplink_score_info[i].uplink_rtt_num)
-			uplink_score_info[i].uplink_rtt_num = 1;
+		uplink_srtt = uplink_score_info[u_idx].uplink_srtt;
+		uplink_score_info[u_idx].uplink_packets = 0;
+		uplink_score_info[u_idx].uplink_retrans_packets = 0;
+		if (uplink_score_info[u_idx].uplink_rtt_num)
+			uplink_score_info[u_idx].uplink_rtt_num = 1;
 
 		if (uplink_total_packets == 0) {
 			uplink_score = -1;
-			uplink_score_info[i].uplink_nodata_count++;
+			uplink_score_info[u_idx].uplink_nodata_count++;
 		} else {
-			uplink_score_info[i].uplink_nodata_count = 0;
+			uplink_score_info[u_idx].uplink_nodata_count = 0;
 			retrans_rate = (100 * uplink_retrans_packets) / uplink_total_packets;
 			if (uplink_packets > ((READ_ONCE(para_rate) * PACKET_PER_SEC) >> 3)) {
 				uplink_score = (s32)(GOOD_BASE_SCORE - (retrans_rate * READ_ONCE(para_loss)) / 8);
@@ -325,12 +330,12 @@ static void oplus_score_calc_and_report(void)
 				uplink_score = 1;
 		}
 
-		uplink_report = oplus_update_score_count(i, uplink_score, OPLUS_UPLINK);
+		uplink_report = oplus_update_score_count(u_idx, uplink_score, OPLUS_UPLINK);
 		if (uplink_report) {
-			index = uplink_score_info[i].uplink_score_index++ % SCORE_WINDOW;
-			uplink_score_info[i].uplink_score_save[index] = uplink_score;
+			index = uplink_score_info[u_idx].uplink_score_index++ % SCORE_WINDOW;
+			uplink_score_info[u_idx].uplink_score_save[index] = uplink_score;
 		}
-		uplink_smooth_score = oplus_get_smooth_score(i, OPLUS_UPLINK);
+		uplink_smooth_score = oplus_get_smooth_score(u_idx, OPLUS_UPLINK);
 		if (uplink_smooth_score == -1)
 			uplink_report = 0;
 		spin_unlock_bh(&uplink_score_lock);
@@ -352,9 +357,11 @@ static void oplus_score_calc_and_report(void)
 			} else if (uplink_srtt > WORST_RTT_THRESH) {
 				downlink_score = (s32)(WORST_BASE_SCORE - (WORST_BASE_SCORE * retrans_rate * READ_ONCE(para_loss)) / 800);
 			} else {
-				downlink_score = (s32)(100 - (2 * downlink_retrans_packets * uplink_srtt) / 10);
+				s64 penalty = div_s64(2LL * (s64)downlink_retrans_packets * (s64)uplink_srtt, 10);
+
+				downlink_score = (s32)clamp_t(s64, 100LL - penalty, 0LL, 100LL);
 			}
-			if (downlink_score < 0)
+			if (downlink_score <= 0)
 				downlink_score = 1;
 		}
 		if (downlink_total_packets < 15 && downlink_score > WORST_BASE_SCORE)
@@ -599,7 +606,7 @@ static int skb_v4_check(struct sk_buff *skb, struct sock **sk_out, u32 *seq_out)
 	if (!sk || !sk_fullsock(sk) || sk->sk_type != SOCK_STREAM ||
 	    sk->sk_protocol != IPPROTO_TCP || sk->sk_state > TCP_SYN_SENT)
 		return OPLUS_FALSE;
-	if (ntohs(iph->tot_len) == (iph->ihl + tcph->doff) * 4 && (!tcph->syn || !tcph->fin))
+	if (ntohs(iph->tot_len) == (iph->ihl + tcph->doff) * 4 && (!tcph->syn && !tcph->fin))
 		return OPLUS_FALSE;
 	sk_uid = get_uid_from_sock(sk);
 	if (!sk_uid || !is_foreground_uid(sk_uid))
@@ -638,7 +645,7 @@ static int skb_v6_check(struct sk_buff *skb, struct sock **sk_out, u32 *seq_out)
 	if (!sk || !sk_fullsock(sk) || sk->sk_type != SOCK_STREAM ||
 	    sk->sk_protocol != IPPROTO_TCP || sk->sk_state > TCP_SYN_SENT)
 		return OPLUS_FALSE;
-	if (ntohs(ipv6h->payload_len) == tcph->doff * 4 && (!tcph->syn || !tcph->fin))
+	if (ntohs(ipv6h->payload_len) == tcph->doff * 4 && (!tcph->syn && !tcph->fin))
 		return OPLUS_FALSE;
 	sk_uid = get_uid_from_sock(sk);
 	if (!sk_uid || !is_foreground_uid(sk_uid))
@@ -955,12 +962,14 @@ static int oplus_score_netlink_rcv_msg(struct sk_buff *skb, struct genl_info *in
 	}
 }
 
+static DEFINE_MUTEX(oplus_score_sysctl_lock);
+
 static int proc_set_test_foreground_uid(struct ctl_table *ctl, int write,
 					void *buffer, size_t *lenp, loff_t *ppos)
 {
-	int ret = proc_dointvec(ctl, write, buffer, lenp, ppos);
+	int ret = proc_douintvec(ctl, write, buffer, lenp, ppos);
 
-	if (ret == 0 && write && test_foreground_uid)
+	if (ret == 0 && write && READ_ONCE(test_foreground_uid))
 		oplus_score_apply_foreground_uids(&test_foreground_uid, 1);
 	return ret;
 }
@@ -968,12 +977,18 @@ static int proc_set_test_foreground_uid(struct ctl_table *ctl, int write,
 static int proc_set_test_link_index(struct ctl_table *ctl, int write,
 				    void *buffer, size_t *lenp, loff_t *ppos)
 {
-	u32 old_link_index = test_link_index;
-	int ret = proc_dointvec(ctl, write, buffer, lenp, ppos);
+	u32 old_link_index, new_link_index;
+	int ret;
+
+	mutex_lock(&oplus_score_sysctl_lock);
+	old_link_index = test_link_index;
+	ret = proc_douintvec(ctl, write, buffer, lenp, ppos);
+	new_link_index = test_link_index;
+	mutex_unlock(&oplus_score_sysctl_lock);
 
 	if (ret == 0 && write) {
-		if (test_link_index)
-			oplus_score_add_link_idx(test_link_index);
+		if (new_link_index)
+			oplus_score_add_link_idx(new_link_index);
 		else if (old_link_index)
 			oplus_score_del_link_idx(old_link_index);
 	}
@@ -991,35 +1006,35 @@ static struct ctl_table oplus_score_sysctl_table[] = {
 	{
 		.procname = "oplus_para_rtt",
 		.data = &para_rtt,
-		.maxlen = sizeof(int),
+		.maxlen = sizeof(u32),
 		.mode = 0644,
-		.proc_handler = proc_dointvec,
+		.proc_handler = proc_douintvec,
 	},
 	{
 		.procname = "oplus_score_para_rate",
 		.data = &para_rate,
-		.maxlen = sizeof(int),
+		.maxlen = sizeof(u32),
 		.mode = 0644,
-		.proc_handler = proc_dointvec,
+		.proc_handler = proc_douintvec,
 	},
 	{
 		.procname = "oplus_score_para_loss",
 		.data = &para_loss,
-		.maxlen = sizeof(int),
+		.maxlen = sizeof(u32),
 		.mode = 0644,
-		.proc_handler = proc_dointvec,
+		.proc_handler = proc_douintvec,
 	},
 	{
 		.procname = "test_foreground_uid",
 		.data = &test_foreground_uid,
-		.maxlen = sizeof(int),
+		.maxlen = sizeof(u32),
 		.mode = 0644,
 		.proc_handler = proc_set_test_foreground_uid,
 	},
 	{
 		.procname = "test_link_index",
 		.data = &test_link_index,
-		.maxlen = sizeof(int),
+		.maxlen = sizeof(u32),
 		.mode = 0644,
 		.proc_handler = proc_set_test_link_index,
 	},
@@ -1050,9 +1065,13 @@ static int __init oplus_score_init(void)
 	int ret;
 
 	oplus_score_param_init();
+	timer_setup(&oplus_score_report_timer, oplus_score_report_timer_function,
+		    TIMER_DEFERRABLE);
 	ret = genl_register_family(&oplus_score_genl_family);
-	if (ret)
+	if (ret) {
+		timer_delete_sync(&oplus_score_report_timer);
 		return ret;
+	}
 
 	ret = nf_register_net_hooks(&init_net, oplus_score_netfilter_ops,
 				    ARRAY_SIZE(oplus_score_netfilter_ops));
@@ -1066,8 +1085,6 @@ static int __init oplus_score_init(void)
 		goto err_nf;
 	}
 
-	timer_setup(&oplus_score_report_timer, oplus_score_report_timer_function,
-		    TIMER_DEFERRABLE);
 	return 0;
 
 err_nf:
@@ -1075,7 +1092,9 @@ err_nf:
 				ARRAY_SIZE(oplus_score_netfilter_ops));
 	synchronize_net();
 err_genl:
+	WRITE_ONCE(s_score_unloading, true);
 	genl_unregister_family(&oplus_score_genl_family);
+	timer_delete_sync(&oplus_score_report_timer);
 	return ret;
 }
 

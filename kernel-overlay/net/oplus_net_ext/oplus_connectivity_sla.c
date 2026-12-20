@@ -500,7 +500,7 @@ static int mark_special_dual_wifi_flow(struct sock *sk, u32 app_uid,
 		skb->mark = choose_mark;
 		set_ct_mark(ct, choose_mark);
 		if (sk)
-			sk->sk_mark = choose_mark;
+			WRITE_ONCE(sk->sk_mark, choose_mark);
 		return SLA_SKB_MARKED;
 	}
 	if (is_vid) {
@@ -642,6 +642,7 @@ static unsigned int oplus_sla_input_hook(void *priv, struct sk_buff *skb,
 	int nh_off, l4_off;
 
 	if (!skb || !state || !state->net ||
+	    !READ_ONCE(oplus_sla_enable_status) ||
 	    !READ_ONCE(state->net->ipv4.sysctl_tcp_timestamps))
 		return NF_ACCEPT;
 	nh_off = skb_network_offset(skb);

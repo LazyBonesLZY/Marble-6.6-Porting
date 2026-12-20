@@ -34,7 +34,7 @@ static int sim_detect_show(struct seq_file *m, void *v)
 	mutex_unlock(&sim_lock);
 
 	if (gpio >= 0 && gpio_is_valid(gpio)) {
-		val = gpio_get_value(gpio);
+		val = gpio_get_value_cansleep(gpio);
 	} else {
 		char resp[8] = {};
 
@@ -49,12 +49,20 @@ static int sim_detect_show(struct seq_file *m, void *v)
 static int sim_detect_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
-	int gpio;
+	int gpio, ret;
 
 	if (!np)
 		return -ENODEV;
 	gpio = of_get_named_gpio(np, "Hw,sim_det", 0);
-	if (gpio >= 0) {
+	if (gpio >= 0 && gpio_is_valid(gpio)) {
+		ret = devm_gpio_request_one(&pdev->dev, gpio, GPIOF_IN,
+					    SIM_DETECT_NAME);
+		if (ret) {
+			dev_warn(&pdev->dev,
+				 "sim_detect: gpio %d request failed (%d)\n",
+				 gpio, ret);
+			return ret;
+		}
 		mutex_lock(&sim_lock);
 		sim_detect_gpio = gpio;
 		mutex_unlock(&sim_lock);

@@ -51,12 +51,15 @@ static inline void wonder_pdev_put(struct wonder_data *wonder)
 static inline int wonder_pdev_get(struct wonder_data *wonder, const char *pdev_name)
 {
 	struct net_device *pdev = dev_get_by_name(&init_net, pdev_name);
+	struct net_device *old;
 
 	if (!pdev) {
 		wonder_error("Could not find physical device %s\n", pdev_name);
 		return -ENODEV;
 	}
-	WRITE_ONCE(wonder->pdev, pdev);
+	old = xchg(&wonder->pdev, pdev);
+	if (old)
+		dev_put(old);
 	return 0;
 }
 
@@ -76,15 +79,13 @@ static rx_handler_result_t wonder_rx_80211_frame(struct wonder_data *wonder,
 {
 	struct ieee80211_hdr *hdr;
 	struct ieee80211_radiotap_header *radhdr;
-	struct net_device *vdev = NULL;
+	struct net_device *vdev = wonder ? READ_ONCE(wonder->vdev) : NULL;
 	u16 rtap_len;
 
-	if (!wonder || !wonder->vdev) {
+	if (!wonder || !vdev) {
 		wonder_error("RX received but interface not active. Dropping.\n");
 		goto drop;
 	}
-
-	vdev = wonder->vdev;
 	if (!pskb_may_pull(skb, sizeof(*radhdr))) {
 		wonder_error("Dropping short RX frame.\n");
 		vdev->stats.rx_length_errors++;
@@ -116,7 +117,7 @@ static rx_handler_result_t wonder_rx_80211_frame(struct wonder_data *wonder,
 		goto drop;
 	}
 	/* Populate necessary metadata for mac80211 */
-	skb->dev = wonder->vdev;
+	skb->dev = vdev;
 
 	if (wonder->data_version == WONDER_DATA_80211 ||
 	    wonder->data_version == WONDER_DATA_80211_RADIOTAP) {
@@ -127,7 +128,7 @@ static rx_handler_result_t wonder_rx_80211_frame(struct wonder_data *wonder,
 	/* Pass the raw 802.11 frame into the mac80211 processing pipeline. */
 	switch (wonder->data_version) {
 	case WONDER_DATA_80211:
-		ieee80211_rx_ni(wonder->hw, skb);
+		ieee80211_rx_irqsafe(wonder->hw, skb);
 		break;
 	case WONDER_DATA_80211_RADIOTAP:
 		netif_receive_skb(skb);
@@ -165,8 +166,11 @@ static rx_handler_result_t wonder_rx_monitor_handler(struct wonder_data *wonder,
 static bool wonder_80211_common_filter(struct wonder_data *wonder,
 				       struct ieee80211_hdr_3addr *hdr)
 {
-	struct net_device *vdev = wonder->vdev;
+	struct net_device *vdev = READ_ONCE(wonder->vdev);
 	unsigned int filters = wonder->config_filters;
+
+	if (!vdev)
+		return false;
 
 	/* Receiving all packets owned by device. */
 	if (memcmp(hdr->addr1, vdev->dev_addr, ETH_ALEN) == 0)
@@ -226,8 +230,12 @@ static int wonder_fill_rx_status(struct ieee80211_radiotap_header *rth,
 		switch (iterator.this_arg_index) {
 		case IEEE80211_RADIOTAP_CHANNEL: {
 			__le16 *chan_data = (__le16 *)iterator.this_arg;
-			u16 freq = le16_to_cpu(chan_data[0]);
-			u16 flags = le16_to_cpu(chan_data[1]);
+			u16 freq, flags;
+
+			if (iterator.this_arg_size < 4)
+				break;
+			freq = le16_to_cpu(chan_data[0]);
+			flags = le16_to_cpu(chan_data[1]);
 
 			status->freq = freq;
 			if (flags & IEEE80211_CHAN_2GHZ)
@@ -237,10 +245,14 @@ static int wonder_fill_rx_status(struct ieee80211_radiotap_header *rth,
 			break;
 		}
 		case IEEE80211_RADIOTAP_TSFT:
+			if (iterator.this_arg_size < 8)
+				break;
 			status->mactime = le64_to_cpu(*(__le64 *)iterator.this_arg);
 			status->flag |= RX_FLAG_MACTIME_START;
 			break;
 		case IEEE80211_RADIOTAP_FLAGS:
+			if (iterator.this_arg_size < 1)
+				break;
 			if (*iterator.this_arg & IEEE80211_RADIOTAP_F_BADFCS)
 				status->flag |= RX_FLAG_FAILED_FCS_CRC;
 
@@ -248,15 +260,23 @@ static int wonder_fill_rx_status(struct ieee80211_radiotap_header *rth,
 				status->enc_flags |= RX_ENC_FLAG_SHORTPRE;
 			break;
 		case IEEE80211_RADIOTAP_DBM_ANTSIGNAL:
+			if (iterator.this_arg_size < 1)
+				break;
 			status->signal = (s8)*iterator.this_arg;
 			break;
 		case IEEE80211_RADIOTAP_ANTENNA:
+			if (iterator.this_arg_size < 1)
+				break;
 			status->antenna = *iterator.this_arg;
 			break;
 		case IEEE80211_RADIOTAP_MCS: {
 			u8 *mcs_data = (u8 *)iterator.this_arg;
-			u8 flags = mcs_data[1];
-			u8 mcs_index = mcs_data[2];
+			u8 flags, mcs_index;
+
+			if (iterator.this_arg_size < 3)
+				break;
+			flags = mcs_data[1];
+			mcs_index = mcs_data[2];
 
 			status->rate_idx = mcs_index;
 			status->encoding = RX_ENC_HT;
@@ -272,10 +292,15 @@ static int wonder_fill_rx_status(struct ieee80211_radiotap_header *rth,
 		}
 		case IEEE80211_RADIOTAP_VHT: {
 			u8 *vht_data = (u8 *)iterator.this_arg;
-			u16 known = get_unaligned_le16(vht_data + 0);
-			u8 flags = vht_data[2];
-			u8 bw = vht_data[3];
-			u8 mcs_nss_0 = vht_data[4];
+			u16 known;
+			u8 flags, bw, mcs_nss_0;
+
+			if (iterator.this_arg_size < 5)
+				break;
+			known = get_unaligned_le16(vht_data + 0);
+			flags = vht_data[2];
+			bw = vht_data[3];
+			mcs_nss_0 = vht_data[4];
 
 			status->encoding = RX_ENC_VHT;
 			status->rate_idx = mcs_nss_0 >> 4;
@@ -328,16 +353,14 @@ static rx_handler_result_t wonder_rx_adhoc_handler(struct wonder_data *wonder,
 	struct sk_buff *skb = *pskb;
 	struct ieee80211_hdr_3addr *hdr;
 	struct ieee80211_radiotap_header *radhdr;
-	struct net_device *vdev;
+	struct net_device *vdev = wonder ? READ_ONCE(wonder->vdev) : NULL;
 	struct ieee80211_rx_status *rx_status = IEEE80211_SKB_RXCB(skb);
 	u16 rtap_len;
 
-	if (!wonder || !wonder->vdev) {
+	if (!wonder || !vdev) {
 		wonder_error("RX received but interface not active. Dropping.\n");
 		goto drop;
 	}
-
-	vdev = wonder->vdev;
 	if (!pskb_may_pull(skb, sizeof(*radhdr))) {
 		wonder_error("Dropping short RX frame.\n");
 		goto drop;
@@ -385,7 +408,7 @@ static rx_handler_result_t wonder_rx_adhoc_handler(struct wonder_data *wonder,
 			       sizeof(struct ieee80211_hdr_3addr));
 		wonder_hexdump("wonder_rx_frame: ", skb->data, skb->len);
 	}
-	ieee80211_rx_ni(wonder->hw, skb);
+	ieee80211_rx_irqsafe(wonder->hw, skb);
 	return RX_HANDLER_CONSUMED;
 drop:
 	kfree_skb(skb);
@@ -430,37 +453,54 @@ static int wonder_rx_setup(struct wonder_data *wonder)
 	if (!wonder->pdev)
 		return -ENODEV;
 
-	if (!wonder->vdev) {
+	if (!READ_ONCE(wonder->vdev)) {
 		struct net_device *vdev = dev_get_by_name(&init_net, VDEV_NAME);
 
 		if (vdev) {
-			wonder->vdev = vdev;
-			dev_put(vdev);
+			struct net_device *old = xchg(&wonder->vdev, vdev);
+
+			if (old) {
+				synchronize_rcu();
+				dev_put(old);
+			}
 		}
 	}
 
-	if (!wonder->vdev) {
+	if (!READ_ONCE(wonder->vdev)) {
 		wonder_error("Failed to get virtual device %s\n", VDEV_NAME);
 		return -ENODEV;
 	}
 
 	ret = netdev_rx_handler_register(wonder->pdev, wonder_rx_handler, wonder);
 	if (ret) {
-		wonder->vdev = NULL;
+		struct net_device *old = xchg(&wonder->vdev, NULL);
+
+		if (old) {
+			synchronize_rcu();
+			dev_put(old);
+		}
 		wonder_error("Failed to register RX handler\n");
 		return ret;
 	}
+	wonder->rx_handler_registered = true;
 	wonder_info("Registered mac80211 RX handler with Vendor.\n");
 	return 0;
 }
 
 static void wonder_rx_reset(struct wonder_data *wonder)
 {
-	if (!wonder->vdev || !wonder->pdev)
-		return;
+	struct net_device *old;
 
-	netdev_rx_handler_unregister(wonder->pdev);
-	wonder->vdev = NULL;
+	if (wonder->pdev && wonder->rx_handler_registered) {
+		netdev_rx_handler_unregister(wonder->pdev);
+		wonder->rx_handler_registered = false;
+	}
+
+	old = xchg(&wonder->vdev, NULL);
+	if (old) {
+		synchronize_rcu();
+		dev_put(old);
+	}
 }
 
 #define WONDER_TX_ROOM (sizeof(struct ieee80211_radiotap_header) + 1 + sizeof(struct wonder_txd))
@@ -470,8 +510,8 @@ static void wonder_tx(struct ieee80211_hw *hw,
 		      struct sk_buff *skb)
 {
 	struct wonder_data *wonder = hw->priv;
-	struct net_device *pdev = wonder->pdev;
-	struct net_device *vdev = wonder->vdev;
+	struct net_device *pdev = READ_ONCE(wonder->pdev);
+	struct net_device *vdev = READ_ONCE(wonder->vdev);
 	struct ieee80211_radiotap_header *radhdr;
 	struct ieee80211_hdr *hdr;
 	struct wonder_txd *txd;
@@ -519,13 +559,14 @@ static void wonder_tx(struct ieee80211_hw *hw,
 	radhdr->it_len = cpu_to_le16(sizeof(struct ieee80211_radiotap_header) + 1);
 	/* Assign the skb to the physical device for transmission */
 	skb->dev = pdev;
-	/* Report fake TX status to adjust rate and AMSDU length */
-	wonder_txs_direct_report(hw, control ? control->sta : NULL, skb);
 
 	if (unlikely(!netif_running(pdev) || !netif_device_present(pdev))) {
 		vdev->stats.tx_dropped++;
 		goto drop;
 	}
+
+	/* Report fake TX status to adjust rate and AMSDU length */
+	wonder_txs_direct_report(hw, control ? control->sta : NULL, skb);
 
 	dev_sw_netstats_tx_add(vdev, 1, skb->len);
 	vdev->stats.tx_packets++;
@@ -612,11 +653,15 @@ static void wonder_configure_filter(struct ieee80211_hw *hw,
 				    u64 multicast)
 {
 	struct wonder_data *wonder = hw->priv;
+	const unsigned int supported = FIF_ALLMULTI |
+				       FIF_BCN_PRBRESP_PROMISC |
+				       FIF_CONTROL |
+				       FIF_PROBE_REQ |
+				       FIF_MCAST_ACTION;
 
 	wonder_info("RX filter configured (changed=0x%X).\n", changed_flags);
-	wonder->config_filters = changed_flags;
-	changed_flags |= BIT(31);
-	*total_flags &= ~changed_flags;
+	*total_flags &= supported;
+	wonder->config_filters = *total_flags;
 }
 
 static void wonder_wake_tx_queue(struct ieee80211_hw *hw,
@@ -722,12 +767,34 @@ static int wonder_add_interface(struct ieee80211_hw *hw,
 		return -EINVAL;
 
 	vdev = wdev->netdev;
+	dev_hold(vdev);
+	{
+		struct net_device *old = xchg(&wonder->vdev, vdev);
+
+		if (old) {
+			synchronize_rcu();
+			dev_put(old);
+		}
+	}
 	wonder->vif = vif;
 	wonder->iftype = wdev->iftype;
-	wonder->vdev = vdev;
 	wonder_info("Added virtual interface %s (Type: %d), name %s\n",
 		    wiphy_name(hw->wiphy), vif->type, vdev->name);
-	return wonder_force_set_mac(wonder, vif);
+	{
+		int ret = wonder_force_set_mac(wonder, vif);
+
+		if (ret) {
+			struct net_device *old = xchg(&wonder->vdev, NULL);
+
+			wonder->vif = NULL;
+			wonder->iftype = NL80211_IFTYPE_MONITOR;
+			if (old) {
+				synchronize_rcu();
+				dev_put(old);
+			}
+		}
+		return ret;
+	}
 }
 
 static void wonder_remove_interface(struct ieee80211_hw *hw,
@@ -736,6 +803,12 @@ static void wonder_remove_interface(struct ieee80211_hw *hw,
 	struct wonder_data *wonder = hw->priv;
 
 	if (wonder->vif == vif) {
+		struct net_device *old = xchg(&wonder->vdev, NULL);
+
+		if (old) {
+			synchronize_rcu();
+			dev_put(old);
+		}
 		wonder->vif = NULL;
 		wonder->iftype = NL80211_IFTYPE_MONITOR;
 	}
@@ -877,6 +950,13 @@ int wonder_features_init(struct wonder_data *wonder)
 	struct ieee80211_hw *hw = wonder->hw;
 	int ret;
 
+	/* Initialize TX status queue before exposing hw to mac80211 */
+	ret = wonder_txs_queue_init();
+	if (ret) {
+		wonder_error("Failed to initialize TX status queue: %d\n", ret);
+		return ret;
+	}
+
 	/* Set regulator before register_hw */
 	ret = wonder_set_custom_regulator(hw);
 	if (ret)
@@ -886,20 +966,12 @@ int wonder_features_init(struct wonder_data *wonder)
 	ret = ieee80211_register_hw(hw);
 	if (ret) {
 		wonder_error("Wonder Virtual Soft-MAC Driver load failed: %d\n", ret);
+		wonder_txs_queue_exit();
 		return ret;
 	}
 	wonder->hw_registered = true;
 
 	wonder_get_regulator_domain(hw);
-
-	/* Initialize TX status queue */
-	ret = wonder_txs_queue_init();
-	if (ret) {
-		wonder_error("Failed to initialize TX status queue: %d\n", ret);
-		ieee80211_unregister_hw(hw);
-		wonder->hw_registered = false;
-		return ret;
-	}
 
 	wonder_info("Wonder Virtual Soft-MAC Driver loaded successfully.\n");
 	return 0;
