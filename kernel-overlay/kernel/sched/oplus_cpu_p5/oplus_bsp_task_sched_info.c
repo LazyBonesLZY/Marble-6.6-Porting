@@ -12,12 +12,12 @@
 #include <linux/kobject.h>
 #include <linux/marble_sa.h>
 #include <linux/module.h>
-#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/spinlock.h>
 #include <linux/uaccess.h>
 
-static DEFINE_MUTEX(tsi_lock);
+static DEFINE_RAW_SPINLOCK(tsi_lock);
 static unsigned int tsi_d_convert;
 static unsigned int tsi_d_backtrace;
 static unsigned int tsi_io_backtrace;
@@ -39,29 +39,33 @@ void update_cpus_isolate_info(const struct cpumask *mask, bool isolated);
 
 void update_cpu_isolate_info(int cpu, bool isolated)
 {
+	unsigned long flags;
+
 	if (cpu < 0 || cpu >= nr_cpu_ids)
 		return;
-	mutex_lock(&tsi_lock);
+	raw_spin_lock_irqsave(&tsi_lock, flags);
 	if (isolated)
 		cpumask_set_cpu(cpu, &tsi_isolated_cpus);
 	else
 		cpumask_clear_cpu(cpu, &tsi_isolated_cpus);
 	tsi_isolate_events++;
-	mutex_unlock(&tsi_lock);
+	raw_spin_unlock_irqrestore(&tsi_lock, flags);
 }
 EXPORT_SYMBOL_GPL(update_cpu_isolate_info);
 
 void update_cpus_isolate_info(const struct cpumask *mask, bool isolated)
 {
+	unsigned long flags;
+
 	if (!mask)
 		return;
-	mutex_lock(&tsi_lock);
+	raw_spin_lock_irqsave(&tsi_lock, flags);
 	if (isolated)
 		cpumask_or(&tsi_isolated_cpus, &tsi_isolated_cpus, mask);
 	else
 		cpumask_andnot(&tsi_isolated_cpus, &tsi_isolated_cpus, mask);
 	tsi_isolate_events++;
-	mutex_unlock(&tsi_lock);
+	raw_spin_unlock_irqrestore(&tsi_lock, flags);
 }
 EXPORT_SYMBOL_GPL(update_cpus_isolate_info);
 
@@ -74,27 +78,32 @@ static bool tsi_privileged(void)
 static int tsi_show(struct seq_file *m, void *unused)
 {
 	enum tsi_node node = (unsigned long)m->private;
+	unsigned long flags;
+	unsigned int val = 0, lim[4];
 
 	if (!tsi_privileged())
 		return -EPERM;
-	mutex_lock(&tsi_lock);
+	raw_spin_lock_irqsave(&tsi_lock, flags);
 	switch (node) {
 	case TSI_D_CONVERT:
-		seq_printf(m, "%u\n", tsi_d_convert);
+		val = tsi_d_convert;
 		break;
 	case TSI_D_BACKTRACE:
-		seq_printf(m, "%u\n", tsi_d_backtrace);
+		val = tsi_d_backtrace;
 		break;
 	case TSI_IO_BACKTRACE:
-		seq_printf(m, "%u\n", tsi_io_backtrace);
+		val = tsi_io_backtrace;
 		break;
 	case TSI_LIMIT_TABLE:
-		seq_printf(m, "%u %u %u %u\n",
-			   tsi_limit_table[0], tsi_limit_table[1],
-			   tsi_limit_table[2], tsi_limit_table[3]);
+		memcpy(lim, tsi_limit_table, sizeof(lim));
 		break;
 	}
-	mutex_unlock(&tsi_lock);
+	raw_spin_unlock_irqrestore(&tsi_lock, flags);
+
+	if (node == TSI_LIMIT_TABLE)
+		seq_printf(m, "%u %u %u %u\n", lim[0], lim[1], lim[2], lim[3]);
+	else
+		seq_printf(m, "%u\n", val);
 	return 0;
 }
 
@@ -108,6 +117,7 @@ static ssize_t tsi_write(struct file *f, const char __user *buf, size_t n, loff_
 	enum tsi_node node = (unsigned long)pde_data(file_inode(f));
 	char text[64];
 	unsigned int val;
+	unsigned long flags;
 
 	if (!tsi_privileged())
 		return -EPERM;
@@ -124,21 +134,21 @@ static ssize_t tsi_write(struct file *f, const char __user *buf, size_t n, loff_
 
 		if (sscanf(strim(text), "%u %u %u %u", &v[0], &v[1], &v[2], &v[3]) != 4)
 			return -EINVAL;
-		mutex_lock(&tsi_lock);
+		raw_spin_lock_irqsave(&tsi_lock, flags);
 		memcpy(tsi_limit_table, v, sizeof(tsi_limit_table));
-		mutex_unlock(&tsi_lock);
+		raw_spin_unlock_irqrestore(&tsi_lock, flags);
 		return n;
 	}
 	if (kstrtouint(strim(text), 10, &val) || val > 1)
 		return -EINVAL;
-	mutex_lock(&tsi_lock);
+	raw_spin_lock_irqsave(&tsi_lock, flags);
 	if (node == TSI_D_CONVERT)
 		tsi_d_convert = val;
 	else if (node == TSI_D_BACKTRACE)
 		tsi_d_backtrace = val;
 	else
 		tsi_io_backtrace = val;
-	mutex_unlock(&tsi_lock);
+	raw_spin_unlock_irqrestore(&tsi_lock, flags);
 	return n;
 }
 
@@ -152,13 +162,16 @@ static const struct proc_ops tsi_ops = {
 
 static ssize_t isolate_status_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	int len;
+	cpumask_t snap;
+	u64 events;
+	unsigned long flags;
 
-	mutex_lock(&tsi_lock);
-	len = sysfs_emit(buf, "cpus=%*pbl events=%llu\n",
-			 cpumask_pr_args(&tsi_isolated_cpus), tsi_isolate_events);
-	mutex_unlock(&tsi_lock);
-	return len;
+	raw_spin_lock_irqsave(&tsi_lock, flags);
+	cpumask_copy(&snap, &tsi_isolated_cpus);
+	events = tsi_isolate_events;
+	raw_spin_unlock_irqrestore(&tsi_lock, flags);
+	return sysfs_emit(buf, "cpus=%*pbl events=%llu\n",
+			  cpumask_pr_args(&snap), events);
 }
 
 static struct kobj_attribute tsi_attr_iso = __ATTR_RO(isolate_status);

@@ -15,6 +15,7 @@
 #include <linux/proc_fs.h>
 #include <linux/reboot.h>
 #include <linux/sched/clock.h>
+#include <linux/sched/task.h>
 #include <linux/seq_file.h>
 #include <linux/string.h>
 #include <linux/sysrq.h>
@@ -126,6 +127,8 @@ static int shd_monitor_fn(void *unused)
 static void shd_timer_cb(struct timer_list *t)
 {
 	pr_warn("shutdown_delay timer expired\n");
+	if (shd_ws)
+		__pm_relax(shd_ws);
 }
 
 static int shd_reboot_cb(struct notifier_block *nb, unsigned long action, void *cmd)
@@ -224,6 +227,9 @@ static ssize_t shd_proc_write(struct file *filp, const char __user *ubuf,
 		shd_started = false;
 		shd_phase = 0;
 		shd_enable = false;
+		timer_delete(&shd_timer);
+		if (shd_ws)
+			__pm_relax(shd_ws);
 		break;
 	case SHUTDOWN_STAGE_SYSTEMSERVER:
 		shd_ss_start_s = shd_now_s();
@@ -238,12 +244,18 @@ static ssize_t shd_proc_write(struct file *filp, const char __user *ubuf,
 			if (!shd_monitor_task) {
 				struct task_struct *t;
 
-				t = kthread_run(shd_monitor_fn, NULL, "shd_detect");
-				if (!IS_ERR(t))
+				t = kthread_create(shd_monitor_fn, NULL, "shd_detect");
+				if (!IS_ERR(t)) {
+					/* Pin task_struct so exit kthread_stop() never UAFs after timeout. */
+					get_task_struct(t);
 					shd_monitor_task = t;
+					wake_up_process(t);
+				}
 			}
 		}
 		timer_delete(&shd_timer);
+		if (shd_ws)
+			__pm_relax(shd_ws);
 		break;
 	case SHUTDOWN_STAGE_KERNEL:
 		shd_kernel_start_s = shd_now_s();
@@ -305,10 +317,13 @@ void dfr_shutdown_detect_exit(void)
 	t = shd_monitor_task;
 	shd_monitor_task = NULL;
 	mutex_unlock(&shd_lock);
-	if (t)
+	if (t) {
 		kthread_stop(t);
+		put_task_struct(t);
+	}
 
 	if (shd_ws) {
+		__pm_relax(shd_ws);
 		wakeup_source_unregister(shd_ws);
 		shd_ws = NULL;
 	}

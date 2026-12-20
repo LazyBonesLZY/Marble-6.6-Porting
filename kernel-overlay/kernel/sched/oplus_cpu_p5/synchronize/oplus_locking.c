@@ -271,14 +271,28 @@ int krn_reliab_init(void)
 
 void krn_reliab_remove_procs(void)
 {
+	struct proc_dir_entry *sub[LK_REL_NODE_COUNT];
+	struct proc_dir_entry *en_entry;
+	struct proc_dir_entry *dir_entry;
+	int i;
+
 	mutex_lock(&reliab_ctrl_lock);
 	WRITE_ONCE(reliab_enabled, false);
-	reliab_remove_subnodes_locked();
-	proc_remove(d_debug_enable);
+	for (i = 0; i < LK_REL_NODE_COUNT; i++) {
+		sub[i] = rel_nodes[i];
+		rel_nodes[i] = NULL;
+	}
+	en_entry = d_debug_enable;
 	d_debug_enable = NULL;
-	proc_remove(d_krn_reliab);
+	dir_entry = d_krn_reliab;
 	d_krn_reliab = NULL;
 	mutex_unlock(&reliab_ctrl_lock);
+
+	/* Never hold reliab_ctrl_lock across proc_remove() (AB-BA with reliab_enable_write). */
+	for (i = LK_REL_NODE_COUNT - 1; i >= 0; i--)
+		proc_remove(sub[i]);
+	proc_remove(en_entry);
+	proc_remove(dir_entry);
 }
 
 void krn_reliab_exit(void)

@@ -1010,7 +1010,7 @@ static int oplus_thermal_probe(struct platform_device *pdev)
 
 	mutex_init(&data->lock);
 	INIT_LIST_HEAD(&data->node);
-	INIT_DELAYED_WORK(&data->ipa_work, oplus_ipa_polling_work);
+	INIT_DEFERRABLE_WORK(&data->ipa_work, oplus_ipa_polling_work);
 	oplus_ipa_init_defaults(data, pdev->dev.of_node);
 	platform_set_drvdata(pdev, data);
 

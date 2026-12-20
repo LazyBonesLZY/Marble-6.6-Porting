@@ -21,7 +21,9 @@
 #include <linux/memory_hotplug.h>
 #include <linux/mmzone.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
+#include <linux/sched/topology.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
 #include <trace/hooks/mm.h>
@@ -32,6 +34,7 @@
 static unsigned int kswapd_cpu_mode = 2;
 module_param(kswapd_cpu_mode, uint, 0644);
 
+static DEFINE_MUTEX(mask_reclaim_lock);
 static DEFINE_STATIC_KEY_FALSE(costly_alloc_mask_reclaim);
 static bool g_mask_reclaim_enabled;
 static int g_mask_kswapd_reclaim_status;
@@ -120,11 +123,13 @@ static ssize_t mask_reclaim_write(struct file *file, const char __user *buf,
 		return ret;
 	if (val != 0 && val != 1)
 		return -EINVAL;
+	mutex_lock(&mask_reclaim_lock);
 	WRITE_ONCE(g_mask_reclaim_enabled, !!val);
 	if (val)
 		static_branch_enable(&costly_alloc_mask_reclaim);
 	else
 		static_branch_disable(&costly_alloc_mask_reclaim);
+	mutex_unlock(&mask_reclaim_lock);
 	return count;
 }
 
@@ -232,6 +237,24 @@ static void apply_kswapd_affinity(bool restore_all)
 			}
 		} else if (prime_cpu >= 0 && max_freq > min_max_freq) {
 			cpumask_clear_cpu(prime_cpu, &mask);
+		} else if (!found_policy) {
+			unsigned long min_cap = ULONG_MAX, max_cap = 0;
+			int cap_prime = -1;
+
+			for_each_possible_cpu(cpu) {
+				unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+				if (cap && cap < min_cap)
+					min_cap = cap;
+				if (cap > max_cap) {
+					max_cap = cap;
+					cap_prime = (int)cpu;
+				}
+			}
+			if (cap_prime >= 0 && max_cap > min_cap)
+				cpumask_clear_cpu(cap_prime, &mask);
+			else if (nr_cpu_ids == 8 && cpu_possible(7))
+				cpumask_clear_cpu(7, &mask);
 		}
 	}
 	if (cpumask_empty(&mask))

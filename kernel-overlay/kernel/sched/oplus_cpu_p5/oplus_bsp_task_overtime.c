@@ -7,10 +7,13 @@
 #include <linux/cred.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
+#include <linux/rcupdate.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/timekeeping.h>
 #include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 #include <trace/events/sched.h>
@@ -27,7 +30,8 @@ struct atd_record {
 	bool used;
 };
 
-static DEFINE_SPINLOCK(atd_lock);
+static DEFINE_RAW_SPINLOCK(atd_lock);
+static DEFINE_MUTEX(atd_ctrl_lock);
 static struct atd_record atd_recs[ATD_MAX_RECORDS];
 static unsigned int atd_enable;
 static unsigned int atd_level = 500; /* threshold in ms */
@@ -53,6 +57,7 @@ static void atd_on_stat_runtime(void *unused, struct task_struct *tsk,
 	u64 thresh_ns, now;
 	unsigned long flags;
 	struct atd_record *slot = NULL, *oldest = NULL;
+	uid_t uid;
 	int i;
 
 	if (!READ_ONCE(atd_enable) || !tsk || !runtime)
@@ -62,8 +67,11 @@ static void atd_on_stat_runtime(void *unused, struct task_struct *tsk,
 		return;
 	if (tsk->se.sum_exec_runtime < thresh_ns)
 		return;
-	now = ktime_get_ns();
-	if (!spin_trylock_irqsave(&atd_lock, flags))
+	now = ktime_get_mono_fast_ns();
+	rcu_read_lock();
+	uid = __kuid_val(task_uid(tsk));
+	rcu_read_unlock();
+	if (!raw_spin_trylock_irqsave(&atd_lock, flags))
 		return;
 	for (i = 0; i < ATD_MAX_RECORDS; i++) {
 		struct atd_record *r = &atd_recs[i];
@@ -82,12 +90,12 @@ static void atd_on_stat_runtime(void *unused, struct task_struct *tsk,
 	slot->used = true;
 	slot->pid = tsk->pid;
 	slot->tgid = tsk->tgid;
-	slot->uid = __kuid_val(task_uid(tsk));
+	slot->uid = uid;
 	memcpy(slot->comm, tsk->comm, TASK_COMM_LEN);
 	slot->comm[TASK_COMM_LEN - 1] = '\0';
 	slot->run_ns = tsk->se.sum_exec_runtime;
 	slot->last_ns = now;
-	spin_unlock_irqrestore(&atd_lock, flags);
+	raw_spin_unlock_irqrestore(&atd_lock, flags);
 }
 
 static int atd_show(struct seq_file *m, void *unused)
@@ -110,9 +118,9 @@ static int atd_show(struct seq_file *m, void *unused)
 	snap = kvmalloc(sizeof(atd_recs), GFP_KERNEL);
 	if (!snap)
 		return -ENOMEM;
-	spin_lock_irqsave(&atd_lock, flags);
+	raw_spin_lock_irqsave(&atd_lock, flags);
 	memcpy(snap, atd_recs, sizeof(atd_recs));
-	spin_unlock_irqrestore(&atd_lock, flags);
+	raw_spin_unlock_irqrestore(&atd_lock, flags);
 	for (i = 0; i < ATD_MAX_RECORDS; i++) {
 		if (!snap[i].used)
 			continue;
@@ -147,23 +155,47 @@ static ssize_t atd_write(struct file *f, const char __user *buf, size_t n, loff_
 	text[n] = '\0';
 	if (kstrtouint(strim(text), 10, &val))
 		return -EINVAL;
-	spin_lock_irqsave(&atd_lock, flags);
+	mutex_lock(&atd_ctrl_lock);
 	if (node == ATD_ENABLE) {
+		int ret = 0;
+
 		if (val > 1) {
-			spin_unlock_irqrestore(&atd_lock, flags);
+			mutex_unlock(&atd_ctrl_lock);
 			return -EINVAL;
 		}
-		WRITE_ONCE(atd_enable, val);
-		if (!val)
+		if (val) {
+			if (!atd_hooked) {
+				ret = register_trace_sched_stat_runtime(atd_on_stat_runtime, NULL);
+				if (ret) {
+					mutex_unlock(&atd_ctrl_lock);
+					return ret;
+				}
+				atd_hooked = true;
+			}
+			raw_spin_lock_irqsave(&atd_lock, flags);
+			WRITE_ONCE(atd_enable, 1);
+			raw_spin_unlock_irqrestore(&atd_lock, flags);
+		} else {
+			raw_spin_lock_irqsave(&atd_lock, flags);
+			WRITE_ONCE(atd_enable, 0);
 			memset(atd_recs, 0, sizeof(atd_recs));
+			raw_spin_unlock_irqrestore(&atd_lock, flags);
+			if (atd_hooked) {
+				unregister_trace_sched_stat_runtime(atd_on_stat_runtime, NULL);
+				tracepoint_synchronize_unregister();
+				atd_hooked = false;
+			}
+		}
 	} else {
 		if (val < 10 || val > 60000) {
-			spin_unlock_irqrestore(&atd_lock, flags);
+			mutex_unlock(&atd_ctrl_lock);
 			return -EINVAL;
 		}
+		raw_spin_lock_irqsave(&atd_lock, flags);
 		WRITE_ONCE(atd_level, val);
+		raw_spin_unlock_irqrestore(&atd_lock, flags);
 	}
-	spin_unlock_irqrestore(&atd_lock, flags);
+	mutex_unlock(&atd_ctrl_lock);
 	return n;
 }
 
@@ -185,12 +217,14 @@ static void atd_cleanup(void)
 	}
 	proc_remove(atd_dir);
 	atd_dir = NULL;
+	mutex_lock(&atd_ctrl_lock);
 	WRITE_ONCE(atd_enable, 0);
 	if (atd_hooked) {
 		unregister_trace_sched_stat_runtime(atd_on_stat_runtime, NULL);
 		tracepoint_synchronize_unregister();
 		atd_hooked = false;
 	}
+	mutex_unlock(&atd_ctrl_lock);
 }
 
 static void __exit atd_exit(void)
@@ -206,7 +240,6 @@ static int __init atd_init(void)
 		[ATD_LEVEL] = "atd_level",
 	};
 	unsigned long i;
-	int ret;
 
 	atd_dir = proc_mkdir("atd", NULL);
 	if (!atd_dir)
@@ -221,12 +254,6 @@ static int __init atd_init(void)
 		}
 		proc_set_user(atd_entries[i], GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	}
-	ret = register_trace_sched_stat_runtime(atd_on_stat_runtime, NULL);
-	if (ret) {
-		atd_cleanup();
-		return ret;
-	}
-	atd_hooked = true;
 	return 0;
 }
 

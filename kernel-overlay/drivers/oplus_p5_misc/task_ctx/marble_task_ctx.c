@@ -29,14 +29,15 @@
 #include <linux/resource.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
+#include <linux/seqlock.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 #include <linux/uio.h>
 #include <trace/events/task.h>
-#include <trace/hooks/dtask.h>
 #include <trace/hooks/syscall_check.h>
 
 #define TCTX_PROTO_VERSION       1U
@@ -125,7 +126,6 @@ struct tctx_sig_node {
 	struct hlist_node hnode;
 	struct rcu_head rcu;
 	struct signal_struct *sig;
-	atomic_t nr_tasks;
 	struct tctx_policy *policy;
 };
 
@@ -142,9 +142,7 @@ struct tctx_ctrl_session {
 	struct tctx_ack last_ack;
 };
 
-struct tctx_getprio_probe {
-	bool hide;
-};
+static struct tracepoint *tctx_tp_process_exit;
 
 static DEFINE_SPINLOCK(tctx_lock);
 static DEFINE_SPINLOCK(ovl_cache_lock);
@@ -166,10 +164,28 @@ static inline u32 sig_hash_key(const struct signal_struct *sig)
 	return hash_ptr(sig, 32);
 }
 
+static inline bool tctx_dentry_name_eq(const struct dentry *d, const char *s, u32 len)
+{
+	unsigned int seq;
+	bool match;
+
+	rcu_read_lock();
+	do {
+		const unsigned char *name;
+		u32 dlen;
+
+		seq = read_seqcount_begin(&d->d_seq);
+		dlen = READ_ONCE(d->d_name.len);
+		name = READ_ONCE(d->d_name.name);
+		match = (dlen == len && name && memcmp(name, s, len) == 0);
+	} while (read_seqcount_retry(&d->d_seq, seq));
+	rcu_read_unlock();
+	return match;
+}
+
 static inline bool tctx_is_props_dir_dentry(const struct dentry *parent)
 {
-	return parent->d_name.len == 14 &&
-	       memcmp(parent->d_name.name, "__properties__", 14) == 0;
+	return tctx_dentry_name_eq(parent, "__properties__", 14);
 }
 
 static void tctx_prop_overlay_release(struct kref *kref)
@@ -577,8 +593,7 @@ static void tctx_on_file_open(void *unused, const struct file *cfile)
 			 : tctx_is_props_dir_dentry(parent)))) {
 		const struct file_operations *target_fop = NULL;
 
-		if (maybe_ctl && dentry->d_name.len == 17 &&
-		    memcmp(dentry->d_name.name, "properties_serial", 17) == 0) {
+		if (maybe_ctl && tctx_dentry_name_eq(dentry, "properties_serial", 17)) {
 			target_fop = &tctx_ctl_fops;
 		} else if (want_prop) {
 			struct signal_struct *sig = READ_ONCE(current->signal);
@@ -639,26 +654,18 @@ static bool tctx_prio_should_hide(const struct pt_regs *regs, int target_which)
 
 static int tctx_prio_user_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct tctx_getprio_probe *data = (struct tctx_getprio_probe *)ri->data;
-
-	data->hide = tctx_prio_should_hide(regs, PRIO_USER);
-	return 0;
+	/* Return non-zero to skip arming the return trampoline on the fast path. */
+	return tctx_prio_should_hide(regs, PRIO_USER) ? 0 : 1;
 }
 
 static int tctx_ioprio_user_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct tctx_getprio_probe *data = (struct tctx_getprio_probe *)ri->data;
-
-	data->hide = tctx_prio_should_hide(regs, IOPRIO_WHO_USER);
-	return 0;
+	return tctx_prio_should_hide(regs, IOPRIO_WHO_USER) ? 0 : 1;
 }
 
 static int tctx_prio_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	struct tctx_getprio_probe *data = (struct tctx_getprio_probe *)ri->data;
-
-	if (unlikely(data->hide))
-		regs->regs[0] = (u64)(long)-ESRCH;
+	regs->regs[0] = (u64)(long)-ESRCH;
 	return 0;
 }
 
@@ -667,28 +674,24 @@ static struct kretprobe tctx_prio_krps[] = {
 		.kp.symbol_name = "__arm64_sys_getpriority",
 		.entry_handler = tctx_prio_user_entry,
 		.handler = tctx_prio_ret,
-		.data_size = sizeof(struct tctx_getprio_probe),
 		.maxactive = 128,
 	},
 	{
 		.kp.symbol_name = "__arm64_sys_setpriority",
 		.entry_handler = tctx_prio_user_entry,
 		.handler = tctx_prio_ret,
-		.data_size = sizeof(struct tctx_getprio_probe),
 		.maxactive = 128,
 	},
 	{
 		.kp.symbol_name = "__arm64_sys_ioprio_get",
 		.entry_handler = tctx_ioprio_user_entry,
 		.handler = tctx_prio_ret,
-		.data_size = sizeof(struct tctx_getprio_probe),
 		.maxactive = 128,
 	},
 	{
 		.kp.symbol_name = "__arm64_sys_ioprio_set",
 		.entry_handler = tctx_ioprio_user_entry,
 		.handler = tctx_prio_ret,
-		.data_size = sizeof(struct tctx_getprio_probe),
 		.maxactive = 128,
 	},
 };
@@ -756,7 +759,6 @@ static void tctx_on_newtask(void *unused, struct task_struct *p, unsigned long c
 				call_rcu(&old->rcu, tctx_sig_node_rcu_free);
 			}
 			node->sig = new_sig;
-			atomic_set(&node->nr_tasks, 1);
 			node->policy = found->policy;
 			hash_add_rcu(sig_table, &node->hnode, sig_hash_key(new_sig));
 			account_node_add_locked(node);
@@ -773,21 +775,12 @@ static void tctx_on_newtask(void *unused, struct task_struct *p, unsigned long c
 		}
 	}
 
-	/* Fast path 2: thread creation or child process inheritance for protected tasks. */
+	/* Fast path 2: child process inheritance on fork() for protected tasks. */
+	if (clone_flags & CLONE_THREAD)
+		return;
 	cur_sig = READ_ONCE(current->signal);
 	if (atomic_read(&active_sig_count) == 0 || !cur_sig)
 		return;
-
-	if (clone_flags & CLONE_THREAD) {
-		struct tctx_sig_node *node;
-
-		rcu_read_lock();
-		node = lookup_sig_rcu(cur_sig);
-		if (unlikely(node))
-			atomic_inc_not_zero(&node->nr_tasks);
-		rcu_read_unlock();
-		return;
-	}
 
 	if (new_sig && new_sig != cur_sig) {
 		struct tctx_sig_node *parent_node;
@@ -810,7 +803,6 @@ static void tctx_on_newtask(void *unused, struct task_struct *p, unsigned long c
 			return;
 		}
 		child_node->sig = new_sig;
-		atomic_set(&child_node->nr_tasks, 1);
 		child_node->policy = pol;
 
 		spin_lock_irqsave(&tctx_lock, flags);
@@ -826,7 +818,7 @@ static void tctx_on_newtask(void *unused, struct task_struct *p, unsigned long c
 	}
 }
 
-static void tctx_on_exit_check(void *unused, struct task_struct *task)
+static void tctx_on_process_exit(void *unused, struct task_struct *task)
 {
 	struct signal_struct *sig;
 	struct tctx_sig_node *node;
@@ -863,7 +855,7 @@ static void tctx_on_exit_check(void *unused, struct task_struct *task)
 		return;
 
 	sig = READ_ONCE(task->signal);
-	if (!sig)
+	if (!sig || atomic_read(&sig->live) != 0)
 		return;
 
 	rcu_read_lock();
@@ -872,17 +864,23 @@ static void tctx_on_exit_check(void *unused, struct task_struct *task)
 	if (likely(!hit))
 		return;
 
+	/* sched_process_exit fires at kernel/exit.c:889 strictly after
+	 * atomic_dec_and_test(&sig->live) and before free_signal_struct().
+	 */
 	spin_lock_irqsave(&tctx_lock, flags);
 	node = lookup_sig_locked(sig);
-	/* In 6.6 kernel/exit.c:844, android_vh_exit_check fires before
-	 * atomic_dec_and_test(&sig->live), so live <= 1 marks the last thread.
-	 */
-	if (node && (atomic_dec_and_test(&node->nr_tasks) || atomic_read(&sig->live) <= 1)) {
+	if (node && atomic_read(&sig->live) == 0) {
 		hash_del_rcu(&node->hnode);
 		account_node_del_locked(node);
 		call_rcu(&node->rcu, tctx_sig_node_rcu_free);
 	}
 	spin_unlock_irqrestore(&tctx_lock, flags);
+}
+
+static void tctx_find_tp_cb(struct tracepoint *tp, void *priv)
+{
+	if (tp->name && strcmp(tp->name, "sched_process_exit") == 0)
+		*(struct tracepoint **)priv = tp;
 }
 
 /* ── Root-only ioctl transaction interface multiplexed on properties_serial ── */
@@ -1081,10 +1079,10 @@ static int handle_add_prop_area(struct tctx_ctrl_session *sess,
 			}
 			ovl->pages[i] = pg;
 			chunk = min_t(u32, remaining, PAGE_SIZE);
-			kaddr = kmap_local_page(pg);
+			/* GFP_KERNEL pages are always linearly mapped on arm64 (no HIGHMEM). */
+			kaddr = page_address(pg);
 			if (chunk > 0) {
 				if (copy_from_user(kaddr, udata, chunk)) {
-					kunmap_local(kaddr);
 					ret = -EFAULT;
 					break;
 				}
@@ -1098,7 +1096,6 @@ static int handle_add_prop_area(struct tctx_ctrl_session *sess,
 				ovl->content_hash ^= word;
 				ovl->content_hash *= 0x100000001b3ULL;
 			}
-			kunmap_local(kaddr);
 			/* Match stock tmpfs prop_area smaps accounting (Shared_Dirty, 0 Shared_Clean). */
 			SetPageDirty(pg);
 		}
@@ -1167,7 +1164,6 @@ static int handle_commit(struct tctx_ctrl_session *sess,
 			account_node_del_locked(old);
 			call_rcu(&old->rcu, tctx_sig_node_rcu_free);
 		}
-		atomic_set(&node->nr_tasks, max_t(int, 1, atomic_read(&cur_sig->live)));
 		hash_add_rcu(sig_table, &node->hnode, sig_hash_key(cur_sig));
 		account_node_add_locked(node);
 		spin_unlock_irqrestore(&tctx_lock, flags);
@@ -1491,7 +1487,12 @@ static int __init marble_task_ctx_init(void)
 	if (ret)
 		goto err_open;
 
-	ret = register_trace_android_vh_exit_check(tctx_on_exit_check, NULL);
+	for_each_kernel_tracepoint(tctx_find_tp_cb, &tctx_tp_process_exit);
+	if (!tctx_tp_process_exit) {
+		ret = -ENOENT;
+		goto err_newtask;
+	}
+	ret = tracepoint_probe_register(tctx_tp_process_exit, tctx_on_process_exit, NULL);
 	if (ret)
 		goto err_newtask;
 
@@ -1502,7 +1503,7 @@ static int __init marble_task_ctx_init(void)
 	return 0;
 
 err_exit:
-	unregister_trace_android_vh_exit_check(tctx_on_exit_check, NULL);
+	tracepoint_probe_unregister(tctx_tp_process_exit, tctx_on_process_exit, NULL);
 err_newtask:
 	unregister_trace_task_newtask(tctx_on_newtask, NULL);
 err_open:
@@ -1518,7 +1519,8 @@ err_zero:
 static void __exit marble_task_ctx_exit(void)
 {
 	tctx_unregister_prio_krps();
-	unregister_trace_android_vh_exit_check(tctx_on_exit_check, NULL);
+	if (tctx_tp_process_exit)
+		tracepoint_probe_unregister(tctx_tp_process_exit, tctx_on_process_exit, NULL);
 	unregister_trace_task_newtask(tctx_on_newtask, NULL);
 	unregister_trace_android_vh_check_file_open(tctx_on_file_open, NULL);
 	tracepoint_synchronize_unregister();

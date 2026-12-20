@@ -404,7 +404,7 @@ static int __init horae_shell_init(void)
 
 	atomic_set(&horae_exiting, 0);
 	atomic_set(&horae_suspended, 0);
-	INIT_DELAYED_WORK(&horae_seed_work, horae_seed_work_fn);
+	INIT_DEFERRABLE_WORK(&horae_seed_work, horae_seed_work_fn);
 
 	/* Seed from real Marble sensors before exposing virtual zones. */
 	horae_seed_once();

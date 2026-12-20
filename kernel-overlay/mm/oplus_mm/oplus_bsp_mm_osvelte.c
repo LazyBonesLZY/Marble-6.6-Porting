@@ -163,15 +163,14 @@ struct osv_log_hdr {
 };
 
 struct osv_reader {
-	size_t r_off;
+	u64 r_seq;
 	u32 version;
 };
 
 static DEFINE_MUTEX(osv_log_lock);
 static u8 *osv_log_buf;
-static size_t osv_w_off;
-static size_t osv_head;
-static size_t osv_used;
+static u64 osv_seq_head;
+static u64 osv_seq_tail;
 static DECLARE_WAIT_QUEUE_HEAD(osv_log_wq);
 
 /* Tracked kthreads (bg_kthread / kswapd_like_kthread) */
@@ -196,19 +195,25 @@ static bool osv_privileged(void)
 }
 
 /* ---------------- Logger Ring Buffer ---------------- */
-static void osv_ring_write(const void *src, size_t len)
+static inline size_t osv_used_bytes_locked(void)
 {
-	size_t first = min(len, OSV_LOG_BUF_SIZE - osv_w_off);
-
-	memcpy(osv_log_buf + osv_w_off, src, first);
-	if (len > first)
-		memcpy(osv_log_buf, (const u8 *)src + first, len - first);
-	osv_w_off = (osv_w_off + len) % OSV_LOG_BUF_SIZE;
+	return (size_t)(osv_seq_tail - osv_seq_head);
 }
 
-static void osv_ring_read(size_t off, void *dst, size_t len)
+static void osv_ring_write(const void *src, size_t len)
 {
-	size_t pos = off % OSV_LOG_BUF_SIZE;
+	size_t w_off = (size_t)(osv_seq_tail % OSV_LOG_BUF_SIZE);
+	size_t first = min(len, OSV_LOG_BUF_SIZE - w_off);
+
+	memcpy(osv_log_buf + w_off, src, first);
+	if (len > first)
+		memcpy(osv_log_buf, (const u8 *)src + first, len - first);
+	WRITE_ONCE(osv_seq_tail, osv_seq_tail + len);
+}
+
+static void osv_ring_read(u64 seq, void *dst, size_t len)
+{
+	size_t pos = (size_t)(seq % OSV_LOG_BUF_SIZE);
 	size_t first = min(len, OSV_LOG_BUF_SIZE - pos);
 
 	memcpy(dst, osv_log_buf + pos, first);
@@ -219,22 +224,20 @@ static void osv_ring_read(size_t off, void *dst, size_t len)
 static void osv_drop_oldest_locked(void)
 {
 	struct osv_log_hdr hdr;
+	size_t used = osv_used_bytes_locked();
 	size_t total;
 
-	if (osv_used < sizeof(hdr)) {
-		osv_head = osv_w_off;
-		osv_used = 0;
+	if (used < sizeof(hdr)) {
+		WRITE_ONCE(osv_seq_head, osv_seq_tail);
 		return;
 	}
-	osv_ring_read(osv_head, &hdr, sizeof(hdr));
+	osv_ring_read(osv_seq_head, &hdr, sizeof(hdr));
 	total = sizeof(hdr) + hdr.len;
-	if (total > osv_used) {
-		osv_head = osv_w_off;
-		osv_used = 0;
+	if (!hdr.len || hdr.len > OSV_LOG_MAX_ENTRY || total > used) {
+		WRITE_ONCE(osv_seq_head, osv_seq_tail);
 		return;
 	}
-	osv_head = (osv_head + total) % OSV_LOG_BUF_SIZE;
-	osv_used -= total;
+	WRITE_ONCE(osv_seq_head, osv_seq_head + total);
 }
 
 static ssize_t osv_dev_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
@@ -257,11 +260,10 @@ static ssize_t osv_dev_write(struct file *file, const char __user *buf, size_t c
 	total = sizeof(hdr) + count;
 
 	mutex_lock(&osv_log_lock);
-	while (osv_used + total > OSV_LOG_BUF_SIZE)
+	while (osv_used_bytes_locked() + total > OSV_LOG_BUF_SIZE)
 		osv_drop_oldest_locked();
 	osv_ring_write(&hdr, sizeof(hdr));
 	osv_ring_write(tmp, count);
-	osv_used += total;
 	mutex_unlock(&osv_log_lock);
 
 	kfree(tmp);
@@ -280,30 +282,33 @@ static ssize_t osv_dev_read(struct file *file, char __user *buf, size_t count, l
 		return -EINVAL;
 	if (file->f_flags & O_NONBLOCK) {
 		mutex_lock(&osv_log_lock);
-		if (!osv_used || rd->r_off == osv_w_off) {
+		if (rd->r_seq < osv_seq_head)
+			rd->r_seq = osv_seq_head;
+		if (rd->r_seq >= osv_seq_tail) {
 			mutex_unlock(&osv_log_lock);
 			return -EAGAIN;
 		}
 		mutex_unlock(&osv_log_lock);
 	} else {
 		ret = wait_event_interruptible(osv_log_wq,
-					       READ_ONCE(osv_used) > 0 &&
-					       rd->r_off != READ_ONCE(osv_w_off));
+					       READ_ONCE(osv_seq_tail) > READ_ONCE(osv_seq_head) &&
+					       READ_ONCE(rd->r_seq) != READ_ONCE(osv_seq_tail));
 		if (ret)
 			return ret;
 	}
 
 	mutex_lock(&osv_log_lock);
-	if (!osv_used || rd->r_off == osv_w_off) {
+	if (rd->r_seq < osv_seq_head || rd->r_seq > osv_seq_tail)
+		rd->r_seq = osv_seq_head;
+	if (osv_seq_tail - rd->r_seq < sizeof(hdr)) {
+		rd->r_seq = osv_seq_tail;
 		mutex_unlock(&osv_log_lock);
 		return 0;
 	}
-	/* If writer lapped reader, resync to head. */
-	if (osv_used >= OSV_LOG_BUF_SIZE - OSV_LOG_MAX_ENTRY)
-		rd->r_off = osv_head;
-	osv_ring_read(rd->r_off, &hdr, sizeof(hdr));
-	if (!hdr.len || hdr.len > OSV_LOG_MAX_ENTRY) {
-		rd->r_off = osv_w_off;
+	osv_ring_read(rd->r_seq, &hdr, sizeof(hdr));
+	if (!hdr.len || hdr.len > OSV_LOG_MAX_ENTRY ||
+	    osv_seq_tail - rd->r_seq < sizeof(hdr) + hdr.len) {
+		rd->r_seq = osv_seq_tail;
 		mutex_unlock(&osv_log_lock);
 		return 0;
 	}
@@ -316,8 +321,8 @@ static ssize_t osv_dev_read(struct file *file, char __user *buf, size_t count, l
 		mutex_unlock(&osv_log_lock);
 		return -ENOMEM;
 	}
-	osv_ring_read(rd->r_off + sizeof(hdr), tmp, hdr.len);
-	rd->r_off = (rd->r_off + sizeof(hdr) + hdr.len) % OSV_LOG_BUF_SIZE;
+	osv_ring_read(rd->r_seq + sizeof(hdr), tmp, hdr.len);
+	WRITE_ONCE(rd->r_seq, rd->r_seq + sizeof(hdr) + hdr.len);
 	mutex_unlock(&osv_log_lock);
 
 	ret = copy_to_user(buf, tmp, hdr.len) ? -EFAULT : (ssize_t)hdr.len;
@@ -332,8 +337,12 @@ static __poll_t osv_dev_poll(struct file *file, poll_table *wait)
 
 	poll_wait(file, &osv_log_wq, wait);
 	mutex_lock(&osv_log_lock);
-	if (rd && osv_used && rd->r_off != osv_w_off)
-		mask |= EPOLLIN | EPOLLRDNORM;
+	if (rd) {
+		if (rd->r_seq < osv_seq_head || rd->r_seq > osv_seq_tail)
+			rd->r_seq = osv_seq_head;
+		if (rd->r_seq < osv_seq_tail)
+			mask |= EPOLLIN | EPOLLRDNORM;
+	}
 	mutex_unlock(&osv_log_lock);
 	return mask;
 }
@@ -345,7 +354,7 @@ static int osv_dev_open(struct inode *inode, struct file *file)
 	if (!rd)
 		return -ENOMEM;
 	mutex_lock(&osv_log_lock);
-	rd->r_off = osv_head;
+	rd->r_seq = osv_seq_head;
 	rd->version = 1;
 	mutex_unlock(&osv_log_lock);
 	file->private_data = rd;
@@ -393,8 +402,11 @@ static void osv_fill_proc_ms(struct task_struct *p, u32 flags, struct proc_ms *m
 	memset(ms, 0, sizeof(*ms));
 	if (flags & PROC_MS_COMM)
 		get_task_comm(ms->comm, p);
-	if (flags & PROC_MS_UID)
+	if (flags & PROC_MS_UID) {
+		rcu_read_lock();
 		ms->uid = __kuid_val(task_uid(p));
+		rcu_read_unlock();
+	}
 	if (flags & PROC_MS_PID)
 		ms->pid = task_tgid_vnr(p);
 	if (flags & PROC_MS_PPID) {
@@ -554,22 +566,32 @@ static long osv_dev_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			ret = OSV_LOG_BUF_SIZE;
 			break;
 		case LOGGER_GET_LOG_LEN:
-			ret = (long)osv_used;
+			ret = (long)osv_used_bytes_locked();
 			break;
 		case LOGGER_GET_NEXT_ENTRY_LEN:
-			if (!rd || !osv_used || rd->r_off == osv_w_off) {
+			if (!rd) {
 				ret = 0;
 			} else {
-				struct osv_log_hdr h;
+				if (rd->r_seq < osv_seq_head || rd->r_seq > osv_seq_tail)
+					rd->r_seq = osv_seq_head;
+				if (osv_seq_tail - rd->r_seq < sizeof(struct osv_log_hdr)) {
+					ret = 0;
+				} else {
+					struct osv_log_hdr h;
 
-				osv_ring_read(rd->r_off, &h, sizeof(h));
-				ret = h.len;
+					osv_ring_read(rd->r_seq, &h, sizeof(h));
+					ret = h.len;
+				}
 			}
 			break;
 		case LOGGER_FLUSH_LOG:
-			osv_head = osv_w_off = osv_used = 0;
+			if (!osv_privileged()) {
+				ret = -EPERM;
+				break;
+			}
+			WRITE_ONCE(osv_seq_head, osv_seq_tail);
 			if (rd)
-				rd->r_off = 0;
+				rd->r_seq = osv_seq_tail;
 			break;
 		case LOGGER_GET_VERSION:
 			ret = rd ? rd->version : 1;

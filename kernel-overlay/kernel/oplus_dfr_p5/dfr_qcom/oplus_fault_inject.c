@@ -295,6 +295,10 @@ static ssize_t oplus_fault_enable_write(struct file *file,
 		return ret;
 
 	mutex_lock(&inject_tree_lock);
+	if (!root_proc_node.proc_node) {
+		mutex_unlock(&inject_tree_lock);
+		return -ENODEV;
+	}
 	enable = new_val;
 	pr_info("fault inject enable=%d\n", enable ? 1 : 0);
 	mutex_unlock(&inject_tree_lock);
@@ -365,6 +369,10 @@ static ssize_t oplus_fault_test_write(struct file *file, const char __user *buf,
 
 	if (!strcmp(trimmed, "cleanall")) {
 		mutex_lock(&inject_tree_lock);
+		if (!root_proc_node.proc_node) {
+			mutex_unlock(&inject_tree_lock);
+			return -ENODEV;
+		}
 		remove_children_locked(&root_proc_node);
 		mutex_unlock(&inject_tree_lock);
 		return count;
@@ -374,6 +382,10 @@ static ssize_t oplus_fault_test_write(struct file *file, const char __user *buf,
 		return -EINVAL;
 
 	mutex_lock(&inject_tree_lock);
+	if (!root_proc_node.proc_node) {
+		mutex_unlock(&inject_tree_lock);
+		return -ENODEV;
+	}
 	if (!enable) {
 		mutex_unlock(&inject_tree_lock);
 		return -EPERM;
@@ -439,21 +451,27 @@ err_root:
 
 static void __exit oplus_inject_proc_exit(void)
 {
+	struct proc_dir_entry *test_ent, *enable_ent, *root_ent;
+
+	mutex_lock(&inject_tree_lock);
+	enable = false;
+	test_ent = test_proc_entry;
+	test_proc_entry = NULL;
+	enable_ent = enable_proc_entry;
+	enable_proc_entry = NULL;
+	root_ent = root_proc_node.proc_node;
+	root_proc_node.proc_node = NULL;
+	mutex_unlock(&inject_tree_lock);
+
+	/* Remove test/enable outside inject_tree_lock to avoid AB-BA with proc handlers. */
+	proc_remove(test_ent);
+	proc_remove(enable_ent);
+
 	mutex_lock(&inject_tree_lock);
 	remove_children_locked(&root_proc_node);
-	if (test_proc_entry) {
-		remove_proc_entry("test", root_proc_node.proc_node);
-		test_proc_entry = NULL;
-	}
-	if (enable_proc_entry) {
-		remove_proc_entry("enable", root_proc_node.proc_node);
-		enable_proc_entry = NULL;
-	}
-	if (root_proc_node.proc_node) {
-		proc_remove(root_proc_node.proc_node);
-		root_proc_node.proc_node = NULL;
-	}
 	mutex_unlock(&inject_tree_lock);
+
+	proc_remove(root_ent);
 }
 
 module_init(oplus_inject_proc_init);

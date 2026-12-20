@@ -134,8 +134,6 @@ static void lk_rwsem_can_spin_on_owner(void *unused, struct rw_semaphore *sem,
 static void lk_rwsem_read_trylock_failed(void *unused, struct rw_semaphore *sem,
 					 long *cntp, int *ret)
 {
-	struct lk_rwsem_trylock_cpu *s;
-
 	(void)sem;
 	(void)cntp;
 	(void)ret;
@@ -144,13 +142,12 @@ static void lk_rwsem_read_trylock_failed(void *unused, struct rw_semaphore *sem,
 	    !locking_opt_enable(LK_MONITOR_ENABLE | LK_RWSEM_ENABLE))
 		return;
 
-	s = this_cpu_ptr(&rwsem_trylock_cpu);
 	if (rt_task(current))
-		s->rt_fail++;
+		this_cpu_inc(rwsem_trylock_cpu.rt_fail);
 	else if (marble_sa_task_ux(current))
-		s->ux_fail++;
+		this_cpu_inc(rwsem_trylock_cpu.ux_fail);
 	else
-		s->ot_fail++;
+		this_cpu_inc(rwsem_trylock_cpu.ot_fail);
 }
 
 void rwsem_osq_get_stats(u64 *attempts, u64 *taken, u64 *timeouts,

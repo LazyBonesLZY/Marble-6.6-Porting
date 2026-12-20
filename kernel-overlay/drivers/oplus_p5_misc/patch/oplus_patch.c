@@ -117,6 +117,24 @@ static int oplus_patch_ret_handler(struct kretprobe_instance *ri,
 	return 0;
 }
 
+static int hook_register_locked(struct hook_entry *entry)
+{
+	if (entry->type == KPROBE_TYPE_KPROBE) {
+		memset(&entry->kp, 0, sizeof(entry->kp));
+		entry->kp.symbol_name = entry->name;
+		entry->kp.pre_handler = oplus_patch_pre_handler;
+		return register_kprobe(&entry->kp);
+	}
+	if (entry->type == KPROBE_TYPE_KRETPROBE) {
+		memset(&entry->rp, 0, sizeof(entry->rp));
+		entry->rp.kp.symbol_name = entry->name;
+		entry->rp.handler = oplus_patch_ret_handler;
+		entry->rp.maxactive = 0;
+		return register_kretprobe(&entry->rp);
+	}
+	return -EINVAL;
+}
+
 static int hook_enable(const char *name, int type)
 {
 	struct hook_entry *entry;
@@ -130,13 +148,7 @@ static int hook_enable(const char *name, int type)
 			ret = 0;
 			goto out;
 		}
-		if (type == KPROBE_TYPE_KPROBE) {
-			ret = register_kprobe(&entry->kp);
-		} else if (type == KPROBE_TYPE_KRETPROBE) {
-			ret = register_kretprobe(&entry->rp);
-		} else {
-			ret = -EINVAL;
-		}
+		ret = hook_register_locked(entry);
 		if (!ret)
 			entry->enabled = 1;
 		goto out;
@@ -174,12 +186,7 @@ static void hook_enable_all(void)
 	list_for_each_entry(entry, &hook_list, list) {
 		if (entry->enabled)
 			continue;
-		if (entry->type == KPROBE_TYPE_KPROBE)
-			ret = register_kprobe(&entry->kp);
-		else if (entry->type == KPROBE_TYPE_KRETPROBE)
-			ret = register_kretprobe(&entry->rp);
-		else
-			continue;
+		ret = hook_register_locked(entry);
 		if (!ret)
 			entry->enabled = 1;
 	}
@@ -225,10 +232,7 @@ static int hook_add_and_enable(const char *name, int type)
 				mutex_unlock(&hook_list_lock);
 				return 0;
 			}
-			if (type == KPROBE_TYPE_KPROBE)
-				ret = register_kprobe(&entry->kp);
-			else
-				ret = register_kretprobe(&entry->rp);
+			ret = hook_register_locked(entry);
 			if (!ret)
 				entry->enabled = 1;
 			mutex_unlock(&hook_list_lock);
@@ -249,16 +253,7 @@ static int hook_add_and_enable(const char *name, int type)
 
 	entry->type = type;
 	strscpy(entry->name, name, sizeof(entry->name));
-	if (type == KPROBE_TYPE_KPROBE) {
-		entry->kp.symbol_name = entry->name;
-		entry->kp.pre_handler = oplus_patch_pre_handler;
-		ret = register_kprobe(&entry->kp);
-	} else {
-		entry->rp.kp.symbol_name = entry->name;
-		entry->rp.handler = oplus_patch_ret_handler;
-		entry->rp.maxactive = 1;
-		ret = register_kretprobe(&entry->rp);
-	}
+	ret = hook_register_locked(entry);
 	if (ret) {
 		kfree(entry);
 		mutex_unlock(&hook_list_lock);

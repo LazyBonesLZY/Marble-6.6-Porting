@@ -7,12 +7,14 @@
 #include <linux/cpufreq.h>
 #include <linux/cred.h>
 #include <linux/energy_model.h>
+#include <linux/mutex.h>
 #include <linux/percpu.h>
 #include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 #include "schedinfo_internal.h"
 
@@ -36,8 +38,12 @@ struct tcs_freq_cache {
 	unsigned long power;
 };
 
-static DEFINE_SPINLOCK(tcs_lock);
+static DEFINE_RAW_SPINLOCK(tcs_lock);
+static DEFINE_MUTEX(tcs_ctrl_lock);
 static DEFINE_PER_CPU(struct tcs_freq_cache, tcs_fcache);
+static DEFINE_PER_CPU(unsigned int, tcs_cur_freq_khz);
+static struct tracepoint *tcs_tp_cpu_freq;
+static bool tcs_freq_hooked;
 static struct tcs_entry tcs_table[TCS_MAX_TASKS];
 static u64 tcs_cluster_ns[TCS_NR_CLUSTERS];
 static u64 tcs_cluster_energy[TCS_NR_CLUSTERS];
@@ -104,6 +110,19 @@ static unsigned long tcs_cpu_power_uw(int cpu, unsigned int freq_khz)
 	return power;
 }
 
+static void tcs_on_cpu_freq(void *unused, unsigned int frequency,
+			    unsigned int cpu_id)
+{
+	if (cpu_id < nr_cpu_ids)
+		WRITE_ONCE(per_cpu(tcs_cur_freq_khz, cpu_id), frequency);
+}
+
+static void tcs_find_freq_tp(struct tracepoint *tp, void *priv)
+{
+	if (tp->name && strcmp(tp->name, "cpu_frequency") == 0)
+		*(struct tracepoint **)priv = tp;
+}
+
 void si_task_cpustats_on_runtime(struct task_struct *tsk, u64 runtime)
 {
 	int cpu;
@@ -112,6 +131,7 @@ void si_task_cpustats_on_runtime(struct task_struct *tsk, u64 runtime)
 	u64 e_delta;
 	struct tcs_entry *slot = NULL, *min_slot = NULL;
 	pid_t pid;
+	uid_t uid;
 	int i;
 
 	if (!READ_ONCE(tcs_enabled) || !tsk || !runtime)
@@ -120,12 +140,15 @@ void si_task_cpustats_on_runtime(struct task_struct *tsk, u64 runtime)
 	if (cpu < 0 || cpu >= nr_cpu_ids)
 		return;
 	clus = tcs_cpu_cluster(cpu);
-	freq_khz = cpufreq_quick_get(cpu);
+	freq_khz = READ_ONCE(per_cpu(tcs_cur_freq_khz, cpu));
 	power = tcs_cpu_power_uw(cpu, freq_khz);
 	e_delta = div_u64(power * runtime, NSEC_PER_MSEC);
 	pid = tsk->pid;
+	rcu_read_lock();
+	uid = __kuid_val(task_uid(tsk));
+	rcu_read_unlock();
 
-	if (!spin_trylock_irqsave(&tcs_lock, flags))
+	if (!raw_spin_trylock_irqsave(&tcs_lock, flags))
 		return;
 	tcs_cluster_ns[clus] += runtime;
 	tcs_cluster_energy[clus] += e_delta;
@@ -148,14 +171,14 @@ void si_task_cpustats_on_runtime(struct task_struct *tsk, u64 runtime)
 		slot->used = true;
 		slot->pid = pid;
 		slot->tgid = tsk->tgid;
-		slot->uid = __kuid_val(task_uid(tsk));
+		slot->uid = uid;
 		memcpy(slot->comm, tsk->comm, TASK_COMM_LEN);
 		slot->comm[TASK_COMM_LEN - 1] = '\0';
 	}
 	slot->run_ns[clus] += runtime;
 	slot->total_ns += runtime;
 	slot->energy_uw_ms += e_delta;
-	spin_unlock_irqrestore(&tcs_lock, flags);
+	raw_spin_unlock_irqrestore(&tcs_lock, flags);
 }
 
 static int tcs_show(struct seq_file *m, void *unused)
@@ -175,11 +198,11 @@ static int tcs_show(struct seq_file *m, void *unused)
 	snap = kvmalloc(sizeof(tcs_table), GFP_KERNEL);
 	if (!snap)
 		return -ENOMEM;
-	spin_lock_irqsave(&tcs_lock, flags);
+	raw_spin_lock_irqsave(&tcs_lock, flags);
 	memcpy(snap, tcs_table, sizeof(tcs_table));
 	memcpy(c_ns, tcs_cluster_ns, sizeof(c_ns));
 	memcpy(c_e, tcs_cluster_energy, sizeof(c_e));
-	spin_unlock_irqrestore(&tcs_lock, flags);
+	raw_spin_unlock_irqrestore(&tcs_lock, flags);
 
 	if (node == TCS_SGEINFO) {
 		for (i = 0; i < TCS_NR_CLUSTERS; i++)
@@ -244,14 +267,42 @@ static ssize_t tcs_write(struct file *f, const char __user *buf, size_t n, loff_
 	text[n] = '\0';
 	if (kstrtouint(strim(text), 10, &val) || val > 1)
 		return -EINVAL;
-	spin_lock_irqsave(&tcs_lock, flags);
-	WRITE_ONCE(tcs_enabled, val != 0);
-	if (!val) {
+	mutex_lock(&tcs_ctrl_lock);
+	if (val) {
+		if (!tcs_freq_hooked && tcs_tp_cpu_freq) {
+			int cpu;
+
+			for_each_possible_cpu(cpu)
+				WRITE_ONCE(per_cpu(tcs_cur_freq_khz, cpu), 0);
+			if (!tracepoint_probe_register(tcs_tp_cpu_freq,
+						       tcs_on_cpu_freq, NULL)) {
+				tcs_freq_hooked = true;
+				for_each_possible_cpu(cpu) {
+					unsigned int freq = cpufreq_quick_get(cpu);
+
+					if (freq)
+						cmpxchg(&per_cpu(tcs_cur_freq_khz, cpu), 0, freq);
+				}
+			}
+		}
+		raw_spin_lock_irqsave(&tcs_lock, flags);
+		WRITE_ONCE(tcs_enabled, true);
+		raw_spin_unlock_irqrestore(&tcs_lock, flags);
+	} else {
+		raw_spin_lock_irqsave(&tcs_lock, flags);
+		WRITE_ONCE(tcs_enabled, false);
 		memset(tcs_table, 0, sizeof(tcs_table));
 		memset(tcs_cluster_ns, 0, sizeof(tcs_cluster_ns));
 		memset(tcs_cluster_energy, 0, sizeof(tcs_cluster_energy));
+		raw_spin_unlock_irqrestore(&tcs_lock, flags);
+		if (tcs_freq_hooked && tcs_tp_cpu_freq) {
+			tracepoint_probe_unregister(tcs_tp_cpu_freq,
+						    tcs_on_cpu_freq, NULL);
+			tracepoint_synchronize_unregister();
+			tcs_freq_hooked = false;
+		}
 	}
-	spin_unlock_irqrestore(&tcs_lock, flags);
+	mutex_unlock(&tcs_ctrl_lock);
 	return n;
 }
 
@@ -271,6 +322,8 @@ int si_task_cpustats_init(void)
 		[TCS_SGEFREQINFO] = "sgefreqinfo",
 	};
 	unsigned long i;
+
+	for_each_kernel_tracepoint(tcs_find_freq_tp, &tcs_tp_cpu_freq);
 
 	/* Keep the supplemental sampler separate from sched-walt's native /proc/task_cpustats. */
 	tcs_dir = proc_mkdir("oplus_task_cpustats", NULL);
@@ -309,4 +362,11 @@ void si_task_cpustats_exit(void)
 	tcs_root_entry = NULL;
 	proc_remove(tcs_dir);
 	tcs_dir = NULL;
+	mutex_lock(&tcs_ctrl_lock);
+	if (tcs_freq_hooked && tcs_tp_cpu_freq) {
+		tracepoint_probe_unregister(tcs_tp_cpu_freq, tcs_on_cpu_freq, NULL);
+		tracepoint_synchronize_unregister();
+		tcs_freq_hooked = false;
+	}
+	mutex_unlock(&tcs_ctrl_lock);
 }

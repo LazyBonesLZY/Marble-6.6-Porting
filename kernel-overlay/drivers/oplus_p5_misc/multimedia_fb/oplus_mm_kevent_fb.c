@@ -86,7 +86,7 @@ static bool mm_fb_ready;
 
 static struct workqueue_struct *mm_kevent_wq;
 static void mm_fb_kevent_upload_jobs(struct work_struct *work);
-static DECLARE_DELAYED_WORK(mm_kevent_upload_work, mm_fb_kevent_upload_jobs);
+static DECLARE_DEFERRABLE_WORK(mm_kevent_upload_work, mm_fb_kevent_upload_jobs);
 
 static struct proc_dir_entry *mm_fb_entry;
 static struct proc_dir_entry *adsp_crash_entry;
@@ -97,7 +97,7 @@ static void record_relation_first_event(unsigned int id)
 
 	for (i = 0; i < ARRAY_SIZE(g_relate); i++) {
 		if (id == g_relate[i].fst_id)
-			g_relate[i].fst_time = ktime_get();
+			WRITE_ONCE(g_relate[i].fst_time, ktime_get());
 	}
 }
 
@@ -107,10 +107,11 @@ static bool is_relation_event_limit(unsigned int id)
 	ktime_t now = ktime_get();
 
 	for (i = 0; i < ARRAY_SIZE(g_relate); i++) {
-		if (g_relate[i].fst_time == 0)
+		ktime_t fst = READ_ONCE(g_relate[i].fst_time);
+
+		if (fst == 0)
 			continue;
-		if (!ktime_before(now, ktime_add_ms(g_relate[i].fst_time,
-						  g_relate[i].limit_ms)))
+		if (!ktime_before(now, ktime_add_ms(fst, g_relate[i].limit_ms)))
 			continue;
 		for (j = 0; j < RELATION_EVENT_LIMIT_NUM; j++) {
 			if (g_relate[i].limit_id[j] == 0)
@@ -212,6 +213,7 @@ static void mm_fb_kevent_upload_jobs(struct work_struct *work)
 	struct mm_kevent *ev;
 	char *payload;
 	ktime_t now;
+	bool has_pending = false;
 
 	payload = kzalloc(MAX_PAYLOAD_DATASIZE, GFP_KERNEL);
 	if (!payload)
@@ -220,7 +222,7 @@ static void mm_fb_kevent_upload_jobs(struct work_struct *work)
 	mutex_lock(&mm_kevent_lock);
 	now = ktime_get();
 	list_for_each_entry(ev, &mm_kevent_list, head) {
-		if (ktime_before(ev->last, ev->last_upload))
+		if (!ev->count || ktime_before(ev->last, ev->last_upload))
 			continue;
 
 		if (ev->count_limit && (ev->count_total % ev->count_limit == 0)) {
@@ -230,6 +232,7 @@ static void mm_fb_kevent_upload_jobs(struct work_struct *work)
 		} else if (!ev->rate_limit_ms ||
 			   ktime_before(now, ktime_add_ms(ev->last_upload,
 							  ev->rate_limit_ms))) {
+			has_pending = true;
 			continue;
 		}
 
@@ -244,7 +247,7 @@ static void mm_fb_kevent_upload_jobs(struct work_struct *work)
 
 	kfree(payload);
 
-	if (READ_ONCE(mm_fb_ready) && mm_kevent_wq)
+	if (has_pending && READ_ONCE(mm_fb_ready) && mm_kevent_wq)
 		mod_delayed_work(mm_kevent_wq, &mm_kevent_upload_work,
 				 60U * 60U * HZ);
 }
@@ -601,7 +604,6 @@ static int __init mm_fb_kevent_init(void)
 		pr_warn("failed to create /proc/adsp_crash_cause\n");
 
 	WRITE_ONCE(mm_fb_ready, true);
-	queue_delayed_work(mm_kevent_wq, &mm_kevent_upload_work, 60U * HZ);
 	pr_info("initialized version=%s\n", MM_FB_VERSION);
 	return 0;
 }
@@ -611,6 +613,7 @@ static void __exit mm_fb_kevent_deinit(void)
 	struct mm_kevent_pending *pend;
 	struct mm_kevent *ev, *tmp;
 	unsigned long flags;
+	bool cancelled;
 
 	WRITE_ONCE(mm_fb_ready, false);
 	proc_remove(adsp_crash_entry);
@@ -621,15 +624,19 @@ static void __exit mm_fb_kevent_deinit(void)
 	mm_fb_kevent_set_recv_user(NULL);
 
 	for (;;) {
+		cancelled = false;
 		spin_lock_irqsave(&mm_pending_lock, flags);
 		pend = list_first_entry_or_null(&mm_pending_list,
 						struct mm_kevent_pending, node);
-		if (pend)
+		if (pend) {
 			list_del_init(&pend->node);
+			/* Non-blocking cancel under lock avoids UAF with worker kfree(pend). */
+			cancelled = cancel_delayed_work(&pend->dwork);
+		}
 		spin_unlock_irqrestore(&mm_pending_lock, flags);
 		if (!pend)
 			break;
-		if (cancel_delayed_work_sync(&pend->dwork)) {
+		if (cancelled) {
 			if (pend->item) {
 				kfree(pend->item->payload);
 				kfree(pend->item);

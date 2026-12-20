@@ -6,6 +6,7 @@
 #include <linux/uaccess.h>
 #include <linux/dma-buf.h>
 #include <linux/bvec.h>
+#include <linux/completion.h>
 #include <linux/kthread.h>
 #include <linux/ctype.h>
 #include <trace/hooks/fsnotify.h>
@@ -44,8 +45,9 @@ struct aizerofs_io {
 	loff_t pos;
 	unsigned long len;
 	unsigned long comp_len;
+	struct completion started;
 	struct bio_vec bvec[BATCH_IO];
-	struct cred* cred;
+	struct cred *cred;
 };
 
 typedef struct file *(*filp_open_t)(const char *filename, int flags, umode_t mode);
@@ -104,7 +106,9 @@ static int aizerofs_io_task(void *data)
 	int ret;
 	const struct cred *old_cred;
 	bool is_overlay_fs = is_overlayfs(io->filp);
-	if(is_overlay_fs) {
+
+	complete(&io->started);
+	if (is_overlay_fs) {
 		if (!io->cred) {
 			pr_err("aizerofs_io_task cred is NULL\n");
 			return -EACCES;
@@ -114,7 +118,7 @@ static int aizerofs_io_task(void *data)
 	}
 
 	ret = aizerofs_do_batch_io(io);
-	if(is_overlay_fs)
+	if (is_overlay_fs)
 		revert_creds(old_cred);
 	return ret;
 }
@@ -184,7 +188,8 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	}
 
 	size = i_size_read(file_inode(bin_file));
-	if (size > SZ_2G || pos < 0 || pos >= size || buf.dma_buf_offs) {
+	if (size > SZ_2G || pos < 0 || (pos & ~PAGE_MASK) || pos >= size ||
+	    buf.dma_buf_offs) {
 		filp_close(bin_file, NULL);
 		return -EINVAL;
 	}
@@ -209,12 +214,26 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		off = dbuf_cache->read_pages << PAGE_SHIFT;
 #endif
 
-		if (off < buf.size) {
-			pos = max_t(unsigned long, pos, off);
-			buf.size = min_t(unsigned long, buf.size, buf.size - off);
-		} else {
-			pos = buf.size - 1;
-			buf.size = 0;
+		/* Clamp unread span [pos, pos + buf.size) against cached prefix [0, off)
+		 * and validate against dbuf_cache->total_pages to prevent io_pages[] OOB.
+		 */
+		{
+			u64 req_end = (u64)pos + buf.size;
+			u64 max_bytes = (u64)dbuf_cache->total_pages << PAGE_SHIFT;
+
+			if (!dbuf_cache->pages || req_end > max_bytes) {
+				spin_unlock(&dbuf_cache->lock);
+				mutex_unlock(&aizerofs_mutex);
+				dma_buf_put(dbuf);
+				filp_close(bin_file, NULL);
+				return -EINVAL;
+			}
+			if (off >= req_end) {
+				buf.size = 0;
+			} else if (off > (u64)pos) {
+				pos = (loff_t)off;
+				buf.size = req_end - off;
+			}
 		}
 
 		if (!(dbuf_cache->flags & DBUF_CACHE_DISABLE_SHRINK)) {
@@ -272,9 +291,18 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 				io[i].len = len / AIIO_THREADS;
 				io[i].comp_len = 0;
 				io[i].pos = pos + i * len / AIIO_THREADS;
-				if (io[i].cred)
+				init_completion(&io[i].started);
+				if (io[i].cred) {
 					put_cred(io[i].cred);
+					io[i].cred = NULL;
+				}
 				io[i].cred = prepare_kernel_cred(current);
+				if (!io[i].cred) {
+					tasks[i] = ERR_PTR(-ENOMEM);
+					pr_err("%s: failed to prepare cred for io thread %d\n",
+					       __func__, i);
+					break;
+				}
 				tasks[i] = kthread_create(aizerofs_io_task, &io[i], "aizerofs_io/%d", i);
 				if (IS_ERR(tasks[i])) {
 					put_cred(io[i].cred);
@@ -288,6 +316,10 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 				for (int j = 0; j < i; j++) {
 					kthread_stop(tasks[j]);
 					tasks[j] = NULL;
+					if (io[j].cred) {
+						put_cred(io[j].cred);
+						io[j].cred = NULL;
+					}
 				}
 				spin_lock(&dbuf_cache->lock);
 				dbuf_cache->flags |= DBUF_CACHE_THREAD_IO_ERR;
@@ -361,16 +393,17 @@ io_retry:
 out:
 	for (int i = 0; i < AIIO_THREADS && tasks[i]; i++) {
 		int task_ret;
-		int cnt = 0;
 
-		/* make sure io threads have started */
-		while (!READ_ONCE(io[i].comp_len) && cnt++ < 500)
-			schedule_timeout_uninterruptible(1);
-		AIZEROFS_BUG_ON(cnt >= 500);
+		if (!wait_for_completion_timeout(&io[i].started, msecs_to_jiffies(5000)))
+			pr_warn("%s thread%d start wait timed out\n", __func__, i);
 
 		task_ret = kthread_stop(tasks[i]);
 		put_task_struct(tasks[i]);
 		tasks[i] = NULL;
+		if (io[i].cred) {
+			put_cred(io[i].cred);
+			io[i].cred = NULL;
+		}
 		if (task_ret) {
 			if (dbuf_cache) {
 				spin_lock(&dbuf_cache->lock);

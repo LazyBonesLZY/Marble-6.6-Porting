@@ -7,6 +7,7 @@
 #ifndef CONFIG_OPLUS_MM_FRR_KUNIT
 #define pr_fmt(fmt) "[FRR] " fmt
 #endif
+#include <linux/cred.h>
 #include <linux/module.h>
 #include <linux/jump_label.h>
 #include <linux/proc_fs.h>
@@ -30,8 +31,6 @@ module_param_named(enable, frr_enable, bool, 0644);
 
 #include <trace/hooks/fs.h>
 #include <trace/hooks/mm.h>
-
-#define CONFIG_OPLUS_MM_FRR_DEBUG_LOCAL 1
 
 #define FILEPATH_STR_MAX (256)
 #define FRR_PROC_CMD_BUF_MAX (128)
@@ -172,7 +171,7 @@ static void io_info_buffer_compact(io_info_buffer *buf)
 	int i = 0;
 	io_info *pre = NULL;
 
-	if (!buf)
+	if (!buf || !buf->r_buf || buf->cur == 0)
 		return;
 
 	sort(buf->r_buf, buf->cur, sizeof(io_info),
@@ -538,28 +537,10 @@ static io_monitor *io_monitor_alloc(io_monitor_type type, unsigned int max, unsi
 		return NULL;
 	}
 
-	monitor->buf = io_info_buffer_alloc(max);
-	if (!monitor->buf) {
-		kfree(monitor);
-		pr_err("io_monitor_alloc: failed to allocate memory for io_info_buffer\n");
-		return NULL;
-	}
-	monitor->format_buf = vzalloc(buf_size);
-	if (!monitor->format_buf) {
-		io_info_buffer_free(monitor->buf);
-		kfree(monitor);
-		return NULL;
-	}
+	/* Lazily allocate the 8.5 MiB record/format/debug buffers on first INIT. */
 	monitor->format_buf_size = buf_size;
 	monitor->format_buf_cur = 0;
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG
-	monitor->debug_buf = vzalloc(buf_size);
-	if (!monitor->debug_buf) {
-		io_info_buffer_free(monitor->buf);
-		vfree(monitor->format_buf);
-		kfree(monitor);
-		return NULL;
-	}
 	monitor->debug_buf_size = buf_size;
 	monitor->debug_buf_cur = 0;
 #endif
@@ -568,6 +549,28 @@ static io_monitor *io_monitor_alloc(io_monitor_type type, unsigned int max, unsi
 	monitor->status = IO_MONITOR_STATUS_UNKNOWN;
 	spin_lock_init(&monitor->m_lock);
 	return monitor;
+}
+
+static bool io_monitor_ensure_buffers(io_monitor *monitor)
+{
+	if (!monitor->buf) {
+		monitor->buf = io_info_buffer_alloc(IO_INFO_RECORD_MAX);
+		if (!monitor->buf)
+			return false;
+	}
+	if (!monitor->format_buf) {
+		monitor->format_buf = vzalloc(monitor->format_buf_size);
+		if (!monitor->format_buf)
+			return false;
+	}
+#ifdef CONFIG_OPLUS_MM_FRR_DEBUG
+	if (!monitor->debug_buf) {
+		monitor->debug_buf = vzalloc(monitor->debug_buf_size);
+		if (!monitor->debug_buf)
+			return false;
+	}
+#endif
+	return true;
 }
 
 static void io_monitor_free(io_monitor *monitor)
@@ -586,15 +589,18 @@ static void io_monitor_free(io_monitor *monitor)
 
 static void io_monitor_reset(io_monitor *monitor)
 {
-	io_info_buffer_reset(monitor->buf);
+	if (monitor->buf)
+		io_info_buffer_reset(monitor->buf);
 
 	monitor->format_buf_cur = 0;
-	memset(monitor->format_buf, 0, monitor->format_buf_size);
+	if (monitor->format_buf)
+		memset(monitor->format_buf, 0, monitor->format_buf_size);
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG
 	monitor->debug_buf_cur = 0;
 	monitor->debug_time_ns = 0;
 	monitor->format_time_ns = 0;
-	memset(monitor->debug_buf, 0, monitor->debug_buf_size);
+	if (monitor->debug_buf)
+		memset(monitor->debug_buf, 0, monitor->debug_buf_size);
 #endif
 	monitor->tgid = -1;
 	monitor->status = IO_MONITOR_STATUS_INIT;
@@ -691,6 +697,22 @@ static bool io_monitor_status_set(io_monitor_status status,
 		return false;
 
 	mutex_lock(&frr_ctrl_mutex);
+	if (status == IO_MONITOR_STATUS_INIT && !io_monitor_ensure_buffers(monitor)) {
+		mutex_unlock(&frr_ctrl_mutex);
+		return false;
+	}
+	if (!monitor->buf || !monitor->format_buf) {
+		if (status == IO_MONITOR_STATUS_RESET) {
+			spin_lock(&monitor->m_lock);
+			monitor->tgid = -1;
+			monitor->status = IO_MONITOR_STATUS_INIT;
+			spin_unlock(&monitor->m_lock);
+			mutex_unlock(&frr_ctrl_mutex);
+			return true;
+		}
+		mutex_unlock(&frr_ctrl_mutex);
+		return false;
+	}
 	spin_lock(&monitor->m_lock);
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG
 	pr_info("tgid[%d, %d], monitor status will change, %d->%d, \n",
@@ -852,6 +874,9 @@ static ssize_t oplus_frr_write(struct file *file, const char __user *buf,
 	char *tmp_buffer;
 	char *tmp_strsep_buffer;
 
+	if (!capable(CAP_SYS_ADMIN) && !uid_eq(current_uid(), KUIDT_INIT(1000)))
+		return -EPERM;
+
 	if (count > sizeof(buffer) - 1)
 		return -FRR_EINVAL_PARA;
 
@@ -911,21 +936,22 @@ static ssize_t oplus_frr_write(struct file *file, const char __user *buf,
 ssize_t oplus_frr_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
 {
 	io_monitor *monitor = NULL;
-	ssize_t  len = 0;
+	ssize_t len = 0;
 
 	monitor = get_io_monitor(IO_MONITOR_TYPE_READ);
 	if (!monitor)
 		return -FRR_EMONITOR_NOT_INIT;
-	spin_lock(&monitor->m_lock);
+
+	mutex_lock(&frr_ctrl_mutex);
 	if (monitor->format_buf == NULL ||
 		monitor->status != IO_MONITOR_STATUS_FINISHED) {
+		mutex_unlock(&frr_ctrl_mutex);
 		pr_err("io monitor failed, status not ready\n");
-		spin_unlock(&monitor->m_lock);
 		return -FRR_EMONITOR_NOT_INIT;
 	}
-	spin_unlock(&monitor->m_lock);
 
 	if (*ppos < 0 || *ppos >= monitor->format_buf_cur) {
+		mutex_unlock(&frr_ctrl_mutex);
 		if (*ppos < 0) {
 			pr_warn("io monitor failed, Invalid offset %lld\n", *ppos);
 			return -FRR_EINVAL_PARA;
@@ -934,21 +960,25 @@ ssize_t oplus_frr_read(struct file *file, char __user *buf, size_t count, loff_t
 	}
 
 	len = min_t(ssize_t, count, monitor->format_buf_cur - *ppos);
-	if (len <= 0)
+	if (len <= 0) {
+		mutex_unlock(&frr_ctrl_mutex);
 		return 0;
+	}
 
 	if (!access_ok(buf, len)) {
-		// pr_err_ratelimited("io monitor failed, Invalid user buffer\n");
+		mutex_unlock(&frr_ctrl_mutex);
 		pr_err("io monitor failed, Invalid user buffer\n");
 		return -FRR_EINVAL_USERBUF;
 	}
 
 	if (copy_to_user(buf, monitor->format_buf + *ppos, len)) {
+		mutex_unlock(&frr_ctrl_mutex);
 		pr_err("io monitor failed, copy_to_user error\n");
 		return -FRR_EINVAL_USERBUF;
 	}
 
 	*ppos += len;
+	mutex_unlock(&frr_ctrl_mutex);
 	return len;
 }
 
@@ -964,17 +994,24 @@ static int oplus_frr_debug_show(struct seq_file *m, void *v)
 	char *s_pos, *e_pos;
 	int line_len;
 
+	if (!monitor)
+		return -ENODEV;
+	mutex_lock(&frr_ctrl_mutex);
 	seq_printf(m, "===============================================\n");
 	seq_printf(m, "monitor status: %d, tgid: %d\n", monitor->status, monitor->tgid);
-	seq_printf(m, "io_info nr: %u, in_info max: %u\n", monitor->buf->cur, monitor->buf->max);
+	seq_printf(m, "io_info nr: %u, in_info max: %u\n",
+		   monitor->buf ? monitor->buf->cur : 0U,
+		   monitor->buf ? monitor->buf->max : IO_INFO_RECORD_MAX);
 	seq_printf(m, "io_info lost: %u, io_info format lost: %u\n",
 		monitor->statistics[IO_MONITOR_STATISTICS_LOST],
 		monitor->statistics[IO_MONITOR_STATISTICS_RESULT_LOST]);
 	seq_printf(m, "format buffer handle time: %u ns, debug buffer handle time: %u ns\n",
 		monitor->format_time_ns, monitor->debug_time_ns);
 	seq_printf(m, "===============================================\n");
-	if (monitor->status != IO_MONITOR_STATUS_FINISHED)
+	if (monitor->status != IO_MONITOR_STATUS_FINISHED || !monitor->debug_buf) {
+		mutex_unlock(&frr_ctrl_mutex);
 		return 0;
+	}
 	s_pos = monitor->debug_buf;
 	while ((e_pos = strchr(s_pos, '\n')) != NULL) {
 		line_len = e_pos - s_pos;
@@ -982,6 +1019,7 @@ static int oplus_frr_debug_show(struct seq_file *m, void *v)
 		s_pos = e_pos + 1;
 	}
 	seq_printf(m, "===============================================\n");
+	mutex_unlock(&frr_ctrl_mutex);
 	return 0;
 }
 
@@ -1008,14 +1046,16 @@ static bool oplus_frr_proc_create(void)
 	frr_entry = proc_create("oplus_frr", 0660, oplus_mem_proc_dir, &oplus_frr_fops);
 	if (!frr_entry)
 		return false;
+	proc_set_user(frr_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG
-	frr_debug_entry = proc_create("oplus_frr_debug", 0660, oplus_mem_proc_dir,
+	frr_debug_entry = proc_create("oplus_frr_debug", 0440, oplus_mem_proc_dir,
 				      &oplus_frr_debug_fops);
 	if (!frr_debug_entry) {
 		proc_remove(frr_entry);
 		frr_entry = NULL;
 		return false;
 	}
+	proc_set_user(frr_debug_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 #endif
 	return true;
 }

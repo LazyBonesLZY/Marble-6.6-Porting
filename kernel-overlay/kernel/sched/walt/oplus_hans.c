@@ -157,12 +157,22 @@ static struct hans_message hans_msg(int type, int uid, const char *name, int cod
 	return msg;
 }
 
+static inline uid_t hans_task_uid(struct task_struct *p)
+{
+	uid_t uid;
+
+	rcu_read_lock();
+	uid = __kuid_val(task_uid(p));
+	rcu_read_unlock();
+	return uid;
+}
+
 static void hans_report(u32 portid, int type, struct task_struct *from,
 			struct task_struct *to, const char *name, int code)
 {
-	struct hans_message msg = hans_msg(type, __kuid_val(task_uid(to)), name, code);
+	struct hans_message msg = hans_msg(type, hans_task_uid(to), name, code);
 
-	msg.caller_uid = __kuid_val(task_uid(from));
+	msg.caller_uid = hans_task_uid(from);
 	msg.caller_pid = task_tgid_nr(from);
 	msg.target_pid = task_tgid_nr(to);
 	hans_queue(portid, &msg);
@@ -264,14 +274,14 @@ static void hans_transaction(void *unused, struct task_struct *from,
 
 	if (!portid || !from || !to || from == to)
 		return;
-	uid = __kuid_val(task_uid(to));
+	uid = hans_task_uid(to);
 	/*
 	 * CFS bandwidth CPUCTL wakeup must run BEFORE the frozen early-return,
 	 * because CPU-throttled apps are not in a frozen cgroup.
 	 */
 	if (IS_ENABLED(CONFIG_CFS_BANDWIDTH) && !reply && !(tr->flags & TF_ONE_WAY) &&
 	    (uid >= HANS_APP_UID || uid == HANS_SYSTEM_UID) &&
-	    __kuid_val(task_uid(from)) != uid &&
+	    hans_task_uid(from) != uid &&
 	    marble_sa_task_in_cpugrp(to)) {
 		hans_report(portid, SYNC_BINDER_CPUCTL, from, to,
 			    "SYNC_BINDER_CPUCTL", -1);
@@ -281,7 +291,7 @@ static void hans_transaction(void *unused, struct task_struct *from,
 	    !hans_frozen(to))
 		return;
 	if (reply) {
-		if (uid >= HANS_APP_UID && __kuid_val(task_uid(from)) <= HANS_SYSTEM_MAX)
+		if (uid >= HANS_APP_UID && hans_task_uid(from) <= HANS_SYSTEM_MAX)
 			hans_report(portid, SYNC_BINDER, from, to, "SYNC_BINDER_REPLY", -1);
 	} else if (uid >= HANS_APP_UID) {
 		if (tr->flags & TF_ONE_WAY) {
@@ -429,7 +439,7 @@ static int hans_check(const struct hans_message *req)
 		struct hans_message msg;
 		const char *name;
 
-		if (__kuid_val(task_uid(proc->tsk)) != req->target_uid)
+		if (hans_task_uid(proc->tsk) != req->target_uid)
 			continue;
 		msg = hans_msg(req->type, req->target_uid, "", 1);
 		name = hans_protected_reason(proc->tsk);

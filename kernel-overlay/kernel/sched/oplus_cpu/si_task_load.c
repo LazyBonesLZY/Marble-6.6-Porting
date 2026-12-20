@@ -14,7 +14,7 @@
 #include <linux/uaccess.h>
 #include "schedinfo_internal.h"
 
-static DEFINE_SPINLOCK(tl_lock);
+static DEFINE_RAW_SPINLOCK(tl_lock);
 static bool tl_monitor_status;
 static pid_t tl_target_tgid;
 static u64 tl_start_ns;
@@ -49,15 +49,17 @@ void si_task_load_on_runtime(struct task_struct *tsk, u64 runtime)
 		return;
 	cap = arch_scale_cpu_capacity(cpu);
 	freq_cap = arch_scale_freq_capacity(cpu);
-	norm = (runtime * cap * freq_cap) >> (2 * SCHED_CAPACITY_SHIFT);
+	norm = mul_u64_u32_shr(runtime,
+			       (u32)((cap * freq_cap) >> SCHED_CAPACITY_SHIFT),
+			       SCHED_CAPACITY_SHIFT);
 
-	if (!spin_trylock_irqsave(&tl_lock, flags))
+	if (!raw_spin_trylock_irqsave(&tl_lock, flags))
 		return;
 	tl_running_ns += runtime;
 	tl_norm_running_ns += norm;
 	if (rt_task(tsk) && runtime > tl_max_rt_ns)
 		tl_max_rt_ns = runtime;
-	spin_unlock_irqrestore(&tl_lock, flags);
+	raw_spin_unlock_irqrestore(&tl_lock, flags);
 }
 
 static int tl_show(struct seq_file *m, void *unused)
@@ -71,14 +73,14 @@ static int tl_show(struct seq_file *m, void *unused)
 	if (!si_privileged())
 		return -EPERM;
 	now = ktime_get_ns();
-	spin_lock_irqsave(&tl_lock, flags);
+	raw_spin_lock_irqsave(&tl_lock, flags);
 	en = tl_monitor_status;
 	tgid = tl_target_tgid;
 	run = tl_running_ns;
 	nrun = tl_norm_running_ns;
 	mrt = tl_max_rt_ns;
 	real_ns = (en && tl_start_ns && now > tl_start_ns) ? now - tl_start_ns : 0;
-	spin_unlock_irqrestore(&tl_lock, flags);
+	raw_spin_unlock_irqrestore(&tl_lock, flags);
 
 	switch (node) {
 	case TL_STATUS:
@@ -138,10 +140,10 @@ static ssize_t tl_write(struct file *f, const char __user *buf, size_t n, loff_t
 	if (kstrtoint(strim(text), 10, &val))
 		return -EINVAL;
 
-	spin_lock_irqsave(&tl_lock, flags);
+	raw_spin_lock_irqsave(&tl_lock, flags);
 	if (node == TL_STATUS) {
 		if (val != 0 && val != 1) {
-			spin_unlock_irqrestore(&tl_lock, flags);
+			raw_spin_unlock_irqrestore(&tl_lock, flags);
 			return -EINVAL;
 		}
 		WRITE_ONCE(tl_monitor_status, val != 0);
@@ -155,7 +157,7 @@ static ssize_t tl_write(struct file *f, const char __user *buf, size_t n, loff_t
 		}
 	} else {
 		if (val < 0) {
-			spin_unlock_irqrestore(&tl_lock, flags);
+			raw_spin_unlock_irqrestore(&tl_lock, flags);
 			return -EINVAL;
 		}
 		WRITE_ONCE(tl_target_tgid, val);
@@ -165,7 +167,7 @@ static ssize_t tl_write(struct file *f, const char __user *buf, size_t n, loff_t
 		if (tl_monitor_status)
 			tl_start_ns = ktime_get_ns();
 	}
-	spin_unlock_irqrestore(&tl_lock, flags);
+	raw_spin_unlock_irqrestore(&tl_lock, flags);
 	return n;
 }
 

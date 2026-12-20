@@ -132,9 +132,11 @@ static long tango32_set_mm(struct tango32_mm __user *argp)
 		user_auxv[AT_VECTOR_SIZE - 1] = AT_NULL;
 	}
 
-	/* down_read_killable is trimmed from Module.symvers under GKI. */
-	if (down_read_interruptible(&mm->mmap_lock))
+	if (fatal_signal_pending(current))
 		return -EINTR;
+
+	/* Take write lock to serialize mm->saved_auxv updates against readers. */
+	down_write(&mm->mmap_lock);
 
 	spin_lock(&mm->arg_lock);
 	mm->start_code = mm_fields.start_code;
@@ -153,7 +155,7 @@ static long tango32_set_mm(struct tango32_mm __user *argp)
 	if (mm_fields.auxv_size)
 		memcpy(mm->saved_auxv, user_auxv, sizeof(user_auxv));
 
-	up_read(&mm->mmap_lock);
+	up_write(&mm->mmap_lock);
 	return 0;
 }
 

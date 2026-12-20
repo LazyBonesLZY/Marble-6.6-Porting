@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Marble ColorOS P4 mm_boost_pool:
- *   - Reserved order-8/4/0 DMA-BUF camera & SurfaceFlinger page pool with
- *     recycling via android_vh_dmabuf_page_pool_free_bypass and heap telemetry
- *     via android_vh_dma_heap_buffer_alloc_{start,end}.
+ *   - Reserved order-9/4/0 (arm64) DMA-BUF camera & SurfaceFlinger page pool with
+ *     QCOM system_heap boost bridge, recycling via qcom_system_heap /
+ *     android_vh_dmabuf_page_pool_free_bypass, and heap telemetry via
+ *     android_vh_dma_heap_buffer_alloc_{start,end}.
  *   - Bounded non-secure CMA block recycle cache via
  *     android_vh_cma_{alloc_bypass,release_bypass,alloc_end} (skips secure/
  *     hyp/tz/modem/adsp/pil/wlan/ipa regions).
@@ -29,6 +30,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/proc_fs.h>
+#include <linux/qcom_dma_heap.h>
 #include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/shrinker.h>
@@ -49,7 +51,11 @@
 #define BP_M(pages)		(((long)(pages) << (PAGE_SHIFT - 10)) >> 10)
 #define BP_PAGES(bytes)		((bytes) >> PAGE_SHIFT)
 
+#if defined(CONFIG_IOMMU_IO_PGTABLE_ARMV7S) && !defined(CONFIG_64BIT) && !defined(CONFIG_ARM_LPAE)
 static const unsigned int bp_orders[BP_NUM_ORDERS] = { 8, 4, 0 };
+#else
+static const unsigned int bp_orders[BP_NUM_ORDERS] = { 9, 4, 0 };
+#endif
 static const gfp_t bp_order_gfp[BP_NUM_ORDERS] = {
 	(GFP_HIGHUSER | __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY | __GFP_COMP) &
 		~__GFP_RECLAIM,
@@ -60,7 +66,7 @@ static const gfp_t bp_order_gfp[BP_NUM_ORDERS] = {
 
 static bool enable = true;
 module_param(enable, bool, 0644);
-static unsigned int sf_mb = 32;
+static unsigned int sf_mb = 16;
 module_param(sf_mb, uint, 0644);
 static unsigned int camera_mb;
 module_param(camera_mb, uint, 0644);
@@ -125,6 +131,9 @@ static atomic64_t dmabuf_recycle_skip = ATOMIC64_INIT(0);
 static atomic64_t dmabuf_alloc_cnt = ATOMIC64_INIT(0);
 static atomic64_t dmabuf_alloc_bytes = ATOMIC64_INIT(0);
 static atomic64_t dmabuf_alloc_inflight = ATOMIC64_INIT(0);
+static atomic64_t qcom_boost_alloc_hits = ATOMIC64_INIT(0);
+static atomic64_t qcom_boost_alloc_misses = ATOMIC64_INIT(0);
+static bool qcom_boost_ops_registered;
 
 static DEFINE_SPINLOCK(cma_cache_lock);
 static LIST_HEAD(cma_cache_list);
@@ -175,7 +184,7 @@ static int bp_effective_wm(struct bp_state *bp)
 	if (marble_osvelte_test_scene(MM_SCENE_CAMERA))
 		cam = max(cam, READ_ONCE(bp->camera_origin_pages));
 	else if (marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF))
-		return READ_ONCE(bp->sf_pages);
+		return 0;
 	return READ_ONCE(bp->sf_pages) + cam;
 }
 
@@ -353,7 +362,7 @@ static int bp_fill_fn(void *data)
 			pinned = bp_pin_little_cores();
 		atomic_set(&bp->wait_flag, 0);
 
-		/* Refill orders 4 and 0 proactively; accept order 8 via recycle. */
+		/* Refill orders 4 and 0 proactively; accept top order (9/8) via recycle. */
 		for (i = 1; i < BP_NUM_ORDERS && !kthread_should_stop(); i++) {
 			int target = bp_effective_wm(bp);
 
@@ -414,10 +423,16 @@ static unsigned long bp_shrink_count(struct shrinker *s,
 {
 	struct bp_state *bp = g_bp;
 	unsigned long total;
+	int wm;
+	long reserve, surplus;
 
 	if (!bp || !atomic_read(&bp_active))
 		return 0;
-	total = (unsigned long)bp_total_pages(bp) + READ_ONCE(cma_cached_pages);
+	wm = bp_effective_wm(bp);
+	reserve = wm > 0 ? (wm + BP_LOWORDER_WMASK) : 0;
+	surplus = bp_total_pages(bp) - reserve;
+	total = READ_ONCE(cma_cached_pages) +
+		(surplus > 0 ? (unsigned long)surplus : 0);
 	return total;
 }
 
@@ -427,7 +442,8 @@ static unsigned long bp_shrink_scan(struct shrinker *s,
 	struct bp_state *bp = g_bp;
 	unsigned long to_scan = sc->nr_to_scan;
 	unsigned long freed = 0;
-	long surplus;
+	int wm;
+	long reserve, surplus;
 	int i;
 
 	if (!bp || !atomic_read(&bp_active) || !to_scan)
@@ -441,7 +457,9 @@ static unsigned long bp_shrink_scan(struct shrinker *s,
 	if (freed >= to_scan)
 		return freed;
 
-	surplus = bp_total_pages(bp) - (bp_effective_wm(bp) + BP_LOWORDER_WMASK);
+	wm = bp_effective_wm(bp);
+	reserve = wm > 0 ? (wm + BP_LOWORDER_WMASK) : 0;
+	surplus = bp_total_pages(bp) - reserve;
 	if (surplus <= 0)
 		return freed;
 
@@ -454,6 +472,65 @@ static unsigned long bp_shrink_scan(struct shrinker *s,
 	}
 	return freed;
 }
+
+/* ---------------- QCOM system_heap boost bridge ---------------- */
+static struct page *bp_qcom_alloc_page(unsigned int order)
+{
+	struct bp_state *bp = g_bp;
+	struct page *page = NULL;
+	int i;
+
+	if (!bp || !atomic_read(&bp_active))
+		return NULL;
+	for (i = 0; i < BP_NUM_ORDERS; i++) {
+		if (bp_orders[i] == order) {
+			page = bp_pool_pop_page(bp->pools[i]);
+			break;
+		}
+	}
+	if (page) {
+		atomic64_inc(&qcom_boost_alloc_hits);
+		if (bp_total_pages(bp) < bp_effective_wm(bp))
+			bp_wakeup_fill(bp);
+	} else {
+		atomic64_inc(&qcom_boost_alloc_misses);
+	}
+	return page;
+}
+
+static bool bp_qcom_free_page(struct page *page, unsigned int order)
+{
+	struct bp_state *bp = g_bp;
+	int i, wm, target;
+
+	if (!bp || !atomic_read(&bp_active) || !page)
+		return false;
+	if (PageHighMem(page) || page_count(page) != 1 ||
+	    zone_idx(page_zone(page)) != ZONE_NORMAL) {
+		atomic64_inc(&dmabuf_recycle_skip);
+		return false;
+	}
+	wm = bp_effective_wm(bp);
+	target = wm > 0 ? max(wm, READ_ONCE(bp->high)) : 0;
+	if (bp_total_pages(bp) + (1L << order) > target) {
+		atomic64_inc(&dmabuf_recycle_skip);
+		return false;
+	}
+	for (i = 0; i < BP_NUM_ORDERS; i++) {
+		if (bp_orders[i] == order) {
+			bp_pool_add_page(bp->pools[i], page);
+			atomic64_inc(&dmabuf_recycle_hits);
+			return true;
+		}
+	}
+	atomic64_inc(&dmabuf_recycle_skip);
+	return false;
+}
+
+static const struct qcom_sys_heap_boost_ops bp_qcom_ops = {
+	.pop_page = bp_qcom_alloc_page,
+	.push_page = bp_qcom_free_page,
+};
 
 /* ---------------- Vendor hooks ---------------- */
 static void vh_dmabuf_page_pool_free_bypass(void *unused, struct page *page,
@@ -472,7 +549,8 @@ static void vh_dmabuf_page_pool_free_bypass(void *unused, struct page *page,
 	}
 
 	order = compound_order(page);
-	target = max(bp_effective_wm(bp), READ_ONCE(bp->high));
+	i = bp_effective_wm(bp);
+	target = i > 0 ? max(i, READ_ONCE(bp->high)) : 0;
 	if (bp_total_pages(bp) + (1L << order) > target) {
 		atomic64_inc(&dmabuf_recycle_skip);
 		return;
@@ -912,6 +990,8 @@ static int bp_cma_stat_show(struct seq_file *m, void *unused)
 		   "dmabuf_alloc_cnt: %lld\n"
 		   "dmabuf_alloc_inflight: %lld\n"
 		   "dmabuf_alloc_bytes: %lld\n"
+		   "qcom_boost_alloc_hits: %lld\n"
+		   "qcom_boost_alloc_misses: %lld\n"
 		   "cma_cache_enable: %d\n"
 		   "cma_cached_pages: %lu\n"
 		   "cma_cache_hits: %lld\n"
@@ -928,6 +1008,8 @@ static int bp_cma_stat_show(struct seq_file *m, void *unused)
 		   atomic64_read(&dmabuf_alloc_cnt),
 		   atomic64_read(&dmabuf_alloc_inflight),
 		   atomic64_read(&dmabuf_alloc_bytes),
+		   atomic64_read(&qcom_boost_alloc_hits),
+		   atomic64_read(&qcom_boost_alloc_misses),
 		   READ_ONCE(cma_cache_enable) ? 1 : 0,
 		   READ_ONCE(cma_cached_pages),
 		   atomic64_read(&cma_cache_hits),
@@ -1072,9 +1154,12 @@ static int __init oplus_boost_pool_init(void)
 	bp_set_sys_owner(bp->proc_cpu);
 	bp_set_sys_owner(bp->proc_pid);
 
+	if (!qcom_sys_heap_register_boost_ops(&bp_qcom_ops))
+		qcom_boost_ops_registered = true;
+
 	bp_wakeup_fill(bp);
-	pr_info("initialized (sf=%uMiB cam=%uMiB cma_cache=%uMiB)\n",
-		sf_mb, camera_mb, cma_pool_max_mb);
+	pr_info("initialized (sf=%uMiB cam=%uMiB cma_cache=%uMiB qcom_bridge=%d)\n",
+		sf_mb, camera_mb, cma_pool_max_mb, qcom_boost_ops_registered ? 1 : 0);
 	return 0;
 
 err_proc:
@@ -1131,6 +1216,10 @@ static void __exit oplus_boost_pool_exit(void)
 	bp->root_dir = NULL;
 
 	atomic_set(&bp_active, 0);
+	if (qcom_boost_ops_registered) {
+		qcom_sys_heap_unregister_boost_ops(&bp_qcom_ops);
+		qcom_boost_ops_registered = false;
+	}
 	unregister_trace_android_vh_si_mem_available_adjust(
 		vh_si_mem_available_adjust, NULL);
 	unregister_trace_android_vh_cma_alloc_end(vh_cma_alloc_end, NULL);
@@ -1168,6 +1257,6 @@ static void __exit oplus_boost_pool_exit(void)
 
 module_init(oplus_boost_pool_init);
 module_exit(oplus_boost_pool_exit);
-MODULE_SOFTDEP("pre: oplus_bsp_mm_osvelte");
+MODULE_SOFTDEP("pre: oplus_bsp_mm_osvelte qcom_dma_heaps");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Marble ColorOS DMA-BUF/CMA camera and display boost page pool");

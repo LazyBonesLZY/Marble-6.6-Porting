@@ -49,7 +49,6 @@ static DEFINE_PER_CPU(struct lk_futex_cpu_stats, futex_cpu_stats);
 static void lk_do_futex(void *unused, int cmd, unsigned int *flags,
 			u32 __user *uaddr2)
 {
-	struct lk_futex_cpu_stats *s;
 	struct lk_futex_uinfo info;
 	int op = cmd & FUTEX_CMD_MASK;
 
@@ -59,15 +58,14 @@ static void lk_do_futex(void *unused, int cmd, unsigned int *flags,
 	    !locking_opt_enable(LK_FUTEX_ENABLE | LK_MONITOR_ENABLE))
 		return;
 
-	s = this_cpu_ptr(&futex_cpu_stats);
 	if (op == FUTEX_WAKE || op == FUTEX_WAKE_BITSET) {
-		s->wake_calls++;
+		this_cpu_inc(futex_cpu_stats.wake_calls);
 		return;
 	}
 	if (op != FUTEX_WAIT && op != FUTEX_WAIT_BITSET)
 		return;
 
-	s->wait_calls++;
+	this_cpu_inc(futex_cpu_stats.wait_calls);
 	if (!uaddr2)
 		return;
 
@@ -76,18 +74,18 @@ static void lk_do_futex(void *unused, int cmd, unsigned int *flags,
 	if ((info.cmd & MAGIC_MASK) != MAGIC_NUM)
 		return;
 
-	s->magic_queries++;
+	this_cpu_inc(futex_cpu_stats.magic_queries);
 	if (info.cmd & OWNER_BIT)
-		s->owner_hints++;
+		this_cpu_inc(futex_cpu_stats.owner_hints);
 	if (info.cmd & THREAD_INFO_BIT)
-		s->ti_queries++;
+		this_cpu_inc(futex_cpu_stats.ti_queries);
 	if (info.cmd & TYPE_BIT) {
 		if (info.type & LOCK_ART)
-			s->type_art++;
+			this_cpu_inc(futex_cpu_stats.type_art);
 		if (info.type & LOCK_JUC)
-			s->type_juc++;
+			this_cpu_inc(futex_cpu_stats.type_juc);
 		if (info.type & LOCK_GC_COND)
-			s->type_gc_cond++;
+			this_cpu_inc(futex_cpu_stats.type_gc_cond);
 	}
 }
 
@@ -95,8 +93,6 @@ static void lk_alter_futex_plist_add(void *unused, struct plist_node *node,
 				     struct plist_head *head,
 				     bool *already_on_hb)
 {
-	struct lk_futex_cpu_stats *s;
-
 	/* Strictly read-only: never reorder or alter sa_locking's insertion. */
 	(void)node;
 	(void)head;
@@ -106,31 +102,27 @@ static void lk_alter_futex_plist_add(void *unused, struct plist_node *node,
 	    !locking_opt_enable(LK_FUTEX_ENABLE | LK_MONITOR_ENABLE))
 		return;
 
-	s = this_cpu_ptr(&futex_cpu_stats);
 	if (rt_task(current))
-		s->plist_rt_enq++;
+		this_cpu_inc(futex_cpu_stats.plist_rt_enq);
 	else if (marble_sa_task_ux(current))
-		s->plist_ux_enq++;
+		this_cpu_inc(futex_cpu_stats.plist_ux_enq);
 	else
-		s->plist_ot_enq++;
+		this_cpu_inc(futex_cpu_stats.plist_ot_enq);
 }
 
 static void lk_futex_wake_up_q_finish(void *unused, int nr_wake, int target_nr)
 {
-	struct lk_futex_cpu_stats *s;
-
 	if (!locking_opt_ready() ||
 	    !locking_opt_enable(LK_FUTEX_ENABLE | LK_MONITOR_ENABLE))
 		return;
 
-	s = this_cpu_ptr(&futex_cpu_stats);
-	s->wake_finish_calls++;
+	this_cpu_inc(futex_cpu_stats.wake_finish_calls);
 	if (nr_wake > 0)
-		s->wake_nr_total += (u64)nr_wake;
+		this_cpu_add(futex_cpu_stats.wake_nr_total, (u64)nr_wake);
 	if (target_nr > 0)
-		s->wake_target_total += (u64)target_nr;
+		this_cpu_add(futex_cpu_stats.wake_target_total, (u64)target_nr);
 	if (marble_sa_task_ux(current))
-		s->wake_ux_calls++;
+		this_cpu_inc(futex_cpu_stats.wake_ux_calls);
 }
 
 void futex_stats_show_seq(struct seq_file *m)

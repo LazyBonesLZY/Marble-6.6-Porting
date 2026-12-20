@@ -57,12 +57,12 @@ struct swtp_state {
 	struct work_struct notify_work;
 };
 
-static const struct of_device_id swtp_of_match[SWTP_MAX_PINS] = {
-	{ .compatible = "oplus,swtp0-eint" },
-	{ .compatible = "oplus,swtp1-eint" },
-	{ .compatible = "oplus,swtp2-eint" },
-	{ .compatible = "oplus,swtp3-eint" },
-	{ .compatible = "oplus,swtp4-eint" },
+static const char *const swtp_compat_names[SWTP_MAX_PINS] = {
+	"oplus,swtp0-eint",
+	"oplus,swtp1-eint",
+	"oplus,swtp2-eint",
+	"oplus,swtp3-eint",
+	"oplus,swtp4-eint",
 };
 
 static const char *const swtp_irq_names[SWTP_MAX_PINS] = {
@@ -201,7 +201,7 @@ static void swtp_probe_dt(void)
 		u32 ints[2] = {};
 		int gpio, irq, ret;
 
-		np = of_find_matching_node(NULL, &swtp_of_match[i]);
+		np = of_find_compatible_node(NULL, NULL, swtp_compat_names[i]);
 		if (!np)
 			continue;
 		gpio = of_get_named_gpio(np, "deb-gpios", 0);

@@ -1667,7 +1667,7 @@ static noinline int kd_list_locations(struct kmem_cache *s, char *buf,
 		}
 		len += scnprintf(buf + len, KD_BUFF_LEN(buff_len, len), "\n");
 	}
-	if (t.count && (buf[len -1] != '\n'))
+	if (t.count && len > 0 && len < buff_len - 1 && (buf[len - 1] != '\n'))
 		buf[len++] = '\n';
 	kd_free_loc_track(&t);
 
@@ -1678,8 +1678,10 @@ static noinline int kd_list_locations(struct kmem_cache *s, char *buf,
 		len += scnprintf(buf + len, KD_BUFF_LEN_EXT(buff_len, len),
 				"%s dropped %d %lu %lu\n",
 				s->name, dropped, t.count, t.max);
-	if (buf[len -1] != '\n')
+	if (len > 0 && len < buff_len - 1 && buf[len - 1] != '\n')
 		buf[len++] = '\n';
+	if (len < buff_len)
+		buf[len] = '\0';
 	return len;
 }
 
@@ -1691,8 +1693,8 @@ int kbuf_dump_kmalloc_debug(struct kmem_cache *s, char *kbuf, int buff_len)
 
 #define KMALLOC_DEBUG_MIN_WATERMARK 100u
 #define KMALLOC_DEBUG_DUMP_STEP 20u
-#define BUFLEN(total, len) (total - len - 81)
-#define BUFLEN_EXT(total, len) (total - len - 1)
+#define BUFLEN(total, len) ((total) > (len) + 81 ? (total) - (len) - 81 : 0)
+#define BUFLEN_EXT(total, len) ((total) > (len) + 1 ? (total) - (len) - 1 : 0)
 #define KMALLOC_LOG_TAG "kmalloc_debug"
 
 static unsigned int kmalloc_debug_watermark[KMALLOC_SHIFT_HIGH + 1];
@@ -1754,6 +1756,9 @@ static void dump_locations(struct kmem_cache *s, int slab_size, int index,
 	for (i = 0; i < t.count; i++) {
 		struct kd_location *l = &t.loc[i];
 
+		if (BUFLEN(len, dump_buff_len) <= 1)
+			break;
+
 		dump_buff_len += scnprintf(dump_buff + dump_buff_len,
 				BUFLEN(len, dump_buff_len),
 				"%ld KB %pS age=%ld/%ld/%ld pid=%ld-%ld\n",
@@ -1765,7 +1770,7 @@ static void dump_locations(struct kmem_cache *s, int slab_size, int index,
 				l->min_pid, l->max_pid);
 
 		for (j = 0; j < l->depth; j++) {
-			if (!l->addrs[j])
+			if (!l->addrs[j] || BUFLEN(len, dump_buff_len) <= 1)
 				break;
 
 			dump_buff_len += scnprintf(dump_buff + dump_buff_len,
@@ -1773,20 +1778,27 @@ static void dump_locations(struct kmem_cache *s, int slab_size, int index,
 					"%pS\n", (void *)l->addrs[j]);
 		}
 
-		dump_buff_len += scnprintf(dump_buff + dump_buff_len,
-				BUFLEN(len, dump_buff_len), "-\n");
+		if (BUFLEN(len, dump_buff_len) > 1)
+			dump_buff_len += scnprintf(dump_buff + dump_buff_len,
+					BUFLEN(len, dump_buff_len), "-\n");
 	}
 
 	kd_free_loc_track(&t);
-	if (!t.count)
+	if (!t.count && BUFLEN_EXT(len, dump_buff_len) > 1)
 		dump_buff_len += scnprintf(dump_buff + dump_buff_len,
 				BUFLEN_EXT(len, dump_buff_len),
 				"[kmalloc_debug]%s no data\n", s->name);
 
-	dump_buff_len += scnprintf(dump_buff + dump_buff_len,
-			BUFLEN_EXT(len, dump_buff_len),
-			"%s %lu %lu\n", s->name, t.count, t.max);
-	dump_buff[dump_buff_len++] = '\n';
+	if (BUFLEN_EXT(len, dump_buff_len) > 1)
+		dump_buff_len += scnprintf(dump_buff + dump_buff_len,
+				BUFLEN_EXT(len, dump_buff_len),
+				"%s %lu %lu\n", s->name, t.count, t.max);
+	if (dump_buff_len + 1 < len) {
+		dump_buff[dump_buff_len++] = '\n';
+		dump_buff[dump_buff_len] = '\0';
+	} else if (len > 0) {
+		dump_buff[len - 1] = '\0';
+	}
 out:
 	printk("%s", dump_buff);
 }
@@ -2400,13 +2412,13 @@ int __init create_kmalloc_debug(struct proc_dir_entry *parent)
 		goto remove_dpentry;
 	}
 
-	epentry = proc_create("kmalloc_debug_enable",
-			S_IRUSR|S_IWUSR|S_IRGRP|S_IWGRP|S_IROTH|S_IWOTH,
+	epentry = proc_create("kmalloc_debug_enable", 0660,
 			parent,	&kmalloc_debug_enable_operations);
 	if (!epentry) {
 		pr_err("create kmalloc_debug_enable proc failed.\n");
 		goto remove_opentry;
 	}
+	proc_set_user(epentry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
 	upentry = proc_create("kmalloc_used", S_IRUGO, parent,
 			&kmalloc_used_ops);
@@ -2416,19 +2428,21 @@ int __init create_kmalloc_debug(struct proc_dir_entry *parent)
 	}
 
 	/* add new proc interface for create kmalloc debug caches.  */
-	cpentry = proc_create("kmalloc_debug_create", S_IRUGO|S_IWUGO, parent,
+	cpentry = proc_create("kmalloc_debug_create", 0660, parent,
 			&kmalloc_debug_create_operations);
 	if (!cpentry) {
 		pr_err("create kmalloc_debug_create proc failed.\n");
 		goto remove_upentry;
 	}
+	proc_set_user(cpentry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
-	mpentry = proc_create("memleak_detect_thread", S_IRUGO|S_IWUGO, parent,
+	mpentry = proc_create("memleak_detect_thread", 0660, parent,
 			&memleak_detect_thread_operations);
 	if (!mpentry) {
 		pr_err("create memleak_detect_thread_operations proc failed.\n");
 		goto remove_cpentry;
 	}
+	proc_set_user(mpentry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
 	return 0;
 

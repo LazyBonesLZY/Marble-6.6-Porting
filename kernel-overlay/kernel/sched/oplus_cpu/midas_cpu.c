@@ -36,12 +36,12 @@ struct midas_uid_stat {
 };
 
 struct midas_uid_bucket {
-	spinlock_t lock;
+	raw_spinlock_t lock;
 	struct midas_uid_stat ways[MIDAS_UID_WAYS];
 };
 
 struct midas_cpu_stat {
-	spinlock_t lock;
+	raw_spinlock_t lock;
 	u64 time_in_state_ns[MIDAS_STATE_MAX];
 	u64 cluster_ns;
 	u64 energy_uw_ms;
@@ -58,6 +58,9 @@ struct midas_freq_cache {
 static struct midas_uid_bucket midas_uid_buckets[MIDAS_UID_BUCKETS];
 static struct midas_cpu_stat midas_cpus[MIDAS_CPU_MAX];
 static DEFINE_PER_CPU(struct midas_freq_cache, midas_fcache);
+static DEFINE_PER_CPU(unsigned int, midas_cur_freq_khz);
+static struct tracepoint *midas_tp_cpu_freq;
+static bool midas_freq_hooked;
 static bool midas_enabled = true;
 static bool midas_hooked;
 static struct proc_dir_entry *midas_cpu_entries[4];
@@ -127,6 +130,19 @@ static unsigned int midas_freq_to_state_and_power(int cpu, unsigned int freq_khz
 	return state;
 }
 
+static void midas_on_cpu_freq(void *unused, unsigned int frequency,
+			      unsigned int cpu_id)
+{
+	if (cpu_id < nr_cpu_ids)
+		WRITE_ONCE(per_cpu(midas_cur_freq_khz, cpu_id), frequency);
+}
+
+static void midas_find_freq_tp(struct tracepoint *tp, void *priv)
+{
+	if (tp->name && strcmp(tp->name, "cpu_frequency") == 0)
+		*(struct tracepoint **)priv = tp;
+}
+
 void midas_cpu_on_runtime(struct task_struct *tsk, u64 runtime)
 {
 	int cpu, i;
@@ -144,22 +160,24 @@ void midas_cpu_on_runtime(struct task_struct *tsk, u64 runtime)
 	if (cpu < 0 || cpu >= MIDAS_CPU_MAX)
 		return;
 	clus = midas_cpu_to_cluster(cpu);
-	freq_khz = cpufreq_quick_get(cpu);
+	freq_khz = READ_ONCE(per_cpu(midas_cur_freq_khz, cpu));
 	st = midas_freq_to_state_and_power(cpu, freq_khz, &power);
 	e_delta = div_u64(power * runtime, NSEC_PER_MSEC);
+	rcu_read_lock();
 	uid = __kuid_val(task_uid(tsk));
+	rcu_read_unlock();
 
 	cs = &midas_cpus[cpu];
-	if (spin_trylock_irqsave(&cs->lock, flags)) {
+	if (raw_spin_trylock_irqsave(&cs->lock, flags)) {
 		cs->samples++;
 		cs->time_in_state_ns[st] += runtime;
 		cs->cluster_ns += runtime;
 		cs->energy_uw_ms += e_delta;
-		spin_unlock_irqrestore(&cs->lock, flags);
+		raw_spin_unlock_irqrestore(&cs->lock, flags);
 	}
 
 	bkt = &midas_uid_buckets[hash_32(uid, 4)];
-	if (!spin_trylock_irqsave(&bkt->lock, flags))
+	if (!raw_spin_trylock_irqsave(&bkt->lock, flags))
 		return;
 	for (i = 0; i < MIDAS_UID_WAYS; i++) {
 		struct midas_uid_stat *u = &bkt->ways[i];
@@ -183,7 +201,7 @@ void midas_cpu_on_runtime(struct task_struct *tsk, u64 runtime)
 	slot->run_ns[clus] += runtime;
 	slot->total_ns += runtime;
 	slot->energy_uw_ms += e_delta;
-	spin_unlock_irqrestore(&bkt->lock, flags);
+	raw_spin_unlock_irqrestore(&bkt->lock, flags);
 }
 
 static void midas_on_stat_runtime(void *unused, struct task_struct *tsk,
@@ -216,16 +234,16 @@ int midas_ioctl_get_time_in_state(void *kdata, struct midas_priv_info *info)
 	for (i = 0; i < MIDAS_CPU_MAX; i++) {
 		struct midas_cpu_stat *cs = &midas_cpus[i];
 
-		spin_lock_irqsave(&cs->lock, flags);
+		raw_spin_lock_irqsave(&cs->lock, flags);
 		for (j = 0; j < MIDAS_STATE_MAX; j++)
 			buf->cpu_entrys[i].time_in_state[j] =
 				div_u64(cs->time_in_state_ns[j], NSEC_PER_MSEC);
-		spin_unlock_irqrestore(&cs->lock, flags);
+		raw_spin_unlock_irqrestore(&cs->lock, flags);
 	}
 	for (i = 0; i < MIDAS_UID_BUCKETS && cnt < MIDAS_ENTRY_MAX; i++) {
 		struct midas_uid_bucket *bkt = &midas_uid_buckets[i];
 
-		spin_lock_irqsave(&bkt->lock, flags);
+		raw_spin_lock_irqsave(&bkt->lock, flags);
 		for (j = 0; j < MIDAS_UID_WAYS && cnt < MIDAS_ENTRY_MAX; j++) {
 			const struct midas_uid_stat *u = &bkt->ways[j];
 
@@ -239,7 +257,7 @@ int midas_ioctl_get_time_in_state(void *kdata, struct midas_priv_info *info)
 			buf->entrys[cnt].time_in_state[3] = u->energy_uw_ms;
 			cnt++;
 		}
-		spin_unlock_irqrestore(&bkt->lock, flags);
+		raw_spin_unlock_irqrestore(&bkt->lock, flags);
 	}
 	buf->cnt = cnt;
 
@@ -302,9 +320,9 @@ int midas_ioctl_get_och(void *kdata, struct midas_priv_info *info)
 				if (first < MIDAS_CPU_MAX && idx < MIDAS_STATE_MAX) {
 					struct midas_cpu_stat *cs = &midas_cpus[first];
 
-					spin_lock_irqsave(&cs->lock, flags);
+					raw_spin_lock_irqsave(&cs->lock, flags);
 					ms = div_u64(cs->time_in_state_ns[idx], NSEC_PER_MSEC);
-					spin_unlock_irqrestore(&cs->lock, flags);
+					raw_spin_unlock_irqrestore(&cs->lock, flags);
 				}
 				buf->info[cnt].freq_khz = pos->frequency;
 				buf->info[cnt].voltage_mv = (unsigned int)mv;
@@ -341,9 +359,9 @@ static int midas_cpu_show(struct seq_file *m, void *unused)
 		for (i = 0; i < MIDAS_UID_BUCKETS; i++) {
 			struct midas_uid_bucket *bkt = &midas_uid_buckets[i];
 
-			spin_lock_irqsave(&bkt->lock, flags);
+			raw_spin_lock_irqsave(&bkt->lock, flags);
 			memcpy(&snap[i * MIDAS_UID_WAYS], bkt->ways, sizeof(bkt->ways));
-			spin_unlock_irqrestore(&bkt->lock, flags);
+			raw_spin_unlock_irqrestore(&bkt->lock, flags);
 		}
 		for (i = 0; i < MIDAS_UID_SLOTS; i++) {
 			const struct midas_uid_stat *u = &snap[i];
@@ -364,11 +382,11 @@ static int midas_cpu_show(struct seq_file *m, void *unused)
 		struct midas_cpu_stat *cs = &midas_cpus[j];
 		unsigned int clus = midas_cpu_to_cluster(j);
 
-		spin_lock_irqsave(&cs->lock, flags);
+		raw_spin_lock_irqsave(&cs->lock, flags);
 		c_ns[clus] += cs->cluster_ns;
 		c_e[clus] += cs->energy_uw_ms;
 		samples += cs->samples;
-		spin_unlock_irqrestore(&cs->lock, flags);
+		raw_spin_unlock_irqrestore(&cs->lock, flags);
 	}
 
 	if (node == MIDAS_NODE_STATS) {
@@ -415,19 +433,19 @@ static ssize_t midas_cpu_write(struct file *f, const char __user *buf, size_t n,
 		for (i = 0; i < MIDAS_UID_BUCKETS; i++) {
 			struct midas_uid_bucket *bkt = &midas_uid_buckets[i];
 
-			spin_lock_irqsave(&bkt->lock, flags);
+			raw_spin_lock_irqsave(&bkt->lock, flags);
 			memset(bkt->ways, 0, sizeof(bkt->ways));
-			spin_unlock_irqrestore(&bkt->lock, flags);
+			raw_spin_unlock_irqrestore(&bkt->lock, flags);
 		}
 		for (i = 0; i < MIDAS_CPU_MAX; i++) {
 			struct midas_cpu_stat *cs = &midas_cpus[i];
 
-			spin_lock_irqsave(&cs->lock, flags);
+			raw_spin_lock_irqsave(&cs->lock, flags);
 			memset(cs->time_in_state_ns, 0, sizeof(cs->time_in_state_ns));
 			cs->cluster_ns = 0;
 			cs->energy_uw_ms = 0;
 			cs->samples = 0;
-			spin_unlock_irqrestore(&cs->lock, flags);
+			raw_spin_unlock_irqrestore(&cs->lock, flags);
 		}
 	}
 	return n;
@@ -452,10 +470,12 @@ int midas_cpu_init(struct proc_dir_entry *dir)
 	unsigned long i;
 	int ret;
 
+	int cpu;
+
 	for (i = 0; i < MIDAS_CPU_MAX; i++)
-		spin_lock_init(&midas_cpus[i].lock);
+		raw_spin_lock_init(&midas_cpus[i].lock);
 	for (i = 0; i < MIDAS_UID_BUCKETS; i++)
-		spin_lock_init(&midas_uid_buckets[i].lock);
+		raw_spin_lock_init(&midas_uid_buckets[i].lock);
 
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		midas_cpu_entries[i] = proc_create_data(names[i],
@@ -466,6 +486,16 @@ int midas_cpu_init(struct proc_dir_entry *dir)
 			return -ENOMEM;
 		}
 		proc_set_user(midas_cpu_entries[i], GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	}
+	for_each_kernel_tracepoint(midas_find_freq_tp, &midas_tp_cpu_freq);
+	if (midas_tp_cpu_freq &&
+	    !tracepoint_probe_register(midas_tp_cpu_freq, midas_on_cpu_freq, NULL))
+		midas_freq_hooked = true;
+	for_each_possible_cpu(cpu) {
+		unsigned int freq = cpufreq_quick_get(cpu);
+
+		if (freq)
+			cmpxchg(&per_cpu(midas_cur_freq_khz, cpu), 0, freq);
 	}
 	ret = register_trace_sched_stat_runtime(midas_on_stat_runtime, NULL);
 	if (ret) {
@@ -483,9 +513,13 @@ void midas_cpu_exit(void)
 	WRITE_ONCE(midas_enabled, false);
 	if (midas_hooked) {
 		unregister_trace_sched_stat_runtime(midas_on_stat_runtime, NULL);
-		tracepoint_synchronize_unregister();
 		midas_hooked = false;
 	}
+	if (midas_freq_hooked && midas_tp_cpu_freq) {
+		tracepoint_probe_unregister(midas_tp_cpu_freq, midas_on_cpu_freq, NULL);
+		midas_freq_hooked = false;
+	}
+	tracepoint_synchronize_unregister();
 	for (i = ARRAY_SIZE(midas_cpu_entries) - 1; i >= 0; i--) {
 		proc_remove(midas_cpu_entries[i]);
 		midas_cpu_entries[i] = NULL;

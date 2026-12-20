@@ -286,3 +286,43 @@
  	&mipi_hopping_attr.attr,
  	NULL,
  };
+@@ -580,29 +682,34 @@
+ void marble_oplus_display_unbind(struct dsi_display *display)
+ {
+ 	struct kobject *kobj = NULL, *panel_kobj = NULL;
++	struct proc_dir_entry *lcd_entry = NULL;
+ 	unsigned long flags;
+ 
+ 	mutex_lock(&oplus_display_lifecycle);
+ 	spin_lock_irqsave(&oplus_display_state_lock, flags);
+ 	if (oplus_primary == display) {
+ 		oplus_primary_timing.valid = false;
+ 		oplus_primary_esd_connector = NULL;
+ 		oplus_primary = NULL;
+ 		kobj = oplus_display_kobj;
+ 		oplus_display_kobj = NULL;
+ 		panel_kobj = oplus_display_panel_kobj;
+ 		oplus_display_panel_kobj = NULL;
+ 	}
+ 	if (oplus_secondary == display)
+ 		oplus_secondary = NULL;
+ 	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	if (kobj) {
++		lcd_entry = oplus_lcd_entry;
++		oplus_lcd_entry = NULL;
++	}
++	mutex_unlock(&oplus_display_lifecycle);
+ 
+ 	if (kobj) {
+-		marble_devinfo_unregister(oplus_lcd_entry);
+-		oplus_lcd_entry = NULL;
++		marble_devinfo_unregister(lcd_entry);
+ 		if (panel_kobj) {
+ 			sysfs_remove_group(panel_kobj, &oplus_display_panel_group);
+ 			kobject_put(panel_kobj);
+ 		}
+ 		sysfs_remove_group(kobj, &oplus_display_group);
+ 		kobject_put(kobj);
+ 	}
+-	mutex_unlock(&oplus_display_lifecycle);
+ }

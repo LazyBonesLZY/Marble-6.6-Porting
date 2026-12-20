@@ -5,6 +5,8 @@
  */
 #define pr_fmt(fmt) "oplus_fdleak: " fmt
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/fdtable.h>
 #include <linux/ktime.h>
 #include <linux/mutex.h>
@@ -54,6 +56,7 @@ static struct fdleak_wl_entry white_list[TASK_WHITE_LIST_MAX] = {
 };
 
 static struct fdleak_report_entry report_entries[MAX_REPORT_ENTRIES];
+static unsigned int report_next;
 
 static int count_fd_cb(const void *priv, struct file *file, unsigned int fd)
 {
@@ -78,13 +81,14 @@ static bool fdleak_mark_reported(pid_t pid, u64 start_time)
 		if (empty < 0 && !report_entries[i].leader_pid)
 			empty = i;
 	}
-	if (empty >= 0) {
-		report_entries[empty].leader_pid = pid;
-		report_entries[empty].start_time = start_time;
-		report_entries[empty].reported = true;
-		return true;
+	if (empty < 0) {
+		empty = (int)(report_next % MAX_REPORT_ENTRIES);
+		report_next++;
 	}
-	return false;
+	report_entries[empty].leader_pid = pid;
+	report_entries[empty].start_time = start_time;
+	report_entries[empty].reported = true;
+	return true;
 }
 
 static void fdleak_scan_fn(struct work_struct *work)
@@ -175,6 +179,9 @@ static ssize_t fdleak_write(struct file *file, const char __user *buf,
 	int load_th, dump_th, enable_val, i;
 	size_t n = min_t(size_t, count, sizeof(kbuf) - 1);
 
+	if (!capable(CAP_SYS_ADMIN) && !uid_eq(current_uid(), KUIDT_INIT(1000)))
+		return -EPERM;
+
 	if (copy_from_user(kbuf, buf, n))
 		return -EFAULT;
 	kbuf[n] = '\0';
@@ -221,8 +228,8 @@ static const struct proc_ops fdleak_fops = {
 
 int dfr_fdleak_init(void)
 {
-	INIT_DELAYED_WORK(&fdleak_scan_work, fdleak_scan_fn);
-	fdleak_proc = proc_create("fdleak_detect", 0664, NULL, &fdleak_fops);
+	INIT_DEFERRABLE_WORK(&fdleak_scan_work, fdleak_scan_fn);
+	fdleak_proc = proc_create("fdleak_detect", 0660, NULL, &fdleak_fops);
 	if (!fdleak_proc)
 		return -ENOMEM;
 	proc_set_user(fdleak_proc, GLOBAL_ROOT_UID, KGIDT_INIT(1000));

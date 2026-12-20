@@ -196,6 +196,7 @@ def create_early_archive(workspace, output, paths, verified, release, system_map
         ("oplus_bsp_mm_osvelte.ko", "oplus_bsp_memload_opt.ko"),
         ("oplus_bsp_sched_assist.ko", "oplus_bsp_memload_opt.ko"),
         ("oplus_bsp_mm_osvelte.ko", "oplus_bsp_boost_pool.ko"),
+        ("qcom_dma_heaps.ko", "oplus_bsp_boost_pool.ko"),
         ("sched-walt.ko", "oplus_bsp_uad.ko"),
         ("oplus_bsp_sched_assist.ko", "oplus_bsp_uad.ko"),
         ("oplus_bsp_frame_boost.ko", "oplus_bsp_uad.ko"),

@@ -4,11 +4,13 @@
  * Hooks exported tracepoint sched_waking to record top waker->wakee pairs
  * and RT wake statistics in a bounded spinlock-protected table.
  */
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/sched/rt.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/timekeeping.h>
 #include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 #include <trace/events/sched.h>
@@ -27,7 +29,8 @@ struct wi_entry {
 	bool used;
 };
 
-static DEFINE_SPINLOCK(wi_lock);
+static DEFINE_RAW_SPINLOCK(wi_lock);
+static DEFINE_MUTEX(wi_ctrl_lock);
 static struct wi_entry wi_table[WI_MAX_ENTRIES];
 static bool wi_enabled;
 static bool wi_debug;
@@ -59,9 +62,10 @@ static void wi_on_waking(void *unused, struct task_struct *p)
 	waker_pid = waker->pid;
 	wakee_pid = p->pid;
 	is_rt = rt_task(p);
-	now = ktime_get_ns();
+	now = ktime_get_mono_fast_ns();
 
-	spin_lock_irqsave(&wi_lock, flags);
+	if (!raw_spin_trylock_irqsave(&wi_lock, flags))
+		return;
 	if (!wi_enabled)
 		goto out;
 	wi_total_wakes++;
@@ -97,7 +101,7 @@ static void wi_on_waking(void *unused, struct task_struct *p)
 		slot->rt_count++;
 	slot->last_ns = now;
 out:
-	spin_unlock_irqrestore(&wi_lock, flags);
+	raw_spin_unlock_irqrestore(&wi_lock, flags);
 	if (READ_ONCE(wi_debug))
 		pr_info_ratelimited("waker_identify: %d(%s) -> %d(%s) rt=%u\n",
 				    waker_pid, waker->comm, wakee_pid, p->comm, is_rt);
@@ -124,11 +128,11 @@ static int wi_show(struct seq_file *m, void *unused)
 	snap = kvmalloc(sizeof(wi_table), GFP_KERNEL);
 	if (!snap)
 		return -ENOMEM;
-	spin_lock_irqsave(&wi_lock, flags);
+	raw_spin_lock_irqsave(&wi_lock, flags);
 	memcpy(snap, wi_table, sizeof(wi_table));
 	total = wi_total_wakes;
 	rtt = wi_rt_wakes;
-	spin_unlock_irqrestore(&wi_lock, flags);
+	raw_spin_unlock_irqrestore(&wi_lock, flags);
 
 	seq_printf(m, "total_wakes=%llu rt_wakes=%llu\n", total, rtt);
 	for (i = 0; i < WI_MAX_ENTRIES; i++) {
@@ -172,18 +176,41 @@ static ssize_t wi_write(struct file *f, const char __user *buf, size_t n, loff_t
 	text[n] = '\0';
 	if (kstrtouint(strim(text), 10, &val) || val > 1)
 		return -EINVAL;
-	spin_lock_irqsave(&wi_lock, flags);
+	mutex_lock(&wi_ctrl_lock);
 	if (node == WI_ENABLE) {
-		WRITE_ONCE(wi_enabled, val != 0);
-		if (!val) {
+		int ret = 0;
+
+		if (val) {
+			if (!wi_hooked) {
+				ret = register_trace_sched_waking(wi_on_waking, NULL);
+				if (ret) {
+					mutex_unlock(&wi_ctrl_lock);
+					return ret;
+				}
+				wi_hooked = true;
+			}
+			raw_spin_lock_irqsave(&wi_lock, flags);
+			WRITE_ONCE(wi_enabled, true);
+			raw_spin_unlock_irqrestore(&wi_lock, flags);
+		} else {
+			raw_spin_lock_irqsave(&wi_lock, flags);
+			WRITE_ONCE(wi_enabled, false);
 			memset(wi_table, 0, sizeof(wi_table));
 			wi_total_wakes = 0;
 			wi_rt_wakes = 0;
+			raw_spin_unlock_irqrestore(&wi_lock, flags);
+			if (wi_hooked) {
+				unregister_trace_sched_waking(wi_on_waking, NULL);
+				tracepoint_synchronize_unregister();
+				wi_hooked = false;
+			}
 		}
 	} else {
+		raw_spin_lock_irqsave(&wi_lock, flags);
 		WRITE_ONCE(wi_debug, val != 0);
+		raw_spin_unlock_irqrestore(&wi_lock, flags);
 	}
-	spin_unlock_irqrestore(&wi_lock, flags);
+	mutex_unlock(&wi_ctrl_lock);
 	return n;
 }
 
@@ -204,12 +231,6 @@ int si_waker_identify_init(void)
 		[WI_DEBUG] = "debug_enable",
 	};
 	unsigned long i;
-	int ret;
-
-	ret = register_trace_sched_waking(wi_on_waking, NULL);
-	if (ret)
-		return ret;
-	wi_hooked = true;
 
 	wi_dir = proc_mkdir("waker_identify", NULL);
 	if (!wi_dir) {
@@ -239,10 +260,12 @@ void si_waker_identify_exit(void)
 	}
 	proc_remove(wi_dir);
 	wi_dir = NULL;
+	mutex_lock(&wi_ctrl_lock);
 	WRITE_ONCE(wi_enabled, false);
 	if (wi_hooked) {
 		unregister_trace_sched_waking(wi_on_waking, NULL);
 		tracepoint_synchronize_unregister();
 		wi_hooked = false;
 	}
+	mutex_unlock(&wi_ctrl_lock);
 }
