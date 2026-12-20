@@ -9,7 +9,6 @@
 #include <linux/bio.h>
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
-#include <linux/freezer.h>
 #include <linux/kfifo.h>
 #include <linux/kthread.h>
 #include <linux/marble_mm_osvelte.h>
@@ -17,9 +16,11 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/proc_fs.h>
+#include <linux/sched/mm.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/suspend.h>
 #include <linux/swap.h>
 #include <linux/wait.h>
 #include <trace/hooks/mm.h>
@@ -63,6 +64,8 @@ static atomic64_t kcomp_queued = ATOMIC64_INIT(0);
 static atomic64_t kcomp_done = ATOMIC64_INIT(0);
 static atomic64_t kcomp_dropped = ATOMIC64_INIT(0);
 static struct proc_dir_entry *kcomp_stat_entry;
+static bool kcomp_pm_registered;
+static bool kcomp_pm_quiesced;
 
 int kcompressd_enabled(void)
 {
@@ -92,8 +95,12 @@ static void kcomp_drain_fifo(struct kcomp_worker *w)
 			break;
 		}
 		spin_unlock_irqrestore(&w->lock, flags);
-		if (item.cb)
+		if (item.cb) {
+			unsigned int pflags = memalloc_noreclaim_save();
+
 			item.cb(item.mem, item.bio);
+			memalloc_noreclaim_restore(pflags);
+		}
 		kcomp_complete(&item);
 	}
 }
@@ -150,12 +157,17 @@ static int kcompressd_fn(void *data)
 	bool pinned;
 
 	pinned = kcomp_pin_little_cores();
-	set_freezable();
 
+	/*
+	 * Block I/O completion worker: must NOT be freezable, otherwise
+	 * swap writeback BIOs submitted during freeze_kernel_threads() stall
+	 * folio_wait_writeback() / kcompressd_quiesce(). Wrap item.cb() in
+	 * memalloc_noreclaim_save() so zs_malloc never recurses into swapout.
+	 */
 	while (!kthread_should_stop()) {
-		wait_event_freezable(w->wq,
-				     kthread_should_stop() ||
-				     atomic_read(&w->active) != 0);
+		wait_event_interruptible(w->wq,
+					 kthread_should_stop() ||
+					 atomic_read(&w->active) != 0);
 		if (kthread_should_stop())
 			break;
 		if (!pinned)
@@ -169,8 +181,12 @@ static int kcompressd_fn(void *data)
 				break;
 			}
 			spin_unlock_irqrestore(&w->lock, flags);
-			if (item.cb)
+			if (item.cb) {
+				unsigned int pflags = memalloc_noreclaim_save();
+
 				item.cb(item.mem, item.bio);
+				memalloc_noreclaim_restore(pflags);
+			}
 			kcomp_complete(&item);
 		}
 	}
@@ -259,6 +275,28 @@ static int kcomp_stat_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+static int kcomp_pm_event(struct notifier_block *nb, unsigned long event,
+			  void *unused)
+{
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		if (!xchg(&kcomp_pm_quiesced, true))
+			kcompressd_quiesce();
+		break;
+	case PM_POST_SUSPEND:
+		if (xchg(&kcomp_pm_quiesced, false))
+			kcompressd_resume();
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block kcomp_pm_nb = {
+	.notifier_call = kcomp_pm_event,
+};
+
 int kcompressd_init(void)
 {
 	unsigned int cnt, qsize, i;
@@ -307,6 +345,8 @@ int kcompressd_init(void)
 						      oplus_mem_proc_dir,
 						      kcomp_stat_show);
 	mutex_unlock(&kcomp_ctrl_lock);
+	if (!register_pm_notifier(&kcomp_pm_nb))
+		kcomp_pm_registered = true;
 	return 0;
 
 err_alloc:
@@ -353,6 +393,13 @@ EXPORT_SYMBOL_GPL(kcompressd_resume);
 void kcompressd_exit(void)
 {
 	unsigned int i, cnt;
+
+	if (kcomp_pm_registered) {
+		unregister_pm_notifier(&kcomp_pm_nb);
+		kcomp_pm_registered = false;
+	}
+	if (xchg(&kcomp_pm_quiesced, false))
+		kcompressd_resume();
 
 	kcompressd_quiesce();
 	mutex_lock(&kcomp_ctrl_lock);

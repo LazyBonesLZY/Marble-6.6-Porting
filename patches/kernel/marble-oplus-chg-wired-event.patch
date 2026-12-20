@@ -1,6 +1,6 @@
 --- a/drivers/power/supply/qti_battery_charger.c
 +++ b/drivers/power/supply/qti_battery_charger.c
-@@ -412,6 +412,79 @@
+@@ -412,6 +412,83 @@
  	}
  }
  
@@ -14,13 +14,17 @@
 +{
 +	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
 +					struct battery_chg_dev, oplus_wired_work);
++	struct power_supply *batt_psy = NULL;
 +
 +	down_write(&bcdev->state_sem);
 +	if (bcdev->initialized && bcdev->oplus_wired_changed &&
 +	    atomic_read(&bcdev->state) == PMIC_GLINK_STATE_UP)
-+		power_supply_changed(bcdev->psy_list[PSY_TYPE_BATTERY].psy);
++		batt_psy = bcdev->psy_list[PSY_TYPE_BATTERY].psy;
 +	bcdev->oplus_wired_changed = false;
 +	up_write(&bcdev->state_sem);
++
++	if (batt_psy)
++		power_supply_changed(batt_psy);
 +}
 +
 +static void oplus_wired_notify(struct battery_chg_dev *bcdev)

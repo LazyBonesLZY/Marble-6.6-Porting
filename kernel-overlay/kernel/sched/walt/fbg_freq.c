@@ -16,6 +16,7 @@
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include "fbg_internal.h"
 
 #define FBG_SIG_ED_TO_GPA		44
@@ -60,6 +61,7 @@ static pid_t game_ed_user_pid = -1;
 static struct task_struct *game_ed_user_task;
 static u64 game_ed_last_sig_ns;
 static struct irq_work game_ed_irq_work;
+static struct work_struct game_ed_sig_work;
 
 static struct proc_dir_entry *stune_entry, *ed_entry;
 
@@ -207,7 +209,7 @@ static bool fbg_is_ed_task(struct task_struct *tsk, u64 wall_clock)
 	return (wall_clock - wake_ts) >= dur;
 }
 
-static void fbg_game_ed_irq_fn(struct irq_work *work)
+static void fbg_game_ed_sig_work_fn(struct work_struct *work)
 {
 	struct task_struct *t = NULL;
 	unsigned long flags;
@@ -223,6 +225,11 @@ static void fbg_game_ed_irq_fn(struct irq_work *work)
 		send_sig_info(FBG_SIG_ED_TO_GPA, SEND_SIG_PRIV, t);
 		put_task_struct(t);
 	}
+}
+
+static void fbg_game_ed_irq_fn(struct irq_work *work)
+{
+	schedule_work(&game_ed_sig_work);
 }
 
 static void fbg_game_ed_tick(struct task_struct *p)
@@ -518,6 +525,7 @@ int fbg_freq_init(struct proc_dir_entry *fb_dir)
 
 	for (i = SF_FRAME_GROUP_ID; i < MAX_NUM_FBG_ID; i++)
 		fbg_init_group_defaults(i);
+	INIT_WORK(&game_ed_sig_work, fbg_game_ed_sig_work_fn);
 	init_irq_work(&game_ed_irq_work, fbg_game_ed_irq_fn);
 
 	stune_entry = proc_create("stune_boost", 0660, fb_dir, &stune_ops);
@@ -552,6 +560,7 @@ void fbg_freq_exit(void)
 	ed_entry = stune_entry = NULL;
 	walt_unregister_fbg_ops(&fbg_walt_ops);
 	irq_work_sync(&game_ed_irq_work);
+	cancel_work_sync(&game_ed_sig_work);
 
 	raw_spin_lock_irqsave(&fbg_ed_lock, flags);
 	old = game_ed_user_task;

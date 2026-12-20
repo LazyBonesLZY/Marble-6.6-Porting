@@ -40,6 +40,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/swap.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
@@ -90,6 +91,8 @@ static bool hybs_initialized;
 static atomic_t hybs_enable = ATOMIC_INIT(0);
 static atomic_t hybs_core_enable = ATOMIC_INIT(0);
 static atomic_t hybs_swapd_pause = ATOMIC_INIT(0);
+static atomic_t hybs_pm_suspended = ATOMIC_INIT(0);
+static bool hybs_pm_registered;
 static unsigned long hybs_backoff_until;
 static atomic_t hybs_fn_enable = ATOMIC_INIT(0);
 static atomic_t hybs_ui_ctrl = ATOMIC_INIT(0);
@@ -258,7 +261,7 @@ static void hybs_remove_by_id(unsigned int id)
 static void vh_memcg_online(void *unused, struct cgroup_subsys_state *css,
 			    struct mem_cgroup *memcg)
 {
-	struct memcg_hybs *h = hybs_ensure(memcg, GFP_NOWAIT);
+	struct memcg_hybs *h = hybs_ensure(memcg, GFP_NOWAIT | __GFP_NOWARN);
 
 	if (h) {
 		hybs_score_insert(h);
@@ -374,7 +377,7 @@ void hybridswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg)
 	id = (unsigned int)READ_ONCE(memcg->id.id);
 	if (!id || id > U16_MAX)
 		return;
-	h = hybs_ensure(memcg, GFP_NOWAIT);
+	h = hybs_ensure(memcg, GFP_NOWAIT | __GFP_NOWARN);
 	if (!h) {
 		hybs_record_err(2, index, (int)id);
 		return;
@@ -426,7 +429,8 @@ static void hybs_wake_swapd(int nid)
 {
 	struct hybridswapd_node *n;
 
-	if (!atomic_read(&hybs_enable) || atomic_read(&hybs_swapd_pause))
+	if (!atomic_read(&hybs_enable) || atomic_read(&hybs_swapd_pause) ||
+	    atomic_read(&hybs_pm_suspended))
 		return;
 	if (READ_ONCE(hybs_backoff_until) &&
 	    time_before(jiffies, READ_ONCE(hybs_backoff_until)))
@@ -447,7 +451,8 @@ static void vh_slowpath_end(void *unused, gfp_t *gfp_mask, unsigned int order,
 			    unsigned long did_some_progress,
 			    unsigned long pages_reclaimed, int retry_loop_count)
 {
-	if (!atomic_read(&hybs_enable) || atomic_read(&hybs_swapd_pause))
+	if (!atomic_read(&hybs_enable) || atomic_read(&hybs_swapd_pause) ||
+	    atomic_read(&hybs_pm_suspended))
 		return;
 	if (order > 0 || !gfp_mask || !(*gfp_mask & __GFP_KSWAPD_RECLAIM))
 		return;
@@ -464,7 +469,8 @@ static unsigned long hybs_reclaim_once(void)
 	unsigned long total = 0;
 	unsigned int reclaimed_groups = 0;
 
-	if (!atomic_read(&hybs_enable) || atomic_read(&hybs_swapd_pause))
+	if (!atomic_read(&hybs_enable) || atomic_read(&hybs_swapd_pause) ||
+	    atomic_read(&hybs_pm_suspended))
 		return 0;
 	if (atomic_read(&hybs_life_protect) &&
 	    atomic64_read(&hybs_quota_used) >= atomic64_read(&hybs_quota_day))
@@ -473,7 +479,9 @@ static unsigned long hybs_reclaim_once(void)
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	while (memcg) {
 		if (!mem_cgroup_is_root(memcg) &&
-		    reclaimed_groups < 8 && !kthread_should_stop()) {
+		    reclaimed_groups < 8 && !kthread_should_stop() &&
+		    !freezing(current) && !atomic_read(&hybs_pm_suspended) &&
+		    !atomic_read(&hybs_swapd_pause)) {
 			unsigned long got;
 
 			got = try_to_free_mem_cgroup_pages(memcg, 64,
@@ -538,7 +546,12 @@ static int hybridswapd_fn(void *data)
 	bool pinned;
 
 	pinned = hybs_pin_little_cores();
-	current->flags |= PF_MEMALLOC | PF_KSWAPD;
+	/*
+	 * Do NOT set PF_KSWAPD: under MGLRU (CONFIG_LRU_GEN_ENABLED=y),
+	 * set_mm_walk()/clear_mm_walk() treat PF_KSWAPD as the sole kswapd0,
+	 * leaking kzalloc'd lru_gen_mm_walk or racing on pgdat->mm_walk.
+	 */
+	current->flags |= PF_MEMALLOC;
 	set_freezable();
 
 	while (!kthread_should_stop()) {
@@ -554,7 +567,8 @@ static int hybridswapd_fn(void *data)
 		atomic_set(&n->wake_flag, 0);
 		reclaimed = hybs_reclaim_once();
 		if (reclaimed) {
-			WRITE_ONCE(hybs_backoff_until, 0);
+			WRITE_ONCE(hybs_backoff_until,
+				   jiffies + msecs_to_jiffies(200));
 			atomic64_add(reclaimed, &n->reclaimed);
 		} else {
 			WRITE_ONCE(hybs_backoff_until,
@@ -562,9 +576,29 @@ static int hybridswapd_fn(void *data)
 		}
 	}
 
-	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
+	current->flags &= ~PF_MEMALLOC;
 	return 0;
 }
+
+static int hybs_pm_event(struct notifier_block *nb, unsigned long event,
+			 void *unused)
+{
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		atomic_set(&hybs_pm_suspended, 1);
+		break;
+	case PM_POST_SUSPEND:
+		atomic_set(&hybs_pm_suspended, 0);
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block hybs_pm_nb = {
+	.notifier_call = hybs_pm_event,
+};
 
 /* ---------------- sysfs /sys/block/zramX/hybridswap_* ---------------- */
 static int hybs_parse_uint(const char *buf, unsigned int max_val, unsigned int *out)
@@ -971,10 +1005,15 @@ int hybridswap_pre_init(void)
 {
 	int ret;
 
+	/* No SLAB_ACCOUNT: hybridswap_track runs under zram_slot_lock during swapout. */
 	hybs_cache = kmem_cache_create("memcg_hybs", sizeof(struct memcg_hybs),
-				       0, SLAB_ACCOUNT, NULL);
+				       0, 0, NULL);
 	if (!hybs_cache)
 		return -ENOMEM;
+
+	atomic_set(&hybs_pm_suspended, 0);
+	if (!register_pm_notifier(&hybs_pm_nb))
+		hybs_pm_registered = true;
 
 	init_waitqueue_head(&hybs_nodes[0].wq);
 	atomic_set(&hybs_nodes[0].wake_flag, 0);
@@ -1044,6 +1083,10 @@ err_kth:
 	kthread_stop(hybs_nodes[0].tsk);
 	hybs_nodes[0].tsk = NULL;
 err_cache:
+	if (hybs_pm_registered) {
+		unregister_pm_notifier(&hybs_pm_nb);
+		hybs_pm_registered = false;
+	}
 	kmem_cache_destroy(hybs_cache);
 	hybs_cache = NULL;
 	return ret;
@@ -1057,6 +1100,11 @@ void hybridswap_exit(void)
 	if (!READ_ONCE(hybs_initialized))
 		return;
 	WRITE_ONCE(hybs_initialized, false);
+
+	if (hybs_pm_registered) {
+		unregister_pm_notifier(&hybs_pm_nb);
+		hybs_pm_registered = false;
+	}
 
 	proc_remove(ns_ui_ctrl);
 	proc_remove(ns_dev_life);

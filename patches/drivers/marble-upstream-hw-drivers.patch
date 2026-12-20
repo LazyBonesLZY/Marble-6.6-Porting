@@ -162,6 +162,52 @@
  	mutex_unlock(&cd->game.lock);
  	proc_remove(dir);
  }
+@@ -2474,11 +2581,18 @@
+ 	ret = hw_ops->esd_check(cd);
+ 	if (ret) {
+ 		ts_err("esd check failed");
+ 		mutex_lock(&cd->game.lock);
++		cd->game.paused = true;
++		mutex_unlock(&cd->game.lock);
+ 		goodix_ts_power_off(cd);
+ 		usleep_range(5000, 5100);
+-		if (!goodix_ts_power_on(cd))
+-			goodix_game_restore(cd);
++		ret = goodix_ts_power_on(cd);
++		mutex_lock(&cd->game.lock);
++		if (!atomic_read(&cd->suspended)) {
++			cd->game.paused = false;
++			if (!ret)
++				goodix_game_restore(cd);
++		}
+ 		mutex_unlock(&cd->game.lock);
+ 	}
+ 
+@@ -2620,10 +2734,11 @@
+ 	ts_info("Suspend start");
+ 	mutex_lock(&core_data->game.lock);
+ 	core_data->game.paused = true;
+-	atomic_set(&core_data->suspended, 1);
+ 	mutex_unlock(&core_data->game.lock);
++	cancel_delayed_work_sync(&core_data->gesture_work);
+ 	/* disable irq */
+ 	hw_ops->irq_enable(core_data, false);
++	atomic_set(&core_data->suspended, 1);
+ 
+ 	/*
+ 	 * notify suspend event, inform the esd protector
+@@ -2862,8 +2977,9 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	queue_delayed_work(ts_core->gesture_wq, &ts_core->gesture_work,
+-			   msecs_to_jiffies(GOODIX_NORMAL_GESTURE_DELAY_MS));
++	if (atomic_read(&ts_core->suspended))
++		queue_delayed_work(ts_core->gesture_wq, &ts_core->gesture_work,
++				   msecs_to_jiffies(GOODIX_NORMAL_GESTURE_DELAY_MS));
+ 
+ 	return 0;
+ }
 --- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
 +++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
 @@ -478,6 +478,107 @@
@@ -286,7 +332,7 @@
  	&mipi_hopping_attr.attr,
  	NULL,
  };
-@@ -580,29 +682,34 @@
+@@ -580,32 +682,36 @@
  void marble_oplus_display_unbind(struct dsi_display *display)
  {
  	struct kobject *kobj = NULL, *panel_kobj = NULL;

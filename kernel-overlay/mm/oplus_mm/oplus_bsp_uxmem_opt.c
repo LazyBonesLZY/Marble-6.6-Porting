@@ -284,13 +284,17 @@ static int ux_fillthread_fn(void *unused)
 
 			for (j = 0; j < POOL_MT_SIZE && !kthread_should_stop(); j++) {
 				while (READ_ONCE(pool->count[j]) < READ_ONCE(pool->high[j]) &&
-				       READ_ONCE(fillthread_enabled) && !kthread_should_stop()) {
+				       READ_ONCE(fillthread_enabled) &&
+				       !marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF) &&
+				       !kthread_should_stop() && !freezing(current)) {
 					if (pool_fill_one(pool, j) < 0) {
 						WRITE_ONCE(fill_backoff_until,
 							   jiffies + msecs_to_jiffies(250));
 						msleep_interruptible(20);
+						try_to_freeze();
 						break;
 					}
+					cond_resched();
 				}
 			}
 		}
@@ -391,9 +395,18 @@ static void vh_should_alloc_pages_retry(void *unused, gfp_t gfp_mask, int order,
 					struct zone *preferred_zone,
 					struct page **p_page, bool *should_retry)
 {
+	if (!should_retry)
+		return;
+	/*
+	 * mm/page_alloc.c initializes should_alloc_retry once before retry:.
+	 * Always reset it here so a failed ALLOC_NON_BLOCK retry never spins
+	 * forever in __alloc_pages_slowpath().
+	 */
+	*should_retry = false;
+
 	if (unlikely(marble_sa_task_ux(current)) && !in_interrupt() &&
 	    order >= 0 && order <= (int)UXMEM_POOL_MAX_ORDER &&
-	    (!p_page || !*p_page) &&
+	    preferred_zone && (!p_page || !*p_page) &&
 	    preferred_zone->nr_reserved_highatomic >= (SZ_8M >> PAGE_SHIFT) &&
 	    !(*alloc_flags & (ALLOC_RESERVES | ALLOC_NON_BLOCK)) &&
 	    !(gfp_mask & __GFP_NORETRY)) {

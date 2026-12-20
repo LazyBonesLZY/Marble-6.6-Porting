@@ -227,6 +227,7 @@ static int diag_pm_event(struct notifier_block *nb, unsigned long event, void *u
 	case PM_SUSPEND_PREPARE:
 		WRITE_ONCE(diag_suspended, true);
 		timer_delete_sync(&diag_timer);
+		cancel_work_sync(&diag_work);
 		break;
 	case PM_POST_SUSPEND:
 		if (READ_ONCE(diag_unloading))

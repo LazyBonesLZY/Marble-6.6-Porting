@@ -42,7 +42,27 @@ index 857f6a6..3fa841d 100644
  #endif
  	mvp_prio = walt_get_mvp_task_prio(p);
  
-@@ -1747,6 +1748,7 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
+@@ -1710,8 +1711,15 @@ void marble_walt_sa_refresh(struct task_struct *p)
+ 	     prio != WALT_DDL_MVP && wts->mvp_prio != WALT_DDL_MVP))
+ 		goto out;
+-	if (!list_empty(&wts->mvp_list))
+-		walt_cfs_deactivate_mvp_task(rq, p);
+-	/* Reuse the original execution snapshot, even across repeated writes. */
+-	walt_cfs_enqueue_task(rq, p);
++	if (!list_empty(&wts->mvp_list)) {
++		marble_p1_ux_tl_dequeue(rq, p);
++		walt_cfs_deactivate_mvp_task(rq, p);
++	}
++	/* Reuse the original execution snapshot, even across repeated writes. */
++	if (prio != WALT_NOT_MVP &&
++	    walt_cfs_mvp_admit(wts, prio, p->se.sum_exec_runtime)) {
++		wts->mvp_prio = prio;
++		marble_p1_ux_tl_enqueue(rq, p, prio);
++		walt_cfs_insert_mvp_task(wrq, wts, task_on_cpu(rq, p));
++	}
+ 	if (!wrq->num_mvp_tasks)
+ 		wrq->mvp_arrival_time = 0;
+@@ -1747,6 +1755,7 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
  #ifdef CONFIG_MARBLE_SA_CORE
  	marble_p1_ddl_dequeue(rq, p);
  	marble_p1_ux_tl_dequeue(rq, p);

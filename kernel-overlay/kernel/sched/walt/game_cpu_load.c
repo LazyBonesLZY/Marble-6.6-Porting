@@ -21,6 +21,7 @@
 #include <linux/sysctl.h>
 #include <linux/timekeeping.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <trace/events/sched.h>
 #include <trace/hooks/cpuidle.h>
 #include <trace/hooks/cpufreq.h>
@@ -211,8 +212,9 @@ static unsigned int tt_loops;
 static bool tt_cancel;
 static struct hrtimer tt_timer;
 static struct irq_work tt_irq_work;
+static struct work_struct tt_sig_work;
 
-static void tt_irq_fn(struct irq_work *work)
+static void tt_sig_work_fn(struct work_struct *work)
 {
 	struct task_struct *t = NULL;
 	struct kernel_siginfo info;
@@ -235,6 +237,11 @@ static void tt_irq_fn(struct irq_work *work)
 		send_sig_info(TT_USER_SIG, &info, t);
 		put_task_struct(t);
 	}
+}
+
+static void tt_irq_fn(struct irq_work *work)
+{
+	schedule_work(&tt_sig_work);
 }
 
 static enum hrtimer_restart tt_timer_fn(struct hrtimer *timer)
@@ -667,6 +674,7 @@ int game_cpu_load_init(struct proc_dir_entry *root)
 	struct proc_dir_entry *e;
 	int ret;
 
+	INIT_WORK(&tt_sig_work, tt_sig_work_fn);
 	init_irq_work(&tt_irq_work, tt_irq_fn);
 	hrtimer_init(&tt_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	tt_timer.function = tt_timer_fn;
@@ -769,6 +777,7 @@ void game_cpu_load_exit(void)
 	}
 	hrtimer_cancel(&tt_timer);
 	irq_work_sync(&tt_irq_work);
+	cancel_work_sync(&tt_sig_work);
 	raw_spin_lock_irqsave(&tt_lock, flags);
 	old = tt_target_task;
 	tt_target_task = NULL;

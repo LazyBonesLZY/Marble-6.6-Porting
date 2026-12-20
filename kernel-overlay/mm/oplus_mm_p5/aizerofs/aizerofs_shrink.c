@@ -401,9 +401,17 @@ static int aizerofs_register_fsnotify_mark(void *data,
 	}
 	pr_debug("%s:%d alloc mark:%lx  \n", __func__, __LINE__, (unsigned long)mark);
 
+	int retries = 0;
+
 retry:
 	group = fsnotify_alloc_group(&aizerofs_fsnotify_ops, 0);
 	if (IS_ERR(group)) {
+		if (++retries >= 50) {
+			pr_err("aizerofs: fsnotify_alloc_group failed after %d retries (%ld)\n",
+			       retries, PTR_ERR(group));
+			kfree(mark);
+			return PTR_ERR(group);
+		}
 		schedule_timeout_uninterruptible(1);
 		goto retry;
 	}
@@ -696,6 +704,7 @@ static int aizerofs_do_batch_io(struct aizerofs_io *io, struct aizerofs_dma_buf_
 		struct iov_iter iter;
 		struct kiocb kiocb;
 		int nr = (io->len - len) >= BATCH_SIZE ?  BATCH_IO : (io->len - len) / PAGE_SIZE;
+		int retries = 0;
 		int ret;
 
 retry:
@@ -724,6 +733,11 @@ retry:
 			return ret;
 		}
 		if (ret == -EAGAIN) {
+			if (++retries >= 200) {
+				pr_err("%s IO retry limit reached @%llx for %s\n",
+				       __func__, io->pos, dbuf_cache->bin_path);
+				return -EAGAIN;
+			}
 			schedule_timeout_uninterruptible(1);
 			pr_err_ratelimited("%s IO retry @%llx for %s\n",
 				__func__, io->pos, dbuf_cache->bin_path);

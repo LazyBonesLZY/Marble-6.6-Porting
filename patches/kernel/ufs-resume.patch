@@ -16,11 +16,13 @@
  		return err;
  	}
  	return 0;
-@@ -2098,20 +2093,33 @@
+@@ -2098,20 +2093,43 @@
  static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
  {
  	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 +	bool lanes_were_enabled = host->is_lane_clks_enabled;
++	bool ref_vreg_enabled = false;
++	bool parent_vreg_enabled = false;
  	int err;
  
  	if (host->vddp_ref_clk && (hba->rpm_lvl > UFS_PM_LVL_3 ||
@@ -38,31 +40,48 @@
 +			dev_err(hba->dev, "UFS resume ref-clock supply: %d\n", err);
 +			return err;
 +		}
++		ref_vreg_enabled = true;
 +	}
 +
 +	if (host->parent_vreg) {
 +		err = ufs_qcom_enable_vreg(hba->dev, host->parent_vreg);
 +		if (err) {
 +			dev_err(hba->dev, "UFS resume parent supply: %d\n", err);
-+			return err;
++			goto err_disable_ref;
 +		}
++		parent_vreg_enabled = true;
 +	}
 +
  	err = ufs_qcom_enable_lane_clks(host);
  	if (err)
- 		return err;
+-		return err;
++		goto err_disable_parent;
 +
 +	err = ufs_qcom_ice_resume(host);
-+	if (err && !lanes_were_enabled)
-+		ufs_qcom_disable_lane_clks(host);
++	if (err) {
++		if (!lanes_were_enabled)
++			ufs_qcom_disable_lane_clks(host);
++		if (parent_vreg_enabled)
++			ufs_qcom_disable_vreg(hba->dev, host->parent_vreg);
++		if (ref_vreg_enabled)
++			ufs_qcom_disable_vreg(hba->dev, host->vddp_ref_clk);
++	}
  
  	ufs_qcom_log_str(host, "$,%d,%d,%d,%d,%d,%d\n",
  			pm_op, hba->rpm_lvl, hba->spm_lvl, hba->uic_link_state,
-@@ -2119,7 +2127,7 @@
+@@ -2119,7 +2137,15 @@
  	if (host->dbg_en)
  		trace_ufs_qcom_resume(dev_name(hba->dev), pm_op, hba->rpm_lvl, hba->spm_lvl,
  				hba->uic_link_state, hba->curr_dev_pwr_mode, err);
 -	return 0;
++	return err;
++
++err_disable_parent:
++	if (parent_vreg_enabled)
++		ufs_qcom_disable_vreg(hba->dev, host->parent_vreg);
++err_disable_ref:
++	if (ref_vreg_enabled)
++		ufs_qcom_disable_vreg(hba->dev, host->vddp_ref_clk);
 +	return err;
  }
  
@@ -125,15 +144,17 @@
  			if (!host->core_unipro_clki->enabled) {
 --- a/drivers/soc/qcom/ice.c
 +++ b/drivers/soc/qcom/ice.c
-@@ -323,7 +323,11 @@
+@@ -323,7 +323,13 @@
  
  	qcom_ice_enable_standard_mode(ice);
  	qcom_ice_hwkm_init(ice);
 -	return qcom_ice_wait_bist_status(ice);
 +
 +	err = qcom_ice_wait_bist_status(ice);
-+	if (err && ice->handle_clks)
++	if (err && ice->handle_clks) {
++		clk_disable_unprepare(ice->iface_clk);
 +		clk_disable_unprepare(ice->core_clk);
++	}
 +	return err;
  }
  EXPORT_SYMBOL_GPL(qcom_ice_resume);

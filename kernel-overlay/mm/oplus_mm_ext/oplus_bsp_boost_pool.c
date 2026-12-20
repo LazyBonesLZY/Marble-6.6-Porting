@@ -40,6 +40,7 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 #include <trace/hooks/dmabuf.h>
 #include <trace/hooks/mm.h>
 
@@ -137,6 +138,7 @@ static bool qcom_boost_ops_registered;
 
 static DEFINE_SPINLOCK(cma_cache_lock);
 static LIST_HEAD(cma_cache_list);
+static LIST_HEAD(cma_drain_list);
 static unsigned long cma_cached_pages;
 static atomic64_t cma_cache_hits = ATOMIC64_INIT(0);
 static atomic64_t cma_cache_misses = ATOMIC64_INIT(0);
@@ -582,22 +584,14 @@ static void vh_dma_heap_buffer_alloc_end(void *unused, const char *name,
 	atomic64_dec(&dmabuf_alloc_inflight);
 }
 
-static void bp_drain_cma_for(struct cma *target)
+static void bp_cma_drain_work_fn(struct work_struct *work)
 {
 	LIST_HEAD(free_list);
 	struct bp_cma_entry *entry, *tmp;
 	unsigned long flags;
 
 	spin_lock_irqsave(&cma_cache_lock, flags);
-	list_for_each_entry_safe(entry, tmp, &cma_cache_list, list) {
-		if (entry->cma != target)
-			continue;
-		list_move_tail(&entry->list, &free_list);
-		if (cma_cached_pages >= entry->count)
-			cma_cached_pages -= entry->count;
-		else
-			cma_cached_pages = 0;
-	}
+	list_splice_init(&cma_drain_list, &free_list);
 	spin_unlock_irqrestore(&cma_cache_lock, flags);
 
 	if (list_empty(&free_list))
@@ -610,6 +604,30 @@ static void bp_drain_cma_for(struct cma *target)
 		kfree(entry);
 	}
 	atomic_dec(&cma_releasing_bypass);
+}
+static DECLARE_WORK(cma_drain_work, bp_cma_drain_work_fn);
+
+static void bp_drain_cma_for_deferred(struct cma *target)
+{
+	struct bp_cma_entry *entry, *tmp;
+	unsigned long flags;
+	bool queued = false;
+
+	spin_lock_irqsave(&cma_cache_lock, flags);
+	list_for_each_entry_safe(entry, tmp, &cma_cache_list, list) {
+		if (entry->cma != target)
+			continue;
+		list_move_tail(&entry->list, &cma_drain_list);
+		if (cma_cached_pages >= entry->count)
+			cma_cached_pages -= entry->count;
+		else
+			cma_cached_pages = 0;
+		queued = true;
+	}
+	spin_unlock_irqrestore(&cma_cache_lock, flags);
+
+	if (queued)
+		queue_work(system_wq, &cma_drain_work);
 }
 
 static void vh_cma_alloc_bypass(void *unused, struct cma *cma,
@@ -653,9 +671,12 @@ static void vh_cma_alloc_bypass(void *unused, struct cma *cma,
 		}
 	}
 	spin_unlock_irqrestore(&cma_cache_lock, flags);
-	/* Release cached blocks of this CMA heap on miss so cma_alloc never starves. */
+	/*
+	 * DECLARE_HOOK runs with preemption disabled; never call cma_release()
+	 * (which takes cma_mutex) inline here. Defer the drain to system_wq.
+	 */
 	if (READ_ONCE(cma_cached_pages))
-		bp_drain_cma_for(cma);
+		bp_drain_cma_for_deferred(cma);
 	atomic64_inc(&cma_cache_misses);
 }
 
@@ -1200,6 +1221,7 @@ err_shrinker:
 	}
 	g_bp = NULL;
 err_pools:
+	flush_work(&cma_drain_work);
 	bp_shrink_cma_cache(ULONG_MAX);
 	bp_drain_all_pools(bp);
 	kfree(bp);
@@ -1249,6 +1271,7 @@ static void __exit oplus_boost_pool_exit(void)
 		bp->shrinker_registered = false;
 	}
 
+	flush_work(&cma_drain_work);
 	bp_shrink_cma_cache(ULONG_MAX);
 	bp_drain_all_pools(bp);
 	g_bp = NULL;

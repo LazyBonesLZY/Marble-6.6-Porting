@@ -1,6 +1,42 @@
 --- a/drivers/power/supply/qti_battery_charger.c
 +++ b/drivers/power/supply/qti_battery_charger.c
-@@ -1860,6 +1860,68 @@
+@@ -191,30 +191,35 @@
+ 		case XM_PROP_SMART_CHG:
+ 		case XM_PROP_CC_TOGGLE:
+ 		case XM_PROP_CONNECTOR_TEMP:
+ 		case XM_PROP_TYPEC_MODE:
++		case XM_PROP_NIGHT_CHARGING:
+ 			return BIT(31) | (property + 1);
+ 		default:
+ 			return 0;
+ 		}
+ 	}
+ 	if (opcode == BC_USB_STATUS_GET) {
+ 		switch (property) {
+ 		case USB_MOISTURE_DET_STS:
+ 		case USB_REAL_TYPE:
+ 		case USB_ONLINE:
++		case USB_VOLT_NOW:
++		case USB_CURR_NOW:
+ 			return BIT(30) | (property + 1);
+ 		default:
+ 			return 0;
+ 		}
+ 	}
+ 	if (opcode != BC_BATTERY_STATUS_GET)
+ 		return 0;
+ 
+ 	switch (property) {
+ 	case BATT_CAPACITY:
+ 	case BATT_TEMP:
+ 	case BATT_CHG_COUNTER:
+ 	case BATT_VOLT_NOW:
++	case BATT_CURR_NOW:
++	case BATT_HEALTH:
+ 	case BATT_SOH:
+ 	case BATT_CYCLE_COUNT:
+ 	case BATT_CHG_FULL:
+@@ -1860,6 +1865,68 @@
  }
  static DEVICE_ATTR_RO(batt_vol);
  

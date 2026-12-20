@@ -330,7 +330,8 @@ static int kshrink_lruvecd_fn(void *unused)
 	bool pinned;
 
 	pinned = pin_kthread_little_cores();
-	current->flags |= PF_MEMALLOC | PF_KSWAPD;
+	/* Never set PF_KSWAPD on non-kswapd kthreads under MGLRU. */
+	current->flags |= PF_MEMALLOC;
 	set_freezable();
 
 	while (!kthread_should_stop()) {
@@ -346,7 +347,7 @@ static int kshrink_lruvecd_fn(void *unused)
 
 	/* Ensure no isolated folio remains stranded when stopping. */
 	drain_lruvecd_queue();
-	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
+	current->flags &= ~PF_MEMALLOC;
 	return 0;
 }
 
@@ -421,7 +422,8 @@ static int kshrink_slabd_fn(void *unused)
 	bool pinned;
 
 	pinned = pin_kthread_little_cores();
-	current->flags |= PF_MEMALLOC | PF_KSWAPD;
+	/* Never set PF_KSWAPD on non-kswapd kthreads under MGLRU. */
+	current->flags |= PF_MEMALLOC;
 	set_freezable();
 
 	while (!kthread_should_stop()) {
@@ -472,7 +474,7 @@ static int kshrink_slabd_fn(void *unused)
 	mutex_unlock(&slabd_mutex);
 
 	current->reclaim_state = NULL;
-	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
+	current->flags &= ~PF_MEMALLOC;
 	return 0;
 }
 
