@@ -86,8 +86,8 @@ index 92301eb..915e296 100644
 +
 +	rc = battery_read_property(bcdev, &bcdev->psy_list[PSY_TYPE_XM],
 +				   XM_PROP_FG1_RM, &val);
-+	if (rc == 0)
-+		return sysfs_emit(buf, "%d\n", max_t(int, (s32)val, 0));
++	if (rc == 0 && (s32)val > 0)
++		return sysfs_emit(buf, "%d\n", (s32)val);
 +	return oplus_battery_metric(dev, BATT_CHG_COUNTER, buf);
 +}
 +static DEVICE_ATTR_RO(battery_rm);

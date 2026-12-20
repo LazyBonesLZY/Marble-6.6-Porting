@@ -6,6 +6,7 @@
  */
 #include <linux/atomic.h>
 #include <linux/blkdev.h>
+#include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/export.h>
 #include <linux/init.h>
@@ -18,6 +19,7 @@
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/sysfs.h>
 #include <linux/tracepoint.h>
 #include <scsi/scsi_cmnd.h>
 #include <scsi/scsi_proto.h>
@@ -80,12 +82,18 @@ static unsigned int ufs_slow_head;
 static unsigned int ufs_slow_count;
 static DEFINE_PER_CPU(struct ufs_dbg_pcpu, ufs_dbg_stats);
 static atomic64_t ufs_max_lat_ns = ATOMIC64_INIT(0);
+static atomic64_t ufs_pa_err_cnt = ATOMIC64_INIT(0);
+static atomic64_t ufs_dl_err_cnt = ATOMIC64_INIT(0);
+static atomic64_t ufs_dme_err_cnt = ATOMIC64_INIT(0);
 static u64 ufs_start_ns;
 static u64 ufs_last_compl_ns;
 static struct proc_dir_entry *ufs_sig_dir;
 static struct proc_dir_entry *ufs_dbg_dir;
 static struct proc_dir_entry *ufs_storage_stat;
 static struct proc_dir_entry *ufs_storage_slow;
+static struct class *mi_mem_class;
+static struct device *mi_mem_dev;
+static bool mi_mem_group_created;
 static bool hooks_registered;
 
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS)
@@ -272,6 +280,12 @@ static void ufs_dbg_check_int_err_cb(void *data, struct ufs_hba *hba,
 		recordSignalerr(UFS_SIG_TYPE_INT_ERR, (int)hba->errors);
 	if (hba->uic_error)
 		recordSignalerr(UFS_SIG_TYPE_UIC_ERR, (int)hba->uic_error);
+	atomic64_set(&ufs_pa_err_cnt,
+		     (s64)READ_ONCE(hba->ufs_stats.event[UFS_EVT_PA_ERR].cnt));
+	atomic64_set(&ufs_dl_err_cnt,
+		     (s64)READ_ONCE(hba->ufs_stats.event[UFS_EVT_DL_ERR].cnt));
+	atomic64_set(&ufs_dme_err_cnt,
+		     (s64)READ_ONCE(hba->ufs_stats.event[UFS_EVT_DME_ERR].cnt));
 }
 
 static void ufs_dbg_send_tm_cb(void *data, struct ufs_hba *hba, int tag,
@@ -422,6 +436,75 @@ static const struct proc_ops ufs_slow_cmds_ops = {
 	.proc_release = single_release,
 };
 
+/*
+ * Expose Xiaomi's /sys/class/mi_memory/mi_memory_device/ufshcd0/show_hba
+ * backed by real 6.6 UFS error counters (matches vendor sepolicy genfscon
+ * /devices/virtual/mi_memory/mi_memory_device/ufshcd0 -> sysfs_memory).
+ * Prevents stock /vendor/bin/MI_RIC -r from SIGABRT crash-looping every 15s
+ * on fgets(NULL) when show_hba is absent.
+ */
+static ssize_t show_hba_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf,
+			  "pa_err_cnt_total=%lld\n"
+			  "dl_err_cnt_total=%lld\n"
+			  "dme_err_cnt=%lld\n",
+			  atomic64_read(&ufs_pa_err_cnt),
+			  atomic64_read(&ufs_dl_err_cnt),
+			  atomic64_read(&ufs_dme_err_cnt));
+}
+static DEVICE_ATTR_RO(show_hba);
+
+static struct attribute *mi_ufshcd0_attrs[] = {
+	&dev_attr_show_hba.attr,
+	NULL,
+};
+
+static const struct attribute_group mi_ufshcd0_group = {
+	.name = "ufshcd0",
+	.attrs = mi_ufshcd0_attrs,
+};
+
+static void mi_memory_sysfs_init(void)
+{
+	struct class *cls;
+	struct device *dev;
+
+	cls = class_create("mi_memory");
+	if (IS_ERR(cls))
+		return;
+	dev = device_create(cls, NULL, MKDEV(0, 0), NULL, "mi_memory_device");
+	if (IS_ERR(dev)) {
+		class_destroy(cls);
+		return;
+	}
+	if (sysfs_create_group(&dev->kobj, &mi_ufshcd0_group)) {
+		device_destroy(cls, MKDEV(0, 0));
+		class_destroy(cls);
+		return;
+	}
+	mi_mem_class = cls;
+	mi_mem_dev = dev;
+	mi_mem_group_created = true;
+}
+
+static void mi_memory_sysfs_exit(void)
+{
+	if (mi_mem_group_created && mi_mem_dev) {
+		sysfs_remove_group(&mi_mem_dev->kobj, &mi_ufshcd0_group);
+		mi_mem_group_created = false;
+	}
+	if (mi_mem_class && mi_mem_dev) {
+		device_destroy(mi_mem_class, MKDEV(0, 0));
+		mi_mem_dev = NULL;
+	}
+	if (mi_mem_class) {
+		class_destroy(mi_mem_class);
+		mi_mem_class = NULL;
+	}
+}
+
 static int __init oplus_ufs_dbg_init(void)
 {
 	int ret;
@@ -489,6 +572,7 @@ static int __init oplus_ufs_dbg_init(void)
 		}
 	}
 #endif
+	mi_memory_sysfs_init();
 	return 0;
 
 err_dbg:
@@ -521,6 +605,7 @@ module_init(oplus_ufs_dbg_init);
 
 static void __exit oplus_ufs_dbg_exit(void)
 {
+	mi_memory_sysfs_exit();
 	proc_remove(ufs_storage_slow);
 	proc_remove(ufs_storage_stat);
 	proc_remove(ufs_dbg_dir);

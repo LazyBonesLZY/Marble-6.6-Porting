@@ -1144,3 +1144,108 @@ index d533fbb..7280bd7 100644
  };
  
  /* Optional metadata only. NULL means unpublished; never fail native probe.
+diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-haptics.c
+--- a/drivers/input/misc/qcom-hv-haptics.c
++++ b/drivers/input/misc/qcom-hv-haptics.c
+@@ -34,6 +34,7 @@
+ #include <linux/remoteproc/qcom_rproc.h>
+ #include <linux/soc/qcom/battery_charger.h>
+ #include <linux/soc/qcom/qcom_hv_haptics.h>
++#include <linux/marble_hw_bridge.h>
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/qcom_haptics.h>
+@@ -6290,6 +6291,71 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++static int qcom_hv_bridge_read_param(void *ctx, enum marble_haptic_param param,
++				     int *val)
++{
++	struct haptics_chip *chip = ctx;
++	u32 t_lra_us;
++
++	if (!chip || !val)
++		return -ENODEV;
++
++	switch (param) {
++	case MARBLE_HAPTIC_VMAX:
++		*val = chip->play.vmax_mv ? chip->play.vmax_mv : chip->config.vmax_mv;
++		return 0;
++	case MARBLE_HAPTIC_GAIN:
++		if (chip->max_vmax_mv && chip->clamped_vmax_mv)
++			*val = (int)min_t(u32, 0x80U,
++					  (chip->clamped_vmax_mv * 0x80U) /
++					  chip->max_vmax_mv);
++		else
++			*val = 0x80;
++		return 0;
++	case MARBLE_HAPTIC_F0:
++		t_lra_us = chip->config.cl_t_lra_us ? chip->config.cl_t_lra_us :
++			   chip->config.t_lra_us;
++		*val = t_lra_us ? (int)(USEC_PER_SEC * 10 / t_lra_us) : 0;
++		return 0;
++	case MARBLE_HAPTIC_RTP:
++		*val = chip->play.pattern_src == FIFO ? 1 : 0;
++		return 0;
++	case MARBLE_HAPTIC_INDEX:
++		*val = chip->play.effect ? (int)chip->play.effect->id :
++		       (int)chip->config.preload_effect;
++		return 0;
++	case MARBLE_HAPTIC_ACTIVATE_MODE:
++		*val = (int)chip->play.pattern_src;
++		return 0;
++	case MARBLE_HAPTIC_LRA_RESISTANCE:
++		if (chip->config.lra_measured_mohms)
++			*val = (int)chip->config.lra_measured_mohms;
++		else if (chip->config.lra_min_mohms && chip->config.lra_max_mohms)
++			*val = (int)((chip->config.lra_min_mohms +
++				      chip->config.lra_max_mohms) / 2);
++		else
++			*val = 0;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int qcom_hv_bridge_write_param(void *ctx, enum marble_haptic_param param,
++				      unsigned int val)
++{
++	return -EOPNOTSUPP;
++}
++
++static struct marble_haptic_ops qcom_hv_bridge_ops = {
++	.name = "qcom_hv_haptics",
++	.owner = THIS_MODULE,
++	.read_param = qcom_hv_bridge_read_param,
++	.write_param = qcom_hv_bridge_write_param,
++};
++#endif
++
+ static int haptics_probe(struct platform_device *pdev)
+ {
+ 	struct haptics_chip *chip;
+@@ -6450,6 +6516,10 @@
+ 
+ 	haptics_runtime_autosuspend(chip);
+ 	phapchip = chip;
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++	qcom_hv_bridge_ops.ctx = chip;
++	marble_haptic_register_ops(&qcom_hv_bridge_ops);
++#endif
+ 	return 0;
+ remove_v_gain_error:
+ 	class_remove_file(&chip->hap_class, &class_attr_v_gain_error);
+@@ -6464,6 +6534,10 @@
+ {
+ 	struct haptics_chip *chip = dev_get_drvdata(&pdev->dev);
+ 
++#ifdef CONFIG_MARBLE_HW_BRIDGE
++	marble_haptic_unregister_ops(&qcom_hv_bridge_ops);
++	qcom_hv_bridge_ops.ctx = NULL;
++#endif
+ 	phapchip = NULL;
+ 	if (chip->pbs_node)
+ 		of_node_put(chip->pbs_node);

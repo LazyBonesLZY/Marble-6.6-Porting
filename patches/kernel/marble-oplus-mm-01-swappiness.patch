@@ -188,7 +188,7 @@ index 0000000..516ea09
 +static int para_show(struct seq_file *m, void *v)
 +{
 +	seq_printf(m, "vm_swappiness: %d\ndirect_swappiness: %d\n",
-+		   READ_ONCE(sysctl_marble_kswapd_swappiness),
++		   READ_ONCE(vm_swappiness),
 +		   READ_ONCE(oplus_direct_swappiness));
 +	return 0;
 +}
