@@ -145,7 +145,10 @@ static void page_referenced_look_around(struct page_vma_mapped_walk *pvmw,
 	unsigned long start, end, addr;
 	unsigned long look_pages = LOOK_AROUND_MAX;
 	struct pglist_data *pgdat = folio_pgdat(base_folio);
-	unsigned long bitmap[BITS_TO_LONGS(LOOK_AROUND_MAX * 2)] = { 0 };
+	struct mem_cgroup *base_memcg = folio_memcg(base_folio);
+
+	if (pvmw->ptl && spin_is_contended(pvmw->ptl))
+		return;
 
 	start = max(pvmw->address & PMD_MASK, pvmw->vma->vm_start);
 	end = pmd_addr_end(pvmw->address, pvmw->vma->vm_end);
@@ -181,15 +184,20 @@ static void page_referenced_look_around(struct page_vma_mapped_walk *pvmw,
 			continue;
 
 		folio = pfn_folio(pfn);
-		if (folio_nid(folio) != pgdat->node_id)
+		if (folio_is_zone_device(folio) || folio_test_reserved(folio) ||
+		    folio_test_slab(folio) || !folio_test_lru(folio))
 			continue;
+		if (folio_nid(folio) != pgdat->node_id ||
+		    folio_memcg_rcu(folio) != base_memcg)
+			continue;
+		/*
+		 * Only clear the PTE accessed/young bit; never call
+		 * folio_mark_dirty() under pvmw->ptl (requires memcg lock
+		 * stabilization). Leaving the PTE dirty bit intact allows
+		 * normal unmap/rmap to propagate dirty safely.
+		 */
 		if (!ptep_test_and_clear_young(pvmw->vma, addr, pte + i))
 			continue;
-
-		if (pte_dirty(pteval) && !folio_test_dirty(folio) &&
-		    !(folio_test_anon(folio) && folio_test_swapbacked(folio) &&
-		      !folio_test_swapcache(folio)))
-			__set_bit(i, bitmap);
 
 		set_lookaround_ref(folio);
 		if (pvmw->vma->vm_flags & VM_EXEC)
@@ -197,13 +205,6 @@ static void page_referenced_look_around(struct page_vma_mapped_walk *pvmw,
 	}
 
 	arch_leave_lazy_mmu_mode();
-
-	for_each_set_bit(i, bitmap, look_pages * 2) {
-		pte_t pteval = ptep_get(pte + i);
-
-		if (pte_present(pteval) && pfn_valid(pte_pfn(pteval)))
-			folio_mark_dirty(pfn_folio(pte_pfn(pteval)));
-	}
 	atomic64_inc(&lookaround_batches);
 }
 
@@ -219,8 +220,9 @@ static void vh_look_around(void *unused, struct page_vma_mapped_walk *pvmw,
 		return;
 	if (!pvmw || !pvmw->pte || !vma || !folio)
 		return;
-	if (pte_young(ptep_get(pvmw->pte)) &&
-	    !(vma->vm_flags & (VM_SEQ_READ | VM_RAND_READ))) {
+	if (vma->vm_flags & (VM_SPECIAL | VM_SEQ_READ | VM_RAND_READ))
+		return;
+	if (pte_young(ptep_get(pvmw->pte))) {
 		page_referenced_look_around(pvmw, folio);
 		*referenced += 1;
 	}

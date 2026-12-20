@@ -359,7 +359,9 @@ static ssize_t stack_hash_write(struct file *file,
 	if (val < -1)
 		return -EINVAL;
 
+	mutex_lock(&search_hash_lock);
 	want_search_hash = val;
+	mutex_unlock(&search_hash_lock);
 
 	return len;
 }
@@ -368,6 +370,8 @@ static void *stack_hash_start(struct seq_file *m, loff_t *pos)
 {
 	struct ml_stack_record *s = NULL;
 	struct ml_stack_record **bucket;
+
+	mutex_lock(&search_hash_lock);
 
 	if (want_search_hash >= 0) {
 		s = ml_depot_find_stack(want_search_hash);
@@ -421,6 +425,7 @@ static void stack_hash_stop(struct seq_file *m, void *p)
 {
 	if (want_search_hash >= 0)
 		want_search_hash = -1;
+	mutex_unlock(&search_hash_lock);
 }
 
 static int stack_hash_show(struct seq_file *m, void *p)
@@ -444,20 +449,12 @@ static const struct seq_operations stack_hash_op = {
 
 static int stack_hash_open(struct inode *inode, struct file *file)
 {
-	int ret = seq_open(file, &stack_hash_op);
-
-	if (ret)
-		return ret;
-
-	mutex_lock(&search_hash_lock);
-	return 0;
+	return seq_open(file, &stack_hash_op);
 }
 
-static  int stack_hash_release(struct inode *inode, struct file *file)
+static int stack_hash_release(struct inode *inode, struct file *file)
 {
-	seq_release(inode, file);
-	mutex_unlock(&search_hash_lock);
-	return 0;
+	return seq_release(inode, file);
 }
 
 static const struct proc_ops hash_val_ops = {

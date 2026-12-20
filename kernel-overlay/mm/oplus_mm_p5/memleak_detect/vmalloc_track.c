@@ -38,10 +38,22 @@ static struct proc_dir_entry *tpentry;
 
 extern struct proc_dir_entry *memleak_detect_dir;
 
+#define VM_STACK_XA_MAX	16384U
+
 static DEFINE_XARRAY(vm_stack_xa);
+static atomic_t vm_stack_xa_cnt = ATOMIC_INIT(0);
+
 static inline void SET_VM_STACK_HASH(struct vm_struct *vm, u32 val)
 {
-	xa_store(&vm_stack_xa, (unsigned long)vm, xa_mk_value(val), GFP_NOWAIT);
+	void *old;
+
+	if (atomic_read(&vm_stack_xa_cnt) >= VM_STACK_XA_MAX &&
+	    !xa_load(&vm_stack_xa, (unsigned long)vm))
+		return;
+	old = xa_store(&vm_stack_xa, (unsigned long)vm, xa_mk_value(val),
+		       GFP_NOWAIT | __GFP_NOWARN);
+	if (!xa_is_err(old) && !old)
+		atomic_inc(&vm_stack_xa_cnt);
 }
 static inline u32 GET_VM_STACK_HASH(struct vm_struct *vm)
 {
@@ -82,15 +94,22 @@ static void save_vmalloc_stack(void *data, unsigned long flags,
 		return;
 
 	start = sched_clock();
+	/*
+	 * setup_vmalloc_vm_locked() invokes this hook while holding
+	 * vmap_area_lock (spinlock) and passes VM_* flags (where
+	 * VM_ALLOW_HUGE_VMAP == 0x400 collides with ___GFP_DIRECT_RECLAIM).
+	 * Always pass GFP_NOWAIT | __GFP_NOWARN to avoid sleeping in atomic.
+	 */
 #ifndef CONFIG_ARCH_STACKWALK
 	save_stack_trace(&trace);
 	if (trace.nr_entries != 0 &&
 			trace.entries[trace.nr_entries-1] == ULONG_MAX)
 		trace.nr_entries--;
-	handle = ml_depot_save_stack(trace.entries, trace.nr_entries, flags);
+	handle = ml_depot_save_stack(trace.entries, trace.nr_entries,
+				     GFP_NOWAIT | __GFP_NOWARN);
 #else
 	n = stack_trace_save(entries, ARRAY_SIZE(entries), 1);
-	handle = ml_depot_save_stack(entries, n, flags);
+	handle = ml_depot_save_stack(entries, n, GFP_NOWAIT | __GFP_NOWARN);
 #endif
 	if (handle) {
 		delay = (sched_clock() - start) / 1000;
@@ -138,6 +157,8 @@ static ssize_t vmalloc_debug_enable_write(struct file *file,
 		WRITE_ONCE(vmalloc_debug_enable, 1);
 	} else {
 		WRITE_ONCE(vmalloc_debug_enable, 0);
+		xa_destroy(&vm_stack_xa);
+		atomic_set(&vm_stack_xa_cnt, 0);
 	}
 	mutex_unlock(&vmalloc_debug_lock);
 
@@ -297,5 +318,6 @@ void vmalloc_debug_exit(void)
 	}
 	ml_depot_destory();
 	xa_destroy(&vm_stack_xa);
+	atomic_set(&vm_stack_xa_cnt, 0);
 }
 #endif /* _VMALLOC_DEBUG_ */

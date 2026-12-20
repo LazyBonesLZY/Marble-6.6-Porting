@@ -370,9 +370,11 @@ static int bp_fill_fn(void *data)
 
 			while (!READ_ONCE(bp->force_stop) &&
 			       !kthread_should_stop() &&
+			       !freezing(current) &&
 			       bp_total_pages(bp) < target) {
 				if (bp_refill_one(bp->pools[i]) < 0)
 					break;
+				cond_resched();
 			}
 		}
 	}
@@ -405,11 +407,13 @@ static int bp_prefill_fn(void *data)
 		for (i = 1; i < BP_NUM_ORDERS && !kthread_should_stop(); i++) {
 			while (!READ_ONCE(bp->force_stop) &&
 			       !kthread_should_stop() &&
+			       !freezing(current) &&
 			       bp_total_pages(bp) < READ_ONCE(bp->high)) {
 				if (time_after64(get_jiffies_64(), deadline))
 					break;
 				if (bp_refill_one(bp->pools[i]) < 0)
 					break;
+				cond_resched();
 			}
 		}
 		WRITE_ONCE(bp->high, max_t(int, (int)bp_total_pages(bp),

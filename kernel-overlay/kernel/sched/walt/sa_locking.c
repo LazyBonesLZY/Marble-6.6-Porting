@@ -42,7 +42,7 @@ struct rwsem_waiter {
 
 struct sa_inh_slot {
 	const void *lock;
-	pid_t owner_tid;
+	struct pid *owner_pid;
 	u64 owner_start;
 	u8 type;
 	bool used;
@@ -61,17 +61,20 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 {
 	struct sa_inh_slot *bucket = sa_inh_tbl[hash_ptr(lock, SA_INH_BITS)];
 	struct sa_inh_slot *free_slot = NULL;
+	struct pid *owner_pid;
 	unsigned long flags;
 	int i;
 
-	/* Store namespace-local PID only when waiter and owner share a PID ns. */
-	if (task_active_pid_ns(owner) != task_active_pid_ns(current))
+	/* Caller holds rcu_read_lock(); ref-counted struct pid is namespace-independent. */
+	owner_pid = get_pid(task_pid(owner));
+	if (!owner_pid)
 		return false;
 
 	raw_spin_lock_irqsave(&sa_inh_lock, flags);
 	for (i = 0; i < SA_INH_WAYS; i++) {
 		if (bucket[i].used && bucket[i].lock == lock && bucket[i].type == type) {
 			raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
+			put_pid(owner_pid);
 			return false;
 		}
 		if (!free_slot && !bucket[i].used)
@@ -79,11 +82,12 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 	}
 	if (!free_slot) {
 		raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
+		put_pid(owner_pid);
 		return false;
 	}
 	free_slot->used = true;
 	free_slot->lock = lock;
-	free_slot->owner_tid = task_pid_vnr(owner);
+	free_slot->owner_pid = owner_pid;
 	free_slot->owner_start = owner->start_time;
 	free_slot->type = (u8)type;
 	raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
@@ -97,7 +101,7 @@ static void sa_inh_release(const void *lock, enum msa_inherit_type type,
 {
 	struct sa_inh_slot *bucket = sa_inh_tbl[hash_ptr(lock, SA_INH_BITS)];
 	unsigned long flags;
-	pid_t tid = 0;
+	struct pid *owner_pid = NULL;
 	u64 start = 0;
 	bool found = false;
 	int i;
@@ -106,26 +110,30 @@ static void sa_inh_release(const void *lock, enum msa_inherit_type type,
 	for (i = 0; i < SA_INH_WAYS; i++) {
 		if (!bucket[i].used || bucket[i].lock != lock || bucket[i].type != type)
 			continue;
-		tid = bucket[i].owner_tid;
+		owner_pid = bucket[i].owner_pid;
 		start = bucket[i].owner_start;
 		bucket[i].used = false;
 		bucket[i].lock = NULL;
+		bucket[i].owner_pid = NULL;
 		found = true;
 		break;
 	}
 	raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
 
-	if (!found)
+	if (!found || !owner_pid)
 		return;
-	if (hint_owner && task_pid_vnr(hint_owner) == tid && hint_owner->start_time == start) {
+	if (hint_owner && task_pid(hint_owner) == owner_pid &&
+	    hint_owner->start_time == start) {
 		marble_sa_unset_inherit_ux(hint_owner, type);
+		put_pid(owner_pid);
 		return;
 	}
 	rcu_read_lock();
-	hint_owner = find_task_by_vpid(tid);
+	hint_owner = pid_task(owner_pid, PIDTYPE_PID);
 	if (hint_owner && hint_owner->start_time == start)
 		marble_sa_unset_inherit_ux(hint_owner, type);
 	rcu_read_unlock();
+	put_pid(owner_pid);
 }
 
 static void sa_mutex_wait_start(void *unused, struct mutex *lock)
@@ -177,7 +185,13 @@ static void sa_alter_rwsem_list_add(void *unused, struct rwsem_waiter *waiter,
 	if (wprio < 0)
 		return;
 
+	if (list_empty(&sem->wait_list))
+		return;
+
 	list_for_each_entry(pos, &sem->wait_list, list) {
+		/* Never jump ahead of rwsem_first_waiter(sem) (preserves handoff/wake invariants). */
+		if (pos == list_first_entry(&sem->wait_list, struct rwsem_waiter, list))
+			continue;
 		/* Never jump a UX reader ahead of a waiting writer (prevents starvation). */
 		if (waiter->type == MARBLE_RWSEM_WAITING_FOR_READ &&
 		    pos->type == MARBLE_RWSEM_WAITING_FOR_WRITE)
@@ -335,6 +349,8 @@ err_m_wf:
 
 void sa_locking_exit(void)
 {
+	struct pid *to_put[(1U << SA_INH_BITS) * SA_INH_WAYS];
+	unsigned int n_put = 0, b, w;
 	unsigned long flags;
 
 	unregister_trace_android_vh_alter_futex_plist_add(sa_alter_futex_plist_add, NULL);
@@ -352,6 +368,15 @@ void sa_locking_exit(void)
 	tracepoint_synchronize_unregister();
 
 	raw_spin_lock_irqsave(&sa_inh_lock, flags);
+	for (b = 0; b < (1U << SA_INH_BITS); b++) {
+		for (w = 0; w < SA_INH_WAYS; w++) {
+			if (sa_inh_tbl[b][w].used && sa_inh_tbl[b][w].owner_pid)
+				to_put[n_put++] = sa_inh_tbl[b][w].owner_pid;
+		}
+	}
 	memset(sa_inh_tbl, 0, sizeof(sa_inh_tbl));
 	raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
+
+	while (n_put-- > 0)
+		put_pid(to_put[n_put]);
 }

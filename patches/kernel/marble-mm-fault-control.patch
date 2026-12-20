@@ -316,7 +316,20 @@ index 84c9f43..7d53b87 100644
  struct swap_tiers {
  	unsigned int weight[2];
  	unsigned int mib[2];
-@@ -107,7 +204,7 @@ static int para_set(char *str)
+@@ -95,19 +192,19 @@ static int para_show(struct seq_file *m, void *v)
+ {
+ 	seq_printf(m, "vm_swappiness: %d\ndirect_swappiness: %d\n",
+-		   READ_ONCE(vm_swappiness),
++		   READ_ONCE(sysctl_marble_kswapd_swappiness) ?: READ_ONCE(vm_swappiness),
+ 		   READ_ONCE(oplus_direct_swappiness));
+ 	return 0;
+ }
+ 
+ static int para_set(char *str)
+ {
+ 	char *key = strsep(&str, "=");
+ 	unsigned int val;
+ 
  	if (!str || kstrtouint(str, 0, &val) || val > MAX_SWAPPINESS)
  		return -EINVAL;
  	if (!strcmp(key, "vm_swappiness"))

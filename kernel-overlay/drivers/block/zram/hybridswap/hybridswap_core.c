@@ -78,7 +78,7 @@ struct hybridswapd_node {
 	atomic64_t reclaimed;
 };
 
-static DEFINE_XARRAY(hybs_xa);
+static DEFINE_XARRAY_FLAGS(hybs_xa, XA_FLAGS_LOCK_IRQ);
 static DEFINE_SPINLOCK(hybs_score_lock);
 static LIST_HEAD(hybs_score_list);
 static struct kmem_cache *hybs_cache;
@@ -213,7 +213,7 @@ static struct memcg_hybs *hybs_ensure(struct mem_cgroup *memcg, gfp_t gfp)
 	atomic_set(&h->ub_ufs2zram_ratio, 100);
 	atomic_set(&h->refault_threshold, 50);
 
-	old = xa_cmpxchg(&hybs_xa, id, NULL, h, gfp);
+	old = xa_cmpxchg_irq(&hybs_xa, id, NULL, h, gfp);
 	if (xa_is_err(old)) {
 		kmem_cache_free(hybs_cache, h);
 		return NULL;
@@ -249,7 +249,7 @@ static void hybs_remove_by_id(unsigned int id)
 
 	if (!id)
 		return;
-	h = xa_erase(&hybs_xa, id);
+	h = xa_erase_irq(&hybs_xa, id);
 	if (!h)
 		return;
 	spin_lock_irqsave(&hybs_score_lock, flags);
@@ -446,6 +446,19 @@ static void hybs_wake_swapd(int nid)
 	}
 }
 
+static unsigned long hybs_avail_low_pages(void)
+{
+	unsigned long low = totalram_pages() / 10;
+
+	return clamp_t(unsigned long, low,
+		       SZ_128M >> PAGE_SHIFT, SZ_512M >> PAGE_SHIFT);
+}
+
+static bool hybs_memory_pressure_high(void)
+{
+	return (unsigned long)si_mem_available() < hybs_avail_low_pages();
+}
+
 static void vh_slowpath_end(void *unused, gfp_t *gfp_mask, unsigned int order,
 			    unsigned long alloc_start, u64 stime,
 			    unsigned long did_some_progress,
@@ -454,9 +467,17 @@ static void vh_slowpath_end(void *unused, gfp_t *gfp_mask, unsigned int order,
 	if (!atomic_read(&hybs_enable) || atomic_read(&hybs_swapd_pause) ||
 	    atomic_read(&hybs_pm_suspended))
 		return;
-	if (order > 0 || !gfp_mask || !(*gfp_mask & __GFP_KSWAPD_RECLAIM))
+	/*
+	 * GFP_NOWAIT sets __GFP_KSWAPD_RECLAIM without __GFP_DIRECT_RECLAIM
+	 * and may run under arbitrary spinlocks (rq->lock, pi_lock, lru_lock,
+	 * zram_slot_lock). Never call wake_up_interruptible() unless the
+	 * allocation context is blocking and preemptible, and only under real
+	 * low-memory pressure.
+	 */
+	if (order > 0 || !gfp_mask || !(*gfp_mask & __GFP_KSWAPD_RECLAIM) ||
+	    !gfpflags_allow_blocking(*gfp_mask) || !preemptible())
 		return;
-	if (!free_zram_is_ok())
+	if (!free_zram_is_ok() || !hybs_memory_pressure_high())
 		return;
 	if (marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF) ||
 	    pages_reclaimed == 0)
@@ -472,6 +493,8 @@ static unsigned long hybs_reclaim_once(void)
 	if (!atomic_read(&hybs_enable) || atomic_read(&hybs_swapd_pause) ||
 	    atomic_read(&hybs_pm_suspended))
 		return 0;
+	if (!free_zram_is_ok() || !hybs_memory_pressure_high())
+		return 0;
 	if (atomic_read(&hybs_life_protect) &&
 	    atomic64_read(&hybs_quota_used) >= atomic64_read(&hybs_quota_day))
 		return 0;
@@ -481,11 +504,14 @@ static unsigned long hybs_reclaim_once(void)
 		if (!mem_cgroup_is_root(memcg) &&
 		    reclaimed_groups < 8 && !kthread_should_stop() &&
 		    !freezing(current) && !atomic_read(&hybs_pm_suspended) &&
-		    !atomic_read(&hybs_swapd_pause)) {
+		    !atomic_read(&hybs_swapd_pause) &&
+		    free_zram_is_ok() && hybs_memory_pressure_high() &&
+		    page_counter_read(&memcg->memory) >= 128) {
 			unsigned long got;
 
-			got = try_to_free_mem_cgroup_pages(memcg, 64,
-							   GFP_KERNEL, true);
+			got = try_to_free_mem_cgroup_pages(
+				memcg, 64, GFP_KERNEL,
+				MEMCG_RECLAIM_MAY_SWAP | MEMCG_RECLAIM_PROACTIVE);
 			total += got;
 			reclaimed_groups++;
 		}
@@ -624,7 +650,7 @@ ssize_t hybridswap_enable_store(struct device *dev, struct device_attribute *att
 	if (hybs_parse_uint(buf, 1, &v))
 		return -EINVAL;
 	atomic_set(&hybs_enable, (int)v);
-	if (v)
+	if (v && hybs_memory_pressure_high())
 		hybs_wake_swapd(0);
 	return len;
 }
@@ -955,7 +981,7 @@ static ssize_t ns_rw_write(struct file *file, const char __user *buf,
 	if (kstrtouint(strim(kbuf), 0, &val) || val > 100)
 		return -EINVAL;
 	atomic_set(var, (int)val);
-	if (var == &hybs_enable && val)
+	if (var == &hybs_enable && val && hybs_memory_pressure_high())
 		hybs_wake_swapd(0);
 	return count;
 }

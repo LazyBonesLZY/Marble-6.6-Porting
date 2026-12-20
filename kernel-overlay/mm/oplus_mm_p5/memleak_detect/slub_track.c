@@ -6,7 +6,10 @@
 
 #ifndef _SLUB_TRACK_
 #define _SLUB_TRACK_
+#include <linux/cpu.h>
+#include <linux/local_lock.h>
 #include <linux/sort.h>
+#include <linux/workqueue.h>
 #include <linux/jhash.h>
 #include <linux/version.h>
 #include <linux/swap.h>
@@ -206,7 +209,7 @@ static int slab_pad_check(struct kmem_cache *s, struct slab *slab);
 static int check_object(struct kmem_cache *s, struct slab *slab, void *object, u8 val);
 static inline void dec_slabs_node(struct kmem_cache *s, int node, int objects);
 static void kd_deactivate_slab(struct kmem_cache *s, struct slab *slab,
-		void *freelist, struct kmem_cache_cpu *c);
+		void *freelist);
 static struct proc_dir_entry *dpentry;
 static struct proc_dir_entry *opentry;
 static struct proc_dir_entry *cpentry;
@@ -524,10 +527,11 @@ static void discard_slab(struct kmem_cache *s, struct slab *slab)
  * Remove the cpu slab
  */
 static void kd_deactivate_slab(struct kmem_cache *s, struct slab *slab,
-		void *freelist, struct kmem_cache_cpu *c)
+		void *freelist)
 {
 	enum slab_modes { M_NONE, M_PARTIAL, M_FULL, M_FREE };
 	struct kmem_cache_node *n = get_node(s, slab_nid(slab));
+	unsigned long flags = 0;
 	int lock = 0;
 	enum slab_modes l = M_NONE, m = M_NONE;
 	void *nextfree;
@@ -567,7 +571,7 @@ static void kd_deactivate_slab(struct kmem_cache *s, struct slab *slab,
 			new.counters = counters;
 			new.inuse--;
 			VM_BUG_ON(!new.frozen);
-		} while (!__slab_update_freelist(s, slab,
+		} while (!slab_update_freelist(s, slab,
 					prior, counters,
 					freelist, new.counters,
 					"drain percpu freelist"));
@@ -617,7 +621,7 @@ redo:
 			 * that acquire_slab() will see a slab page that
 			 * is frozen
 			 */
-			spin_lock(&n->list_lock);
+			spin_lock_irqsave(&n->list_lock, flags);
 		}
 	} else {
 		m = M_FULL;
@@ -628,7 +632,7 @@ redo:
 			 * slabs from diagnostic functions will not see
 			 * any frozen slabs.
 			 */
-			spin_lock(&n->list_lock);
+			spin_lock_irqsave(&n->list_lock, flags);
 		}
 	}
 
@@ -652,7 +656,7 @@ redo:
 		goto redo;
 
 	if (lock)
-		spin_unlock(&n->list_lock);
+		spin_unlock_irqrestore(&n->list_lock, flags);
 
 	if (m == M_PARTIAL)
 		stat(s, tail);
@@ -663,38 +667,42 @@ redo:
 		discard_slab(s, slab);
 		stat(s, FREE_SLAB);
 	}
-
-	c->slab = NULL;
-	c->freelist = NULL;
 }
 
 /*
- * Unfreeze all the cpu partial slabs.
- *
- * This function must be called with interrupts disabled
- * for the cpu using c (or some other guarantee must be there
- * to guarantee no concurrent accesses).
+ * Unfreeze all the cpu partial slabs in process context (matches Linux 6.6
+ * mm/slub.c: detach per-CPU partial list under cpu_slab->lock, unfreeze under
+ * n->list_lock irqsave, then discard empty slabs with IRQs enabled).
  */
-static void kd_unfreeze_partials(struct kmem_cache *s,
-		struct kmem_cache_cpu *c)
+static void kd_unfreeze_partials(struct kmem_cache *s)
 {
 #ifdef CONFIG_SLUB_CPU_PARTIAL
 	struct kmem_cache_node *n = NULL, *n2 = NULL;
-	struct slab *slab, *slab_to_discard = NULL;
+	struct slab *slab, *partial_slab, *slab_to_discard = NULL;
+	unsigned long flags;
 
-	while ((slab = slub_percpu_partial(c))) {
+	local_lock_irqsave(&s->cpu_slab->lock, flags);
+	partial_slab = this_cpu_read(s->cpu_slab->partial);
+	this_cpu_write(s->cpu_slab->partial, NULL);
+	local_unlock_irqrestore(&s->cpu_slab->lock, flags);
+
+	if (!partial_slab)
+		return;
+
+	flags = 0;
+	while ((slab = partial_slab)) {
 		struct slab new;
 		struct slab old;
 
-		slub_set_percpu_partial(c, slab);
+		partial_slab = slab->next;
 
 		n2 = get_node(s, slab_nid(slab));
 		if (n != n2) {
 			if (n)
-				spin_unlock(&n->list_lock);
+				spin_unlock_irqrestore(&n->list_lock, flags);
 
 			n = n2;
-			spin_lock(&n->list_lock);
+			spin_lock_irqsave(&n->list_lock, flags);
 		}
 
 		do {
@@ -721,7 +729,7 @@ static void kd_unfreeze_partials(struct kmem_cache *s,
 	}
 
 	if (n)
-		spin_unlock(&n->list_lock);
+		spin_unlock_irqrestore(&n->list_lock, flags);
 
 	while (slab_to_discard) {
 		slab = slab_to_discard;
@@ -736,37 +744,47 @@ static void kd_unfreeze_partials(struct kmem_cache *s,
 
 static inline void kd_flush_slab(struct kmem_cache *s, struct kmem_cache_cpu *c)
 {
-	stat(s, CPUSLAB_FLUSH);
-	kd_deactivate_slab(s, c->slab, c->freelist, c);
+	unsigned long flags;
+	struct slab *slab;
+	void *freelist;
 
+	local_lock_irqsave(&s->cpu_slab->lock, flags);
+	slab = c->slab;
+	freelist = c->freelist;
+	c->slab = NULL;
+	c->freelist = NULL;
 	c->tid = next_tid(c->tid);
+	local_unlock_irqrestore(&s->cpu_slab->lock, flags);
+
+	if (slab) {
+		kd_deactivate_slab(s, slab, freelist);
+		stat(s, CPUSLAB_FLUSH);
+	}
 }
 
-/*
- * Flush cpu slab.
- *
- * Called from IPI handler with interrupts disabled.
- */
-static inline void __flush_cpu_slab(struct kmem_cache *s, int cpu)
+struct kd_flush_work {
+	struct work_struct work;
+	struct kmem_cache *s;
+	bool skip;
+};
+
+static DEFINE_MUTEX(kd_flush_lock);
+static DEFINE_PER_CPU(struct kd_flush_work, kd_slub_flush);
+
+static void kd_flush_cpu_slab_work(struct work_struct *w)
 {
-	struct kmem_cache_cpu *c = per_cpu_ptr(s->cpu_slab, cpu);
+	struct kd_flush_work *fw = container_of(w, struct kd_flush_work, work);
+	struct kmem_cache *s = fw->s;
+	struct kmem_cache_cpu *c = this_cpu_ptr(s->cpu_slab);
 
 	if (c->slab)
 		kd_flush_slab(s, c);
 
-	kd_unfreeze_partials(s, c);
+	kd_unfreeze_partials(s);
 }
 
-static void kd_flush_cpu_slab(void *d)
+static bool has_cpu_slab(int cpu, struct kmem_cache *s)
 {
-	struct kmem_cache *s = d;
-
-	__flush_cpu_slab(s, smp_processor_id());
-}
-
-static bool has_cpu_slab(int cpu, void *info)
-{
-	struct kmem_cache *s = info;
 	struct kmem_cache_cpu *c = per_cpu_ptr(s->cpu_slab, cpu);
 
 	return c->slab || slub_percpu_partial(c);
@@ -774,7 +792,33 @@ static bool has_cpu_slab(int cpu, void *info)
 
 static void kd_flush_all(struct kmem_cache *s)
 {
-	on_each_cpu_cond(has_cpu_slab, kd_flush_cpu_slab, s, 1);
+	struct kd_flush_work *fw;
+	unsigned int cpu;
+
+	cpus_read_lock();
+	mutex_lock(&kd_flush_lock);
+
+	for_each_online_cpu(cpu) {
+		fw = &per_cpu(kd_slub_flush, cpu);
+		if (!has_cpu_slab(cpu, s)) {
+			fw->skip = true;
+			continue;
+		}
+		INIT_WORK(&fw->work, kd_flush_cpu_slab_work);
+		fw->skip = false;
+		fw->s = s;
+		schedule_work_on(cpu, &fw->work);
+	}
+
+	for_each_online_cpu(cpu) {
+		fw = &per_cpu(kd_slub_flush, cpu);
+		if (fw->skip)
+			continue;
+		flush_work(&fw->work);
+	}
+
+	mutex_unlock(&kd_flush_lock);
+	cpus_read_unlock();
 }
 /*
  * Per slab locking using the pagelock
@@ -1607,19 +1651,27 @@ static noinline int kd_list_locations(struct kmem_cache *s, char *buf,
 		if (!atomic_long_read(&n->nr_slabs))
 			continue;
 
-		spin_lock_irqsave(&n->list_lock, flags);
-		list_for_each_entry(slab, &n->partial, slab_list) {
-			ret = kd_process_slab(&t, s, slab, alloc);
-			if (ret)
-				dropped += ret;
-		}
+		{
+			unsigned int scanned = 0;
 
-		list_for_each_entry(slab, &n->full, slab_list) {
-			ret = kd_process_slab(&t, s, slab, alloc);
-			if (ret)
-				dropped += ret;
+			spin_lock_irqsave(&n->list_lock, flags);
+			list_for_each_entry(slab, &n->partial, slab_list) {
+				if (++scanned > 4096)
+					break;
+				ret = kd_process_slab(&t, s, slab, alloc);
+				if (ret)
+					dropped += ret;
+			}
+
+			list_for_each_entry(slab, &n->full, slab_list) {
+				if (++scanned > 4096)
+					break;
+				ret = kd_process_slab(&t, s, slab, alloc);
+				if (ret)
+					dropped += ret;
+			}
+			spin_unlock_irqrestore(&n->list_lock, flags);
 		}
-		spin_unlock_irqrestore(&n->list_lock, flags);
 	}
 
 	/*
@@ -1741,12 +1793,22 @@ static void dump_locations(struct kmem_cache *s, int slab_size, int index,
 		if (!atomic_long_read(&n->nr_slabs))
 			continue;
 
-		spin_lock_irqsave(&n->list_lock, flags);
-		list_for_each_entry(slab, &n->partial, slab_list)
-			kd_process_slab(&t, s, slab, alloc);
-		list_for_each_entry(slab, &n->full, slab_list)
-			kd_process_slab(&t, s, slab, alloc);
-		spin_unlock_irqrestore(&n->list_lock, flags);
+		{
+			unsigned int scanned = 0;
+
+			spin_lock_irqsave(&n->list_lock, flags);
+			list_for_each_entry(slab, &n->partial, slab_list) {
+				if (++scanned > 4096)
+					break;
+				kd_process_slab(&t, s, slab, alloc);
+			}
+			list_for_each_entry(slab, &n->full, slab_list) {
+				if (++scanned > 4096)
+					break;
+				kd_process_slab(&t, s, slab, alloc);
+			}
+			spin_unlock_irqrestore(&n->list_lock, flags);
+		}
 	}
 
 	sort(&t.loc[0], t.count, sizeof(struct kd_location), kd_location_cmp,

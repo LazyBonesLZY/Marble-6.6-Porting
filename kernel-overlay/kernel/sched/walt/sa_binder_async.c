@@ -7,9 +7,12 @@
  * All async UX metadata is bit-packed strictly in bits 1..15, never overwriting bit 0.
  */
 #include <linux/atomic.h>
+#include <linux/hash.h>
 #include <linux/marble_sa.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
+#include <linux/spinlock.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <uapi/linux/android/binder.h>
 #include <trace/hooks/binder.h>
@@ -34,6 +37,97 @@ static atomic64_t stat_async_inherited;
 static atomic64_t stat_sync_inherited;
 
 static struct proc_dir_entry *binder_dir;
+
+/*
+ * Track sa_binder_async's own MSA_INH_BINDER_ASYNC grants so we never
+ * double-decrement grants owned by oplus_bsp_binder_strategy (binder_sched.c).
+ */
+#define SB_ASYNC_BITS	5
+#define SB_ASYNC_WAYS	4
+
+struct sb_async_slot {
+	struct task_struct *task;
+	u64 start_time;
+	u64 grant_ns;
+	u8 count;
+	bool used;
+};
+
+static DEFINE_RAW_SPINLOCK(sb_async_lock);
+static struct sb_async_slot sb_async_tbl[1U << SB_ASYNC_BITS][SB_ASYNC_WAYS];
+
+static bool sb_async_grant(struct task_struct *task, u8 prio, u8 depth)
+{
+	struct sb_async_slot *bucket = sb_async_tbl[hash_ptr(task, SB_ASYNC_BITS)];
+	struct sb_async_slot *slot = NULL;
+	struct sb_async_slot *stale = NULL;
+	u64 now = ktime_get_mono_fast_ns();
+	unsigned long flags;
+	int i;
+
+	raw_spin_lock_irqsave(&sb_async_lock, flags);
+	for (i = 0; i < SB_ASYNC_WAYS; i++) {
+		if (bucket[i].used && bucket[i].task == task &&
+		    bucket[i].start_time == task->start_time) {
+			slot = &bucket[i];
+			break;
+		}
+		if (!slot && !bucket[i].used)
+			slot = &bucket[i];
+		else if (bucket[i].used &&
+			 now - bucket[i].grant_ns > 30ULL * NSEC_PER_SEC &&
+			 (!stale || bucket[i].grant_ns < stale->grant_ns))
+			stale = &bucket[i];
+	}
+	if (!slot && stale) {
+		slot = stale;
+		slot->count = 0;
+	}
+	if (!slot || slot->count >= 15) {
+		raw_spin_unlock_irqrestore(&sb_async_lock, flags);
+		return false;
+	}
+	slot->used = true;
+	slot->task = task;
+	slot->start_time = task->start_time;
+	slot->grant_ns = now;
+	slot->count++;
+	marble_sa_set_inherit_ux(task, MSA_INH_BINDER_ASYNC, prio, depth);
+	raw_spin_unlock_irqrestore(&sb_async_lock, flags);
+	return true;
+}
+
+static void sb_async_release(struct task_struct *task, bool drain_all)
+{
+	struct sb_async_slot *bucket = sb_async_tbl[hash_ptr(task, SB_ASYNC_BITS)];
+	unsigned long flags;
+	u8 to_unset = 0;
+	int i;
+
+	raw_spin_lock_irqsave(&sb_async_lock, flags);
+	for (i = 0; i < SB_ASYNC_WAYS; i++) {
+		if (!bucket[i].used || bucket[i].task != task ||
+		    bucket[i].start_time != task->start_time)
+			continue;
+		if (drain_all) {
+			to_unset = bucket[i].count;
+			bucket[i].count = 0;
+			bucket[i].used = false;
+			bucket[i].task = NULL;
+		} else if (bucket[i].count > 0) {
+			to_unset = 1;
+			bucket[i].count--;
+			if (bucket[i].count == 0) {
+				bucket[i].used = false;
+				bucket[i].task = NULL;
+			}
+		}
+		break;
+	}
+	while (to_unset-- > 0)
+		marble_sa_unset_inherit_ux(task, MSA_INH_BINDER_ASYNC);
+	raw_spin_unlock_irqrestore(&sb_async_lock, flags);
+}
 
 static inline u8 mbux_prio(u64 oem)
 {
@@ -148,12 +242,11 @@ static void sb_binder_restore_priority(void *unused, struct binder_transaction *
 		}
 		return;
 	}
-	/* Idle return (binder.c:5058): clear any leftover binder UX inheritance. */
+	/* Idle return (binder.c:5058): clear only our leftover binder UX inheritance. */
 	inh = marble_sa_inherit_word(task);
 	if (inh & MSA_INH_MASK(MSA_INH_BINDER))
 		marble_sa_unset_inherit_ux(task, MSA_INH_BINDER);
-	if (inh & MSA_INH_MASK(MSA_INH_BINDER_ASYNC))
-		marble_sa_unset_inherit_ux(task, MSA_INH_BINDER_ASYNC);
+	sb_async_release(task, true);
 }
 
 static void sb_binder_txn_received(void *unused, struct binder_transaction *t,
@@ -168,10 +261,10 @@ static void sb_binder_txn_received(void *unused, struct binder_transaction *t,
 	oem = t->android_oem_data1;
 	if (!(oem & MBUX_ASYNC_ENABLE) || (oem & MBUX_ASYNC_INHERITED))
 		return;
-	t->android_oem_data1 |= MBUX_ASYNC_INHERITED;
-	marble_sa_set_inherit_ux(current, MSA_INH_BINDER_ASYNC,
-				 mbux_prio(oem), mbux_depth(oem));
-	atomic64_inc(&stat_async_inherited);
+	if (sb_async_grant(current, mbux_prio(oem), mbux_depth(oem))) {
+		t->android_oem_data1 |= MBUX_ASYNC_INHERITED;
+		atomic64_inc(&stat_async_inherited);
+	}
 }
 
 static void sb_binder_buffer_release(void *unused, struct binder_proc *proc,
@@ -180,8 +273,7 @@ static void sb_binder_buffer_release(void *unused, struct binder_proc *proc,
 {
 	if (!buffer || !buffer->async_transaction)
 		return;
-	if (marble_sa_inherit_word(current) & MSA_INH_MASK(MSA_INH_BINDER_ASYNC))
-		marble_sa_unset_inherit_ux(current, MSA_INH_BINDER_ASYNC);
+	sb_async_release(current, false);
 }
 
 enum sb_node { SB_ASYNC_EN, SB_SYNC_EN, SB_STS };
@@ -310,6 +402,8 @@ err_proc:
 
 void sa_binder_async_exit(void)
 {
+	unsigned long flags;
+
 	proc_remove(binder_dir);
 	binder_dir = NULL;
 	unregister_trace_android_vh_binder_buffer_release(sb_binder_buffer_release, NULL);
@@ -319,6 +413,10 @@ void sa_binder_async_exit(void)
 	unregister_trace_android_vh_binder_special_task(sb_binder_special_task, NULL);
 	unregister_trace_android_vh_alloc_oem_binder_struct(sb_alloc_oem_binder_struct, NULL);
 	tracepoint_synchronize_unregister();
+
+	raw_spin_lock_irqsave(&sb_async_lock, flags);
+	memset(sb_async_tbl, 0, sizeof(sb_async_tbl));
+	raw_spin_unlock_irqrestore(&sb_async_lock, flags);
 }
 
 struct proc_dir_entry *marble_sa_binder_proc_dir(void)

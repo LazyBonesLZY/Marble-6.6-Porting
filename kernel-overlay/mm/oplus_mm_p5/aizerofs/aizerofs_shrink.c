@@ -478,20 +478,38 @@ int dbuf_cache_drop_all(void)
 {
 	struct aizerofs_dma_buf_cache *dbuf_cache;
 	char path[AIZEROFS_PATH_MAX];
+	unsigned int iterations = 0;
 
-	/* drop caches and metadata till dbuf_cache_list is empty */
-again:
-	memset(path, 0, AIZEROFS_PATH_MAX);
-	rcu_read_lock();
-	list_for_each_entry_rcu(dbuf_cache, &dbuf_cache_list, list) {
-		strscpy(path, dbuf_cache->bin_path, AIZEROFS_PATH_MAX);
-		break;
-	}
-	rcu_read_unlock();
+	/*
+	 * Drop all immediately droppable caches; entries with
+	 * DBUF_CACHE_DISABLE_SHRINK are marked DBUF_CACHE_DEFERRED_DESTROY
+	 * so they are torn down upon release instead of busy-looping forever.
+	 */
+	while (iterations++ < 1024) {
+		path[0] = '\0';
+		rcu_read_lock();
+		list_for_each_entry_rcu(dbuf_cache, &dbuf_cache_list, list) {
+			spin_lock(&dbuf_cache->lock);
+			if (dbuf_cache->flags & DBUF_CACHE_DISABLE_SHRINK) {
+				dbuf_cache->flags |= DBUF_CACHE_DEFERRED_DESTROY;
+				spin_unlock(&dbuf_cache->lock);
+				continue;
+			}
+			if (dbuf_cache->is_destroying) {
+				spin_unlock(&dbuf_cache->lock);
+				continue;
+			}
+			strscpy(path, dbuf_cache->bin_path, AIZEROFS_PATH_MAX);
+			spin_unlock(&dbuf_cache->lock);
+			break;
+		}
+		rcu_read_unlock();
 
-	if (path[0] != 0) {
+		if (path[0] == '\0')
+			break;
+
 		dbuf_cache_drop_by_path(path);
-		goto again;
+		cond_resched();
 	}
 
 	return 0;
@@ -871,7 +889,10 @@ static inline int register_fsnotify_for_parent_dir(
 
 	ret = aizerofs_register_fsnotify_mark((void *)inode_data, parent_inode, true);
 	if (ret) {
+		list_del(&inode_data->list);
+		kfree(inode_data);
 		iput(parent_inode);
+		mutex_unlock(&dir_inode_mutex);
 		pr_err("%s %d failed to register_fsnotify ret:%d\n",
 				__func__, __LINE__, ret);
 		return ret;
