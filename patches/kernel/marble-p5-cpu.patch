@@ -34,7 +34,45 @@ diff --git a/kernel/sched/walt/walt_cfs.c b/kernel/sched/walt/walt_cfs.c
 index 857f6a6..3fa841d 100644
 --- a/kernel/sched/walt/walt_cfs.c
 +++ b/kernel/sched/walt/walt_cfs.c
-@@ -1669,6 +1669,7 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
+@@ -1294,6 +1294,10 @@ static bool walt_binder_late_sender_tagged(struct binder_transaction *t,
+ 	return tagged;
+ }
+ 
++static bool walt_cfs_mvp_admit(struct walt_task_struct *wts, int prio, u64 runtime);
++static void walt_cfs_insert_mvp_task(struct walt_rq *wrq, struct walt_task_struct *wts,
++				     bool at_front);
++
+ static void walt_binder_admit_late_sync_ux(struct binder_transaction *t,
+ 					 struct task_struct *task,
+ 					 struct walt_task_struct *wts)
+@@ -1313,14 +1317,23 @@ static void walt_binder_admit_late_sync_ux(struct binder_transaction *t,
+ 	if (rq->curr == task && task_on_rq_queued(task) && walt_fair_task(task) &&
+ 	    walt_binder_sync_ux_policy(task) && !READ_ONCE(wts->binder_sync_ux_id) &&
+ 	    likely(!walt_disabled)) {
++		struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
++
+ 		/*
+ 		 * The worker is already running. Reuse normal MVP admission
+-		 * without replacing an existing class or resetting its budget.
++		 * without re-running full enqueue hooks (stune/ddl) on an
++		 * already-queued task or calling rq_clock() without an update.
+ 		 */
+ 		walt_binder_sync_ux_begin(wts, id, true, true, true);
+ 		if (wts->mvp_list.next && list_empty(&wts->mvp_list) &&
+-		    walt_get_mvp_task_prio(task) == WALT_BINDER_MVP)
+-			walt_cfs_enqueue_task(rq, task);
++		    walt_get_mvp_task_prio(task) == WALT_BINDER_MVP &&
++		    walt_cfs_mvp_admit(wts, WALT_BINDER_MVP, task->se.sum_exec_runtime)) {
++			wts->mvp_prio = WALT_BINDER_MVP;
++#ifdef CONFIG_MARBLE_SA_CORE
++			marble_p1_ux_tl_enqueue(rq, task, WALT_BINDER_MVP);
++#endif
++			walt_cfs_insert_mvp_task(wrq, wts, true);
++		}
+ 	}
+ 	task_rq_unlock(rq, task, &rf);
+ }
+@@ -1669,6 +1682,7 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
  
  #ifdef CONFIG_MARBLE_SA_CORE
  	marble_p1_ddl_enqueue(rq, p);
@@ -42,7 +80,7 @@ index 857f6a6..3fa841d 100644
  #endif
  	mvp_prio = walt_get_mvp_task_prio(p);
  
-@@ -1710,8 +1711,15 @@ void marble_walt_sa_refresh(struct task_struct *p)
+@@ -1710,8 +1724,15 @@ void marble_walt_sa_refresh(struct task_struct *p)
  	     prio != WALT_DDL_MVP && wts->mvp_prio != WALT_DDL_MVP))
  		goto out;
 -	if (!list_empty(&wts->mvp_list))
@@ -62,7 +100,7 @@ index 857f6a6..3fa841d 100644
 +	}
  	if (!wrq->num_mvp_tasks)
  		wrq->mvp_arrival_time = 0;
-@@ -1747,6 +1755,7 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
+@@ -1747,6 +1768,7 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
  #ifdef CONFIG_MARBLE_SA_CORE
  	marble_p1_ddl_dequeue(rq, p);
  	marble_p1_ux_tl_dequeue(rq, p);
@@ -70,6 +108,42 @@ index 857f6a6..3fa841d 100644
  #endif
  	if (!list_empty(&wts->mvp_list) && wts->mvp_list.next)
  		walt_cfs_deactivate_mvp_task(rq, p);
+@@ -1888,9 +1910,21 @@ static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct
+ 		return;
+ 	}
+ 
+-	/* Return the first task from MVP queue */
+-	wts = list_first_entry(&wrq->mvp_tasks, struct walt_task_struct, mvp_list);
+-	mvp = wts_to_ts(wts);
++	/* Return the first unthrottled task from MVP queue */
++	mvp = NULL;
++	list_for_each_entry(wts, &wrq->mvp_tasks, mvp_list) {
++		struct task_struct *cand = wts_to_ts(wts);
++#ifdef CONFIG_CFS_BANDWIDTH
++		struct cfs_rq *cand_cfs = cfs_rq_of(&cand->se);
++
++		if (cand_cfs && cand_cfs->throttle_count > 0)
++			continue;
++#endif
++		mvp = cand;
++		break;
++	}
++	if (!mvp)
++		return;
+ 
+ 	*p = mvp;
+ 	*se = &mvp->se;
+@@ -1904,10 +1938,6 @@ static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct
+ 
+ 	if (simple) {
+ 		for_each_sched_entity((*se)) {
+-			/*
+-			 * TODO If CFS_BANDWIDTH is enabled, we might pick
+-			 * from a throttled cfs_rq
+-			 */
+ 			cfs_rq = cfs_rq_of(*se);
+ 			set_next_entity(cfs_rq, *se);
+ 		}
 diff --git a/drivers/thermal/Makefile b/drivers/thermal/Makefile
 index 9b9a22d..0d50a54 100644
 --- a/drivers/thermal/Makefile

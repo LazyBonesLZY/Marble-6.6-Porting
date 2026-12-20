@@ -236,6 +236,48 @@ static void vh_do_folio_trylock(void *unused, struct folio *folio,
 	}
 }
 
+static void vh_adjust_nr_reclaimed(void *unused, struct folio *folio,
+				   unsigned int *nr_reclaimed)
+{
+	/*
+	 * Ensure PG_oem_reserved_2 (nolockdelay) never leaks onto un-reclaimed
+	 * folios leaving shrink_folio_list() under MGLRU, madvise(MADV_PAGEOUT),
+	 * or CMA reclaim, where shrink_inactive_list() is bypassed.
+	 */
+	ar_clear_nolockdelay(folio);
+}
+
+static void vh_evict_folios_bypass(void *unused, struct folio *folio,
+				   bool *bypass)
+{
+	unsigned long flags;
+	bool should_wake = false;
+
+	ar_clear_nolockdelay(folio);
+	if (!unlikely(ar_test_clear_skipped_lock(folio)))
+		return;
+	if (!atomic_read(&lruvecd_ready) || !READ_ONCE(enable_lruvecd) ||
+	    READ_ONCE(lruvecd_queued_pages) >= SHRINK_LRUVECD_HIGH_PAGES)
+		return;
+
+	spin_lock_irqsave(&lru_inactive_lock, flags);
+	if (lruvecd_queued_pages < SHRINK_LRUVECD_HIGH_PAGES) {
+		unsigned long nr = folio_nr_pages(folio);
+
+		folio_clear_active(folio);
+		list_move_tail(&folio->lru, &lru_inactive_list);
+		lruvecd_queued_pages += nr;
+		if (lruvecd_queued_pages > lruvecd_max_pages)
+			lruvecd_max_pages = lruvecd_queued_pages;
+		should_wake = true;
+		*bypass = true;
+	}
+	spin_unlock_irqrestore(&lru_inactive_lock, flags);
+
+	if (should_wake && atomic_xchg(&lruvecd_runnable, 1) == 0)
+		wake_up_interruptible(&lruvecd_wait);
+}
+
 static void vh_handle_trylock_failed_folio(void *unused, struct list_head *folio_list)
 {
 	struct folio *folio, *next;
@@ -582,9 +624,15 @@ static int __init oplus_async_reclaim_init(void)
 	ret = register_trace_android_vh_handle_trylock_failed_folio(vh_handle_trylock_failed_folio, NULL);
 	if (ret)
 		goto err_h4;
-	ret = register_trace_android_vh_shrink_slab_bypass(vh_shrink_slab_bypass, NULL);
+	ret = register_trace_android_vh_adjust_nr_reclaimed(vh_adjust_nr_reclaimed, NULL);
 	if (ret)
 		goto err_h5;
+	ret = register_trace_android_vh_evict_folios_bypass(vh_evict_folios_bypass, NULL);
+	if (ret)
+		goto err_h5b;
+	ret = register_trace_android_vh_shrink_slab_bypass(vh_shrink_slab_bypass, NULL);
+	if (ret)
+		goto err_h5c;
 	ret = register_trace_android_vh_drain_all_pages_bypass(vh_drain_all_pages_bypass, NULL);
 	if (ret)
 		goto err_h6;
@@ -605,6 +653,10 @@ static int __init oplus_async_reclaim_init(void)
 
 err_h6:
 	unregister_trace_android_vh_shrink_slab_bypass(vh_shrink_slab_bypass, NULL);
+err_h5c:
+	unregister_trace_android_vh_evict_folios_bypass(vh_evict_folios_bypass, NULL);
+err_h5b:
+	unregister_trace_android_vh_adjust_nr_reclaimed(vh_adjust_nr_reclaimed, NULL);
 err_h5:
 	unregister_trace_android_vh_handle_trylock_failed_folio(vh_handle_trylock_failed_folio, NULL);
 err_h4:
@@ -639,6 +691,8 @@ static void __exit oplus_async_reclaim_exit(void)
 
 	unregister_trace_android_vh_drain_all_pages_bypass(vh_drain_all_pages_bypass, NULL);
 	unregister_trace_android_vh_shrink_slab_bypass(vh_shrink_slab_bypass, NULL);
+	unregister_trace_android_vh_evict_folios_bypass(vh_evict_folios_bypass, NULL);
+	unregister_trace_android_vh_adjust_nr_reclaimed(vh_adjust_nr_reclaimed, NULL);
 	unregister_trace_android_vh_handle_trylock_failed_folio(vh_handle_trylock_failed_folio, NULL);
 	unregister_trace_android_vh_do_folio_trylock(vh_do_folio_trylock, NULL);
 	unregister_trace_android_vh_get_folio_trylock_result(vh_get_folio_trylock_result, NULL);

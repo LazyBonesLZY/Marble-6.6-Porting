@@ -1517,33 +1517,37 @@ void dmabuf_caches_destroy_all(void)
 {
 	struct aizerofs_dma_buf_cache *dbuf_cache;
 	char path[AIZEROFS_PATH_MAX];
+	unsigned int iterations = 0;
 
 	if (aizerofs_enabled())
 		return;
 
 	/* drop caches and metadata till dbuf_cache_list is empty */
-again:
-	memset(path, 0, AIZEROFS_PATH_MAX);
-	rcu_read_lock();
-	list_for_each_entry_rcu(dbuf_cache, &dbuf_cache_list, list) {
-		spin_lock(&dbuf_cache->lock);
-		/*
-		 * for dynamic switching off aizerofs, dma_buf's release() will
-		 * destroy the releasing dbuf
-		 */
-		if (dbuf_cache->flags & DBUF_CACHE_DISABLE_SHRINK) {
+	while (iterations++ < 1024) {
+		path[0] = '\0';
+		rcu_read_lock();
+		list_for_each_entry_rcu(dbuf_cache, &dbuf_cache_list, list) {
+			spin_lock(&dbuf_cache->lock);
+			/*
+			 * for dynamic switching off aizerofs, dma_buf's release() will
+			 * destroy the releasing dbuf; also skip entries already destroying.
+			 */
+			if ((dbuf_cache->flags & DBUF_CACHE_DISABLE_SHRINK) ||
+			    dbuf_cache->is_destroying) {
+				spin_unlock(&dbuf_cache->lock);
+				continue;
+			}
+			strscpy(path, dbuf_cache->bin_path, AIZEROFS_PATH_MAX);
 			spin_unlock(&dbuf_cache->lock);
-			continue;
+			break;
 		}
-		spin_unlock(&dbuf_cache->lock);
-		strscpy(path, dbuf_cache->bin_path, AIZEROFS_PATH_MAX);
-		break;
-	}
-	rcu_read_unlock();
+		rcu_read_unlock();
 
-	if (path[0] != 0) {
+		if (path[0] == '\0')
+			break;
+
 		dbuf_cache_drop_by_path(path);
-		goto again;
+		cond_resched();
 	}
 }
 EXPORT_SYMBOL_GPL(dmabuf_caches_destroy_all);

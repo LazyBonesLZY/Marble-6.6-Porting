@@ -252,6 +252,7 @@ struct oem_qmi_ctrl {
 	bool uim_connected;
 	struct dentry *de_oem_dir;
 	struct dentry *de_uim_dir;
+	struct mutex dbg_lock;
 	struct mutex lock;
 };
 
@@ -459,11 +460,9 @@ static int qmi_status_show(struct seq_file *m, void *v)
 {
 	struct oem_qmi_ctrl *ctrl = m->private;
 
-	mutex_lock(&ctrl->lock);
 	seq_printf(m, "oem_service=%u uim_service=%u\n",
-		   ctrl->oem_connected ? 1U : 0U,
-		   ctrl->uim_connected ? 1U : 0U);
-	mutex_unlock(&ctrl->lock);
+		   READ_ONCE(ctrl->oem_connected) ? 1U : 0U,
+		   READ_ONCE(ctrl->uim_connected) ? 1U : 0U);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(qmi_status);
@@ -482,7 +481,10 @@ static int uim_qmi_new_server(struct qmi_handle *qmi,
 		return ret;
 
 	mutex_lock(&ctrl->lock);
-	ctrl->uim_connected = true;
+	WRITE_ONCE(ctrl->uim_connected, true);
+	mutex_unlock(&ctrl->lock);
+
+	mutex_lock(&ctrl->dbg_lock);
 	if (g_qmi_debug_dir) {
 		debugfs_remove_recursive(ctrl->de_uim_dir);
 		snprintf(name, sizeof(name), "uim:%u:%u",
@@ -494,7 +496,7 @@ static int uim_qmi_new_server(struct qmi_handle *qmi,
 		else
 			ctrl->de_uim_dir = NULL;
 	}
-	mutex_unlock(&ctrl->lock);
+	mutex_unlock(&ctrl->dbg_lock);
 	service->priv = ctrl;
 	return 0;
 }
@@ -507,10 +509,13 @@ static void uim_qmi_del_server(struct qmi_handle *qmi,
 	if (!ctrl)
 		return;
 	mutex_lock(&ctrl->lock);
-	ctrl->uim_connected = false;
+	WRITE_ONCE(ctrl->uim_connected, false);
+	mutex_unlock(&ctrl->lock);
+
+	mutex_lock(&ctrl->dbg_lock);
 	debugfs_remove_recursive(ctrl->de_uim_dir);
 	ctrl->de_uim_dir = NULL;
-	mutex_unlock(&ctrl->lock);
+	mutex_unlock(&ctrl->dbg_lock);
 }
 
 static int oem_qmi_new_server(struct qmi_handle *qmi,
@@ -527,7 +532,10 @@ static int oem_qmi_new_server(struct qmi_handle *qmi,
 		return ret;
 
 	mutex_lock(&ctrl->lock);
-	ctrl->oem_connected = true;
+	WRITE_ONCE(ctrl->oem_connected, true);
+	mutex_unlock(&ctrl->lock);
+
+	mutex_lock(&ctrl->dbg_lock);
 	if (g_qmi_debug_dir) {
 		debugfs_remove_recursive(ctrl->de_oem_dir);
 		snprintf(name, sizeof(name), "oem:%u:%u",
@@ -539,7 +547,7 @@ static int oem_qmi_new_server(struct qmi_handle *qmi,
 		else
 			ctrl->de_oem_dir = NULL;
 	}
-	mutex_unlock(&ctrl->lock);
+	mutex_unlock(&ctrl->dbg_lock);
 	service->priv = ctrl;
 	return 0;
 }
@@ -552,10 +560,13 @@ static void oem_qmi_del_server(struct qmi_handle *qmi,
 	if (!ctrl)
 		return;
 	mutex_lock(&ctrl->lock);
-	ctrl->oem_connected = false;
+	WRITE_ONCE(ctrl->oem_connected, false);
+	mutex_unlock(&ctrl->lock);
+
+	mutex_lock(&ctrl->dbg_lock);
 	debugfs_remove_recursive(ctrl->de_oem_dir);
 	ctrl->de_oem_dir = NULL;
-	mutex_unlock(&ctrl->lock);
+	mutex_unlock(&ctrl->dbg_lock);
 }
 
 static struct qmi_ops uim_lookup_ops = {
@@ -611,13 +622,16 @@ static int oem_qmi_remove(struct platform_device *pdev)
 	if (!ctrl)
 		return 0;
 	mutex_lock(&ctrl->lock);
-	ctrl->oem_connected = false;
-	ctrl->uim_connected = false;
+	WRITE_ONCE(ctrl->oem_connected, false);
+	WRITE_ONCE(ctrl->uim_connected, false);
+	mutex_unlock(&ctrl->lock);
+
+	mutex_lock(&ctrl->dbg_lock);
 	debugfs_remove_recursive(ctrl->de_oem_dir);
 	debugfs_remove_recursive(ctrl->de_uim_dir);
 	ctrl->de_oem_dir = NULL;
 	ctrl->de_uim_dir = NULL;
-	mutex_unlock(&ctrl->lock);
+	mutex_unlock(&ctrl->dbg_lock);
 	if (ctrl->oem_inited) {
 		qmi_handle_release(&ctrl->oem_qmi);
 		ctrl->oem_inited = false;
@@ -653,6 +667,7 @@ static int __init oem_qmi_init(void)
 		ret = -ENOMEM;
 		goto err_dbg;
 	}
+	mutex_init(&ctrl->dbg_lock);
 	mutex_init(&ctrl->lock);
 
 	ret = platform_driver_register(&oem_qmi_driver);

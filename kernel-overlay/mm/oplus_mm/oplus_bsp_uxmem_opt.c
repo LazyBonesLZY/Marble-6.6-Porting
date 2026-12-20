@@ -407,8 +407,8 @@ static void vh_should_alloc_pages_retry(void *unused, gfp_t gfp_mask, int order,
 	    order >= 0 && order <= (int)UXMEM_POOL_MAX_ORDER &&
 	    preferred_zone && (!p_page || !*p_page) &&
 	    preferred_zone->nr_reserved_highatomic >= (SZ_8M >> PAGE_SHIFT) &&
-	    !(*alloc_flags & (ALLOC_RESERVES | ALLOC_NON_BLOCK)) &&
-	    !(gfp_mask & __GFP_NORETRY)) {
+	    !(*alloc_flags & (ALLOC_RESERVES | ALLOC_NO_WATERMARKS | ALLOC_NON_BLOCK)) &&
+	    !(gfp_mask & (__GFP_NORETRY | __GFP_MEMALLOC))) {
 		*alloc_flags |= ALLOC_NON_BLOCK;
 		*should_retry = true;
 	}

@@ -279,19 +279,19 @@ static void sa_rwsem_release_inherit(void *unused, struct rw_semaphore *sem)
 static void sa_alter_futex_plist_add(void *unused, struct plist_node *node,
 				     struct plist_head *head, bool *already_on_hb)
 {
-	int prio, target;
+	int prio;
 
 	if (!node || !head || *already_on_hb || !READ_ONCE(marble_sa.enabled))
 		return;
-	/* Never reorder real RT waiters; keep UX strictly within normal CFS band. */
+	/* Never reorder real RT waiters (0..MAX_RT_PRIO-1); order CFS into UX > normal. */
 	if (current->prio < MAX_RT_PRIO)
 		return;
 	prio = marble_sa_ux_prio(current);
-	if (prio < 0)
-		return;
-	target = DEFAULT_PRIO - 1 - min(prio, (int)MSA_PRIO_MAX);
-	if (target < node->prio)
-		node->prio = target;
+	if (prio >= 0)
+		node->prio = MAX_RT_PRIO + (int)MSA_PRIO_MAX -
+			     min(prio, (int)MSA_PRIO_MAX);
+	else
+		node->prio = MAX_RT_PRIO + (int)MSA_PRIO_MAX + 1;
 	plist_add(node, head);
 	*already_on_hb = true;
 }
