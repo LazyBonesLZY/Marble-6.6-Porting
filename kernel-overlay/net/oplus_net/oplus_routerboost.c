@@ -55,7 +55,7 @@ static int routerboost_genl_nlmsg_handle(struct sk_buff *skb, struct genl_info *
 
 	switch (nla_type(nla)) {
 	case ROUTERBOOST_MSG_SET_ANDROID_PID:
-		WRITE_ONCE(routerboost_netlink_pid, nlhdr->nlmsg_pid);
+		WRITE_ONCE(routerboost_netlink_pid, info->snd_portid);
 		return 0;
 	case ROUTERBOOST_MSG_SET_KERNEL_DEBUG:
 		if (nla_len(nla) < sizeof(u32))

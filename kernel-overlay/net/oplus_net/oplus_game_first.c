@@ -213,8 +213,8 @@ static int oplus_game_first_netlink_rcv_msg(struct sk_buff *skb, struct genl_inf
 	if (!nla_ok(nla, rem))
 		return -EINVAL;
 
-	if (nlhdr->nlmsg_pid)
-		WRITE_ONCE(oplus_game_first_user_pid, nlhdr->nlmsg_pid);
+	if (info->snd_portid)
+		WRITE_ONCE(oplus_game_first_user_pid, info->snd_portid);
 
 	LOGK("netlink_rcv_msg type=%u len=%u", nla_type(nla), nla_len(nla));
 	switch (nla_type(nla)) {

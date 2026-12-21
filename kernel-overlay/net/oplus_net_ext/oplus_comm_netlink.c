@@ -4,6 +4,7 @@
  * bounds-checked wire-compatible protobuf codec for netlink_msg.proto.
  */
 
+#include <linux/atomic.h>
 #include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/kernel.h>
@@ -12,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/wait.h>
 #include <net/genetlink.h>
 
 #include "oplus_data_module.h"
@@ -44,6 +46,7 @@ enum comm_netlink_msg_type_e {
 struct req_node {
 	struct hlist_node node;
 	u32 id;
+	atomic_t inflight;
 	comm_nl_req_cb cb;
 	comm_nl_free_cb free_cb;
 };
@@ -56,6 +59,7 @@ struct notify_node {
 static DEFINE_SPINLOCK(req_list_lock);
 static DEFINE_SPINLOCK(notify_list_lock);
 static HLIST_HEAD(req_list);
+static DECLARE_WAIT_QUEUE_HEAD(req_unregister_wq);
 static HLIST_HEAD(notify_list);
 static u32 notify_count;
 
@@ -644,6 +648,7 @@ int comm_nl_register_request(u32 event_id, comm_nl_req_cb cb,
 	}
 	INIT_HLIST_NODE(&pos->node);
 	pos->id = event_id;
+	atomic_set(&pos->inflight, 0);
 	pos->cb = cb;
 	pos->free_cb = free_cb;
 	hlist_add_head(&pos->node, &req_list);
@@ -653,18 +658,23 @@ int comm_nl_register_request(u32 event_id, comm_nl_req_cb cb,
 
 void comm_nl_unregister_request(u32 event_id)
 {
-	struct req_node *pos;
+	struct req_node *pos, *victim = NULL;
 	struct hlist_node *next;
 
 	spin_lock_bh(&req_list_lock);
 	hlist_for_each_entry_safe(pos, next, &req_list, node) {
 		if (pos->id == event_id) {
 			hlist_del(&pos->node);
-			kfree(pos);
+			victim = pos;
 			break;
 		}
 	}
 	spin_unlock_bh(&req_list_lock);
+
+	if (victim) {
+		wait_event(req_unregister_wq, atomic_read(&victim->inflight) == 0);
+		kfree(victim);
+	}
 }
 
 static int add_notify_client(u32 pid)
@@ -782,15 +792,22 @@ static int comm_netlink_handle_request(u32 pid, const u8 *data, size_t len)
 		return -EINVAL;
 	}
 
-	spin_lock_bh(&req_list_lock);
-	hlist_for_each_entry(pos, &req_list, node) {
-		if (pos->id == req->header.event_id) {
-			cb = pos->cb;
-			free_cb = pos->free_cb;
-			break;
+	{
+		struct req_node *matched = NULL;
+
+		spin_lock_bh(&req_list_lock);
+		hlist_for_each_entry(pos, &req_list, node) {
+			if (pos->id == req->header.event_id) {
+				atomic_inc(&pos->inflight);
+				matched = pos;
+				cb = pos->cb;
+				free_cb = pos->free_cb;
+				break;
+			}
 		}
+		spin_unlock_bh(&req_list_lock);
+		pos = matched;
 	}
-	spin_unlock_bh(&req_list_lock);
 
 	if (!cb) {
 		ret = comm_nl_pack_simple_rsp(&req->header,
@@ -822,6 +839,8 @@ static int comm_netlink_handle_request(u32 pid, const u8 *data, size_t len)
 	}
 	if (rsp && free_cb)
 		free_cb(rsp);
+	if (pos && atomic_dec_and_test(&pos->inflight))
+		wake_up(&req_unregister_wq);
 	kfree(req);
 	return 0;
 }
@@ -913,10 +932,17 @@ void comm_netlink_module_exit(void)
 	notify_count = 0;
 	spin_unlock_bh(&notify_list_lock);
 
-	spin_lock_bh(&req_list_lock);
-	hlist_for_each_entry_safe(rpos, next, &req_list, node) {
-		hlist_del(&rpos->node);
-		kfree(rpos);
+	{
+		HLIST_HEAD(victims);
+
+		spin_lock_bh(&req_list_lock);
+		hlist_move_list(&req_list, &victims);
+		spin_unlock_bh(&req_list_lock);
+
+		hlist_for_each_entry_safe(rpos, next, &victims, node) {
+			hlist_del(&rpos->node);
+			wait_event(req_unregister_wq, atomic_read(&rpos->inflight) == 0);
+			kfree(rpos);
+		}
 	}
-	spin_unlock_bh(&req_list_lock);
 }

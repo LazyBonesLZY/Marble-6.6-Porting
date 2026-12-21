@@ -7,8 +7,10 @@
 
 #include <linux/debugfs.h>
 #include <linux/kernel.h>
+#include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/rwsem.h>
 #include <linux/net.h>
 #include <linux/platform_device.h>
 #include <linux/qrtr.h>
@@ -243,6 +245,7 @@ static const struct qmi_elem_info uim_power_down_req_ei[] = {
 };
 
 struct oem_qmi_ctrl {
+	struct kref ref;
 	struct platform_device *pdev;
 	struct qmi_handle oem_qmi;
 	struct qmi_handle uim_qmi;
@@ -253,11 +256,30 @@ struct oem_qmi_ctrl {
 	struct dentry *de_oem_dir;
 	struct dentry *de_uim_dir;
 	struct mutex dbg_lock;
-	struct mutex lock;
+	struct rw_semaphore req_rwsem;
 };
 
 static struct oem_qmi_ctrl *g_ctrl;
 static DEFINE_MUTEX(g_ctrl_lock);
+
+static void oem_qmi_ctrl_release(struct kref *kref)
+{
+	struct oem_qmi_ctrl *ctrl = container_of(kref, struct oem_qmi_ctrl, ref);
+
+	kfree(ctrl);
+}
+
+static struct oem_qmi_ctrl *oem_qmi_ctrl_get(void)
+{
+	struct oem_qmi_ctrl *ctrl;
+
+	mutex_lock(&g_ctrl_lock);
+	ctrl = g_ctrl;
+	if (ctrl)
+		kref_get(&ctrl->ref);
+	mutex_unlock(&g_ctrl_lock);
+	return ctrl;
+}
 static struct dentry *g_qmi_debug_dir;
 
 int uim_qmi_power_up_req(u8 slot_id);
@@ -283,18 +305,15 @@ int uim_qmi_power_up_req(u8 slot_id)
 		return -ENOMEM;
 	}
 
-	mutex_lock(&g_ctrl_lock);
-	ctrl = g_ctrl;
+	ctrl = oem_qmi_ctrl_get();
 	if (!ctrl) {
-		mutex_unlock(&g_ctrl_lock);
 		kfree(resp);
 		kfree(req);
 		return -ENODEV;
 	}
-	mutex_lock(&ctrl->lock);
-	mutex_unlock(&g_ctrl_lock);
+	down_read(&ctrl->req_rwsem);
 
-	if (!ctrl->uim_connected) {
+	if (!READ_ONCE(ctrl->uim_connected)) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -315,7 +334,8 @@ int uim_qmi_power_up_req(u8 slot_id)
 	if (ret >= 0 && resp->resp.result != QMI_RESULT_SUCCESS_V01)
 		ret = -EIO;
 out:
-	mutex_unlock(&ctrl->lock);
+	up_read(&ctrl->req_rwsem);
+	kref_put(&ctrl->ref, oem_qmi_ctrl_release);
 	kfree(resp);
 	kfree(req);
 	return ret;
@@ -340,18 +360,15 @@ int uim_qmi_power_down_req(u8 slot_id)
 		return -ENOMEM;
 	}
 
-	mutex_lock(&g_ctrl_lock);
-	ctrl = g_ctrl;
+	ctrl = oem_qmi_ctrl_get();
 	if (!ctrl) {
-		mutex_unlock(&g_ctrl_lock);
 		kfree(resp);
 		kfree(req);
 		return -ENODEV;
 	}
-	mutex_lock(&ctrl->lock);
-	mutex_unlock(&g_ctrl_lock);
+	down_read(&ctrl->req_rwsem);
 
-	if (!ctrl->uim_connected) {
+	if (!READ_ONCE(ctrl->uim_connected)) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -372,7 +389,8 @@ int uim_qmi_power_down_req(u8 slot_id)
 	if (ret >= 0 && resp->resp.result != QMI_RESULT_SUCCESS_V01)
 		ret = -EIO;
 out:
-	mutex_unlock(&ctrl->lock);
+	up_read(&ctrl->req_rwsem);
+	kref_put(&ctrl->ref, oem_qmi_ctrl_release);
 	kfree(resp);
 	kfree(req);
 	return ret;
@@ -402,18 +420,15 @@ int oem_qmi_common_req(u32 cmd_type, const char *req_data, u32 req_len,
 		return -ENOMEM;
 	}
 
-	mutex_lock(&g_ctrl_lock);
-	ctrl = g_ctrl;
+	ctrl = oem_qmi_ctrl_get();
 	if (!ctrl) {
-		mutex_unlock(&g_ctrl_lock);
 		kfree(resp);
 		kfree(req);
 		return -ENODEV;
 	}
-	mutex_lock(&ctrl->lock);
-	mutex_unlock(&g_ctrl_lock);
+	down_read(&ctrl->req_rwsem);
 
-	if (!ctrl->oem_connected) {
+	if (!READ_ONCE(ctrl->oem_connected)) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -449,7 +464,8 @@ int oem_qmi_common_req(u32 cmd_type, const char *req_data, u32 req_len,
 	memcpy(resp_data, resp->oem_common_req_resp.data, copy_len);
 	ret = 0;
 out:
-	mutex_unlock(&ctrl->lock);
+	up_read(&ctrl->req_rwsem);
+	kref_put(&ctrl->ref, oem_qmi_ctrl_release);
 	kfree(resp);
 	kfree(req);
 	return ret;
@@ -480,9 +496,7 @@ static int uim_qmi_new_server(struct qmi_handle *qmi,
 	if (ret < 0)
 		return ret;
 
-	mutex_lock(&ctrl->lock);
 	WRITE_ONCE(ctrl->uim_connected, true);
-	mutex_unlock(&ctrl->lock);
 
 	mutex_lock(&ctrl->dbg_lock);
 	if (g_qmi_debug_dir) {
@@ -508,9 +522,7 @@ static void uim_qmi_del_server(struct qmi_handle *qmi,
 
 	if (!ctrl)
 		return;
-	mutex_lock(&ctrl->lock);
 	WRITE_ONCE(ctrl->uim_connected, false);
-	mutex_unlock(&ctrl->lock);
 
 	mutex_lock(&ctrl->dbg_lock);
 	debugfs_remove_recursive(ctrl->de_uim_dir);
@@ -531,9 +543,7 @@ static int oem_qmi_new_server(struct qmi_handle *qmi,
 	if (ret < 0)
 		return ret;
 
-	mutex_lock(&ctrl->lock);
 	WRITE_ONCE(ctrl->oem_connected, true);
-	mutex_unlock(&ctrl->lock);
 
 	mutex_lock(&ctrl->dbg_lock);
 	if (g_qmi_debug_dir) {
@@ -559,9 +569,7 @@ static void oem_qmi_del_server(struct qmi_handle *qmi,
 
 	if (!ctrl)
 		return;
-	mutex_lock(&ctrl->lock);
 	WRITE_ONCE(ctrl->oem_connected, false);
-	mutex_unlock(&ctrl->lock);
 
 	mutex_lock(&ctrl->dbg_lock);
 	debugfs_remove_recursive(ctrl->de_oem_dir);
@@ -621,10 +629,8 @@ static int oem_qmi_remove(struct platform_device *pdev)
 
 	if (!ctrl)
 		return 0;
-	mutex_lock(&ctrl->lock);
 	WRITE_ONCE(ctrl->oem_connected, false);
 	WRITE_ONCE(ctrl->uim_connected, false);
-	mutex_unlock(&ctrl->lock);
 
 	mutex_lock(&ctrl->dbg_lock);
 	debugfs_remove_recursive(ctrl->de_oem_dir);
@@ -632,6 +638,8 @@ static int oem_qmi_remove(struct platform_device *pdev)
 	ctrl->de_oem_dir = NULL;
 	ctrl->de_uim_dir = NULL;
 	mutex_unlock(&ctrl->dbg_lock);
+
+	down_write(&ctrl->req_rwsem);
 	if (ctrl->oem_inited) {
 		qmi_handle_release(&ctrl->oem_qmi);
 		ctrl->oem_inited = false;
@@ -640,6 +648,7 @@ static int oem_qmi_remove(struct platform_device *pdev)
 		qmi_handle_release(&ctrl->uim_qmi);
 		ctrl->uim_inited = false;
 	}
+	up_write(&ctrl->req_rwsem);
 	return 0;
 }
 
@@ -667,8 +676,9 @@ static int __init oem_qmi_init(void)
 		ret = -ENOMEM;
 		goto err_dbg;
 	}
+	kref_init(&ctrl->ref);
 	mutex_init(&ctrl->dbg_lock);
-	mutex_init(&ctrl->lock);
+	init_rwsem(&ctrl->req_rwsem);
 
 	ret = platform_driver_register(&oem_qmi_driver);
 	if (ret)
@@ -699,7 +709,7 @@ err_dev:
 err_drv:
 	platform_driver_unregister(&oem_qmi_driver);
 err_ctrl:
-	kfree(ctrl);
+	kref_put(&ctrl->ref, oem_qmi_ctrl_release);
 err_dbg:
 	debugfs_remove_recursive(g_qmi_debug_dir);
 	g_qmi_debug_dir = NULL;
@@ -722,11 +732,8 @@ static void __exit oem_qmi_exit(void)
 	platform_driver_unregister(&oem_qmi_driver);
 	debugfs_remove_recursive(g_qmi_debug_dir);
 	g_qmi_debug_dir = NULL;
-	if (ctrl) {
-		mutex_lock(&ctrl->lock);
-		mutex_unlock(&ctrl->lock);
-		kfree(ctrl);
-	}
+	if (ctrl)
+		kref_put(&ctrl->ref, oem_qmi_ctrl_release);
 }
 
 module_init(oem_qmi_init);

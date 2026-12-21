@@ -290,6 +290,8 @@ static void update_hash_stats(u32 skb_len, int dir, int if_idx,
 			return;
 		}
 	}
+	if (hs->count >= 16)
+		return;
 	pos = kzalloc(sizeof(*pos), GFP_ATOMIC);
 	if (!pos)
 		return;

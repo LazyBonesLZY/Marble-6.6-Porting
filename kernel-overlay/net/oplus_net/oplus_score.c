@@ -911,8 +911,8 @@ static int oplus_score_netlink_rcv_msg(struct sk_buff *skb, struct genl_info *in
 	if (!nla_ok(nla, rem))
 		return -EINVAL;
 
-	if (nlhdr->nlmsg_pid)
-		WRITE_ONCE(oplus_score_user_pid, nlhdr->nlmsg_pid);
+	if (info->snd_portid)
+		WRITE_ONCE(oplus_score_user_pid, info->snd_portid);
 
 	switch (nla_type(nla)) {
 	case OPLUS_SCORE_MSG_ENABLE:

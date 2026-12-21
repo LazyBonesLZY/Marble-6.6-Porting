@@ -107,7 +107,7 @@ static rx_handler_result_t wonder_rx_80211_frame(struct wonder_data *wonder,
 	if (IS_ENABLED(CONFIG_WONDER_RX_DEBUG)) {
 		wonder_error("%s(): receive packet from %s, send to mac80211, skb->protocol: %x, radhdr_len: %u\n",
 			     __func__, skb->dev->name, skb->protocol, rtap_len);
-		wonder_hexdump("wonder_rx_header: ", (u8 *)hdr, sizeof(struct ieee80211_hdr));
+		wonder_hexdump("wonder_rx_header: ", (u8 *)hdr, sizeof(struct ieee80211_hdr_3addr));
 	}
 	if (!wonder_80211_filter(hdr)) {
 		vdev->stats.rx_dropped++;
@@ -515,16 +515,26 @@ static void wonder_tx(struct ieee80211_hw *hw,
 	struct ieee80211_radiotap_header *radhdr;
 	struct ieee80211_hdr *hdr;
 	struct wonder_txd *txd;
-	unsigned int room = skb_headroom(skb);
 
 	if (unlikely(!pdev) || unlikely(!vdev)) {
 		wonder_error("Physical device does not exist, dropping packet.\n");
 		goto drop;
 	}
 
-	if (room < WONDER_TX_ROOM) {
+	if (!pskb_may_pull(skb, sizeof(struct ieee80211_hdr_3addr))) {
 		vdev->stats.tx_errors++;
-		wonder_error("Not enough headroom, dropping packet.\n");
+		wonder_error("Invalid 802.11 header, dropping packet.\n");
+		goto drop;
+	}
+	hdr = (struct ieee80211_hdr *)skb->data;
+	if (ieee80211_is_data_qos(hdr->frame_control) &&
+	    !pskb_may_pull(skb, ieee80211_hdrlen(hdr->frame_control))) {
+		vdev->stats.tx_errors++;
+		goto drop;
+	}
+	if (skb_cow_head(skb, WONDER_TX_ROOM)) {
+		vdev->stats.tx_errors++;
+		wonder_error("Insufficient headroom, dropping packet.\n");
 		goto drop;
 	}
 
@@ -852,6 +862,7 @@ static int wonder_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			     struct ieee80211_sta *sta)
 {
 	wonder_info("%s().\n", __func__);
+	wonder_txs_purge_sta(sta);
 	return 0;
 }
 

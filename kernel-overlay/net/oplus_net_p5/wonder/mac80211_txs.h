@@ -25,6 +25,7 @@ int wonder_txs_queue_init(void);
 void wonder_txs_queue_exit(void);
 int wonder_txs_enqueue(struct ieee80211_sta *sta, struct sk_buff *skb);
 int wonder_txs_dequeue(struct ieee80211_hw *hw);
+void wonder_txs_purge_sta(struct ieee80211_sta *sta);
 void wonder_txs_direct_report(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
 		struct sk_buff *skb);
 

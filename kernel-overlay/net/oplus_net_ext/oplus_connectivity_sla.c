@@ -178,23 +178,30 @@ static struct genl_family oplus_sla_genl_family;
 
 static u32 get_app_type(const struct nf_conn *ct)
 {
-	return (ct->mark & CT_MARK_APP_TYPE_MASK) >> CT_MARK_APP_TYPE_OFFSET;
+	return (READ_ONCE(ct->mark) & CT_MARK_APP_TYPE_MASK) >> CT_MARK_APP_TYPE_OFFSET;
 }
 
 static void set_app_type(struct nf_conn *ct, u32 type)
 {
-	ct->mark = (ct->mark & ~CT_MARK_APP_TYPE_MASK) |
-		   ((type << CT_MARK_APP_TYPE_OFFSET) & CT_MARK_APP_TYPE_MASK);
+	u32 old = READ_ONCE(ct->mark);
+	u32 val = (type << CT_MARK_APP_TYPE_OFFSET) & CT_MARK_APP_TYPE_MASK;
+
+	do {
+	} while (!try_cmpxchg(&ct->mark, &old, (old & ~CT_MARK_APP_TYPE_MASK) | val));
 }
 
 static u32 get_ct_mark(const struct nf_conn *ct)
 {
-	return ct->mark & MARK_MASK;
+	return READ_ONCE(ct->mark) & MARK_MASK;
 }
 
 static void set_ct_mark(struct nf_conn *ct, u32 mark)
 {
-	ct->mark = (ct->mark & ~MARK_MASK) | (mark & MARK_MASK);
+	u32 old = READ_ONCE(ct->mark);
+	u32 val = mark & MARK_MASK;
+
+	do {
+	} while (!try_cmpxchg(&ct->mark, &old, (old & ~MARK_MASK) | val));
 }
 
 static bool is_same_app(u32 a, u32 b)
@@ -675,13 +682,15 @@ static unsigned int oplus_sla_input_hook(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 
 	tp = tcp_sk(sk);
-	if (!between(ntohl(ptr[2]) - tp->tsoffset,
-		     tp->retrans_stamp, tcp_time_stamp(tp))) {
+	/*
+	 * Never disable netns-wide sysctl_tcp_timestamps from NF_INET_LOCAL_IN
+	 * before tcp_v4_rcv() validates sequence numbers; only track telemetry.
+	 */
+	if (!between(ntohl(ptr[2]) - READ_ONCE(tp->tsoffset),
+		     READ_ONCE(tp->retrans_stamp), tcp_time_stamp(tp))) {
 		if (atomic_inc_return(&ts_error_count) >=
-		    TIMESTAMP_ERROR_THRESHOLD) {
-			WRITE_ONCE(state->net->ipv4.sysctl_tcp_timestamps, 0);
+		    TIMESTAMP_ERROR_THRESHOLD)
 			atomic_set(&ts_error_count, 0);
-		}
 	} else {
 		atomic_dec_if_positive(&ts_error_count);
 	}

@@ -279,13 +279,35 @@ int wonder_txs_dequeue(struct ieee80211_hw *hw)
 		local_status = *slot;
 		local_info = *slot->info;
 		queue_update_read(ts);
+		rcu_read_lock();
 		spin_unlock_bh(&ts->lock);
 
 		local_status.info = &local_info;
 		ieee80211_tx_status_ext(hw, &local_status);
+		rcu_read_unlock();
 		processed++;
 	}
 	return processed;
+}
+
+void wonder_txs_purge_sta(struct ieee80211_sta *sta)
+{
+	struct txs_queue *ts = get_txs_queue();
+	u16 idx;
+
+	if (!sta)
+		return;
+	spin_lock_bh(&ts->lock);
+	if (ts->base && ts->len) {
+		for (idx = ts->read; idx != ts->write; idx = (idx + 1) % ts->len) {
+			struct ieee80211_tx_status *slot =
+				(struct ieee80211_tx_status *)((u8 *)ts->base + idx * ts->desc_sz);
+
+			if (slot->sta == sta)
+				slot->sta = NULL;
+		}
+	}
+	spin_unlock_bh(&ts->lock);
 }
 
 /**
