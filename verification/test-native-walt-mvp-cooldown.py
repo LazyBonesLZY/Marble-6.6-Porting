@@ -44,8 +44,13 @@ def main(kernel: Path) -> None:
 #define cpu_of(rq) (rq)
 typedef uint64_t u64;
 struct list_head { struct list_head *next; };
-struct walt_task_struct { struct list_head mvp_list; int mvp_prio; };
 struct task_struct { void *android_vendor_data1; };
+struct walt_task_struct { struct list_head mvp_list; int mvp_prio; struct task_struct *ts; };
+#define wts_to_ts(wts) ((wts)->ts)
+#define list_for_each_entry(pos, head, member) \
+	for ((pos) = (struct walt_task_struct *)((head)->next); \
+	     &(pos)->member != (head); \
+	     (pos) = (struct walt_task_struct *)((pos)->member.next))
 struct walt_rq {
 	u64 mvp_arrival_time, mvp_throttle_time;
 	bool skip_mvp;
@@ -77,9 +82,8 @@ enum phase {
 };
 struct test_state {
 	struct rq rq;
-	struct task_struct current, waking;
-	struct walt_task_struct curr, wake;
-	struct list_head extra;
+	struct task_struct current, waking, extra_ts;
+	struct walt_task_struct curr, wake, extra_wts;
 };
 static void setup(struct test_state *s, int phase, bool c, bool w,
 		  bool backlog, bool crowded, bool higher)
@@ -88,13 +92,19 @@ static void setup(struct test_state *s, int phase, bool c, bool w,
 	s->rq.curr = &s->current;
 	s->current.android_vendor_data1 = &s->curr;
 	s->waking.android_vendor_data1 = &s->wake;
+	s->extra_ts.android_vendor_data1 = &s->extra_wts;
+	s->curr.ts = &s->current;
+	s->wake.ts = &s->waking;
+	s->extra_wts.ts = &s->extra_ts;
 	s->curr.mvp_list.next = c ? &s->rq.wrq.mvp_tasks : &s->curr.mvp_list;
 	s->wake.mvp_list.next = w ? &s->rq.wrq.mvp_tasks : &s->wake.mvp_list;
+	s->extra_wts.mvp_list.next = &s->rq.wrq.mvp_tasks;
 	s->curr.mvp_prio = c ? 3 : WALT_NOT_MVP;
 	s->wake.mvp_prio = w ? (higher ? 4 : 1) : WALT_NOT_MVP;
+	s->extra_wts.mvp_prio = 2;
 	s->rq.cfs.h_nr_running = crowded ? 3 : 1;
 	s->rq.wrq.mvp_tasks.next = c ? &s->curr.mvp_list :
-		w ? &s->wake.mvp_list : backlog ? &s->extra : &s->rq.wrq.mvp_tasks;
+		w ? &s->wake.mvp_list : backlog ? &s->extra_wts.mvp_list : &s->rq.wrq.mvp_tasks;
 	if (phase == ACTIVE_LIMIT || phase == ACTIVE_EXPIRED)
 		s->rq.wrq.mvp_arrival_time = s->rq.clock - MAX_MVP_TIME_NS -
 			(phase == ACTIVE_EXPIRED);
@@ -162,6 +172,7 @@ int main(void)
 }
 """
     functions = "\n".join(c_function(source, name) for name in (
+        "walt_cfs_task_throttled", "walt_cfs_first_unthrottled_mvp",
         "walt_cfs_update_mvp_throttle", "walt_cfs_tick", "walt_cfs_check_preempt_wakeup"
     ))
     with tempfile.TemporaryDirectory(prefix="marble-walt-cooldown-") as temp:

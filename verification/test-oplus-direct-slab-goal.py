@@ -10,7 +10,7 @@ import tempfile
 
 
 def extract(src: str, name: str) -> str:
-    start = re.search(rf"^[^\n]*\b{name}\(", src, re.M)
+    start = re.search(rf"^(?![ \t]*(?:/|\*))[^\n]*\b{name}\(", src, re.M)
     if not start:
         raise ValueError(f"missing compiled source function {name}")
     opening = src.index("\n{", start.end())

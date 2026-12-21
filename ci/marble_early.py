@@ -172,6 +172,9 @@ def create_early_archive(workspace, output, paths, verified, release, system_map
         source, digest = verified[rel.name]
         if source.is_symlink() or not source.is_file():
             raise ValueError(f"Early input is not a regular verified module: {rel.name}")
+        with source.open("rb") as fp:
+            if file_digest(fp, "sha256").hexdigest() != digest:
+                raise ValueError(f"Early module digest mismatch before depmod: {rel.name}")
         expected[name] = digest
         source_files[name] = source
         ordered_names.append(rel.name)
