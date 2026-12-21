@@ -1,6 +1,6 @@
 --- a/drivers/ufs/host/ufs-qcom.c
 +++ b/drivers/ufs/host/ufs-qcom.c
-@@ -637,13 +637,8 @@
+@@ -637,13 +637,8 @@ static inline int ufs_qcom_ice_resume(struct ufs_qcom_host *host)
  	if (host->hba->caps & UFSHCD_CAP_CRYPTO) {
  		err = qcom_ice_resume(host->ice);
  
@@ -16,7 +16,16 @@
  		return err;
  	}
  	return 0;
-@@ -2098,20 +2093,43 @@
+@@ -1237,6 +1232,8 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
+ 		if (err)
+ 			dev_err(hba->dev, "%s: enable lane clks failed,	ret=%d\n",
+ 				__func__, err);
++		if (host->generic_phy)
++			ufs_qcom_phy_set_src_clk_h8_exit(host->generic_phy);
+ 		/*
+ 		 * ICE enable needs to be called before ufshcd_crypto_enable
+ 		 * during resume as it is needed before reprogramming all
+@@ -2111,20 +2108,48 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
  static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
  {
  	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
@@ -25,33 +34,37 @@
 +	bool parent_vreg_enabled = false;
  	int err;
  
- 	if (host->vddp_ref_clk && (hba->rpm_lvl > UFS_PM_LVL_3 ||
+-	if (host->vddp_ref_clk && (hba->rpm_lvl > UFS_PM_LVL_3 ||
 -				   hba->spm_lvl > UFS_PM_LVL_3))
 -		ufs_qcom_enable_vreg(hba->dev,
 -				      host->vddp_ref_clk);
--
++	if (host->vddp_ref_clk && (ufs_qcom_is_link_off(hba) ||
++				   hba->rpm_lvl > UFS_PM_LVL_3 ||
++				   hba->spm_lvl > UFS_PM_LVL_3)) {
++		bool was_enabled = host->vddp_ref_clk->enabled;
+ 
 -	if (host->parent_vreg)
 -		ufs_qcom_enable_vreg(hba->dev, host->parent_vreg);
--
--	ufs_qcom_ice_resume(host);
-+				   hba->spm_lvl > UFS_PM_LVL_3)) {
 +		err = ufs_qcom_enable_vreg(hba->dev, host->vddp_ref_clk);
 +		if (err) {
 +			dev_err(hba->dev, "UFS resume ref-clock supply: %d\n", err);
 +			return err;
 +		}
-+		ref_vreg_enabled = true;
++		ref_vreg_enabled = !was_enabled;
 +	}
 +
 +	if (host->parent_vreg) {
++		bool was_enabled = host->parent_vreg->enabled;
++
 +		err = ufs_qcom_enable_vreg(hba->dev, host->parent_vreg);
 +		if (err) {
 +			dev_err(hba->dev, "UFS resume parent supply: %d\n", err);
 +			goto err_disable_ref;
 +		}
-+		parent_vreg_enabled = true;
++		parent_vreg_enabled = !was_enabled;
 +	}
-+
+ 
+-	ufs_qcom_ice_resume(host);
  	err = ufs_qcom_enable_lane_clks(host);
  	if (err)
 -		return err;
@@ -69,7 +82,7 @@
  
  	ufs_qcom_log_str(host, "$,%d,%d,%d,%d,%d,%d\n",
  			pm_op, hba->rpm_lvl, hba->spm_lvl, hba->uic_link_state,
-@@ -2119,7 +2137,15 @@
+@@ -2132,7 +2157,15 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
  	if (host->dbg_en)
  		trace_ufs_qcom_resume(dev_name(hba->dev), pm_op, hba->rpm_lvl, hba->spm_lvl,
  				hba->uic_link_state, hba->curr_dev_pwr_mode, err);
@@ -86,7 +99,7 @@
  }
  
  static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_bw)
-@@ -2486,6 +2494,25 @@
+@@ -2499,6 +2532,25 @@ ufshcd_is_valid_pm_lvl(enum ufs_pm_level lvl)
  	return lvl >= 0 && lvl < UFS_PM_LVL_MAX;
  }
  
@@ -112,7 +125,7 @@
  static void ufs_qcom_parse_pm_levels(struct ufs_hba *hba)
  {
  	struct device *dev = hba->dev;
-@@ -2502,6 +2529,13 @@
+@@ -2515,6 +2567,13 @@ static void ufs_qcom_parse_pm_levels(struct ufs_hba *hba)
  		ufshcd_is_valid_pm_lvl(spm_lvl))
  		hba->spm_lvl = spm_lvl;
  
@@ -126,7 +139,22 @@
  }
  
  static void ufs_qcom_override_pa_tx_hsg1_sync_len(struct ufs_hba *hba)
-@@ -2765,11 +2799,12 @@
+@@ -2772,23 +2831,25 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
+ 	case PRE_CHANGE:
+ 		if (on) {
+ 			ufs_qcom_icc_update_bw(host);
+-			if (ufs_qcom_is_link_hibern8(hba)) {
++			if (ufs_qcom_is_link_hibern8(hba) || ufs_qcom_is_link_off(hba)) {
+ 				err = ufs_qcom_enable_lane_clks(host);
+ 				if (err) {
+ 					dev_err(hba->dev, "%s: enable lane clks failed, ret=%d\n",
+ 							__func__, err);
+ 					return err;
+ 				}
+-				ufs_qcom_phy_set_src_clk_h8_exit(phy);
++				if (phy)
++					ufs_qcom_phy_set_src_clk_h8_exit(phy);
+ 			}
  
  			if (!host->ref_clki->enabled) {
  				err = clk_prepare_enable(host->ref_clki->clk);
@@ -144,7 +172,7 @@
  			if (!host->core_unipro_clki->enabled) {
 --- a/drivers/soc/qcom/ice.c
 +++ b/drivers/soc/qcom/ice.c
-@@ -323,7 +323,13 @@
+@@ -332,7 +332,13 @@ int qcom_ice_resume(struct qcom_ice *ice)
  
  	qcom_ice_enable_standard_mode(ice);
  	qcom_ice_hwkm_init(ice);
