@@ -369,16 +369,10 @@ static struct proc_dir_entry *mgq_entries[ARRAY_SIZE(mgq_names)];
 
 static void marble_game_qos_exit(void)
 {
-	int i;
-
 	mutex_lock(&mgq_lock);
 	mgq_ready = false;
 	mutex_unlock(&mgq_lock);
-	/* Drain open proc operations before unhooking; parents belong to game_opt. */
-	for (i = ARRAY_SIZE(mgq_entries) - 1; i >= 0; i--) {
-		proc_remove(mgq_entries[i]);
-		mgq_entries[i] = NULL;
-	}
+	memset(mgq_entries, 0, sizeof(mgq_entries));
 	marble_game_qos_stop();
 	cancel_delayed_work_sync(&mgq_timer);
 }
@@ -411,7 +405,10 @@ static int __maybe_unused marble_game_qos_init(struct proc_dir_entry *game,
 	return 0;
 
 proc_fail:
-	marble_game_qos_exit();
+	while (--i >= 0) {
+		proc_remove(mgq_entries[i]);
+		mgq_entries[i] = NULL;
+	}
 	return -ENOMEM;
 }
 

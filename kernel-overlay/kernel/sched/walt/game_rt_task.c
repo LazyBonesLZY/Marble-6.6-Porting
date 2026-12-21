@@ -535,8 +535,5 @@ void game_rt_task_exit(void)
 		hooks_registered = false;
 	}
 	game_rt_task_clear_hints();
-	proc_remove(multi_dir);
-	proc_remove(heavy_e);
-	proc_remove(rt_num_e);
 	multi_dir = heavy_e = rt_num_e = NULL;
 }

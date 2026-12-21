@@ -328,13 +328,20 @@ static const struct proc_ops game_ops = {
 	.proc_lseek = seq_lseek, .proc_release = single_release,
 };
 
+static void game_remove_root(void)
+{
+	if (root) {
+		proc_remove(root);
+		root = NULL;
+	}
+}
+
 static void game_cleanup(void)
 {
 	mutex_lock(&game_lock);
 	ready = false;
 	mutex_unlock(&game_lock);
-	proc_remove(root);
-	root = NULL;
+	game_remove_root();
 	cancel_delayed_work_sync(&expiry);
 	mutex_lock(&game_lock);
 	game_bind(0, false);
@@ -390,16 +397,19 @@ static int __init game_init(void)
 	mutex_unlock(&game_lock);
 	return 0;
 fail_yr:
+	game_remove_root();
 	game_yield_rwsem_exit();
 fail_cl:
+	game_remove_root();
 	game_cpu_load_exit();
 fail_rt:
+	game_remove_root();
 	game_rt_task_exit();
 fail_qos:
+	game_remove_root();
 	marble_game_qos_exit();
 fail:
-	proc_remove(root);
-	root = NULL;
+	game_remove_root();
 	return ret;
 }
 module_init(game_init);

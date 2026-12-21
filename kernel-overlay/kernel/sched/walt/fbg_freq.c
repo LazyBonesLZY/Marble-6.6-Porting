@@ -555,8 +555,7 @@ void fbg_freq_exit(void)
 	struct task_struct *old;
 	unsigned long flags;
 
-	proc_remove(ed_entry);
-	proc_remove(stune_entry);
+	/* Parent fb_dir subtree was already removed by proc_remove(fb_dir). */
 	ed_entry = stune_entry = NULL;
 	walt_unregister_fbg_ops(&fbg_walt_ops);
 	irq_work_sync(&game_ed_irq_work);

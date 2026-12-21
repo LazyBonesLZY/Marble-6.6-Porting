@@ -1644,6 +1644,22 @@ static bool fbg_sysctl_ready;
 
 static void fb_cleanup(void)
 {
+	mutex_lock(&fb_lock);
+	stopping = true;
+	mutex_unlock(&fb_lock);
+	proc_remove(fb_dir);
+	fb_dir = NULL;
+	hrtimer_cancel(&fb_timer);
+	cancel_work_sync(&fb_work);
+	mutex_lock(&fb_lock);
+	cfbt_end();
+	fb_detach(OFB_MASK);
+	memset(groups, 0, sizeof(groups));
+	if (fbg_freq_ready)
+		fb_publish();
+	mutex_unlock(&fb_lock);
+	cfbt_cx_stop_locked();
+	marble_sa_clear_all_pref_cluster();
 	if (fbg_sysctl_ready) {
 		fbg_sysctl_exit();
 		fbg_sysctl_ready = false;
@@ -1652,21 +1668,6 @@ static void fb_cleanup(void)
 		fbg_freq_exit();
 		fbg_freq_ready = false;
 	}
-	cfbt_cx_stop_locked();
-	marble_sa_clear_all_pref_cluster();
-	proc_remove(fb_dir);
-	fb_dir = NULL;
-	mutex_lock(&fb_lock);
-	stopping = true;
-	mutex_unlock(&fb_lock);
-	hrtimer_cancel(&fb_timer);
-	cancel_work_sync(&fb_work);
-	mutex_lock(&fb_lock);
-	cfbt_end();
-	fb_detach(OFB_MASK);
-	memset(groups, 0, sizeof(groups));
-	fb_publish();
-	mutex_unlock(&fb_lock);
 }
 
 static int __init fb_init(void)

@@ -342,8 +342,5 @@ void game_yield_rwsem_exit(void)
 		gyr_hooks_on = false;
 	}
 	steal_clear_all();
-	proc_remove(steal_e);
-	proc_remove(ypid_e);
-	proc_remove(yopt_e);
 	steal_e = ypid_e = yopt_e = NULL;
 }

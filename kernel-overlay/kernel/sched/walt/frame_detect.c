@@ -15,6 +15,7 @@
 #include <linux/sched/topology.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include "game_opt_internal.h"
 
@@ -332,7 +333,9 @@ int game_frame_detect_init(struct proc_dir_entry *root)
 
 		fd_entries[i] = proc_create_data(names[i], mode, fd_dir, &fd_ops, (void *)i);
 		if (!fd_entries[i]) {
-			game_frame_detect_exit();
+			proc_remove(fd_dir);
+			fd_dir = NULL;
+			memset(fd_entries, 0, sizeof(fd_entries));
 			return -ENOMEM;
 		}
 		proc_set_user(fd_entries[i], GLOBAL_ROOT_UID, KGIDT_INIT(1000));
@@ -345,12 +348,7 @@ int game_frame_detect_init(struct proc_dir_entry *root)
 
 void game_frame_detect_exit(void)
 {
-	int i;
-
-	for (i = ARRAY_SIZE(fd_entries) - 1; i >= 0; i--) {
-		proc_remove(fd_entries[i]);
-		fd_entries[i] = NULL;
-	}
-	proc_remove(fd_dir);
+	/* Parent /proc/game_opt root is already recursively removed by game_remove_root() */
+	memset(fd_entries, 0, sizeof(fd_entries));
 	fd_dir = NULL;
 }

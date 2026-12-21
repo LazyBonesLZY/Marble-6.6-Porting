@@ -761,6 +761,21 @@ err:
 	proc_remove(gamt_e);
 	proc_remove(gcl_e);
 	tt_e = tlt_e = hfs_e = chb_dir = gamt_e = gcl_e = NULL;
+	hrtimer_cancel(&tt_timer);
+	irq_work_sync(&tt_irq_work);
+	cancel_work_sync(&tt_sig_work);
+	{
+		struct task_struct *old;
+		unsigned long flags;
+
+		raw_spin_lock_irqsave(&tt_lock, flags);
+		old = tt_target_task;
+		tt_target_task = NULL;
+		tt_target_pid = -1;
+		raw_spin_unlock_irqrestore(&tt_lock, flags);
+		if (old)
+			put_task_struct(old);
+	}
 	return ret ? ret : -ENOMEM;
 }
 
@@ -769,6 +784,12 @@ void game_cpu_load_exit(void)
 	struct task_struct *old;
 	unsigned long flags;
 
+	if (hfs_sysctl_hdr) {
+		unregister_sysctl_table(hfs_sysctl_hdr);
+		hfs_sysctl_hdr = NULL;
+	}
+	/* Parent /proc/game_opt root is already recursively removed by oplus_bsp_game_opt_main.c */
+	tt_e = tlt_e = hfs_e = chb_dir = gamt_e = gcl_e = NULL;
 	if (gcl_hooks_on) {
 		unregister_trace_sched_switch(game_on_sched_switch, NULL);
 		unregister_trace_android_vh_cpufreq_fast_switch(gcl_fast_switch, NULL);
@@ -787,15 +808,4 @@ void game_cpu_load_exit(void)
 	raw_spin_unlock_irqrestore(&tt_lock, flags);
 	if (old)
 		put_task_struct(old);
-	if (hfs_sysctl_hdr) {
-		unregister_sysctl_table(hfs_sysctl_hdr);
-		hfs_sysctl_hdr = NULL;
-	}
-	proc_remove(tt_e);
-	proc_remove(tlt_e);
-	proc_remove(hfs_e);
-	proc_remove(chb_dir);
-	proc_remove(gamt_e);
-	proc_remove(gcl_e);
-	tt_e = tlt_e = hfs_e = chb_dir = gamt_e = gcl_e = NULL;
 }

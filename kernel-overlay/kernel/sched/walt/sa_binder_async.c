@@ -233,8 +233,35 @@ static void sb_alloc_oem_binder_struct(void *unused, struct binder_transaction_d
 	tag = MBUX_ASYNC_ENABLE | MBUX_INSERT_HEAD |
 	      (((u64)min_t(unsigned int, prio, MSA_PRIO_MAX)) << MBUX_PRIO_SHIFT) |
 	      (((u64)depth) << MBUX_DEPTH_SHIFT);
-	t->android_oem_data1 |= tag;
+	{
+		u64 old = READ_ONCE(t->android_oem_data1);
+
+		while (!try_cmpxchg64(&t->android_oem_data1, &old, old | tag))
+			;
+	}
 	atomic64_inc(&stat_async_tagged);
+}
+
+static inline bool mbux_oem_test_and_set(struct binder_transaction *t, u64 bit)
+{
+	u64 old = READ_ONCE(t->android_oem_data1);
+
+	do {
+		if (old & bit)
+			return false;
+	} while (!try_cmpxchg64(&t->android_oem_data1, &old, old | bit));
+	return true;
+}
+
+static inline bool mbux_oem_test_and_clear(struct binder_transaction *t, u64 bit)
+{
+	u64 old = READ_ONCE(t->android_oem_data1);
+
+	do {
+		if (!(old & bit))
+			return false;
+	} while (!try_cmpxchg64(&t->android_oem_data1, &old, old & ~bit));
+	return true;
 }
 
 static void sb_binder_special_task(void *unused, struct binder_transaction *t,
@@ -254,7 +281,7 @@ static void sb_binder_special_task(void *unused, struct binder_transaction *t,
 			return;
 		t = container_of(w, struct binder_transaction, work);
 	}
-	oem = t->android_oem_data1;
+	oem = READ_ONCE(t->android_oem_data1);
 	if (!(oem & MBUX_INSERT_HEAD))
 		return;
 	if (!list_empty(&w->entry))
@@ -265,8 +292,10 @@ static void sb_binder_special_task(void *unused, struct binder_transaction *t,
 		if (pos->type == BINDER_WORK_TRANSACTION) {
 			struct binder_transaction *pt =
 				container_of(pos, struct binder_transaction, work);
-			if ((pt->android_oem_data1 & MBUX_INSERT_HEAD) &&
-			    mbux_prio(pt->android_oem_data1) >= mbux_prio(oem))
+			u64 pt_oem = READ_ONCE(pt->android_oem_data1);
+
+			if ((pt_oem & MBUX_INSERT_HEAD) &&
+			    mbux_prio(pt_oem) >= mbux_prio(oem))
 				continue;
 		}
 		list_add_tail(&w->entry, &pos->entry);
@@ -284,7 +313,7 @@ static void sb_binder_set_priority(void *unused, struct binder_transaction *t,
 
 	if (!t || !task || !READ_ONCE(marble_sa.enabled) || !READ_ONCE(sync_ux_enable))
 		return;
-	if ((t->flags & TF_ONE_WAY) || (t->android_oem_data1 & MBUX_SYNC_INHERITED))
+	if ((t->flags & TF_ONE_WAY) || (READ_ONCE(t->android_oem_data1) & MBUX_SYNC_INHERITED))
 		return;
 	spin_lock(&t->lock);
 	if (t->from && t->from->task) {
@@ -294,7 +323,8 @@ static void sb_binder_set_priority(void *unused, struct binder_transaction *t,
 	spin_unlock(&t->lock);
 	if (prio < 0 || depth >= MSA_INH_DEPTH_MAX)
 		return;
-	t->android_oem_data1 |= MBUX_SYNC_INHERITED;
+	if (!mbux_oem_test_and_set(t, MBUX_SYNC_INHERITED))
+		return;
 	marble_sa_set_inherit_ux(task, MSA_INH_BINDER, (u8)prio, depth);
 	atomic64_inc(&stat_sync_inherited);
 }
@@ -307,10 +337,8 @@ static void sb_binder_restore_priority(void *unused, struct binder_transaction *
 	if (!task)
 		return;
 	if (t) {
-		if (t->android_oem_data1 & MBUX_SYNC_INHERITED) {
-			t->android_oem_data1 &= ~MBUX_SYNC_INHERITED;
+		if (mbux_oem_test_and_clear(t, MBUX_SYNC_INHERITED))
 			marble_sa_unset_inherit_ux(task, MSA_INH_BINDER);
-		}
 		return;
 	}
 	/* Idle return (binder.c:5058): clear only our leftover binder UX inheritance. */
@@ -329,12 +357,14 @@ static void sb_binder_txn_received(void *unused, struct binder_transaction *t,
 	if (!t || !(t->flags & TF_ONE_WAY) || !READ_ONCE(marble_sa.enabled) ||
 	    !READ_ONCE(async_ux_enable))
 		return;
-	oem = t->android_oem_data1;
+	oem = READ_ONCE(t->android_oem_data1);
 	if (!(oem & MBUX_ASYNC_ENABLE) || (oem & MBUX_ASYNC_INHERITED))
 		return;
-	if (sb_async_grant(current, mbux_prio(oem), mbux_depth(oem))) {
-		t->android_oem_data1 |= MBUX_ASYNC_INHERITED;
-		atomic64_inc(&stat_async_inherited);
+	if (mbux_oem_test_and_set(t, MBUX_ASYNC_INHERITED)) {
+		if (sb_async_grant(current, mbux_prio(oem), mbux_depth(oem)))
+			atomic64_inc(&stat_async_inherited);
+		else
+			mbux_oem_test_and_clear(t, MBUX_ASYNC_INHERITED);
 	}
 }
 

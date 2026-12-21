@@ -194,32 +194,81 @@ index 66a2f1f..4f2a31e 100644
  
  	return 0;
 diff --git a/kernel/sched/walt/walt_lb.c b/kernel/sched/walt/walt_lb.c
-index 885a112..97ae1f4 100644
+index 885a112..2a077c9 100644
 --- a/kernel/sched/walt/walt_lb.c
 +++ b/kernel/sched/walt/walt_lb.c
-@@ -261,6 +261,21 @@ static inline bool _walt_can_migrate_task(struct task_struct *p, int dst_cpu,
+@@ -30,6 +30,26 @@ void walt_attach_task(struct task_struct *p, struct rq *rq)
+ 	check_preempt_curr(rq, p, 0);
+ }
+ 
++static inline bool walt_lb_cfs_throttled(struct task_struct *p, int src_cpu,
++					 int dst_cpu)
++{
++#ifdef CONFIG_CFS_BANDWIDTH
++	struct task_group *tg;
++
++	if (!walt_fair_task(p))
++		return false;
++	tg = task_group(p);
++	if (tg && tg->cfs_rq) {
++		struct cfs_rq *src_cfs = tg->cfs_rq[src_cpu];
++		struct cfs_rq *dst_cfs = tg->cfs_rq[dst_cpu];
++
++		return (src_cfs && READ_ONCE(src_cfs->throttle_count) > 0) ||
++		       (dst_cfs && READ_ONCE(dst_cfs->throttle_count) > 0);
++	}
++#endif
++	return false;
++}
++
+ int stop_walt_lb_active_migration(void *data)
+ {
+ 	struct rq *busiest_rq = data;
+@@ -60,7 +80,8 @@ int stop_walt_lb_active_migration(void *data)
+ 			READ_ONCE(push_task->__state) == TASK_RUNNING &&
+ 			task_cpu(push_task) == busiest_cpu &&
+ 			cpu_active(target_cpu) &&
+-			cpumask_test_cpu(target_cpu, push_task->cpus_ptr)) {
++			cpumask_test_cpu(target_cpu, push_task->cpus_ptr) &&
++			!walt_lb_cfs_throttled(push_task, busiest_cpu, target_cpu)) {
+ 		walt_detach_task(push_task, busiest_rq, target_rq);
+ 		push_task_detached = 1;
+ 	}
+@@ -78,11 +99,11 @@ out_unlock: /* called with busiest_rq lock */
+ 		raw_spin_unlock(&target_rq->__lock);
+ 	}
+ 
++	local_irq_enable();
++
+ 	if (push_task)
+ 		put_task_struct(push_task);
+ 
+-	local_irq_enable();
+-
+ 	return 0;
+ }
+ 
+@@ -261,6 +282,9 @@ static inline bool _walt_can_migrate_task(struct task_struct *p, int dst_cpu,
  			return false;
  	}
  
-+#ifdef CONFIG_CFS_BANDWIDTH
-+	{
-+		struct task_group *tg = task_group(p);
-+
-+		if (tg && tg->cfs_rq) {
-+			struct cfs_rq *src_cfs = tg->cfs_rq[task_cpu(p)];
-+			struct cfs_rq *dst_cfs = tg->cfs_rq[dst_cpu];
-+
-+			if ((src_cfs && src_cfs->throttle_count > 0) ||
-+			    (dst_cfs && dst_cfs->throttle_count > 0))
-+				return false;
-+		}
-+	}
-+#endif
++	if (walt_lb_cfs_throttled(p, task_cpu(p), dst_cpu))
++		return false;
 +
  	/* Don't detach task if dest cpu is halted */
  	if (cpu_halted(dst_cpu))
  		return false;
-@@ -460,8 +475,14 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
+@@ -273,7 +297,8 @@ static inline bool need_active_lb(struct task_struct *p, int dst_cpu,
+ {
+ 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+ 
+-	if (cpu_rq(src_cpu)->active_balance)
++	if (cpu_rq(src_cpu)->active_balance ||
++	    walt_lb_cfs_throttled(p, src_cpu, dst_cpu))
+ 		return false;
+ 
+ 	if ((cpu_cluster(src_cpu) == cpu_cluster(dst_cpu)) && cpu_halted(src_cpu))
+@@ -460,8 +485,14 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
  				success = stop_one_cpu_nowait(src_cpu,
  						stop_walt_lb_active_migration,
  						src_rq, &src_rq->active_balance_work);
@@ -235,7 +284,16 @@ index 885a112..97ae1f4 100644
  
  				return 0; /* we did not pull any task here */
  			}
-@@ -822,10 +843,16 @@ void walt_lb_tick(struct rq *rq)
+@@ -805,7 +836,7 @@ void walt_lb_tick(struct rq *rq)
+ 		goto out_unlock;
+ 
+ 	raw_spin_lock(&rq->__lock);
+-	if (rq->active_balance) {
++	if (rq->active_balance || walt_lb_cfs_throttled(p, prev_cpu, new_cpu)) {
+ 		raw_spin_unlock(&rq->__lock);
+ 		goto out_unlock;
+ 	}
+@@ -822,10 +853,16 @@ void walt_lb_tick(struct rq *rq)
  	ret = stop_one_cpu_nowait(prev_cpu,
  			stop_walt_lb_active_migration, rq,
  			&rq->active_balance_work);
@@ -254,7 +312,7 @@ index 885a112..97ae1f4 100644
  
  	return;
  
-@@ -1051,6 +1078,9 @@ found_busy_cpu:
+@@ -1051,6 +1088,9 @@ found_busy_cpu:
  unlock:
  	raw_spin_lock(&this_rq->__lock);
  rt_pulled:
@@ -264,7 +322,17 @@ index 885a112..97ae1f4 100644
  	if (this_rq->cfs.h_nr_running && !*pulled_task)
  		*pulled_task = 1;
  
-@@ -1259,6 +1289,11 @@ void sched_walt_oscillate(unsigned int busy_cpu)
+@@ -1232,7 +1272,8 @@ void sched_walt_oscillate(unsigned int busy_cpu)
+ 	if (cpumask_test_cpu(dst_cpu, p->cpus_ptr)) {
+ 		bool success;
+ 
+-		if (src_rq->active_balance) {
++		if (src_rq->active_balance ||
++		    walt_lb_cfs_throttled(p, src_cpu, dst_cpu)) {
+ 			no_oscillate_reason = 100;
+ 			goto unlock;
+ 		}
+@@ -1259,6 +1300,11 @@ void sched_walt_oscillate(unsigned int busy_cpu)
  		if (!success) {
  			no_oscillate_reason = 101;
  			clear_reserved(dst_cpu);
@@ -277,7 +345,7 @@ index 885a112..97ae1f4 100644
  		} else {
  			wake_up_if_idle(dst_cpu);
 diff --git a/kernel/sched/walt/walt_storage_lb.c b/kernel/sched/walt/walt_storage_lb.c
-index ce1126c..24ca813 100644
+index ce1126c..6d38c41 100644
 --- a/kernel/sched/walt/walt_storage_lb.c
 +++ b/kernel/sched/walt/walt_storage_lb.c
 @@ -63,7 +63,7 @@ static bool move_task(int src_cpu, int dst_cpu, cpumask_t *dst_cpu_mask_to_avoid
@@ -301,8 +369,8 @@ index ce1126c..24ca813 100644
 +				struct cfs_rq *src_cfs = tg->cfs_rq[src_cpu];
 +				struct cfs_rq *dst_cfs = tg->cfs_rq[dst_cpu];
 +
-+				if ((src_cfs && src_cfs->throttle_count > 0) ||
-+				    (dst_cfs && dst_cfs->throttle_count > 0))
++				if ((src_cfs && READ_ONCE(src_cfs->throttle_count) > 0) ||
++				    (dst_cfs && READ_ONCE(dst_cfs->throttle_count) > 0))
 +					continue;
 +			}
 +		}
