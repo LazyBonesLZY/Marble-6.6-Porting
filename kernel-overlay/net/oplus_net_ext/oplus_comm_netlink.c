@@ -840,7 +840,7 @@ static int comm_netlink_handle_request(u32 pid, const u8 *data, size_t len)
 	if (rsp && free_cb)
 		free_cb(rsp);
 	if (pos && atomic_dec_and_test(&pos->inflight))
-		wake_up(&req_unregister_wq);
+		wake_up_all(&req_unregister_wq);
 	kfree(req);
 	return 0;
 }

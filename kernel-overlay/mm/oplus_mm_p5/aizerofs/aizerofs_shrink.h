@@ -8,6 +8,7 @@
 #include <linux/mm_types.h>
 #include <linux/types.h>
 #include <linux/completion.h>
+#include <linux/jump_label.h>
 #include <linux/kref.h>
 
 #define DBUF_CACHE_DISABLE_SHRINK	0x1
