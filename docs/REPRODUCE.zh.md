@@ -29,9 +29,7 @@ git -C "$KERNEL" apply "$AUDIT/patches/nova/susfs-6.6.165-marble.patch"
 mkdir -p "$KBUILD_OUT"
 cp "$AUDIT/config/kernels/$variant.config" "$KBUILD_OUT/.config"
 export PATH="$CLANG_BIN:$PATH" LC_ALL=C TZ=UTC
-export KBUILD_BUILD_USER=build KBUILD_BUILD_HOST=marble KBUILD_BUILD_VERSION=3
-export KBUILD_BUILD_TIMESTAMP='Thu Nov 19 12:00:00 UTC 2026'
-export SOURCE_DATE_EPOCH=1795089600
+export KBUILD_BUILD_USER=build-user KBUILD_BUILD_HOST=build-host KBUILD_BUILD_VERSION=1
 export KCFLAGS="-ffile-prefix-map=$KERNEL=/src/kernel -ffile-prefix-map=$KBUILD_OUT=/build/kernel -fdebug-compilation-dir=/build/kernel"
 export KAFLAGS="$KCFLAGS"
 
