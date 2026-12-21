@@ -25,7 +25,7 @@ diff --git a/drivers/input/misc/aw8622x_haptic/aw8622x.c b/drivers/input/misc/aw
 index 33716e0..cc13c81 100644
 --- a/drivers/input/misc/aw8622x_haptic/aw8622x.c
 +++ b/drivers/input/misc/aw8622x_haptic/aw8622x.c
-@@ -4306,3 +4306,99 @@ void aw8622x_haptics_set_gain(struct input_dev *dev, u16 gain)
+@@ -4306,3 +4306,107 @@ void aw8622x_haptics_set_gain(struct input_dev *dev, u16 gain)
  	aw8622x->new_gain = gain;
  	queue_work(aw8622x->work_queue, &aw8622x->set_gain_work);
  }
@@ -56,11 +56,19 @@ index 33716e0..cc13c81 100644
 +	case MARBLE_HAPTIC_RTP:
 +		*val = (int)aw8622x->rtp_cnt;
 +		return 0;
-+	case MARBLE_HAPTIC_INDEX:
-+		aw8622x_i2c_read(aw8622x, AW8622X_REG_WAVCFG1, &reg);
-+		aw8622x->index = reg;
-+		*val = aw8622x->index;
-+		return 0;
++	case MARBLE_HAPTIC_INDEX: {
++		int rc;
++
++		mutex_lock(&aw8622x->lock);
++		rc = aw8622x_i2c_read(aw8622x, AW8622X_REG_WAVCFG1, &reg);
++		if (rc >= 0) {
++			aw8622x->index = reg;
++			*val = aw8622x->index;
++			rc = 0;
++		}
++		mutex_unlock(&aw8622x->lock);
++		return rc;
++	}
 +	case MARBLE_HAPTIC_ACTIVATE_MODE:
 +		*val = aw8622x->activate_mode;
 +		return 0;
@@ -145,7 +153,7 @@ diff --git a/drivers/input/misc/aw8622x_haptic/aw8624.c b/drivers/input/misc/aw8
 index 9aec223..486acef 100644
 --- a/drivers/input/misc/aw8622x_haptic/aw8624.c
 +++ b/drivers/input/misc/aw8622x_haptic/aw8624.c
-@@ -4264,3 +4264,97 @@ int aw8624_haptic_init(struct aw8624 *aw8624)
+@@ -4264,3 +4264,105 @@ int aw8624_haptic_init(struct aw8624 *aw8624)
  	mutex_unlock(&aw8624->lock);
  	return ret;
  }
@@ -174,11 +182,19 @@ index 9aec223..486acef 100644
 +	case MARBLE_HAPTIC_RTP:
 +		*val = (int)aw8624->rtp_cnt;
 +		return 0;
-+	case MARBLE_HAPTIC_INDEX:
-+		aw8624_i2c_read(aw8624, AW8624_REG_WAVSEQ1, &reg);
-+		aw8624->index = reg;
-+		*val = aw8624->index;
-+		return 0;
++	case MARBLE_HAPTIC_INDEX: {
++		int rc;
++
++		mutex_lock(&aw8624->lock);
++		rc = aw8624_i2c_read(aw8624, AW8624_REG_WAVSEQ1, &reg);
++		if (rc >= 0) {
++			aw8624->index = reg;
++			*val = aw8624->index;
++			rc = 0;
++		}
++		mutex_unlock(&aw8624->lock);
++		return rc;
++	}
 +	case MARBLE_HAPTIC_ACTIVATE_MODE:
 +		*val = aw8624->activate_mode;
 +		return 0;
@@ -556,7 +572,7 @@ index 29ecb49..3b89922 100644
 +		mutex_unlock(&aw8697->lock);
 +		return 0;
 +	case MARBLE_HAPTIC_RTP:
-+		if (val >= awinic_rtp_name_len)
++		if (val > 0 && (awinic_rtp_name_len <= 0 || val >= (unsigned int)awinic_rtp_name_len))
 +			return -EINVAL;
 +		mutex_lock(&aw8697->lock);
 +		aw8697_haptic_stop(aw8697);
@@ -1187,7 +1203,7 @@ diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-h
  
  #define CREATE_TRACE_POINTS
  #include <trace/events/qcom_haptics.h>
-@@ -6290,6 +6291,71 @@
+@@ -6290,6 +6291,77 @@
  	return NOTIFY_DONE;
  }
  
@@ -1219,14 +1235,20 @@ diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-h
 +		*val = t_lra_us ? (int)(USEC_PER_SEC * 10 / t_lra_us) : 0;
 +		return 0;
 +	case MARBLE_HAPTIC_RTP:
++		mutex_lock(&chip->play.lock);
 +		*val = chip->play.pattern_src == FIFO ? 1 : 0;
++		mutex_unlock(&chip->play.lock);
 +		return 0;
 +	case MARBLE_HAPTIC_INDEX:
++		mutex_lock(&chip->play.lock);
 +		*val = chip->play.effect ? (int)chip->play.effect->id :
 +		       (int)chip->config.preload_effect;
++		mutex_unlock(&chip->play.lock);
 +		return 0;
 +	case MARBLE_HAPTIC_ACTIVATE_MODE:
++		mutex_lock(&chip->play.lock);
 +		*val = (int)chip->play.pattern_src;
++		mutex_unlock(&chip->play.lock);
 +		return 0;
 +	case MARBLE_HAPTIC_LRA_RESISTANCE:
 +		if (chip->config.lra_measured_mohms)
@@ -1259,7 +1281,7 @@ diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-h
  static int haptics_probe(struct platform_device *pdev)
  {
  	struct haptics_chip *chip;
-@@ -6450,6 +6516,10 @@
+@@ -6450,6 +6522,10 @@
  
  	haptics_runtime_autosuspend(chip);
  	phapchip = chip;
@@ -1270,7 +1292,7 @@ diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-h
  	return 0;
  remove_v_gain_error:
  	class_remove_file(&chip->hap_class, &class_attr_v_gain_error);
-@@ -6464,6 +6534,10 @@
+@@ -6464,6 +6540,10 @@
  {
  	struct haptics_chip *chip = dev_get_drvdata(&pdev->dev);
  

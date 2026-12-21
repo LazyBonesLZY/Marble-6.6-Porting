@@ -60,11 +60,75 @@ struct proc_dir_entry { const char *name; struct proc_dir_entry *parent; };
 #define __init
 #define __exit
 #define OPLUS_UFS_SLOTS 100
+#define OPLUS_UFS_BANDS 8
+#define TASK_COMM_LEN 16
+typedef int atomic_t;
+typedef pthread_mutex_t spinlock_t;
+#define ATOMIC_INIT(v) (v)
+#define atomic_read(p) (*(p))
+#define atomic_set(p, v) (*(p) = (v))
+#define DEFINE_SPINLOCK(name) spinlock_t name = PTHREAD_MUTEX_INITIALIZER
+#define spin_lock_irqsave(p, f) do { (f) = 1; pthread_mutex_lock((p)); } while (0)
+#define spin_unlock_irqrestore(p, f) do { (void)(f); pthread_mutex_unlock((p)); } while (0)
+struct task_struct { char comm[TASK_COMM_LEN]; };
+static struct task_struct mock_current = { "mock" };
+#define current (&mock_current)
+#define in_task() 1
+#define task_tgid_nr(t) 1
+#define strscpy(d, s, n) (snprintf((d), (n), "%s", (s)))
+#define ktime_get_ns() 0ULL
+#define register_trace_block_rq_issue(fn, arg) 0
+#define unregister_trace_block_rq_issue(fn, arg) ((void)0)
+#define copy_from_user(d, s, n) (memcpy((d), (s), (n)), 0)
+#define simple_read_from_buffer(b, c, o, f, a) 0
+#define scnprintf snprintf
+#define strim(s) (s)
+#define kstrtouint(s, b, v) ((*(v) = (unsigned int)strtoul((s), NULL, (b))), 0)
+#define IS_ENABLED(x) 0
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define likely(x) (x)
+#define unlikely(x) (x)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define clamp(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (hi) : (v)))
+#define GFP_KERNEL 0
+#define kcalloc(n, sz, gfp) calloc((n), (sz))
+#define kfree(p) free(p)
+typedef unsigned int kuid_t;
+typedef unsigned int kgid_t;
+#define KUIDT_INIT(v) ((kuid_t)(v))
+#define KGIDT_INIT(v) ((kgid_t)(v))
+#define GLOBAL_ROOT_UID ((kuid_t)0)
+#define current_uid() ((kuid_t)0)
+#define uid_eq(a, b) ((a) == (b))
+#define kstrtobool(s, out) ((*(out) = (*(s) == '1' || *(s) == 'y' || *(s) == 'Y')), 0)
+struct proc_ops { void *proc_open; void *proc_read; void *proc_write; void *proc_lseek; void *proc_release; };
+static struct proc_dir_entry *io_mon_dir;
+static inline unsigned int oplus_ufs_band(u64 ns) { (void)ns; return 0; }
+struct file;
+struct inode;
+struct seq_file;
+struct proc_dir_entry;
+static inline int single_open(struct file *f, int (*show)(struct seq_file *, void *), void *d) { (void)f; (void)show; (void)d; return 0; }
+static inline int single_release(struct inode *i, struct file *f) { (void)i; (void)f; return 0; }
+static inline long seq_read(struct file *f, char *b, size_t c, long long *o) { (void)f; (void)b; (void)c; (void)o; return 0; }
+static inline long long seq_lseek(struct file *f, long long o, int w) { (void)f; (void)o; (void)w; return 0; }
+static inline void seq_puts(struct seq_file *m, const char *s) { (void)m; (void)s; }
+static inline void sort(void *base, size_t num, size_t size, int (*cmp)(const void *, const void *), void (*swap)(void *, void *, int)) { (void)swap; qsort(base, num, size, cmp); }
+static inline void proc_set_user(struct proc_dir_entry *e, kuid_t u, kgid_t g) { (void)e; (void)u; (void)g; }
+static struct proc_dir_entry mock_iomon_entry;
+static inline struct proc_dir_entry *proc_create(const char *n, int m, struct proc_dir_entry *p, const struct proc_ops *ops) { (void)n; (void)m; (void)p; (void)ops; return &mock_iomon_entry; }
+static inline struct proc_dir_entry *proc_create_single(const char *n, int m, struct proc_dir_entry *p, int (*show)(struct seq_file *, void *)) { (void)n; (void)m; (void)p; (void)show; return &mock_iomon_entry; }
+#define __user
+struct file;
+struct inode;
+typedef long ssize_t;
+typedef long long loff_t;
 
 static _Thread_local int current_cpu;
 static bool ufs_registered, block_registered, fail_ufs, fail_block;
 static unsigned int syncs, fail_at, attempts, created, removed, block_nodes;
-static struct proc_dir_entry dirs[3], *storage_dir;
+static struct proc_dir_entry dirs[4], *storage_dir;
 static struct { raw_spinlock_t lock; } slots[OPLUS_UFS_SLOTS];
 static const int forever_files[6], window_files[4];
 
@@ -111,7 +175,17 @@ static void *proc_create_single_data(const char *name, unsigned int mode,
 {
 	const char *names[] = {
 		"bio_read_cnt", "bio_read_avg_size", "bio_read_size_dist",
-		"bio_write_cnt", "bio_write_avg_size", "bio_write_size_dist"
+		"bio_read_avg_time", "bio_read_max_time",
+		"bio_read_4k_blk_avg_time", "bio_read_4k_blk_max_time", "bio_read_4k_blk_lat_dist",
+		"bio_read_4k_drv_avg_time", "bio_read_4k_drv_max_time", "bio_read_4k_drv_lat_dist",
+		"bio_read_512k_blk_avg_time", "bio_read_512k_blk_max_time", "bio_read_512k_blk_lat_dist",
+		"bio_read_512k_drv_avg_time", "bio_read_512k_drv_max_time", "bio_read_512k_drv_lat_dist",
+		"bio_write_cnt", "bio_write_avg_size", "bio_write_size_dist",
+		"bio_write_avg_time", "bio_write_max_time",
+		"bio_write_4k_blk_avg_time", "bio_write_4k_blk_max_time", "bio_write_4k_blk_lat_dist",
+		"bio_write_4k_drv_avg_time", "bio_write_4k_drv_max_time", "bio_write_4k_drv_lat_dist",
+		"bio_write_512k_blk_avg_time", "bio_write_512k_blk_max_time", "bio_write_512k_blk_lat_dist",
+		"bio_write_512k_drv_avg_time", "bio_write_512k_drv_max_time", "bio_write_512k_drv_lat_dist"
 	};
 	assert(!strcmp(dir->name, "forever"));
 	assert(!strcmp(dir->parent->name, "io_metrics"));
@@ -127,8 +201,8 @@ static void *proc_create_single_data(const char *name, unsigned int mode,
 static void proc_remove(struct proc_dir_entry *dir)
 {
 	if (dir) {
-		assert(dir == &dirs[0]);
-		removed++;
+		assert(dir == &dirs[0] || !strcmp(dir->name, "oplus_io_monitor"));
+		if (dir == &dirs[0]) removed++;
 	}
 }
 static int oplus_ufs_add_files(struct proc_dir_entry *d, const int *names, unsigned int n)
@@ -199,13 +273,13 @@ static void check_totals(const u64 counts[2][5], const u64 totals[2])
 		for (unsigned int i = 0; i < 5; i++)
 			count += counts[dir][i];
 		snprintf(expected, sizeof(expected), "%llu\n", count);
-		assert(!strcmp(render(dir * 3, &s), expected));
+		assert(!strcmp(render(dir * 17, &s), expected));
 		snprintf(expected, sizeof(expected), "%llu\n", count ? totals[dir] / count : 0);
-		assert(!strcmp(render(dir * 3 + 1, &s), expected));
+		assert(!strcmp(render(dir * 17 + 1, &s), expected));
 		snprintf(expected, sizeof(expected), "%llu,%llu,%llu,%llu,%llu,\n",
 			 counts[dir][0], counts[dir][1], counts[dir][2],
 			 counts[dir][3], counts[dir][4]);
-		assert(!strcmp(render(dir * 3 + 2, &s), expected));
+		assert(!strcmp(render(dir * 17 + 2, &s), expected));
 	}
 }
 
@@ -235,7 +309,7 @@ int main(void)
 	}
 	reset_trace_mock();
 	assert(!oplus_ufs_init());
-	assert(attempts == 19 && block_nodes == 6 && ufs_registered && block_registered);
+	assert(attempts == 48 && block_nodes == 34 && ufs_registered && block_registered);
 	const struct { unsigned int size, bin; } matrix[] = {
 		{ 1, 0 }, { 512, 0 }, { 4095, 0 }, { 4096, 0 },
 		{ 4097, 1 }, { 32767, 1 }, { 32768, 1 },
@@ -277,9 +351,9 @@ int main(void)
 		assert(!pthread_create(&threads[i], NULL, writer, (void *)(intptr_t)i));
 	u64 previous = strtoull(render(0, &scratch), NULL, 10);
 	for (int i = 0; i < 4000; i++) {
-		u64 current = strtoull(render(0, &scratch), NULL, 10);
-		assert(current >= previous);
-		previous = current;
+		u64 cur_val = strtoull(render(0, &scratch), NULL, 10);
+		assert(cur_val >= previous);
+		previous = cur_val;
 	}
 	for (int i = 0; i < NCPU; i++)
 		assert(!pthread_join(threads[i], NULL));
@@ -310,7 +384,7 @@ def main():
         subprocess.run(
             [
                 os.environ.get("CC", "gcc"), "-std=c11", "-O2", "-Wall", "-Wextra",
-                "-Werror", "-Wno-unused-parameter", "-fsanitize=address,undefined",
+                "-Werror", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-Wno-unused-function", "-Wno-unused-const-variable", "-fsanitize=address,undefined",
                 "-fno-sanitize-recover=all", "-pthread", str(test), "-o", str(exe)
             ], check=True,
         )

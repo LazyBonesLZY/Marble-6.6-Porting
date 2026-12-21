@@ -48,6 +48,19 @@ index 0745495..180cfb7 100644
  LOCAL_COUNT     := $(if $(GITHUB_COMMITS),$(GITHUB_COMMITS),$(git_commit_count))
  KSU_VERSION     := $(if $(LOCAL_COUNT),$(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) - $(VERSION_OFFSET)),41000)
  VERSION_TAG     := $(or $(KSU_GITHUB_VER),$(git_latest_tag),3.0.0)
+diff --git a/kernel/downstream/kallsyms_common.h b/kernel/downstream/kallsyms_common.h
+index 0973d48..a7e5f92 100644
+--- a/kernel/downstream/kallsyms_common.h
++++ b/kernel/downstream/kallsyms_common.h
+@@ -487,7 +487,7 @@ static noinline void dotted_kallsyms_destroy_hash_array(void)
+ 	if (!kallsyms_hash_array)
+ 		return;
+ 
+-	pr_info("%s: addr: 0x%lx entries: %u capacity: %u\n", __func__, (uintptr_t)kallsyms_hash_array, kallsyms_hash_array_entry_count, kallsyms_hash_array_capacity);
++	pr_info("%s: addr: 0x%lx entries: %zu capacity: %zu\n", __func__, (uintptr_t)kallsyms_hash_array, (size_t)kallsyms_hash_array_entry_count, (size_t)kallsyms_hash_array_capacity);
+ 
+ 	memzero_explicit(kallsyms_hash_array, kallsyms_hash_array_entry_count * sizeof(struct symbol_hash_entry));
+ 
 diff --git a/kernel/downstream/slow_avc_audit_defs.h b/kernel/downstream/slow_avc_audit_defs.h
 index 27b2e49..1c17a67 100644
 --- a/kernel/downstream/slow_avc_audit_defs.h
@@ -179,7 +192,7 @@ index 114de08..3623eb2 100644
  	*(void ***)envp_arg = (void **)envp_array_p;
  	pr_info("%s: new envp array blasted to userspace\n", __func__);
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index 3a54664..0389452 100644
+index 3a54664..5f8517f 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -31,7 +31,7 @@
@@ -191,6 +204,31 @@ index 3a54664..0389452 100644
  
  // selinux_setprocattr handler
  static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *value, size_t size)
+@@ -64,13 +64,13 @@ static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *v
+ 	if (!ksu_should_destroy_context(str, size))
+ 		return 0;
+ 	
+-	pr_info("selinux_hide: setprocattr: destroy: %.*s\n", size, str);
++	pr_info("selinux_hide: setprocattr: destroy: %.*s\n", (int)size, str);
+ 	str[1] = ';';
+ 
+ 	return 0;
+ }
+ 
+-static __always_inline int ksu_hide_setxattr_inline(const char *name, void *value, size_t size)
++static __always_inline int ksu_hide_setxattr_inline(const char *name, const void *value, size_t size)
+ {
+ 	if (unlikely(!ksu_selinux_hide_enabled))
+ 		return 0;
+@@ -114,7 +114,7 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, const void
+ 	}
+ #endif
+ 	// destroy
+-	pr_info("selinux_hide: inode_setxattr: destroy: %.*s\n", size, str);
++	pr_info("selinux_hide: inode_setxattr: destroy: %.*s\n", (int)size, str);
+ 	str[1] = ';';
+ 
+ 	return 0;
 @@ -224,6 +224,9 @@ extern struct selinux_state selinux_state;
  static struct page *ksu_fake_status_page __read_mostly = nullptr;
  static int ksu_prepare_fake_status_page()
@@ -543,7 +581,7 @@ index a43d579..aa87d11 100644
  }
  
 diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
-index 6ccf37a..49fe7f8 100644
+index 6ccf37a..105e9d4 100644
 --- a/kernel/feature/sucompat.c
 +++ b/kernel/feature/sucompat.c
 @@ -80,7 +80,7 @@ static int ksu_handle_execveat_init(struct filename *filename, struct user_arg_p
@@ -564,7 +602,16 @@ index 6ccf37a..49fe7f8 100644
  		return -EINVAL;
  
  	ret = escape_with_root_profile();
-@@ -182,12 +182,16 @@ int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, voi
+@@ -162,7 +162,7 @@ int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
+ 	ksu_sulog_emit(KSU_SULOG_EVENT_SUCOMPAT, NULL, 0, GFP_KERNEL);
+ #endif
+ 
+-	memcpy_inline(filename->name, ksud_path, sizeof(ksud_path));
++	memcpy_inline((void *)filename->name, ksud_path, sizeof(ksud_path));
+ 	return 0;
+ }
+ 
+@@ -182,31 +182,39 @@ int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, voi
  
  int ksu_handle_faccessat(int *dfd, struct filename **filename_ptr, int *mode, int *__unused_flags)
  {
@@ -584,7 +631,10 @@ index 6ccf37a..49fe7f8 100644
  		return 0;
  
  	pr_info("ksu_handle_faccessat: su->sh!\n");
-@@ -197,12 +201,16 @@ int ksu_handle_faccessat(int *dfd, struct filename **filename_ptr, int *mode, in
+-	memcpy_inline(filename->name, sh_path, sizeof(sh_path));
++	memcpy_inline((void *)filename->name, sh_path, sizeof(sh_path));
+ 	return 0;
+ }
  
  int ksu_handle_stat(int *dfd, struct filename **filename_ptr, int *flags)
  {
@@ -604,6 +654,11 @@ index 6ccf37a..49fe7f8 100644
  		return 0;
  
  	pr_info("ksu_handle_stat: su->sh!\n");
+-	memcpy_inline(filename->name, sh_path, sizeof(sh_path));
++	memcpy_inline((void *)filename->name, sh_path, sizeof(sh_path));
+ 	return 0;
+ }
+ 
 diff --git a/kernel/ksu.c b/kernel/ksu.c
 index 9292d37..c44c833 100644
 --- a/kernel/ksu.c
@@ -715,6 +770,28 @@ index 4c44cc8..ed2c51c 100644
  }
  
  static int escape_to_root(bool is_forced)
+diff --git a/kernel/preinit/preinit.c b/kernel/preinit/preinit.c
+index 0309e39..94fcab2 100644
+--- a/kernel/preinit/preinit.c
++++ b/kernel/preinit/preinit.c
+@@ -98,7 +98,7 @@ int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *
+ 	char fd_path[32] = { 0 };
+ 	struct file *file;
+ 	struct path path;
+-	int fd, len;
++	int fd;
+ 
+ 	if (likely(!READ_ONCE(ksu_preinit_file)))
+ 		return -EINVAL;
+@@ -120,7 +120,7 @@ int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *
+ 	// runner has been loaded.
+ 	fd_install(fd, file);
+ 
+-	len = snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
++	snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", fd);
+ 	if (kern_path(fd_path, LOOKUP_FOLLOW, &path)) {
+ 		pr_err("preinit: %s not reachable, booting without preinit\n", fd_path);
+ 		ksu_close_fd(fd);
 diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
 index edc0fd4..f0e7c10 100644
 --- a/kernel/runtime/ksud_integration.c

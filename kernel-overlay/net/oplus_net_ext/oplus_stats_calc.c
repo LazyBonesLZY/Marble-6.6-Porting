@@ -269,7 +269,7 @@ static int stats_genl_rcv(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
 	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
-	    !ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN))
+	    !capable(CAP_NET_ADMIN))
 		return -EPERM;
 	nla = genlmsg_data(info->genlhdr);
 	rem = genlmsg_len(info->genlhdr);

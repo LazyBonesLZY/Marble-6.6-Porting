@@ -116,20 +116,28 @@ static int og_apply_limit_locked(bool is_max, char *text)
 		clamped = is_max ? (val ? min(val, pol->cpuinfo.max_freq) : pol->cpuinfo.max_freq)
 				 : min(val, s->max_khz ? min(pol->max, s->max_khz) : pol->max);
 		up_read(&pol->rwsem);
-		if (!s->pol) {
-			s->pol = pol;
-		} else {
-			cpufreq_cpu_put(pol);
-		}
-		req = is_max ? &s->max_req : &s->min_req;
-		type = is_max ? FREQ_QOS_MAX : FREQ_QOS_MIN;
 		{
-			int qret = freq_qos_request_active(req) ?
+			bool adopted = false;
+			int qret;
+
+			if (!s->pol) {
+				s->pol = pol;
+				adopted = true;
+			} else {
+				cpufreq_cpu_put(pol);
+			}
+			req = is_max ? &s->max_req : &s->min_req;
+			type = is_max ? FREQ_QOS_MAX : FREQ_QOS_MIN;
+			qret = freq_qos_request_active(req) ?
 				freq_qos_update_request(req, (s32)clamped) :
 				freq_qos_add_request(&s->pol->constraints, req, type, (s32)clamped);
-
-			if (qret < 0)
+			if (qret < 0) {
+				if (adopted) {
+					cpufreq_cpu_put(s->pol);
+					s->pol = NULL;
+				}
 				return qret;
+			}
 		}
 		if (is_max)
 			s->max_khz = clamped;

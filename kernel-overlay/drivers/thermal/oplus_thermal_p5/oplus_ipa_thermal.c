@@ -47,7 +47,11 @@
 
 static inline s64 mul_frac(s64 x, s64 y)
 {
-	return (x * y) >> FRAC_BITS;
+	s64 prod;
+
+	if (check_mul_overflow(x, y, &prod))
+		prod = ((x < 0) ^ (y < 0)) ? S64_MIN : S64_MAX;
+	return prod >> FRAC_BITS;
 }
 
 static inline s64 div_frac(s64 x, s32 y)

@@ -66,7 +66,7 @@ extern void vmalloc_debug_exit(void);
 #define MEMLEAK_DETECT_SLEEP_SEC (600 * HZ)
 #define KD_VALUE_LEN (32)
 #define DATA_LEN (PAGE_SIZE)
-#define ALL_KMALLOC_HIGH (KMALLOC_SHIFT_HIGH * NR_KMALLOC_TYPES + 1)
+#define ALL_KMALLOC_HIGH ((KMALLOC_SHIFT_HIGH + 1) * NR_KMALLOC_TYPES - 1)
 #define CACHE_INDEX(index) ((index) % (KMALLOC_SHIFT_HIGH + 1))
 #define CACHE_TYPE(index) ((index) / (KMALLOC_SHIFT_HIGH + 1))
 
@@ -1987,7 +1987,7 @@ static struct kmem_cache *create_kmalloc_debug_caches(size_t size,
 	if (kmalloc_type == KMALLOC_DMA) {
 		s = (struct kmem_cache *)atomic64_read(&kmalloc_debug_caches[KMALLOC_NORMAL][index]);
 		if (!s) {
-			pr_warn("Can not create dma kmalloc slab of size %d\n", size);
+			pr_warn("Can not create dma kmalloc slab of size %zu\n", size);
 			return NULL;
 		}
 		flags |= SLAB_CACHE_DMA;
@@ -2001,6 +2001,12 @@ static struct kmem_cache *create_kmalloc_debug_caches(size_t size,
 	s = kmem_cache_create_usercopy(name, kmalloc_debug_info[index].size,
 			ARCH_KMALLOC_MINALIGN, flags, 0,
 			kmalloc_debug_info[index].size, NULL);
+	if (s) {
+		static atomic_t debug_caches_pinned = ATOMIC_INIT(0);
+
+		if (!atomic_xchg(&debug_caches_pinned, 1) && !try_module_get(THIS_MODULE))
+			atomic_set(&debug_caches_pinned, 0);
+	}
 
 	return s;
 }
@@ -2105,16 +2111,10 @@ static inline int get_kmalloc_cache_type(char *str, enum kmalloc_str_format *for
 	}
 
 	*format = KMALLOC_STR;
-	if (!strstr(str, "kmalloc-"))
+	if (!strncmp(str, "kmalloc-debug-", 14))
 		return -EINVAL;
 
-	if (strstr(str, "kmalloc-debug-"))
-		return -EINVAL;
-
-	if (strstr(str, "kmalloc-rcl-"))
-		return KMALLOC_RECLAIM;
-
-	if (strstr(str, "dma-kmalloc-")) {
+	if (!strncmp(str, "dma-kmalloc-", 12)) {
 #ifdef CONFIG_ZONE_DMA
 		return KMALLOC_DMA;
 #else
@@ -2122,7 +2122,13 @@ static inline int get_kmalloc_cache_type(char *str, enum kmalloc_str_format *for
 #endif
 	}
 
-	return KMALLOC_NORMAL;
+	if (!strncmp(str, "kmalloc-rcl-", 12))
+		return KMALLOC_RECLAIM;
+
+	if (!strncmp(str, "kmalloc-", 8))
+		return KMALLOC_NORMAL;
+
+	return -EINVAL;
 }
 
 static ssize_t kmalloc_debug_create_write(struct file *file, const char __user *buff,
@@ -2785,6 +2791,7 @@ static int __init memleak_detect_init(void)
 				NULL, "memleak_detect");
 		if (IS_ERR(memleak_detect_task)) {
 			pr_warn("[kmalloc_debug][vmalloc_debug] memleak_detect_init failed.\n");
+			kmalloc_debug_enable = 0;
 			memleak_detect_task = NULL;
 			ret = -ENOMEM;
 			goto destroy_vmalloc_debug;

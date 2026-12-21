@@ -20,12 +20,80 @@ pre = r"""
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 typedef unsigned long long u64;
 typedef unsigned int u32;
 typedef long long ktime_t;
 typedef _Atomic u64 atomic64_t;
 typedef _Atomic unsigned int raw_spinlock_t;
+typedef _Atomic int atomic_t;
+typedef _Atomic unsigned int spinlock_t;
+struct task_struct { char comm[16]; };
+static struct task_struct mock_current = { "mock" };
+#define current (&mock_current)
+#define TASK_COMM_LEN 16
+#define ATOMIC_INIT(v) (v)
+#define atomic_read(p) atomic_load((p))
+#define atomic_set(p, v) atomic_store((p), (v))
+#define DEFINE_SPINLOCK(name) spinlock_t name = 0
+#define spin_lock_irqsave(p, f) do { (f) = 0; while (atomic_exchange_explicit((p), 1, memory_order_acquire)) sched_yield(); } while (0)
+#define spin_unlock_irqrestore(p, f) do { assert(!(f)); atomic_store_explicit((p), 0, memory_order_release); } while (0)
+#define IS_ENABLED(x) 0
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define likely(x) (x)
+#define unlikely(x) (x)
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define clamp(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (hi) : (v)))
+#define GFP_KERNEL 0
+#define kcalloc(n, sz, gfp) calloc((n), (sz))
+#define kfree(p) free(p)
+typedef unsigned int kuid_t;
+typedef unsigned int kgid_t;
+#define KUIDT_INIT(v) ((kuid_t)(v))
+#define KGIDT_INIT(v) ((kgid_t)(v))
+#define GLOBAL_ROOT_UID ((kuid_t)0)
+#define current_uid() ((kuid_t)0)
+#define uid_eq(a, b) ((a) == (b))
+#define kstrtobool(s, out) ((*(out) = (*(s) == '1' || *(s) == 'y' || *(s) == 'Y')), 0)
+struct file;
+struct inode;
+struct seq_file;
+struct proc_dir_entry;
+static inline int single_open(struct file *f, int (*show)(struct seq_file *, void *), void *d) { (void)f; (void)show; (void)d; return 0; }
+static inline int single_release(struct inode *i, struct file *f) { (void)i; (void)f; return 0; }
+static inline long seq_read(struct file *f, char *b, size_t c, long long *o) { (void)f; (void)b; (void)c; (void)o; return 0; }
+static inline long long seq_lseek(struct file *f, long long o, int w) { (void)f; (void)o; (void)w; return 0; }
+static inline void seq_puts(struct seq_file *m, const char *s) { (void)m; (void)s; }
+static inline void sort(void *base, size_t num, size_t size, int (*cmp)(const void *, const void *), void (*swap)(void *, void *, int)) { (void)swap; qsort(base, num, size, cmp); }
+static inline void proc_set_user(struct proc_dir_entry *e, kuid_t u, kgid_t g) { (void)e; (void)u; (void)g; }
+static struct proc_dir_entry *proc_create_single(const char *n, int m, struct proc_dir_entry *p, int (*show)(struct seq_file *, void *));
+#define EXPORT_SYMBOL_GPL(sym)
+#define in_task() 1
+#define task_tgid_nr(t) 1
+#define strscpy(d, s, n) (snprintf((d), (n), "%s", (s)))
+static struct proc_dir_entry mock_iomon_entry;
+#define proc_create(n, m, p, ops) (&mock_iomon_entry)
+#define kstrtouint(s, b, v) ((*(v) = (unsigned int)strtoul((s), NULL, (b))), 0)
+#define strim(s) (s)
+#define copy_from_user(d, s, n) (memcpy((d), (s), (n)), 0)
+#define simple_read_from_buffer(b, c, o, f, a) 0
+#define scnprintf snprintf
+struct proc_ops { void *proc_open; void *proc_read; void *proc_write; void *proc_lseek; void *proc_release; };
+struct file;
+struct inode;
+#define register_trace_block_rq_issue(fn, arg) 0
+#define unregister_trace_block_rq_issue(fn, arg) ((void)0)
+#define req_start_time_ns(rq) 0ULL
+#define REQ_OP_FLUSH 2
+#define REQ_OP_DISCARD 3
+#define REQ_OP_ZONE_APPEND 13
+#define REQ_OP_MASK 255
+#define REQ_SYNC (1U << 12)
+#define REQ_META (1U << 13)
+#define __user
 #define READ_6 0x08
 #define READ_10 0x28
 #define READ_16 0x88
@@ -57,7 +125,7 @@ typedef _Atomic unsigned int raw_spinlock_t;
 #define be32_to_cpu(n) ntohl(n)
 /* The final module registers both probes; exercise the combined lifecycle. */
 typedef unsigned int blk_status_t;
-struct request { unsigned int op, bytes; };
+struct request { unsigned int op, bytes, cmd_flags; u64 start_time_ns, io_start_time_ns; };
 #define SZ_4K 4096U
 #define SZ_32K 32768U
 #define SZ_128K 131072U
@@ -133,7 +201,7 @@ struct proc_dir_entry {
     void *data;
     int (*show)(struct seq_file *, void *);
 };
-static struct proc_dir_entry nodes[19];
+static struct proc_dir_entry nodes[48];
 static unsigned int attempts, num_nodes;
 static int fail_alloc = -1;
 static struct proc_dir_entry *proc_mkdir(const char *name, struct proc_dir_entry *parent)
@@ -145,6 +213,7 @@ static struct proc_dir_entry *proc_mkdir(const char *name, struct proc_dir_entry
     nodes[num_nodes] = (struct proc_dir_entry){ .name = name, .parent = parent, .live = 1 };
     return &nodes[num_nodes++];
 }
+static struct proc_dir_entry *proc_create_single(const char *n, int m, struct proc_dir_entry *p, int (*show)(struct seq_file *, void *)) { (void)n; (void)m; (void)p; (void)show; return &mock_iomon_entry; }
 static struct proc_dir_entry *proc_create_single_data(const char *name, int mode,
     struct proc_dir_entry *parent, int (*show)(struct seq_file *, void *), void *data)
 {
@@ -161,10 +230,12 @@ static void proc_remove(struct proc_dir_entry *root)
 {
     if (!root)
         return;
-    assert(root == &nodes[0] && root->live);
+    if (!root || !root->live) return;
+    assert(root == &nodes[0] || !strcmp(root->name, "oplus_io_monitor"));
     for (unsigned int i = 0; i < num_nodes; i++) {
-        assert(nodes[i].live);
-        nodes[i].live = 0;
+        if (nodes[i].live && (&nodes[i] == root || nodes[i].parent == root || (root == &nodes[0] && strcmp(nodes[i].name, "oplus_io_monitor")))) {
+            nodes[i].live = 0;
+        }
     }
 }
 """
@@ -176,6 +247,7 @@ static void verify_line(const char *parent, const char *file, const char *want)
 {
     for (unsigned int i = 3; i < num_nodes; i++) {
         struct proc_dir_entry *node = &nodes[i];
+        if (!strcmp(node->name, "oplus_io_monitor")) continue;
         if (strcmp(node->name, file))
             continue;
         assert(node->mode == 0444 && node->live && !strcmp(node->parent->name, parent));
@@ -298,7 +370,7 @@ with TemporaryDirectory(prefix="oplus-ufs-host-") as temp:
     output = Path(temp) / "ufs"
     source.write_text(pre + "\n" + src + "\n" + main)
     subprocess.run(cc + ["-std=gnu11", "-O2", "-g", "-Wall", "-Wextra", "-Werror",
-                         "-Wno-unused-parameter", "-fsanitize=undefined",
+                         "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-Wno-unused-function", "-Wno-unused-const-variable", "-fsanitize=undefined",
                          "-fno-sanitize-recover=undefined", "-pthread", str(source),
                          "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)

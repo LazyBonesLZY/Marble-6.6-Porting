@@ -187,6 +187,33 @@ static inline struct ml_stack_record *ml_find_stack(struct ml_stack_record *buck
  *
  * Return: The number of trace entries for this depot.
  */
+static bool ml_stack_record_valid_locked(struct ml_stack_record *cand,
+					 ml_depot_stack_handle_t handle,
+					 size_t offset)
+{
+	struct ml_stack_record **tbl, *cur;
+	size_t max_entries;
+	u32 size;
+
+	if (!cand || !cand->handle.valid || cand->handle.handle != handle)
+		return false;
+	size = READ_ONCE(cand->size);
+	max_entries = (STACK_ALLOC_SIZE - offset -
+		       offsetof(struct ml_stack_record, entries)) /
+		      sizeof(unsigned long);
+	if (!size || size > max_entries)
+		return false;
+	tbl = READ_ONCE(ml_stack_table);
+	if (!tbl)
+		return false;
+	for (cur = smp_load_acquire(&tbl[READ_ONCE(cand->hash) & STACK_HASH_MASK]);
+	     cur; cur = cur->next) {
+		if (cur == cand)
+			return true;
+	}
+	return false;
+}
+
 unsigned int ml_depot_fetch_stack(ml_depot_stack_handle_t handle,
 		unsigned long **entries)
 {
@@ -198,6 +225,8 @@ unsigned int ml_depot_fetch_stack(ml_depot_stack_handle_t handle,
 	unsigned int nr = 0;
 
 	*entries = NULL;
+	if (!parts.valid)
+		return 0;
 	rcu_read_lock();
 	if (atomic_read(&ml_stack_depot_inited) == 0)
 		goto out;
@@ -210,8 +239,10 @@ unsigned int ml_depot_fetch_stack(ml_depot_stack_handle_t handle,
 	if (!slab)
 		goto out;
 	stack = slab + offset;
+	if (!ml_stack_record_valid_locked(stack, handle, offset))
+		goto out;
 	*entries = stack->entries;
-	nr = stack->size;
+	nr = READ_ONCE(stack->size);
 out:
 	rcu_read_unlock();
 	return nr;
@@ -225,6 +256,8 @@ static struct ml_stack_record *ml_depot_find_stack(ml_depot_stack_handle_t handl
 	size_t offset = parts.offset << STACK_ALLOC_ALIGN;
 	struct ml_stack_record *stack = NULL;
 
+	if (!parts.valid)
+		return NULL;
 	rcu_read_lock();
 	if (atomic_read(&ml_stack_depot_inited) == 0)
 		goto out;
@@ -237,6 +270,8 @@ static struct ml_stack_record *ml_depot_find_stack(ml_depot_stack_handle_t handl
 	if (!slab)
 		goto out;
 	stack = (struct ml_stack_record *)(slab + offset);
+	if (!ml_stack_record_valid_locked(stack, handle, offset))
+		stack = NULL;
 out:
 	rcu_read_unlock();
 	return stack;
@@ -395,27 +430,28 @@ static ssize_t stack_hash_write(struct file *file,
 static void *stack_hash_start(struct seq_file *m, loff_t *pos)
 {
 	struct ml_stack_record *s = NULL;
-	struct ml_stack_record **bucket;
+	struct ml_stack_record **tbl;
 
+	mutex_lock(&ml_depot_init_mutex);
 	mutex_lock(&search_hash_lock);
 
+	if (atomic_read(&ml_stack_depot_inited) == 0)
+		return NULL;
+	tbl = READ_ONCE(ml_stack_table);
+	if (!tbl)
+		return NULL;
+
 	if (want_search_hash >= 0) {
-		s = ml_depot_find_stack(want_search_hash);
+		if (want_search_hash <= U32_MAX)
+			s = ml_depot_find_stack((ml_depot_stack_handle_t)want_search_hash);
 		*pos = STACK_HASH_SIZE;
 		return s;
 	}
 
-	if (atomic_read(&ml_stack_depot_inited) == 0) {
-		pr_err("ml_stack_depot_inited is not inited\n");
-		return (void *)-EINVAL;
-	}
-
 	while (*pos < STACK_HASH_SIZE) {
-		bucket = &ml_stack_table[*pos];
-		if (*bucket) {
-			s = *bucket;
+		s = smp_load_acquire(&tbl[*pos]);
+		if (s)
 			return s;
-		}
 		++*pos;
 	}
 
@@ -425,9 +461,9 @@ static void *stack_hash_start(struct seq_file *m, loff_t *pos)
 static void *stack_hash_next(struct seq_file *m, void *p, loff_t *pos)
 {
 	struct ml_stack_record *s = NULL;
-	struct ml_stack_record **bucket;
+	struct ml_stack_record **tbl = READ_ONCE(ml_stack_table);
 
-	if (want_search_hash >= 0)
+	if (want_search_hash >= 0 || !tbl)
 		return NULL;
 
 	s = ((struct ml_stack_record *)p)->next;
@@ -436,11 +472,9 @@ static void *stack_hash_next(struct seq_file *m, void *p, loff_t *pos)
 
 	++*pos;
 	while (*pos < STACK_HASH_SIZE) {
-		bucket = &ml_stack_table[*pos];
-		if (*bucket) {
-			s = *bucket;
+		s = smp_load_acquire(&tbl[*pos]);
+		if (s)
 			return s;
-		}
 		++*pos;
 	}
 
@@ -452,6 +486,7 @@ static void stack_hash_stop(struct seq_file *m, void *p)
 	if (want_search_hash >= 0)
 		want_search_hash = -1;
 	mutex_unlock(&search_hash_lock);
+	mutex_unlock(&ml_depot_init_mutex);
 }
 
 static int stack_hash_show(struct seq_file *m, void *p)
@@ -563,18 +598,24 @@ void ml_depot_destory(void)
 	}
 	ent = hpentry;
 	hpentry = NULL;
+	mutex_unlock(&ml_depot_init_mutex);
 
+	/* Drain active /proc/.../stack_hash seq_file readers first. */
+	proc_remove(ent);
+
+	mutex_lock(&ml_depot_init_mutex);
 	spin_lock_irqsave(&ml_depot_lock, flags);
 	atomic_set(&ml_stack_depot_inited, 0);
 	slabs = ml_stack_slabs;
 	ml_stack_slabs = NULL;
 	table = ml_stack_table;
 	ml_stack_table = NULL;
+	ml_depot_index = 0;
+	ml_depot_offset = 0;
+	ml_next_slab_inited = 0;
 	spin_unlock_irqrestore(&ml_depot_lock, flags);
 	mutex_unlock(&ml_depot_init_mutex);
 
-	/* Remove /proc/.../stack_hash and wait for RCU readers before freeing slabs. */
-	proc_remove(ent);
 	synchronize_rcu();
 
 	if (slabs) {

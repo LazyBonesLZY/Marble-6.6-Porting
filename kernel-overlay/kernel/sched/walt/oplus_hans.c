@@ -328,7 +328,7 @@ static void hans_signal(void *unused, int sig, struct task_struct *from,
 
 	if (!portid || !from || !to)
 		return;
-	common_sig = (sig == SIGKILL || sig == SIGTERM || sig == SIGABRT || sig == SIGQUIT);
+	common_sig = (sig == SIGKILL || sig == SIGTERM || sig == SIGABRT || sig == SIGQUIT || sig == SIGCONT);
 	if (common_sig && hans_frozen(to)) {
 		hans_report(portid, SIGNAL, from, to, "signal", sig);
 		return;

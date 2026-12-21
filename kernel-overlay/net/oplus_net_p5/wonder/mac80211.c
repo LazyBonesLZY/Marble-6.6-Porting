@@ -44,8 +44,10 @@ static inline void wonder_pdev_put(struct wonder_data *wonder)
 		return;
 
 	pdev = xchg(&wonder->pdev, NULL);
-	if (pdev)
+	if (pdev) {
+		synchronize_rcu();
 		dev_put(pdev);
+	}
 }
 
 static inline int wonder_pdev_get(struct wonder_data *wonder, const char *pdev_name)
@@ -58,8 +60,10 @@ static inline int wonder_pdev_get(struct wonder_data *wonder, const char *pdev_n
 		return -ENODEV;
 	}
 	old = xchg(&wonder->pdev, pdev);
-	if (old)
+	if (old) {
+		synchronize_rcu();
 		dev_put(old);
+	}
 	return 0;
 }
 

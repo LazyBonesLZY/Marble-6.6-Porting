@@ -414,5 +414,5 @@ fail:
 }
 module_init(game_init);
 module_exit(game_cleanup);
-MODULE_SOFTDEP("pre: sched-walt oplus_bsp_sched_assist");
+MODULE_SOFTDEP("pre: sched-walt oplus_bsp_sched_assist oplus_bsp_frame_boost");
 MODULE_LICENSE("GPL");

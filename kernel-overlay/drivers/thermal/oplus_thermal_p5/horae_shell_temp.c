@@ -70,8 +70,9 @@ static const char *const shell_zone_names[SHELL_MAX] = {
  */
 static const char *const marble_seed_candidates[] = {
 	"quiet-therm",
-	"quiet_therm",
 	"skin-msm-therm",
+	"quiet_therm",
+	"conn-therm",
 	"skin-therm",
 	"skin_therm",
 	"chg-skin-therm",
@@ -87,6 +88,28 @@ static const char *const marble_seed_candidates[] = {
 	"pa-therm-0",
 	"pa_therm0",
 	"board-therm",
+	"cpuss-0-usr",
+	"gpuss-0-usr",
+	"gpuss-1-usr",
+	"cpu-0-0-usr",
+	"cpu-1-0-usr",
+	"aoss-0-usr",
+	"ddr-usr",
+	"quiet-therm-adc",
+	"skin-msm-therm-adc",
+	"xo-therm-adc",
+	"usb-therm",
+	"flash-therm",
+	"camera-therm",
+	"wifi-therm",
+	"wls-therm",
+	"cpu-0-0",
+	"cpu-1-0",
+	"cpuss-0",
+	"gpuss-0",
+	"gpuss-1",
+	"aoss-0",
+	"ddr",
 };
 
 static DEFINE_SPINLOCK(horae_lock);
@@ -120,7 +143,7 @@ static int horae_max_shell_temp(void)
 	}
 	spin_unlock_irqrestore(&horae_lock, flags);
 
-	return temp;
+	return temp == INT_MIN ? SHELL_DEFAULT_TEMP_MC : temp;
 }
 
 int get_current_shell_temp(void)

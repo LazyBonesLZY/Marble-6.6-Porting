@@ -263,16 +263,20 @@ static ssize_t gyr_write(struct file *file, const char __user *buf, size_t count
 		if (!p)
 			return -ESRCH;
 		raw_spin_lock_irqsave(&steal_lock, flags);
-		WRITE_ONCE(marble_p1_ext(p)->rwsem_flags, enable ? MSA_RWSEM_DIRECT_RSTEAL : 0);
 		for (i = 0; i < steal_nr; i++)
 			if (steal_pids[i] == pid)
 				break;
 		if (enable) {
 			if (i == steal_nr && steal_nr < MAX_STEAL_PIDS)
 				steal_pids[steal_nr++] = pid;
-		} else if (i < steal_nr) {
-			steal_pids[i] = steal_pids[--steal_nr];
-			steal_pids[steal_nr] = 0;
+			if (i < steal_nr)
+				WRITE_ONCE(marble_p1_ext(p)->rwsem_flags, MSA_RWSEM_DIRECT_RSTEAL);
+		} else {
+			WRITE_ONCE(marble_p1_ext(p)->rwsem_flags, 0);
+			if (i < steal_nr) {
+				steal_pids[i] = steal_pids[--steal_nr];
+				steal_pids[steal_nr] = 0;
+			}
 		}
 		raw_spin_unlock_irqrestore(&steal_lock, flags);
 		put_task_struct(p);

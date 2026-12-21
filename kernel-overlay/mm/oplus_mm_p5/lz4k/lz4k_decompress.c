@@ -10,7 +10,10 @@ static const BYTE *get_size(
 	do {
 		if (unlikely(source_at >= source_end))
 			return NULL;
-		*size += (u = *(const BYTE*)source_at);
+		u = *(const BYTE *)source_at;
+		if (unlikely(*size > U32_MAX - u))
+			return NULL;
+		*size += u;
 		++source_at;
 	} while (BYTE_MAX == u);
 	return source_at;

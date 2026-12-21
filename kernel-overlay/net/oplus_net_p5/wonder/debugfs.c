@@ -29,17 +29,28 @@ static ssize_t wonder_force_stop_tx_write(struct file *file,
 	if (ret)
 		return ret;
 
-	if (!wonder || !wonder->vdev) {
-		wonder_error("vdev not available\n");
-		return -ENODEV;
-	}
+	{
+		struct net_device *vdev;
 
-	if (stop) {
-		wonder_info("Forcing TX queue stop on %s\n", wonder->vdev->name);
-		wonder->tx_stop = true;
-	} else {
-		wonder_info("Forcing TX queue wake on %s\n", wonder->vdev->name);
-		wonder->tx_stop = false;
+		if (!wonder) {
+			wonder_error("vdev not available\n");
+			return -ENODEV;
+		}
+		rcu_read_lock();
+		vdev = READ_ONCE(wonder->vdev);
+		if (!vdev) {
+			rcu_read_unlock();
+			wonder_error("vdev not available\n");
+			return -ENODEV;
+		}
+		if (stop) {
+			wonder_info("Forcing TX queue stop on %s\n", vdev->name);
+			wonder->tx_stop = true;
+		} else {
+			wonder_info("Forcing TX queue wake on %s\n", vdev->name);
+			wonder->tx_stop = false;
+		}
+		rcu_read_unlock();
 	}
 
 	return count;

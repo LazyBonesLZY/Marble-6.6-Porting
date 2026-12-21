@@ -900,7 +900,7 @@ static int oplus_score_netlink_rcv_msg(struct sk_buff *skb, struct genl_info *in
 
 	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
 	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
-	    !(info && ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN)))
+	    !(info && capable(CAP_NET_ADMIN)))
 		return -EPERM;
 
 	if (nlmsg_len(nlhdr) < GENL_HDRLEN + NLA_HDRLEN)

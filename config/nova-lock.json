@@ -9,7 +9,7 @@
     "version_code": 30686,
     "version_marker": "v3.0.0-5a3ec414@builtin-new",
     "maintenance_patch": "patches/nova/nova-builtin-new-maintenance.patch",
-    "maintenance_patch_sha256": "502943c17dc14bd263979f8dabbbc8ddc96564bf301261cc88a5b1563a09be98"
+    "maintenance_patch_sha256": "532855b3feb569e2c5e95078ddd6275b373f9a8eed5b7d2ccd0d2ee9f6f24a5a"
   },
   "susfs": {
     "url": "https://gitlab.com/simonpunk/susfs4ksu.git",
@@ -17,7 +17,7 @@
     "revision": "d7351e7bafb92a4e4ada170c96311ddb7a9b1815",
     "version": "v2.4.0",
     "patch": "patches/nova/susfs-6.6.165-marble.patch",
-    "patch_sha256": "dc826fcebdf680fad52a07b3298eb78ad2b6d7f7d269fc2b351d0ba4f70adbaf"
+    "patch_sha256": "a9c4c5f9039fee140213c1a31c624e025f275cfca1a4ed17bf9a77d49130dbfb"
   },
   "kernelpatch": {
     "url": "https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch.git",

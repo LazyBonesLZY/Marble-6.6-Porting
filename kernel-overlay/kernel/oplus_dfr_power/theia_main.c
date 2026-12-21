@@ -667,15 +667,19 @@ static void apply_param_kv(const char *key, const char *val)
 		return;
 
 	if (!strcmp(key, "state")) {
-		g_black.status = g_bright.status = iv;
+		WRITE_ONCE(g_black.status, iv);
+		WRITE_ONCE(g_bright.status, iv);
 	} else if (!strcmp(key, "timeout") && iv >= 1000 && iv <= 600000) {
-		g_black.timeout_ms = g_bright.timeout_ms = (unsigned int)iv;
+		WRITE_ONCE(g_black.timeout_ms, (unsigned int)iv);
+		WRITE_ONCE(g_bright.timeout_ms, (unsigned int)iv);
 	} else if (!strcmp(key, "log")) {
-		g_black.get_log = g_bright.get_log = !!iv;
+		WRITE_ONCE(g_black.get_log, !!iv);
+		WRITE_ONCE(g_bright.get_log, !!iv);
 	} else if (!strcmp(key, "panic")) {
-		g_black.is_panic = g_bright.is_panic = !!iv;
+		WRITE_ONCE(g_black.is_panic, !!iv);
+		WRITE_ONCE(g_bright.is_panic, !!iv);
 	} else if (!strcmp(key, "systemserver_pid")) {
-		systemserver_pid = iv;
+		WRITE_ONCE(systemserver_pid, iv);
 	} else if (!strcmp(key, "boot-completed")) {
 		timer_delete(&g_bright.timer);
 		timer_delete(&g_black.timer);

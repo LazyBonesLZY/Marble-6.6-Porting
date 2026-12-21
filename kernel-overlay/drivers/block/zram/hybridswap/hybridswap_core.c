@@ -1032,7 +1032,8 @@ static ssize_t ns_rw_write(struct file *file, const char __user *buf,
 	if (memchr(kbuf, '\0', count))
 		return -EINVAL;
 	kbuf[count] = '\0';
-	if (kstrtouint(strim(kbuf), 0, &val) || val > 100)
+	if (kstrtouint(strim(kbuf), 0, &val) ||
+	    val > (var == &hybs_dev_life ? 100U : 1U))
 		return -EINVAL;
 	atomic_set(var, (int)val);
 	if (var == &hybs_enable && val && hybs_memory_pressure_high())
@@ -1159,6 +1160,10 @@ err_h2:
 err_h1:
 	unregister_trace_android_vh_mem_cgroup_css_online(vh_memcg_online, NULL);
 	tracepoint_synchronize_unregister();
+	if (hybs_nodes[0].tsk) {
+		kthread_stop(hybs_nodes[0].tsk);
+		hybs_nodes[0].tsk = NULL;
+	}
 	{
 		unsigned long idx;
 		struct memcg_hybs *h;
@@ -1169,8 +1174,10 @@ err_h1:
 		rcu_barrier();
 	}
 err_kth:
-	kthread_stop(hybs_nodes[0].tsk);
-	hybs_nodes[0].tsk = NULL;
+	if (hybs_nodes[0].tsk) {
+		kthread_stop(hybs_nodes[0].tsk);
+		hybs_nodes[0].tsk = NULL;
+	}
 err_cache:
 	if (hybs_pm_registered) {
 		unregister_pm_notifier(&hybs_pm_nb);

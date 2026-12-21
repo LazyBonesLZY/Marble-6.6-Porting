@@ -79,8 +79,16 @@ static inline void SET_VM_STACK_HASH(struct vm_struct *vm, u32 val)
 }
 static inline u32 GET_VM_STACK_HASH(struct vm_struct *vm)
 {
-	void *e = xa_load(&vm_stack_xa, (unsigned long)vm);
-	return e ? (u32)xa_to_value(e) : 0;
+	void *e;
+	u32 hash = 0;
+
+	rcu_read_lock();
+	if (READ_ONCE(vmalloc_debug_enable)) {
+		e = xa_load(&vm_stack_xa, (unsigned long)vm);
+		hash = e ? (u32)xa_to_value(e) : 0;
+	}
+	rcu_read_unlock();
+	return hash;
 }
 
 static void show_stack_hash(void *data, struct seq_file *m,
@@ -135,8 +143,13 @@ static void save_vmalloc_stack(void *data, unsigned long flags,
 #endif
 	if (handle) {
 		delay = (sched_clock() - start) / 1000;
-		if (delay > hash_cal_max_us)
-			hash_cal_max_us = delay;
+		{
+			unsigned long cur_max = READ_ONCE(hash_cal_max_us);
+
+			while (delay > cur_max &&
+			       !try_cmpxchg(&hash_cal_max_us, &cur_max, delay))
+				;
+		}
 		atomic64_add(delay, &hash_cal_sum_us);
 		atomic64_inc(&hash_cal_times);
 		SET_VM_STACK_HASH(vm, handle);
@@ -305,7 +318,7 @@ static ssize_t vmalloc_used_read(struct file *filp,
 	char kbuf[KBUF_LEN];
 	int len;
 
-	len = scnprintf(kbuf, sizeof(kbuf), "%ld\n", vmalloc_nr_pages() << 2);
+	len = scnprintf(kbuf, sizeof(kbuf), "%ld\n", vmalloc_nr_pages() << (PAGE_SHIFT - 10));
 	return simple_read_from_buffer(buff, count, off, kbuf, len);
 }
 

@@ -1,0 +1,125 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index f752cc665..5cc9cc247 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -880,6 +880,7 @@ static void zram_debugfs_create(void)
+ static void zram_debugfs_destroy(void)
+ {
+ 	debugfs_remove_recursive(zram_debugfs_root);
++	zram_debugfs_root = NULL;
+ }
+ 
+ static void *zram_block_state_start(struct seq_file *seq, loff_t *pos)
+@@ -2529,11 +2530,27 @@ static int __init zram_init(void)
+ 	}
+ 
+ 	zram_debugfs_create();
+-	hybridswap_pre_init();
+-	kcompressd_init();
++	ret = hybridswap_pre_init();
++	if (ret) {
++		zram_debugfs_destroy();
++		class_unregister(&zram_control_class);
++		cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
++		return ret;
++	}
++	ret = kcompressd_init();
++	if (ret) {
++		hybridswap_exit();
++		zram_debugfs_destroy();
++		class_unregister(&zram_control_class);
++		cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
++		return ret;
++	}
+ 	zram_major = register_blkdev(0, "zram");
+ 	if (zram_major <= 0) {
+ 		pr_err("Unable to get major number\n");
++		kcompressd_exit();
++		hybridswap_exit();
++		zram_debugfs_destroy();
+ 		class_unregister(&zram_control_class);
+ 		cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
+ 		return -EBUSY;
+@@ -2551,6 +2568,7 @@ static int __init zram_init(void)
+ 	return 0;
+ 
+ out_error:
++	kcompressd_quiesce();
+ 	destroy_devices();
+ 	kcompressd_exit();
+ 	hybridswap_exit();
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index eef96fc06..88b308d1a 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -23,6 +23,10 @@
+ #ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
+ #include <linux/marble_devinfo.h>
+ #endif
++#include <linux/marble_mm_osvelte.h>
++#ifdef CONFIG_MARBLE_SA_CORE
++#include <linux/marble_sa.h>
++#endif
+ #include <linux/regulator/consumer.h>
+ #include <linux/sched/clock.h>
+ #include <linux/iopoll.h>
+@@ -6388,6 +6392,12 @@ static bool ufshcd_wb_need_flush(struct ufs_hba *hba)
+ 		return false;
+ 	}
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++	if (!marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF) &&
++	    READ_ONCE(marble_sa.scene) != 0 && avail_buf >= 2)
++		return false;
++#endif
++
+ 	if (!hba->dev_info.b_presrv_uspc_en)
+ 		return avail_buf <= UFS_WB_BUF_REMAIN_PERCENT(10);
+ 
+diff --git a/fs/f2fs/gc.c b/fs/f2fs/gc.c
+index 915e9692e..194b67d6b 100644
+--- a/fs/f2fs/gc.c
++++ b/fs/f2fs/gc.c
+@@ -15,6 +15,10 @@
+ #include <linux/sched/signal.h>
+ #include <linux/random.h>
+ #include <linux/sched/mm.h>
++#include <linux/marble_mm_osvelte.h>
++#ifdef CONFIG_MARBLE_SA_CORE
++#include <linux/marble_sa.h>
++#endif
+ 
+ #include "f2fs.h"
+ #include "node.h"
+@@ -125,6 +129,18 @@ static int gc_thread_func(void *data)
+ 			goto next;
+ 		}
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++		if (!marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF) &&
++		    READ_ONCE(marble_sa.scene) != 0 &&
++		    !has_not_enough_free_secs(sbi, 0, 0)) {
++			wait_ms = max_t(unsigned int, wait_ms,
++					gc_th->max_sleep_time);
++			f2fs_up_write_trace(&sbi->gc_lock, &gc_control.lc);
++			stat_io_skip_bggc_count(sbi);
++			goto next;
++		}
++#endif
++
+ 		if (f2fs_sb_has_blkzoned(sbi)) {
+ 			if (has_enough_free_blocks(sbi,
+ 				gc_th->no_zoned_gc_percent)) {
+diff --git a/kernel/cgroup/freezer.c b/kernel/cgroup/freezer.c
+index 397a2e604..f513cd209 100644
+--- a/kernel/cgroup/freezer.c
++++ b/kernel/cgroup/freezer.c
+@@ -169,7 +169,7 @@ static void cgroup_freeze_task(struct task_struct *task, bool freeze)
+ 			signal_wake_up(task, false);
+ 	} else {
+ 		task->jobctl &= ~JOBCTL_TRAP_FREEZE;
+-		if (wake)
++		if (wake || fatal_signal_pending(task) || signal_pending(task))
+ 			wake_up_process(task);
+ 	}
+ 

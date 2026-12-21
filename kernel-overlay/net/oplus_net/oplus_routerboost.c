@@ -15,6 +15,8 @@
 #include "oplus_routerboost.h"
 
 int routerboost_debug;
+int rb_prio_enable = 1;
+int rb_dscp_enable = 1;
 static u32 routerboost_netlink_pid;
 static struct ctl_table_header *routerboost_sysctl_table_header;
 
@@ -22,6 +24,20 @@ static struct ctl_table routerboost_sysctl_table[] = {
 	{
 		.procname = "routerboost_debug",
 		.data = &routerboost_debug,
+		.maxlen = sizeof(int),
+		.mode = 0644,
+		.proc_handler = proc_dointvec,
+	},
+	{
+		.procname = "rb_prio_enable",
+		.data = &rb_prio_enable,
+		.maxlen = sizeof(int),
+		.mode = 0644,
+		.proc_handler = proc_dointvec,
+	},
+	{
+		.procname = "rb_dscp_enable",
+		.data = &rb_dscp_enable,
 		.maxlen = sizeof(int),
 		.mode = 0644,
 		.proc_handler = proc_dointvec,
@@ -38,7 +54,7 @@ static int routerboost_genl_nlmsg_handle(struct sk_buff *skb, struct genl_info *
 
 	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
 	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
-	    !(info && ns_capable(genl_info_net(info)->user_ns, CAP_NET_ADMIN)))
+	    !(info && capable(CAP_NET_ADMIN)))
 		return -EPERM;
 
 	if (nlmsg_len(nlhdr) < GENL_HDRLEN + NLA_HDRLEN)

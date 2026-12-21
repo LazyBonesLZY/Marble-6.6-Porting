@@ -37,6 +37,8 @@ enum ROUTERBOOST_CMD {
 #define WLAN1 "wlan1"
 
 extern int routerboost_debug;
+extern int rb_prio_enable;
+extern int rb_dscp_enable;
 int routerboost_genl_msg_send_to_user(int msg_type, const void *payload, int payload_len);
 
 void set_game_monitor_uid(u32 uid);

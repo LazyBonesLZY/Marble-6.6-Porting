@@ -8,18 +8,24 @@
  */
 #include <linux/atomic.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/netdevice.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
+#include <linux/netfilter_ipv6.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <net/dsfield.h>
 #include <net/dst.h>
+#include <net/inet_ecn.h>
 #include <net/netfilter/nf_conntrack.h>
 #include <net/sock.h>
+#include <uapi/linux/pkt_sched.h>
 #include "oplus_routerboost.h"
 
 #define DETECT_PKT_THRED	32
+#define RB_GAME_DSCP_EF		0xB8U
 
 static DEFINE_SPINLOCK(rb_cfg_lock);
 static u32 detect_game_uid;
@@ -141,10 +147,60 @@ static void detect_game_stream_info(struct sk_buff *skb)
 	}
 }
 
+static void routerboost_mark_game_skb(struct sk_buff *skb, bool is_v6)
+{
+	struct dst_entry *dst;
+	struct sock *sk;
+	u32 target_uid = READ_ONCE(detect_game_uid);
+	int nh_off;
+
+	if (!skb || !target_uid || !READ_ONCE(is_game_playing))
+		return;
+	if (!READ_ONCE(rb_prio_enable) && !READ_ONCE(rb_dscp_enable))
+		return;
+
+	sk = skb_to_full_sk(skb);
+	if (!sk || !sk_fullsock(sk))
+		return;
+	if (__kuid_val(sock_i_uid(sk)) != target_uid)
+		return;
+
+	dst = skb_dst(skb);
+	if (!dst || !dst->dev || !is_game_monitor_interface(dst->dev->name))
+		return;
+
+	if (READ_ONCE(rb_prio_enable))
+		skb->priority = TC_PRIO_INTERACTIVE;
+
+	if (!READ_ONCE(rb_dscp_enable))
+		return;
+
+	nh_off = skb_network_offset(skb);
+	if (nh_off < 0)
+		return;
+	if (!is_v6) {
+		if (!skb_ensure_writable(skb, nh_off + sizeof(struct iphdr)))
+			ipv4_change_dsfield(ip_hdr(skb), INET_ECN_MASK,
+					    RB_GAME_DSCP_EF);
+	} else {
+		if (!skb_ensure_writable(skb, nh_off + sizeof(struct ipv6hdr)))
+			ipv6_change_dsfield(ipv6_hdr(skb), INET_ECN_MASK,
+					    RB_GAME_DSCP_EF);
+	}
+}
+
 static unsigned int routerboost_nf_output_hook_func(void *priv, struct sk_buff *skb,
 						    const struct nf_hook_state *state)
 {
+	routerboost_mark_game_skb(skb, false);
 	detect_game_stream_info(skb);
+	return NF_ACCEPT;
+}
+
+static unsigned int routerboost_nf_output_v6_hook_func(void *priv, struct sk_buff *skb,
+						       const struct nf_hook_state *state)
+{
+	routerboost_mark_game_skb(skb, true);
 	return NF_ACCEPT;
 }
 
@@ -152,6 +208,12 @@ static const struct nf_hook_ops routerboost_nf_hook_ops[] = {
 	{
 		.hook = routerboost_nf_output_hook_func,
 		.pf = NFPROTO_IPV4,
+		.hooknum = NF_INET_LOCAL_OUT,
+		.priority = NF_IP_PRI_CONNTRACK + 2,
+	},
+	{
+		.hook = routerboost_nf_output_v6_hook_func,
+		.pf = NFPROTO_IPV6,
 		.hooknum = NF_INET_LOCAL_OUT,
 		.priority = NF_IP_PRI_CONNTRACK + 2,
 	},

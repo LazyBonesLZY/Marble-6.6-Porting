@@ -1,0 +1,87 @@
+diff --git a/drivers/dma-buf/dma-fence.c b/drivers/dma-buf/dma-fence.c
+--- a/drivers/dma-buf/dma-fence.c
++++ b/drivers/dma-buf/dma-fence.c
+@@ -16,6 +16,9 @@
+ #include <linux/dma-fence.h>
+ #include <linux/sched/signal.h>
+ #include <linux/seq_file.h>
++#ifdef CONFIG_MARBLE_SA_CORE
++#include <linux/marble_sa.h>
++#endif
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/dma_fence.h>
+@@ -736,12 +739,73 @@
+ 	struct task_struct *task;
+ };
+ 
++#ifdef CONFIG_MARBLE_SA_CORE
++/*
++ * Lockless, IRQ/spinlock-safe 4ms frame hint on fence wakeup.
++ * marble_sa_frame_hint() lives in the loadable oplus_bsp_sched_assist module
++ * (=m) and calls marble_walt_sa_refresh() (which acquires task_rq_lock()), so
++ * built-in dma-fence.c cannot call it under fence->lock. Updating
++ * wts->sa_frame_until directly preserves lock ordering and avoids cross-module
++ * link dependency; wake_up_state() immediately below triggers WALT enqueue
++ * which evaluates marble_sa_timed_ux(wts).
++ */
++static inline bool dma_fence_waiter_is_top(struct task_struct *p)
++{
++	struct pid *top_id;
++	bool match;
++
++	rcu_read_lock();
++	top_id = rcu_dereference(marble_sa.top);
++	match = top_id && top_id == task_tgid(p);
++	rcu_read_unlock();
++	return match;
++}
++
++static void dma_fence_boost_ux_waiter(struct task_struct *waiter)
++{
++	struct walt_task_struct *wts;
++	u64 now, until, cur;
++	bool boost = false;
++
++	if (!waiter || !READ_ONCE(marble_sa.enabled) || !marble_sa_normal(waiter))
++		return;
++
++	wts = marble_sa_wts(waiter);
++	if (marble_sa_current(wts)) {
++		u32 im = READ_ONCE(wts->sa_im);
++
++		if (im & (MSA_IM_SF | MSA_IM_RENDERENGINE |
++			  MSA_IM_RENDER_THREAD | MSA_IM_LAUNCHER))
++			boost = true;
++	}
++	if (!boost && marble_sa_task_ux(waiter))
++		boost = true;
++	if (!boost && READ_ONCE(marble_sa.scene) != 0 &&
++	    dma_fence_waiter_is_top(waiter))
++		boost = true;
++	if (!boost)
++		return;
++
++	now = ktime_get_ns();
++	until = (now + 4000000ULL) & ~1ULL;
++	cur = READ_ONCE(wts->sa_frame_until);
++	do {
++		/* Preserve any longer or late-frame rescue lease (low bit set). */
++		if (cur >= until || ((cur & 1ULL) && cur > now))
++			return;
++	} while (!try_cmpxchg(&wts->sa_frame_until, &cur, until));
++}
++#else
++static inline void dma_fence_boost_ux_waiter(struct task_struct *waiter) {}
++#endif
++
+ static void
+ dma_fence_default_wait_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
+ {
+ 	struct default_wait_cb *wait =
+ 		container_of(cb, struct default_wait_cb, base);
+ 
++	dma_fence_boost_ux_waiter(wait->task);
+ 	wake_up_state(wait->task, TASK_NORMAL);
+ }
+ 
