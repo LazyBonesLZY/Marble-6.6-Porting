@@ -2186,10 +2186,10 @@ index 22686f4c7..761c62db1 100644
  	 * Always return at least 1 from get_anon_bdev.
 diff --git a/fs/susfs.c b/fs/susfs.c
 new file mode 100644
-index 0000000..f627b00
+index 0000000..f343f4f
 --- /dev/null
 +++ b/fs/susfs.c
-@@ -0,0 +1,2608 @@
+@@ -0,0 +1,2641 @@
 +#include <linux/version.h>
 +#include <linux/atomic.h>
 +#include <linux/cred.h>
@@ -2282,10 +2282,14 @@ index 0000000..f627b00
 +bool susfs_is_sus_type_rcu(u32 type_value) {
 +	struct st_susfs_sus_type_hlist *entry = NULL;
 +
++	rcu_read_lock();
 +	hash_for_each_possible_rcu(SUS_TYPE_HLIST, entry, node, type_value) {
-+		if (entry->type_value == type_value)
++		if (entry->type_value == type_value) {
++			rcu_read_unlock();
 +			return true;
++		}
 +	}
++	rcu_read_unlock();
 +	return false;
 +}
 +
@@ -2502,8 +2506,8 @@ index 0000000..f627b00
 +		info.err = -ENOMEM;
 +		goto out_copy_to_user;
 +	}
-+	strscpy(new_list->info.target_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME - 1);
-+	strscpy(new_list->target_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME - 1);
++	strscpy(new_list->info.target_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME);
++	strscpy(new_list->target_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME);
 +	INIT_LIST_HEAD(&new_list->list);
 +	mutex_lock(&susfs_mutex_lock_sus_path);
 +	list_add_tail_rcu(&new_list->list, &LH_SUS_PATH_LOOP);
@@ -3453,13 +3457,19 @@ index 0000000..f627b00
 +	struct st_susfs_sus_kstat_hlist *entry = NULL;
 +	struct inode *target_inode = inode;
 +
-+	if (*is_fuse)
-+		target_inode = &get_fuse_inode(inode)->inode;
++	if (*is_fuse) {
++		struct fuse_inode *fi = get_fuse_inode(inode);
++
++		if (!fi)
++			return -EINVAL;
++		target_inode = &fi->inode;
++	}
 +
 +	rcu_read_lock();
 +	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_inode->i_ino) {
 +		if (entry->target_ino == target_inode->i_ino &&
-+			entry->target_dev == inode->i_sb->s_dev)
++			entry->target_dev == target_inode->i_sb->s_dev &&
++			entry->is_fuse == *is_fuse)
 +		{
 +			SUSFS_LOGI("spoofing kstat for vfs_statfs, target_ino: %lu, target_dev: %u\n", target_inode->i_ino, target_inode->i_sb->s_dev);
 +			memcpy(buf, &entry->spoofed_kstatfs, sizeof(struct kstatfs));
@@ -3775,8 +3785,8 @@ index 0000000..f627b00
 +	new_entry_redirected->reversed_lookup_only = true;
 +	new_entry_redirected->spoofed_mnt_id = new_entry_target->spoofed_mnt_id;
 +	memcpy(&new_entry_redirected->spoofed_kstatfs, &new_entry_target->spoofed_kstatfs, sizeof(struct kstatfs));
-+	strscpy(new_entry_redirected->info.target_pathname, info.redirected_pathname, SUSFS_MAX_LEN_PATHNAME - 1);
-+	strscpy(new_entry_redirected->info.redirected_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME - 1);
++	strscpy(new_entry_redirected->info.target_pathname, info.redirected_pathname, SUSFS_MAX_LEN_PATHNAME);
++	strscpy(new_entry_redirected->info.redirected_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME);
 +
 +	// check for existing entries, delete it first if so
 +	mutex_lock(&susfs_mutex_lock_open_redirect);
@@ -4705,8 +4715,14 @@ index 0000000..f627b00
 +	return 0;
 +}
 +
++static void susfs_sdcard_free_mark(struct fsnotify_mark *mark)
++{
++	kfree(mark);
++}
++
 +static const struct fsnotify_ops fsnotify_ops = {
 +	.handle_inode_event = susfs_handle_sdcard_inode_event,
++	.free_mark = susfs_sdcard_free_mark,
 +};
 +
 +static int add_mark_on_inode(struct inode *inode, u32 mask,
@@ -4725,18 +4741,22 @@ index 0000000..f627b00
 +		fsnotify_put_mark(m);
 +		return -EINVAL;
 +	}
-+	*out = m;
++	if (out)
++		*out = NULL;
++	/* Connector now holds its own mark reference; drop our initial ref. */
++	fsnotify_put_mark(m);
 +	return 0;
 +}
 +
 +static int susfs_sdcard_monitor_fn(void *data)
 +{
++	struct fsnotify_group *grp;
 +	struct cred *cred = prepare_creds();
 +	int ret = 0;
 +
 +	if (!cred) {
 +		SUSFS_LOGE("failed to prepare creds!\n");
-+		return -ENOMEM;
++		goto err_force_decrypted;
 +	}
 +
 +	setup_selinux("u:r:ksu:s0", cred);
@@ -4744,7 +4764,8 @@ index 0000000..f627b00
 +
 +	if (!susfs_is_current_ksu_domain()) {
 +		SUSFS_LOGE("domain is not ksu, exiting the thread\n");
-+		return -EINVAL;
++		ret = -EINVAL;
++		goto err_force_decrypted;
 +	}
 +
 +	SUSFS_LOGI("start monitoring path '%s' using fsnotify\n",
@@ -4753,19 +4774,31 @@ index 0000000..f627b00
 +	INIT_DELAYED_WORK(&sdcard_cleanup_dwork, susfs_sdcard_cleanup_fn);
 +
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
-+	susfs_fsnotify_group = fsnotify_alloc_group(&fsnotify_ops, 0);
++	grp = fsnotify_alloc_group(&fsnotify_ops, 0);
 +#else
-+	susfs_fsnotify_group = fsnotify_alloc_group(&fsnotify_ops);
++	grp = fsnotify_alloc_group(&fsnotify_ops);
 +#endif
-+	if (IS_ERR(susfs_fsnotify_group)) {
-+		return PTR_ERR(susfs_fsnotify_group);
++	if (IS_ERR(grp)) {
++		ret = PTR_ERR(grp);
++		goto err_force_decrypted;
 +	}
++	WRITE_ONCE(susfs_fsnotify_group, grp);
 +
 +	ret = watch_one_dir(&susfs_watch_dir_data_media_0);
-+
 +	SUSFS_LOGI("ret: %d\n", ret);
++	if (ret) {
++		grp = xchg(&susfs_fsnotify_group, NULL);
++		if (grp)
++			fsnotify_destroy_group(grp);
++		goto err_force_decrypted;
++	}
 +
 +	return 0;
++
++err_force_decrypted:
++	if (static_key_enabled(&susfs_is_sdcard_android_data_not_decrypted))
++		static_branch_disable(&susfs_is_sdcard_android_data_not_decrypted);
++	return ret ? ret : -ENOMEM;
 +}
 +
 +void susfs_start_sdcard_monitor_fn(void) {

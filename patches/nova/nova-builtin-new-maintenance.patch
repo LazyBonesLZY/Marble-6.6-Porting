@@ -61,8 +61,125 @@ index 27b2e49..1c17a67 100644
  static u32 cached_su_sid;
  static u32 priv_app_sid __read_mostly = 0;
  
+diff --git a/kernel/downstream/toolkit.h b/kernel/downstream/toolkit.h
+index 0636437..ea936b5 100644
+--- a/kernel/downstream/toolkit.h
++++ b/kernel/downstream/toolkit.h
+@@ -83,8 +83,8 @@ change_ksuver:
+ // https://github.com/backslashxx/ksu_toolkit/pull/1
+ change_spoof_uname:
+ { // scope ++
+-	char release_buf[65];
+-	char version_buf[65];
++	char release_buf[65] = {0};
++	char version_buf[65] = {0};
+ 	static char original_release_buf[65] = {0};
+ 	static char original_version_buf[65] = {0};
+ 
+@@ -115,13 +115,12 @@ change_spoof_uname:
+ 	// for release
+ 	if (strncpy_from_user(release_buf, (char __user *)u_ptr, sizeof(release_buf)) < 0)
+ 		return 0;
++	release_buf[sizeof(release_buf) - 1] = '\0';
+ 
+ 	// for version
+ 	if (strncpy_from_user(version_buf, (char __user *)(u_ptr + strlen(release_buf) + 1), sizeof(version_buf)) < 0)
+ 		return 0;
+-
+-	release_buf[sizeof(release_buf) - 1] = '\0'; 
+-	version_buf[sizeof(version_buf) - 1] = '\0'; 
++	version_buf[sizeof(version_buf) - 1] = '\0';
+ 
+ 	if (original_release_buf[0] == '\0') {
+ 		struct new_utsname *u_curr = utsname();
+diff --git a/kernel/extension/kpm/kpm.c b/kernel/extension/kpm/kpm.c
+index 67e03c3..3d410e2 100644
+--- a/kernel/extension/kpm/kpm.c
++++ b/kernel/extension/kpm/kpm.c
+@@ -143,7 +143,7 @@ static int handle_kpm(const struct ksu_kpm_cmd *cmd)
+         return rc;
+     }
+     if (cmd->control_code == SUKISU_KPM_INFO) {
+-        name = kmalloc(KPM_NAME_LEN + KPM_INFO_LEN, GFP_KERNEL);
++        name = kzalloc(KPM_NAME_LEN + KPM_INFO_LEN, GFP_KERNEL);
+         if (!name) return -ENOMEM;
+         buf = name + KPM_NAME_LEN;
+         rc = copy_string(name, arg1, KPM_NAME_LEN, false);
+diff --git a/kernel/feature/adb_root.c b/kernel/feature/adb_root.c
+index 114de08..3623eb2 100644
+--- a/kernel/feature/adb_root.c
++++ b/kernel/feature/adb_root.c
+@@ -96,7 +96,22 @@ envp_count_done:
+ 	if (!env_count)
+ 		return -EINVAL;
+ 
+-	// this is freed once adb exits/gets replaced (sys_exit / execve->bprm), one page is no big deal, we leave it mapped
++	// prepare uintptr_t array for new char **envp (2 entries plus a NULL)
++	size_t total_ptrs = env_count + 2 + 1;
++	size_t array_bytes = total_ptrs * kPtrSize;
++
++	if (128 + array_bytes > PAGE_SIZE)
++		return -E2BIG;
++
++	void *buf __offstack_flags(array_bytes, GFP_KERNEL | __GFP_ZERO);
++	if (!buf)
++		return -ENOMEM;
++
++	// copy original envp array addresses before creating any user mapping
++	if (copy_from_user(buf, envp, env_count * kPtrSize))
++		return -EFAULT;
++
++	// this is freed once adb exits/gets replaced (sys_exit / execve->bprm)
+ 	uintptr_t mmap_page = vm_mmap(NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+ 	if (IS_ERR_VALUE(mmap_page))
+ 		return -ENOMEM;
+@@ -116,28 +131,11 @@ envp_count_done:
+ 	void __user *kLdLibraryPath_p = (void __user *)(mmap_page + 64);
+ 	void __user *envp_array_p = (void __user *)(mmap_page + 128);
+ 
+-	if (!!copy_to_user(kLdPreload_p, kLdPreload, sizeof(kLdPreload)))
+-		return -EFAULT;
+-
+-	if (!!copy_to_user(kLdLibraryPath_p, kLdLibraryPath, sizeof(kLdLibraryPath)))
+-		return -EFAULT;
+-
+-	// prepare uintptr_t array for new char **envp
+-	// 2 entries plus a NULL
+-	size_t total_ptrs = env_count + 2 + 1;
+-	size_t array_bytes = total_ptrs * kPtrSize;
+-
+-	// well, it will overflow.
+-	if (128 + array_bytes > PAGE_SIZE)
+-		return -E2BIG;
+-
+-	void *buf __offstack_flags(array_bytes, GFP_KERNEL | __GFP_ZERO);
+-	if (!buf)
+-		return -ENOMEM;
+-
+-	// copy original envp array addresses
+-	if (copy_from_user(buf, envp, env_count * kPtrSize))
++	if (!!copy_to_user(kLdPreload_p, kLdPreload, sizeof(kLdPreload)) ||
++	    !!copy_to_user(kLdLibraryPath_p, kLdLibraryPath, sizeof(kLdLibraryPath))) {
++		vm_munmap(mmap_page, PAGE_SIZE);
+ 		return -EFAULT;
++	}
+ 
+ 	// 32-on-64 assumes LE.
+ 	if (kPtrSize == sizeof(uint32_t)) {
+@@ -154,8 +152,10 @@ envp_count_done:
+ 	}
+ 
+ 	// blast new envp array to userspace
+-	if (!!copy_to_user(envp_array_p, buf, array_bytes))
++	if (!!copy_to_user(envp_array_p, buf, array_bytes)) {
++		vm_munmap(mmap_page, PAGE_SIZE);
+ 		return -EFAULT;
++	}
+ 
+ 	*(void ***)envp_arg = (void **)envp_array_p;
+ 	pr_info("%s: new envp array blasted to userspace\n", __func__);
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index 3a54664..7b982d5 100644
+index 3a54664..19378ec 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -31,7 +31,7 @@
@@ -74,6 +191,398 @@ index 3a54664..7b982d5 100644
  
  // selinux_setprocattr handler
  static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *value, size_t size)
+@@ -224,6 +224,9 @@ extern struct selinux_state selinux_state;
+ static struct page *ksu_fake_status_page __read_mostly = nullptr;
+ static int ksu_prepare_fake_status_page()
+ {
++	if (ksu_fake_status_page)
++		return 0;
++
+ 	struct page *real_page = ksu_selinux_kernel_status_page();
+ 	if (!real_page)
+ 		return -ENOMEM;
+@@ -458,7 +461,6 @@ static const struct ksu_feature_handler selinux_hide_handler = {
+ 
+ void __init ksu_selinux_hide_init()
+ {
+-	ksu_selinux_hide_alloc_hazptr_slot();
+ 
+ #ifdef CONFIG_KSU_SUSFS
+ 	// allow selinuxfs.c to lazily build the fake status page on first open
+diff --git a/kernel/feature/selinux_hide.h b/kernel/feature/selinux_hide.h
+index a43d579..e4d7039 100644
+--- a/kernel/feature/selinux_hide.h
++++ b/kernel/feature/selinux_hide.h
+@@ -21,82 +21,29 @@ void ksu_selinux_hide_exit();
+ 
+ static int sepol_expected_argc(u32 cmd);
+ 
+-// flex array
++// flex array protected by RCU + selinux_hide_list_mutex
+ struct ksu_hide_buf {
++	struct rcu_head rcu;
+ 	size_t len;
+ 	char data[];
+ } __attribute__((aligned(sizeof(size_t))));
+ 
+ // types
+ // :type1:\0:type2:\0:type3:\0
+-static struct ksu_hide_buf *ksu_hide_type_list __read_mostly = nullptr;
++static struct ksu_hide_buf __rcu *ksu_hide_type_list __read_mostly = nullptr;
+ 
+ // rules
+ // :src1:\0:tgt1:\0:src2:\0:tgt2:\0:src3:\0:tgt3:\0
+-static struct ksu_hide_buf *ksu_hide_rule_list __read_mostly = nullptr;
++static struct ksu_hide_buf __rcu *ksu_hide_rule_list __read_mostly = nullptr;
+ 
+ static DEFINE_MUTEX(selinux_hide_list_mutex);
+ 
+-static struct ksu_hide_buf *__percpu *ksu_selinux_hide_hazptr_slot __read_mostly = nullptr;
+-
+-static inline void ksu_selinux_hide_alloc_hazptr_slot(void)
++static inline bool ksu_hide_entry_matches(const char *entry, const char *name)
+ {
+-	ksu_selinux_hide_hazptr_slot = alloc_percpu(struct ksu_hide_buf *);
+-
+-	// asshole assert nofail.
+-	if (!ksu_selinux_hide_hazptr_slot) {
+-		__builtin_trap();
+-		__builtin_unreachable();
+-	}
++	size_t n = strlen(name);
+ 
+-	unsigned int cpu;
+-	for_each_possible_cpu(cpu) {
+-		struct ksu_hide_buf **slot = per_cpu_ptr(ksu_selinux_hide_hazptr_slot, cpu);
+-		pr_info("selinux_hide: hazptr_slot: 0x%lx cpu: %u \n", (uintptr_t)slot, cpu );
+-	}
+-}
+-
+-// NOTE: can ret null on uninitialized state
+-static inline struct ksu_hide_buf *ksu_selinux_hide_get_buf(struct ksu_hide_buf **g_buf)
+-{
+-	// reader has to pin its own slot
+-	preempt_disable();
+-	struct ksu_hide_buf **slot = this_cpu_ptr(ksu_selinux_hide_hazptr_slot);
+-	struct ksu_hide_buf *buf;
+-
+-check_buf:
+-	buf = __atomic_load_n(g_buf, __ATOMIC_ACQUIRE);
+-	__atomic_store_n(slot, buf, __ATOMIC_RELEASE);
+-
+-	if (buf != __atomic_load_n(g_buf, __ATOMIC_ACQUIRE))
+-		goto check_buf;
+-
+-	return buf;
+-}
+-
+-static inline void ksu_selinux_hide_put_buf(struct ksu_hide_buf **unused)
+-{
+-	struct ksu_hide_buf **slot = this_cpu_ptr(ksu_selinux_hide_hazptr_slot);
+-	__atomic_store_n(slot, NULL, __ATOMIC_RELEASE);
+-	
+-	preempt_enable();
+-}
+-
+-static inline void ksu_selinux_hide_hazptr_free(struct ksu_hide_buf *old_ptr)
+-{
+-	if (!old_ptr)
+-		return;
+-
+-	// acquire it on ALL cpus!
+-	// only free it once ALL slots say that their slot no longer contains old ptr
+-	unsigned int cpu;
+-	for_each_possible_cpu(cpu) {
+-		struct ksu_hide_buf **slot = per_cpu_ptr(ksu_selinux_hide_hazptr_slot, cpu);
+-		while (__atomic_load_n(slot, __ATOMIC_ACQUIRE) == old_ptr)
+-			cpu_relax();
+-	}
+-
+-	kfree(old_ptr);
++	return entry[0] == ':' && !memcmp(entry + 1, name, n) &&
++	       entry[n + 1] == ':' && entry[n + 2] == '\0';
+ }
+ 
+ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
+@@ -109,48 +56,48 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
+ 	int argc = sepol_expected_argc(cmd);
+ 
+ 	if (cmd == KSU_SEPOLICY_CMD_TYPE || cmd == KSU_SEPOLICY_CMD_TYPE_ATTR || cmd == KSU_SEPOLICY_CMD_TYPE_STATE || cmd == KSU_SEPOLICY_CMD_ATTR) {
+-		
+ 		const char *name = args[0];
+ 		size_t needed_len = strlen(name) + 3; // :type:\0
++		struct ksu_hide_buf *cur_list =
++			rcu_dereference_protected(ksu_hide_type_list,
++						  lockdep_is_held(&selinux_hide_list_mutex));
+ 
+-		if (!ksu_hide_type_list)
++		if (!cur_list)
+ 			goto skip_type_dup_check;
+ 
+-		// anti duplicate
++		// anti duplicate (exact length comparison, no 64-byte truncation)
+ 		size_t offset = 0;
+-		while (ksu_hide_type_list->len > offset) {
+-			const char *current_type = ksu_hide_type_list->data + offset;
+-
+-			char tmp_buf[64];
+-			snprintf(tmp_buf, sizeof(tmp_buf), ":%s:", name);
++		while (cur_list->len > offset) {
++			const char *current_type = cur_list->data + offset;
+ 
+-			if (!strcmp(current_type, tmp_buf))
++			if (ksu_hide_entry_matches(current_type, name))
+ 				return;
+ 
+ 			offset = offset + strlen(current_type) + 1;
+ 		}
+ 
+ 	skip_type_dup_check:;
+-		size_t old_len = (ksu_hide_type_list) ? ksu_hide_type_list->len : 0;
++		size_t old_len = cur_list ? cur_list->len : 0;
+ 		size_t new_total_len = old_len + needed_len;
+ 
+ 		struct ksu_hide_buf *new_ptr = kmalloc(sizeof(*new_ptr) + new_total_len, GFP_KERNEL | __GFP_NOFAIL);
+ 		new_ptr->len = new_total_len;
+ 
+-		if (ksu_hide_type_list && old_len > 0)
+-			memcpy(new_ptr->data, ksu_hide_type_list->data, old_len);
++		if (cur_list && old_len > 0)
++			memcpy(new_ptr->data, cur_list->data, old_len);
+ 
+ 		char *w_ptr = new_ptr->data + old_len;
+ 		sprintf(w_ptr, ":%s:", name);
+ 
+-		struct ksu_hide_buf *old_ptr = __atomic_exchange_n(&ksu_hide_type_list, new_ptr, __ATOMIC_ACQ_REL);
+-		ksu_selinux_hide_hazptr_free(old_ptr);
++		struct ksu_hide_buf *old_ptr =
++			rcu_replace_pointer(ksu_hide_type_list, new_ptr,
++					    lockdep_is_held(&selinux_hide_list_mutex));
++		if (old_ptr)
++			kfree_rcu(old_ptr, rcu);
+ 
+ 		pr_info("selinux_hide: tracking type: %s\n", w_ptr);
+ 
+-
+ 	} else if (argc >= 2) {
+-
+ 		if (!args[1])
+ 			return;
+ 
+@@ -160,38 +107,38 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
+ 		size_t src_needed = strlen(src) + 3; // :src:\0
+ 		size_t tgt_needed = strlen(tgt) + 3; // :tgt:\0
+ 		size_t needed_len = src_needed + tgt_needed;
++		struct ksu_hide_buf *cur_list =
++			rcu_dereference_protected(ksu_hide_rule_list,
++						  lockdep_is_held(&selinux_hide_list_mutex));
+ 
+-		if (!ksu_hide_rule_list)
++		if (!cur_list)
+ 			goto skip_rule_dup_check;
+ 
+-		// anti duplicate
++		// anti duplicate (exact length comparison, no 64-byte truncation)
+ 		size_t offset = 0;
+-		while (ksu_hide_rule_list->len > offset) {
+-			const char *src_chk = ksu_hide_rule_list->data + offset;
++		while (cur_list->len > offset) {
++			const char *src_chk = cur_list->data + offset;
+ 			size_t src_sz = strlen(src_chk) + 1; // for \0
+ 
+ 			const char *tgt_chk = src_chk + src_sz;
+ 			size_t tgt_sz = strlen(tgt_chk) + 1; // for \0
+ 
+-			char src_buf[64], tgt_buf[64];
+-			snprintf(src_buf, sizeof(src_buf), ":%s:", src);
+-			snprintf(tgt_buf, sizeof(tgt_buf), ":%s:", tgt);
+-
+-			if (!strcmp(src_chk, src_buf) && !strcmp(tgt_chk, tgt_buf))
++			if (ksu_hide_entry_matches(src_chk, src) &&
++			    ksu_hide_entry_matches(tgt_chk, tgt))
+ 				return;
+ 
+ 			offset = offset + src_sz + tgt_sz;
+ 		}
+ 
+ 	skip_rule_dup_check:;
+-		size_t old_len = (ksu_hide_rule_list) ? ksu_hide_rule_list->len : 0;
++		size_t old_len = cur_list ? cur_list->len : 0;
+ 		size_t new_total_len = old_len + needed_len;
+ 
+ 		struct ksu_hide_buf *new_ptr = kmalloc(sizeof(*new_ptr) + new_total_len, GFP_KERNEL | __GFP_NOFAIL);
+ 		new_ptr->len = new_total_len;
+ 
+-		if (ksu_hide_rule_list && old_len > 0)
+-			memcpy(new_ptr->data, ksu_hide_rule_list->data, old_len);
++		if (cur_list && old_len > 0)
++			memcpy(new_ptr->data, cur_list->data, old_len);
+ 
+ 		char *w_ptr_src = new_ptr->data + old_len;
+ 		sprintf(w_ptr_src, ":%s:", src);
+@@ -199,11 +146,13 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
+ 		char *w_ptr_tgt = w_ptr_src + strlen(w_ptr_src) + 1;
+ 		sprintf(w_ptr_tgt, ":%s:", tgt);
+ 
+-		struct ksu_hide_buf *old_ptr = __atomic_exchange_n(&ksu_hide_rule_list, new_ptr, __ATOMIC_ACQ_REL);
+-		ksu_selinux_hide_hazptr_free(old_ptr);
++		struct ksu_hide_buf *old_ptr =
++			rcu_replace_pointer(ksu_hide_rule_list, new_ptr,
++					    lockdep_is_held(&selinux_hide_list_mutex));
++		if (old_ptr)
++			kfree_rcu(old_ptr, rcu);
+ 
+ 		pr_info("selinux_hide: tracking rule: %s %s\n", w_ptr_src, w_ptr_tgt);
+-
+ 	}
+ 
+ 	return;
+@@ -211,49 +160,56 @@ static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
+ 
+ static bool ksu_should_destroy_context(char *str, size_t limit)
+ {
++	struct ksu_hide_buf *type_buf;
++	struct ksu_hide_buf *rule_buf;
++
+ 	if (!str)
+ 		return false;
+ 
+-{ // scope++
+-	struct ksu_hide_buf *type_buf __cleanup(ksu_selinux_hide_put_buf) = ksu_selinux_hide_get_buf(&ksu_hide_type_list);
+-	if (unlikely(!type_buf))
+-		goto check_rule;
++	rcu_read_lock();
++	type_buf = rcu_dereference(ksu_hide_type_list);
++	if (likely(type_buf)) {
++		size_t offset = 0;
+ 
+-	size_t offset = 0;
+-	while (type_buf->len > offset) {
+-		const char *current_entry = type_buf->data + offset;
++		while (type_buf->len > offset) {
++			const char *current_entry = type_buf->data + offset;
+ 
+-		if (strnstr(str, current_entry, limit))
+-			return true;
++			if (strnstr(str, current_entry, limit)) {
++				rcu_read_unlock();
++				return true;
++			}
+ 
+-		offset = offset + strlen(current_entry) + 1;
++			offset = offset + strlen(current_entry) + 1;
++		}
+ 	}
+-} // scope--
++	rcu_read_unlock();
+ 
+-check_rule:; // double strstr
+ 	const char *str2 = strnchr(str, limit, ' ');
+ 	if (!str2)
+ 		return false;
+ 
+-{ // scope++
+-	struct ksu_hide_buf *rule_buf __cleanup(ksu_selinux_hide_put_buf) = ksu_selinux_hide_get_buf(&ksu_hide_rule_list);
+-	if (unlikely(!rule_buf))
+-		return false;
+-	
+-	size_t offset = 0;
+-	while (rule_buf->len > offset) {
+-		const char *src_rule = rule_buf->data + offset;
+-		size_t src_sz = strlen(src_rule) + 1;
++	rcu_read_lock();
++	rule_buf = rcu_dereference(ksu_hide_rule_list);
++	if (likely(rule_buf)) {
++		size_t offset = 0;
++
++		while (rule_buf->len > offset) {
++			const char *src_rule = rule_buf->data + offset;
++			size_t src_sz = strlen(src_rule) + 1;
+ 
+-		const char *tgt_rule = src_rule + src_sz;
+-		size_t tgt_sz = strlen(tgt_rule) + 1;
++			const char *tgt_rule = src_rule + src_sz;
++			size_t tgt_sz = strlen(tgt_rule) + 1;
+ 
+-		if (strnstr(str, src_rule, str2 - str) && strnstr(str2, tgt_rule, limit - (str2 - str)))
+-			return true;
++			if (strnstr(str, src_rule, str2 - str) &&
++			    strnstr(str2, tgt_rule, limit - (str2 - str))) {
++				rcu_read_unlock();
++				return true;
++			}
+ 
+-		offset = offset + src_sz + tgt_sz;
++			offset = offset + src_sz + tgt_sz;
++		}
+ 	}
+-} // scope--
++	rcu_read_unlock();
+ 	return false;
+ }
+ 
+diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
+index 6ccf37a..49fe7f8 100644
+--- a/kernel/feature/sucompat.c
++++ b/kernel/feature/sucompat.c
+@@ -80,7 +80,7 @@ static int ksu_handle_execveat_init(struct filename *filename, struct user_arg_p
+ 	if (current->pid == 1)
+ 		return -EINVAL;
+ 
+-	if (!is_init(get_current_cred()))
++	if (!is_init(current_cred()))
+ 		return -EINVAL;
+ 
+ 	if (unlikely(!strcmp(filename->name, KSUD_PATH))) {
+@@ -147,7 +147,7 @@ int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
+ 	if (likely(!__ksu_is_allow_uid_for_current(current_uid().val)))
+ 		return -EINVAL;
+ 
+-	if (likely(memcmp(filename->name, su_path, sizeof(su_path))))
++	if (likely(strcmp(filename->name, su_path)))
+ 		return -EINVAL;
+ 
+ 	ret = escape_with_root_profile();
+@@ -182,12 +182,16 @@ int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, voi
+ 
+ int ksu_handle_faccessat(int *dfd, struct filename **filename_ptr, int *mode, int *__unused_flags)
+ {
+-	struct filename *filename = *filename_ptr;
++	struct filename *filename;
+ 
+-	if (unlikely(IS_ERR(filename) || filename->name == NULL))
++	if (unlikely(!filename_ptr))
++		return 0;
++
++	filename = *filename_ptr;
++	if (unlikely(IS_ERR_OR_NULL(filename) || filename->name == NULL))
+ 		return 0;
+ 
+-	if (likely(memcmp(filename->name, su_path, sizeof(su_path))))
++	if (likely(strcmp(filename->name, su_path)))
+ 		return 0;
+ 
+ 	pr_info("ksu_handle_faccessat: su->sh!\n");
+@@ -197,12 +201,16 @@ int ksu_handle_faccessat(int *dfd, struct filename **filename_ptr, int *mode, in
+ 
+ int ksu_handle_stat(int *dfd, struct filename **filename_ptr, int *flags)
+ {
+-	struct filename *filename = *filename_ptr;
++	struct filename *filename;
+ 
+-	if (unlikely(IS_ERR(filename) || filename->name == NULL))
++	if (unlikely(!filename_ptr))
++		return 0;
++
++	filename = *filename_ptr;
++	if (unlikely(IS_ERR_OR_NULL(filename) || filename->name == NULL))
+ 		return 0;
+ 
+-	if (likely(memcmp(filename->name, su_path, sizeof(su_path))))
++	if (likely(strcmp(filename->name, su_path)))
+ 		return 0;
+ 
+ 	pr_info("ksu_handle_stat: su->sh!\n");
 diff --git a/kernel/ksu.c b/kernel/ksu.c
 index 9292d37..c44c833 100644
 --- a/kernel/ksu.c
@@ -105,22 +614,60 @@ index 9292d37..c44c833 100644
  
  	// list_del(&THIS_MODULE->list);
  	kobject_del(&THIS_MODULE->mkobj.kobj); // tiann/KernelSU fefb02e
+diff --git a/kernel/manager/pkg_observer.c b/kernel/manager/pkg_observer.c
+index 72873a6..7c36ae9 100644
+--- a/kernel/manager/pkg_observer.c
++++ b/kernel/manager/pkg_observer.c
+@@ -110,10 +110,14 @@ static inline void ksu_rename_observer(struct dentry *old_dentry, struct dentry
+ 
+ 	pr_info("renameat: %s -> %s, /data/system d_inode: 0x%lx \n", old_dentry->d_iname, new_dentry->d_iname, system_dir_inode_ptr);
+ 	track_throne(false);
+-#if defined(CONFIG_KSU_SUSFS_SUS_PATH) 
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
++	// Renew the priority uid bitmap filter after packages.list changed
++	susfs_parse_priority_app_strings();
++#endif
++#if defined(CONFIG_KSU_SUSFS_SUS_PATH) && defined(CMD_SUSFS_SET_SUS_PATH_UID_FILTER)
+ 	// Renew the sus path uid bitmap filter after packages.list changed
+ 	susfs_parse_sus_path_app_strings();
+-#endif // CONFIG_KSU_SUSFS_SUS_PATH
++#endif // CONFIG_KSU_SUSFS_SUS_PATH && CMD_SUSFS_SET_SUS_PATH_UID_FILTER
+ 	return;
+ 
+ slow_path:
+diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
+index 8030971..f2b631c 100644
+--- a/kernel/policy/allowlist.c
++++ b/kernel/policy/allowlist.c
+@@ -479,7 +479,7 @@ void ksu_load_allow_list()
+ 	app_profile_size = version < KSU_APP_PROFILE_VER ? kAppProfileSizePreV4 : sizeof(struct app_profile);
+ 
+ 	while (true) {
+-		struct app_profile profile;
++		struct app_profile profile = {};
+ 
+ 		ret = kernel_read(fp, &profile, app_profile_size, &off);
+ 
 diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
-index 4c44cc8..e5cf81d 100644
+index 4c44cc8..ed2c51c 100644
 --- a/kernel/policy/app_profile.c
 +++ b/kernel/policy/app_profile.c
-@@ -58,17 +58,35 @@ static void setup_groups(struct root_profile *profile, struct cred *cred)
+@@ -58,17 +58,40 @@ static void setup_groups(struct root_profile *profile, struct cred *cred)
   */
  void disable_seccomp(void)
  {
 +#if defined(CONFIG_SECCOMP_FILTER)
-+	struct seccomp_filter *filter;
++	struct seccomp_filter *filter = NULL;
 +#endif
 +
-+	if (!current->seccomp.mode)
++	if (!READ_ONCE(current->seccomp.mode))
 +		return;
 +
  	spin_lock_irq(&current->sighand->siglock);
++	if (!current->seccomp.mode) {
++		spin_unlock_irq(&current->sighand->siglock);
++		return;
++	}
  
 -	current->seccomp.mode = 0;
 +#if defined(CONFIG_SECCOMP_FILTER)
@@ -141,8 +688,220 @@ index 4c44cc8..e5cf81d 100644
  	spin_unlock_irq(&current->sighand->siglock);
 +
 +#if defined(CONFIG_SECCOMP_FILTER)
-+	seccomp_release_detached_filter(filter);
++	if (filter)
++		seccomp_release_detached_filter(filter);
 +#endif
  }
  
  static int escape_to_root(bool is_forced)
+diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
+index edc0fd4..f0e7c10 100644
+--- a/kernel/runtime/ksud_integration.c
++++ b/kernel/runtime/ksud_integration.c
+@@ -116,6 +116,7 @@ static void load_module_rc_once(void)
+ 	if (loaded)
+ 		return;
+ 	loaded = true;
++	module_rc_len = 0;
+  
+ 	old_cred = override_creds(ksu_cred);
+ 
+@@ -135,6 +136,8 @@ static void load_module_rc_once(void)
+ 		pr_warn("module rc: skip empty module rc\n");
+ 		goto out_close_file;
+ 	}
++	if (fsize > MODULE_RC_MAX)
++		fsize = MODULE_RC_MAX;
+ 
+ 	module_rc_buf = kvmalloc(fsize, GFP_KERNEL);
+ 	if (!module_rc_buf) {
+@@ -241,6 +244,8 @@ append_ksu_rc:
+ 	}
+ 
+ append_module_rc:
++	if (!module_rc_buf)
++		module_rc_len = 0;
+ 	if (module_rc_pos < module_rc_len && (size_t)ret < count) {
+ 		append_count = module_rc_len - module_rc_pos;
+ 		if (append_count > count - ret)
+@@ -297,6 +302,8 @@ append_ksu_rc:
+ 	}
+ 
+ append_module_rc:
++	if (!module_rc_buf)
++		module_rc_len = 0;
+ 	if (module_rc_pos < module_rc_len) {
+ 		append_count = copy_to_iter(module_rc_buf + module_rc_pos, module_rc_len - module_rc_pos, to);
+ 		if (!append_count) {
+diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
+index d171463..3b13d88 100644
+--- a/kernel/selinux/sepolicy.c
++++ b/kernel/selinux/sepolicy.c
+@@ -482,13 +482,15 @@ static bool add_xperm_rule(struct policydb *db, const char *s, const char *t, co
+ 		}
+ 	}
+ 
+-	u16 low, high;
++	u16 low = 0, high = 0;
+ 
+ 	if (range) {
+ 		if (strchr(range, '-')) {
+-			sscanf(range, "%hx-%hx", &low, &high);
++			if (sscanf(range, "%hx-%hx", &low, &high) != 2)
++				return false;
+ 		} else {
+-			sscanf(range, "%hx", &low);
++			if (sscanf(range, "%hx", &low) != 1)
++				return false;
+ 			high = low;
+ 		}
+ 	} else {
+@@ -746,7 +748,7 @@ static bool __add_type(struct policydb *db, const char *type_name, bool attr)
+ 		return true;
+ 	}
+ 
+-	u32 value = ++db->p_types.nprim;
++	u32 value = db->p_types.nprim + 1;
+ 	type = (struct type_datum *)kzalloc(sizeof(struct type_datum),
+ 					    GFP_KERNEL);
+ 	if (!type) {
+@@ -761,11 +763,7 @@ static bool __add_type(struct policydb *db, const char *type_name, bool attr)
+ 	char *key = kstrdup(type_name, GFP_KERNEL);
+ 	if (!key) {
+ 		pr_err("add_type: alloc key failed.\n");
+-		return false;
+-	}
+-
+-	if (symtab_insert(&db->p_types, key, type)) {
+-		pr_err("add_type: insert symtab failed.\n");
++		kfree(type);
+ 		return false;
+ 	}
+ 
+@@ -777,8 +775,11 @@ static bool __add_type(struct policydb *db, const char *type_name, bool attr)
+ 
+ 	if (!new_type_attr_map_array) {
+ 		pr_err("add_type: alloc type_attr_map_array failed\n");
++		kfree(key);
++		kfree(type);
+ 		return false;
+ 	}
++	db->type_attr_map_array = new_type_attr_map_array;
+ 
+ 	struct type_datum **new_type_val_to_struct =
+ 		ksu_kvrealloc(db->type_val_to_struct,
+@@ -787,8 +788,11 @@ static bool __add_type(struct policydb *db, const char *type_name, bool attr)
+ 
+ 	if (!new_type_val_to_struct) {
+ 		pr_err("add_type: alloc type_val_to_struct failed\n");
++		kfree(key);
++		kfree(type);
+ 		return false;
+ 	}
++	db->type_val_to_struct = new_type_val_to_struct;
+ 
+ 	char **new_val_to_name_types =
+ 		ksu_kvrealloc(db->sym_val_to_name[SYM_TYPES],
+@@ -796,17 +800,23 @@ static bool __add_type(struct policydb *db, const char *type_name, bool attr)
+ 			    sizeof(char *) * (value - 1));
+ 	if (!new_val_to_name_types) {
+ 		pr_err("add_type: alloc val_to_name failed\n");
++		kfree(key);
++		kfree(type);
+ 		return false;
+ 	}
++	db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
++
++	if (symtab_insert(&db->p_types, key, type)) {
++		pr_err("add_type: insert symtab failed.\n");
++		kfree(key);
++		kfree(type);
++		return false;
++	}
++	db->p_types.nprim = value;
+ 
+-	db->type_attr_map_array = new_type_attr_map_array;
+ 	ebitmap_init(&db->type_attr_map_array[value - 1]);
+ 	ebitmap_set_bit(&db->type_attr_map_array[value - 1], value - 1, 1);
+-
+-	db->type_val_to_struct = new_type_val_to_struct;
+ 	db->type_val_to_struct[value - 1] = type;
+-
+-	db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
+ 	db->sym_val_to_name[SYM_TYPES][value - 1] = key;
+ 
+ 	int i;
+@@ -825,8 +835,11 @@ static bool __add_type(struct policydb *db, const char *type_name, bool attr)
+ 
+ 	if (!new_type_attr_map_array) {
+ 		pr_err("add_type: alloc type_attr_map_array failed\n");
++		kfree(key);
++		kfree(type);
+ 		return false;
+ 	}
++	db->type_attr_map_array = new_type_attr_map_array;
+ 
+ 	struct type_datum **new_type_val_to_struct =
+ 		ksu_kvrealloc(db->type_val_to_struct_array,
+@@ -835,8 +848,11 @@ static bool __add_type(struct policydb *db, const char *type_name, bool attr)
+ 
+ 	if (!new_type_val_to_struct) {
+ 		pr_err("add_type: alloc type_val_to_struct failed\n");
++		kfree(key);
++		kfree(type);
+ 		return false;
+ 	}
++	db->type_val_to_struct_array = new_type_val_to_struct;
+ 
+ 	char **new_val_to_name_types =
+ 		ksu_kvrealloc(db->sym_val_to_name[SYM_TYPES],
+@@ -844,17 +860,23 @@ static bool __add_type(struct policydb *db, const char *type_name, bool attr)
+ 			    sizeof(char *) * (value - 1));
+ 	if (!new_val_to_name_types) {
+ 		pr_err("add_type: alloc val_to_name failed\n");
++		kfree(key);
++		kfree(type);
+ 		return false;
+ 	}
++	db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
++
++	if (symtab_insert(&db->p_types, key, type)) {
++		pr_err("add_type: insert symtab failed.\n");
++		kfree(key);
++		kfree(type);
++		return false;
++	}
++	db->p_types.nprim = value;
+ 
+-	db->type_attr_map_array = new_type_attr_map_array;
+ 	ebitmap_init(&db->type_attr_map_array[value - 1]);
+ 	ebitmap_set_bit(&db->type_attr_map_array[value - 1], value - 1, 1);
+-
+-	db->type_val_to_struct_array = new_type_val_to_struct;
+ 	db->type_val_to_struct_array[value - 1] = type;
+-
+-	db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
+ 	db->sym_val_to_name[SYM_TYPES][value - 1] = key;
+ 
+ 	int i;
+diff --git a/kernel/sulog/event.c b/kernel/sulog/event.c
+index bfa08ed..5b87a2e 100644
+--- a/kernel/sulog/event.c
++++ b/kernel/sulog/event.c
+@@ -194,9 +194,13 @@ static struct ksu_sulog_pending_event *ksu_sulog_capture(__u16 event_type, const
+ 		if (!filename_len)
+ 			goto out_free_payload;
+ 	} else {
+-		filename_len = strscpy(filename_buf, kernel_filename, KSU_SULOG_MAX_FILENAME_LEN);
+-		if (!filename_len || filename_len < 0)
+-			goto out_free_payload;		
++		__u32 max_filename_len = min_t(__u32, remaining, KSU_SULOG_MAX_FILENAME_LEN);
++		ssize_t copied;
++
++		if (!max_filename_len)
++			goto out_free_payload;
++		copied = strscpy(filename_buf, kernel_filename, max_filename_len);
++		filename_len = copied < 0 ? max_filename_len : (__u32)copied + 1;
+ 	}
+ 
+ 	remaining -= filename_len;
