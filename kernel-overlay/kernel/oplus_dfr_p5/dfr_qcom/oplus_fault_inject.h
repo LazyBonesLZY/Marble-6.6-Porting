@@ -10,6 +10,7 @@ struct proc_tree_node {
 	struct list_head sublist;
 	struct proc_tree_node *parent;
 	int type;
+	bool is_test_node;
 	char *name;
 	struct proc_dir_entry *proc_node;
 };

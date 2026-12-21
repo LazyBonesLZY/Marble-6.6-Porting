@@ -6,6 +6,7 @@
  */
 #define pr_fmt(fmt) "oplus_subsys_sleepmon: " fmt
 
+#include <asm/barrier.h>
 #include <linux/err.h>
 #include <linux/math64.h>
 #include <linux/proc_fs.h>
@@ -136,26 +137,26 @@ static bool subsys_ensure_smem(struct subsys_desc *desc)
 	size_t lpr_sz = 0, mon_sz = 0;
 	void *lpr, *mon;
 
-	if (desc->ready)
+	if (smp_load_acquire(&desc->ready))
 		return true;
-	if (desc->unavailable)
+	if (READ_ONCE(desc->unavailable))
 		return false;
 
 	lpr = qcom_smem_get(desc->pid, LPRINFO_SMEM_ID, &lpr_sz);
 	if (IS_ERR_OR_NULL(lpr) || lpr_sz < sizeof(*desc->lpr)) {
-		desc->unavailable = true;
+		WRITE_ONCE(desc->unavailable, true);
 		return false;
 	}
 
 	mon = qcom_smem_get(desc->pid, SLEEPVOTERS_SMEM_ID, &mon_sz);
 	if (IS_ERR_OR_NULL(mon) || mon_sz < sizeof(*desc->mon)) {
-		desc->unavailable = true;
+		WRITE_ONCE(desc->unavailable, true);
 		return false;
 	}
 
-	desc->lpr = lpr;
-	desc->mon = mon;
-	desc->ready = true;
+	WRITE_ONCE(desc->lpr, lpr);
+	WRITE_ONCE(desc->mon, mon);
+	smp_store_release(&desc->ready, true);
 	return true;
 }
 
@@ -171,8 +172,8 @@ static int subsys_sleepmon_render(struct seq_file *seq, struct subsys_desc *desc
 		return 0;
 	}
 
-	lpr = desc->lpr;
-	mon = desc->mon;
+	lpr = READ_ONCE(desc->lpr);
+	mon = READ_ONCE(desc->mon);
 	num_lpr = min_t(u8, lpr->num_lpr, NUM_COMPONENT_MODES);
 	num_synth = min_t(u8, lpr->num_synth_modes, NUM_SYNTH_MODES);
 

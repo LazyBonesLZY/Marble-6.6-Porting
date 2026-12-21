@@ -31,6 +31,7 @@ static DEFINE_SPINLOCK(fmon_lock);
 static char *pfilter_buf;
 static char *pfilter_front;
 static char *pfilter_back;
+static bool pfilter_wildcard;
 static char *remove_buf;
 static size_t remove_len;
 static int g_unlink_switch;
@@ -53,7 +54,7 @@ static void cb_f2fs_unlink_enter(void *ignore, struct inode *dir,
 	char *path;
 	const char *fname;
 	unsigned long flags;
-	bool match;
+	bool match = false;
 
 	if (!READ_ONCE(g_unlink_switch) || !dentry)
 		return;
@@ -66,9 +67,21 @@ static void cb_f2fs_unlink_enter(void *ignore, struct inode *dir,
 	fname = fname ? fname + 1 : path;
 
 	spin_lock_irqsave(&fmon_lock, flags);
-	if (pfilter_front[0])
-		match = strstr(path, pfilter_front) && strstr(path, pfilter_back);
-	else
+	if (pfilter_wildcard) {
+		const char *p = path;
+
+		if (pfilter_front[0]) {
+			p = strstr(path, pfilter_front);
+			if (p)
+				p += strlen(pfilter_front);
+		}
+		if (p) {
+			if (pfilter_back[0])
+				match = strstr(p, pfilter_back) != NULL;
+			else
+				match = pfilter_front[0] != '\0';
+		}
+	} else
 		match = pfilter_buf[0] && strstr(path, pfilter_buf);
 
 	if (match) {
@@ -183,12 +196,17 @@ static ssize_t pfilter_write(struct file *file, const char __user *buf,
 	pfilter_front[0] = '\0';
 	pfilter_back[0] = '\0';
 	star = strchr(pfilter_buf, '*');
+	pfilter_wildcard = (star != NULL);
 	if (star) {
+		const char *after = star + 1;
 		size_t front_len = min_t(size_t, (size_t)(star - pfilter_buf),
 					 FMON_PART_SIZE - 1);
+
+		while (*after == '*')
+			after++;
 		memcpy(pfilter_front, pfilter_buf, front_len);
 		pfilter_front[front_len] = '\0';
-		strscpy(pfilter_back, star + 1, FMON_PART_SIZE);
+		strscpy(pfilter_back, after, FMON_PART_SIZE);
 	}
 	spin_unlock_irqrestore(&fmon_lock, flags);
 

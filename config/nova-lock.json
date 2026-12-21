@@ -17,7 +17,7 @@
     "revision": "d7351e7bafb92a4e4ada170c96311ddb7a9b1815",
     "version": "v2.4.0",
     "patch": "patches/nova/susfs-6.6.165-marble.patch",
-    "patch_sha256": "1dd2e6938c113cdc1b753f2e272b284d5c89ad4cd9525e10c0bd5640d926ee3a"
+    "patch_sha256": "351c0b946c552f708da8acbbc3e8ae79188a789b47556969ce3b8245c8da76bd"
   },
   "kernelpatch": {
     "url": "https://github.com/SukiSU-Nova/SukiSU_KernelPatch_patch.git",

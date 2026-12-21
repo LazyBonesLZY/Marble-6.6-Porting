@@ -1,4 +1,5 @@
 diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
+index 98c847c..30c4f28 100644
 --- a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
 +++ b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
 @@ -1,28 +1,37 @@
@@ -43,7 +44,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  
  #define OPLUS_UFS_SLOT_NS	(100ULL * NSEC_PER_MSEC)
  #define OPLUS_UFS_SLOTS		100
-@@ -55,6 +64,13 @@
+@@ -55,6 +64,13 @@ struct oplus_ufs_slot {
  static struct oplus_ufs_total totals[OPLUS_UFS_DIRS];
  static struct oplus_ufs_slot slots[OPLUS_UFS_SLOTS];
  static struct proc_dir_entry *storage_dir;
@@ -57,7 +58,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  
  static unsigned int oplus_ufs_band(u64 ns)
  {
-@@ -90,10 +106,6 @@
+@@ -90,10 +106,6 @@ static void oplus_ufs_record(enum oplus_ufs_rw dir, u32 bytes,
  	atomic64_inc(&total->count[band]);
  
  	raw_spin_lock_irqsave(&slot->lock, flags);
@@ -68,7 +69,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  	if (unit >= slot->unit) {
  		if (unit != slot->unit) {
  			memset(slot->io, 0, sizeof(slot->io));
-@@ -130,16 +142,11 @@
+@@ -130,16 +142,11 @@ static void oplus_ufs_complete(void *unused, struct ufs_hba *hba,
  	default:
  		return;
  	}
@@ -85,7 +86,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  static void oplus_ufs_snapshot(struct oplus_ufs_window *sum,
  			       unsigned int length, u64 now)
  {
-@@ -206,7 +213,6 @@
+@@ -206,7 +213,6 @@ static void oplus_ufs_show_window(struct seq_file *seq,
  	if (file->kind == OPLUS_UFS_WINDOW_READ) {
  		for (band = 0; band < OPLUS_UFS_WINDOW_BANDS; band++) {
  			seq_printf(seq, "%llu,", sum[OPLUS_UFS_READ].count[band]);
@@ -93,7 +94,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  			mb += sum[OPLUS_UFS_READ].bytes[band] >> 20;
  		}
  		seq_printf(seq, "%llu\n", mb);
-@@ -261,17 +267,25 @@
+@@ -261,17 +267,25 @@ static int oplus_ufs_add_files(struct proc_dir_entry *dir,
  	return 0;
  }
  
@@ -124,7 +125,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  #define OPLUS_BLOCK_BINS		5
  
  struct oplus_block_bin {
-@@ -279,13 +293,114 @@
+@@ -279,13 +293,114 @@ struct oplus_block_bin {
  	u64 bytes;
  };
  
@@ -239,7 +240,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  static unsigned int oplus_block_bin_index(u32 bytes)
  {
  	if (bytes >= SZ_512K)
-@@ -299,6 +414,15 @@
+@@ -299,6 +414,15 @@ static unsigned int oplus_block_bin_index(u32 bytes)
  	return 0;
  }
  
@@ -255,7 +256,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  static void oplus_block_complete(void *unused, struct request *rq,
  				 blk_status_t status, unsigned int nr_bytes)
  {
-@@ -306,7 +430,9 @@
+@@ -306,7 +430,9 @@ static void oplus_block_complete(void *unused, struct request *rq,
  	struct oplus_block_bin *bin;
  	enum oplus_block_dir dir;
  	unsigned long flags;
@@ -265,7 +266,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  
  	if (status != BLK_STS_OK || !nr_bytes)
  		return;
-@@ -323,11 +449,32 @@
+@@ -323,11 +449,32 @@ static void oplus_block_complete(void *unused, struct request *rq,
  	}
  
  	size = blk_rq_bytes(rq);
@@ -298,7 +299,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  	raw_spin_unlock_irqrestore(&sample->lock, flags);
  	put_cpu_ptr(&block_samples);
  }
-@@ -336,64 +483,140 @@
+@@ -336,64 +483,140 @@ enum oplus_block_report {
  	OPLUS_BLOCK_COUNT,
  	OPLUS_BLOCK_AVG_SIZE,
  	OPLUS_BLOCK_SIZE_DIST,
@@ -367,12 +368,11 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
 -	/* A CPU that went offline still contributes its earlier completions. */
 -	for_each_possible_cpu(cpu) {
 -		struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
--
--		raw_spin_lock_irqsave(&sample->lock, flags);
 +	if (file->report <= OPLUS_BLOCK_SIZE_DIST) {
 +		struct oplus_block_bin sum[OPLUS_BLOCK_BINS] = {};
 +		u64 count = 0, bytes = 0;
-+
+ 
+-		raw_spin_lock_irqsave(&sample->lock, flags);
 +		for_each_possible_cpu(cpu) {
 +			struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
 +
@@ -466,7 +466,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  	return 0;
  }
  
-@@ -408,6 +631,490 @@
+@@ -408,6 +631,496 @@ static int oplus_block_add_files(struct proc_dir_entry *dir)
  	return 0;
  }
  
@@ -515,7 +515,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
 +		f2fs_sb_states[free_idx].dev = dev;
 +		return &f2fs_sb_states[free_idx];
 +	}
-+	return &f2fs_sb_states[0];
++	return NULL;
 +}
 +
 +static void cb_f2fs_gc_begin(void *unused, struct super_block *sb, int gc_type,
@@ -538,9 +538,11 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
 +
 +	spin_lock_irqsave(&f2fs_state_lock, flags);
 +	st = f2fs_slot_locked(sb->s_dev);
-+	st->gc_active = true;
-+	st->gc_is_fg = is_fg;
-+	st->gc_start_ns = ktime_get_ns();
++	if (st) {
++		st->gc_active = true;
++		st->gc_is_fg = is_fg;
++		st->gc_start_ns = ktime_get_ns();
++	}
 +	spin_unlock_irqrestore(&f2fs_state_lock, flags);
 +}
 +
@@ -560,7 +562,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
 +		return;
 +	spin_lock_irqsave(&f2fs_state_lock, flags);
 +	st = f2fs_slot_locked(sb->s_dev);
-+	if (st->gc_active) {
++	if (st && st->gc_active) {
 +		was_active = true;
 +		is_fg = st->gc_is_fg;
 +		start_ns = st->gc_start_ns;
@@ -598,8 +600,10 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
 +	if (strcmp(msg, "start block_ops") == 0) {
 +		spin_lock_irqsave(&f2fs_state_lock, flags);
 +		st = f2fs_slot_locked(sb->s_dev);
-+		st->cp_active = true;
-+		st->cp_start_ns = ktime_get_ns();
++		if (st) {
++			st->cp_active = true;
++			st->cp_start_ns = ktime_get_ns();
++		}
 +		spin_unlock_irqrestore(&f2fs_state_lock, flags);
 +		return;
 +	}
@@ -614,14 +618,16 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
 +
 +		spin_lock_irqsave(&f2fs_state_lock, flags);
 +		st = f2fs_slot_locked(sb->s_dev);
-+		if (st->cp_active) {
-+			active = true;
-+			start_ns = st->cp_start_ns;
-+			st->cp_active = false;
++		if (st) {
++			if (st->cp_active) {
++				active = true;
++				start_ns = st->cp_start_ns;
++				st->cp_active = false;
++			}
++			if (cur_ipu >= st->last_ipu)
++				ipu_delta = cur_ipu - st->last_ipu;
++			st->last_ipu = cur_ipu;
 +		}
-+		if (cur_ipu >= st->last_ipu)
-+			ipu_delta = cur_ipu - st->last_ipu;
-+		st->last_ipu = cur_ipu;
 +		spin_unlock_irqrestore(&f2fs_state_lock, flags);
 +
 +		if (ipu_delta)
@@ -957,7 +963,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  static int __init oplus_ufs_init(void)
  {
  	struct proc_dir_entry *metrics, *forever;
-@@ -422,9 +1129,15 @@
+@@ -422,9 +1135,15 @@ static int __init oplus_ufs_init(void)
  	ret = register_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
  	if (ret)
  		return ret;
@@ -974,7 +980,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  
  	storage_dir = proc_mkdir("oplus_storage", NULL);
  	ret = -ENOMEM;
-@@ -438,13 +1151,22 @@
+@@ -438,13 +1157,22 @@ static int __init oplus_ufs_init(void)
  		goto err_proc;
  	if (oplus_ufs_add_files(forever, forever_files, ARRAY_SIZE(forever_files)) ||
  	    oplus_ufs_add_files(metrics, window_files, ARRAY_SIZE(window_files)) ||
@@ -998,7 +1004,7 @@ diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/
  err_ufs:
  	unregister_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
  	tracepoint_synchronize_unregister();
-@@ -453,13 +1175,18 @@
+@@ -453,13 +1181,18 @@ err_ufs:
  
  static void __exit oplus_ufs_exit(void)
  {
@@ -1071,7 +1077,7 @@ index e77966b..467dc79 100644
  obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
 +obj-y += oplus_mm/
 diff --git a/mm/oplus_reclaim.c b/mm/oplus_reclaim.c
-index 7d53b87..d897cff 100644
+index c234ddf..880d91b 100644
 --- a/mm/oplus_reclaim.c
 +++ b/mm/oplus_reclaim.c
 @@ -3,11 +3,14 @@
@@ -1089,7 +1095,7 @@ index 7d53b87..d897cff 100644
  #include <linux/sched/cputime.h>
  #include <linux/sched/signal.h>
  #include <linux/sched/task.h>
-@@ -432,6 +435,71 @@ static const struct proc_ops control_ops = {
+@@ -432,6 +435,73 @@ static const struct proc_ops control_ops = {
  	.proc_write = control_write,
  };
  
@@ -1133,11 +1139,12 @@ index 7d53b87..d897cff 100644
 +	const struct marble_osvelte_gpu_ops *ops;
 +	u64 bytes = 0;
 +
-+	rcu_read_lock();
-+	ops = rcu_dereference(osvelte_gpu_ops);
++	mutex_lock(&osvelte_gpu_lock);
++	ops = rcu_dereference_protected(osvelte_gpu_ops,
++					lockdep_is_held(&osvelte_gpu_lock));
 +	if (ops && ops->get_pid_bytes)
 +		bytes = ops->get_pid_bytes(pid);
-+	rcu_read_unlock();
++	mutex_unlock(&osvelte_gpu_lock);
 +	return bytes;
 +}
 +EXPORT_SYMBOL_GPL(marble_osvelte_gpu_pid_bytes);
@@ -1147,13 +1154,14 @@ index 7d53b87..d897cff 100644
 +	const struct marble_osvelte_gpu_ops *ops;
 +	int ret = 0;
 +
-+	rcu_read_lock();
-+	ops = rcu_dereference(osvelte_gpu_ops);
++	mutex_lock(&osvelte_gpu_lock);
++	ops = rcu_dereference_protected(osvelte_gpu_ops,
++					lockdep_is_held(&osvelte_gpu_lock));
 +	if (ops && ops->show_procinfo)
 +		ret = ops->show_procinfo(m);
 +	else
 +		seq_puts(m, "kgsl not registered\n");
-+	rcu_read_unlock();
++	mutex_unlock(&osvelte_gpu_lock);
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(marble_osvelte_gpu_show);
@@ -1161,7 +1169,7 @@ index 7d53b87..d897cff 100644
  static int __init oplus_reclaim_init(void)
  {
  	struct proc_dir_entry *dir = proc_mkdir("oplus_mem", NULL);
-@@ -447,6 +515,7 @@ static int __init oplus_reclaim_init(void)
+@@ -447,6 +517,7 @@ static int __init oplus_reclaim_init(void)
  			return -ENOMEM;
  		}
  	}

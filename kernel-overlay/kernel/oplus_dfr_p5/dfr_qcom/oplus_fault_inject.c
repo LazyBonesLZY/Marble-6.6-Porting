@@ -137,14 +137,16 @@ static struct proc_tree_node *create_child_locked(struct proc_tree_node *parent,
 }
 
 static void detach_children_locked(struct proc_tree_node *node,
-				   struct list_head *dead)
+				   struct list_head *dead, bool test_only)
 {
 	struct proc_tree_node *pnode;
 	struct proc_tree_node *safe;
 
 	list_for_each_entry_safe(pnode, safe, &node->sublist, entry) {
+		detach_children_locked(pnode, dead, test_only);
+		if (test_only && (!pnode->is_test_node || !list_empty(&pnode->sublist)))
+			continue;
 		list_del_init(&pnode->entry);
-		detach_children_locked(pnode, dead);
 		if (dynamic_node_count > 0)
 			dynamic_node_count--;
 		list_add_tail(&pnode->entry, dead);
@@ -169,14 +171,18 @@ static void free_detached_nodes(struct list_head *dead)
 
 static struct proc_tree_node *create_proc_path_locked(const char *name,
 						      const struct proc_ops *ops,
-						      void *data)
+						      void *data,
+						      bool is_test)
 {
 	char path[MAX_INJECT_PATH + 1];
 	char *ptr;
 	char *token;
+	struct proc_tree_node *created[MAX_INJECT_DEPTH];
 	struct proc_tree_node *parent = &root_proc_node;
 	struct proc_tree_node *node = NULL;
+	int created_cnt = 0;
 	int depth = 0;
+	int err = -EINVAL;
 
 	if (!root_proc_node.proc_node || !ops)
 		return ERR_PTR(-EINVAL);
@@ -185,30 +191,53 @@ static struct proc_tree_node *create_proc_path_locked(const char *name,
 	ptr = path;
 
 	while ((token = strsep(&ptr, "/")) != NULL) {
-		if (!token[0])
-			return ERR_PTR(-EINVAL);
-		if (++depth > MAX_INJECT_DEPTH)
-			return ERR_PTR(-EINVAL);
+		bool existed;
+		int want_type = (ptr && *ptr) ? PROC_INJECT_DIR : PROC_INJECT_FILE;
 
-		if (ptr && *ptr) {
-			node = create_child_locked(parent, token,
-						   PROC_INJECT_DIR, NULL, NULL);
-			if (IS_ERR(node))
-				return node;
-			if (node->type != PROC_INJECT_DIR)
-				return ERR_PTR(-ENOTDIR);
-			parent = node;
-		} else {
-			node = create_child_locked(parent, token,
-						   PROC_INJECT_FILE, ops, data);
-			if (IS_ERR(node))
-				return node;
-			if (node->type != PROC_INJECT_FILE)
-				return ERR_PTR(-EISDIR);
+		if (!token[0] || ++depth > MAX_INJECT_DEPTH) {
+			err = -EINVAL;
+			goto err_unwind;
 		}
+		existed = find_child_locked(parent, token) != NULL;
+		node = create_child_locked(parent, token, want_type,
+					   want_type == PROC_INJECT_FILE ? ops : NULL,
+					   want_type == PROC_INJECT_FILE ? data : NULL);
+		if (IS_ERR(node)) {
+			err = PTR_ERR(node);
+			goto err_unwind;
+		}
+		if (node->type != want_type) {
+			err = (want_type == PROC_INJECT_DIR) ? -ENOTDIR : -EISDIR;
+			goto err_unwind;
+		}
+		if (!existed) {
+			node->is_test_node = is_test;
+			created[created_cnt++] = node;
+		} else if (!is_test) {
+			node->is_test_node = false;
+		}
+		parent = node;
 	}
 
-	return node ? node : ERR_PTR(-EINVAL);
+	if (!node)
+		goto err_unwind;
+	return node;
+
+err_unwind:
+	while (created_cnt > 0) {
+		struct proc_tree_node *victim = created[--created_cnt];
+
+		if (list_empty(&victim->sublist)) {
+			list_del_init(&victim->entry);
+			if (dynamic_node_count > 0)
+				dynamic_node_count--;
+			if (victim->proc_node)
+				proc_remove(victim->proc_node);
+			kfree(victim->name);
+			kfree(victim);
+		}
+	}
+	return ERR_PTR(err);
 }
 
 struct proc_tree_node *oplus_proc_inject_init(const char *name,
@@ -229,7 +258,7 @@ struct proc_tree_node *oplus_proc_inject_init(const char *name,
 		return NULL;
 	}
 
-	node = create_proc_path_locked(name, ops, data);
+	node = create_proc_path_locked(name, ops, data, false);
 	mutex_unlock(&inject_tree_lock);
 
 	if (IS_ERR(node)) {
@@ -250,7 +279,7 @@ void oplus_proc_inject_exit(struct proc_tree_node *node)
 		return;
 
 	mutex_lock(&inject_tree_lock);
-	detach_children_locked(node, &dead);
+	detach_children_locked(node, &dead, false);
 	if (node != &root_proc_node) {
 		list_del_init(&node->entry);
 		if (dynamic_node_count > 0)
@@ -386,7 +415,7 @@ static ssize_t oplus_fault_test_write(struct file *file, const char __user *buf,
 			mutex_unlock(&inject_tree_lock);
 			return -ENODEV;
 		}
-		detach_children_locked(&root_proc_node, &dead);
+		detach_children_locked(&root_proc_node, &dead, true);
 		mutex_unlock(&inject_tree_lock);
 		free_detached_nodes(&dead);
 		return count;
@@ -404,7 +433,7 @@ static ssize_t oplus_fault_test_write(struct file *file, const char __user *buf,
 		mutex_unlock(&inject_tree_lock);
 		return -EPERM;
 	}
-	node = create_proc_path_locked(trimmed, &oplus_fault_test_node_ops, NULL);
+	node = create_proc_path_locked(trimmed, &oplus_fault_test_node_ops, NULL, true);
 	mutex_unlock(&inject_tree_lock);
 
 	if (IS_ERR(node))
@@ -485,7 +514,7 @@ static void __exit oplus_inject_proc_exit(void)
 		LIST_HEAD(dead);
 
 		mutex_lock(&inject_tree_lock);
-		detach_children_locked(&root_proc_node, &dead);
+		detach_children_locked(&root_proc_node, &dead, false);
 		mutex_unlock(&inject_tree_lock);
 		free_detached_nodes(&dead);
 	}

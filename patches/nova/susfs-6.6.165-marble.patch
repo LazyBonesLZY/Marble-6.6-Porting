@@ -193,7 +193,7 @@ index a8ea6be87..b3e75cf1b 100644
  	free_bprm(bprm);
  
 diff --git a/fs/namei.c b/fs/namei.c
-index f4bc7a8..2614f40 100644
+index f4bc7a8..7453af5 100644
 --- a/fs/namei.c
 +++ b/fs/namei.c
 @@ -41,10 +41,21 @@
@@ -283,7 +283,7 @@ index f4bc7a8..2614f40 100644
  
  	/*
  	 * Rename seqlock is not required here because in the off chance
-@@ -1640,6 +1681,17 @@ static struct dentry *lookup_fast(struct nameidata *nd)
+@@ -1640,6 +1681,15 @@ static struct dentry *lookup_fast(struct nameidata *nd)
  	 */
  	if (nd->flags & LOOKUP_RCU) {
  		dentry = __d_lookup_rcu(parent, &nd->last, &nd->next_seq);
@@ -291,9 +291,7 @@ index f4bc7a8..2614f40 100644
 +		if (is_nd_state_lookup_last_and_open_last && dentry && !IS_ERR(dentry)) {
 +			struct inode *sus_inode = d_inode_rcu(dentry);
 +			if (sus_inode && susfs_is_inode_sus_path(sus_inode)) {
-+				if (d_in_lookup(dentry))
-+					d_lookup_done(dentry);
-+				// no dput() here, __d_lookup_rcu() does not take the dentry->d_lockref.count
++				// no dput()/d_lookup_done() here: __d_lookup_rcu() holds no ref or d_lock
 +				dentry = NULL;
 +			}
 +		}
@@ -301,7 +299,7 @@ index f4bc7a8..2614f40 100644
  		if (unlikely(!dentry)) {
  			if (!try_to_unlazy(nd))
  				return ERR_PTR(-ECHILD);
-@@ -1663,6 +1715,16 @@ static struct dentry *lookup_fast(struct nameidata *nd)
+@@ -1663,6 +1713,16 @@ static struct dentry *lookup_fast(struct nameidata *nd)
  			status = d_revalidate(dentry, nd->flags);
  	} else {
  		dentry = __d_lookup(parent, &nd->last);
@@ -318,7 +316,7 @@ index f4bc7a8..2614f40 100644
  		if (unlikely(!dentry))
  			return NULL;
  		status = d_revalidate(dentry, nd->flags);
-@@ -1684,12 +1746,19 @@ static struct dentry *__lookup_slow(const struct qstr *name,
+@@ -1684,12 +1744,19 @@ static struct dentry *__lookup_slow(const struct qstr *name,
  	struct dentry *dentry, *old;
  	struct inode *inode = dir->d_inode;
  	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(wq);
@@ -338,7 +336,7 @@ index f4bc7a8..2614f40 100644
  	if (IS_ERR(dentry))
  		return dentry;
  	if (unlikely(!d_in_lookup(dentry))) {
-@@ -1698,6 +1767,12 @@ again:
+@@ -1698,6 +1765,12 @@ again:
  			if (!error) {
  				d_invalidate(dentry);
  				dput(dentry);
@@ -351,7 +349,7 @@ index f4bc7a8..2614f40 100644
  				goto again;
  			}
  			dput(dentry);
-@@ -1711,6 +1786,19 @@ again:
+@@ -1711,6 +1784,19 @@ again:
  			dentry = old;
  		}
  	}
@@ -371,7 +369,7 @@ index f4bc7a8..2614f40 100644
  	return dentry;
  }
  
-@@ -2012,6 +2100,11 @@ static const char *walk_component(struct nameidata *nd, int flags)
+@@ -2012,6 +2098,11 @@ static const char *walk_component(struct nameidata *nd, int flags)
  	if (IS_ERR(dentry))
  		return ERR_CAST(dentry);
  	if (unlikely(!dentry)) {
@@ -383,7 +381,7 @@ index f4bc7a8..2614f40 100644
  		dentry = lookup_slow(&nd->last, nd->path.dentry, nd->flags);
  		if (IS_ERR(dentry))
  			return ERR_CAST(dentry);
-@@ -2279,6 +2372,15 @@ static int link_path_walk(const char *name, struct nameidata *nd)
+@@ -2279,6 +2370,15 @@ static int link_path_walk(const char *name, struct nameidata *nd)
  		const char *link;
  		u64 hash_len;
  		int type;
@@ -399,7 +397,7 @@ index f4bc7a8..2614f40 100644
  
  		idmap = mnt_idmap(nd->path.mnt);
  		err = may_lookup(idmap, nd);
-@@ -2468,6 +2570,9 @@ static inline const char *lookup_last(struct nameidata *nd)
+@@ -2468,6 +2568,9 @@ static inline const char *lookup_last(struct nameidata *nd)
  {
  	if (nd->last_type == LAST_NORM && nd->last.name[nd->last.len])
  		nd->flags |= LOOKUP_FOLLOW | LOOKUP_DIRECTORY;
@@ -409,7 +407,7 @@ index f4bc7a8..2614f40 100644
  
  	return walk_component(nd, WALK_TRAILING);
  }
-@@ -3465,15 +3570,41 @@ static struct dentry *lookup_open(struct nameidata *nd, struct file *file,
+@@ -3465,15 +3568,41 @@ static struct dentry *lookup_open(struct nameidata *nd, struct file *file,
  	int error, create_error = 0;
  	umode_t mode = op->mode;
  	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(wq);
@@ -451,7 +449,7 @@ index f4bc7a8..2614f40 100644
  			if (IS_ERR(dentry))
  				return dentry;
  		}
-@@ -3572,6 +3703,9 @@ static const char *open_last_lookups(struct nameidata *nd,
+@@ -3572,6 +3701,9 @@ static const char *open_last_lookups(struct nameidata *nd,
  	bool got_write = false;
  	struct dentry *dentry;
  	const char *res;
@@ -461,7 +459,7 @@ index f4bc7a8..2614f40 100644
  
  	nd->flags |= op->intent;
  
-@@ -3802,9 +3936,32 @@ static int do_tmpfile(struct nameidata *nd, unsigned flags,
+@@ -3802,9 +3934,32 @@ static int do_tmpfile(struct nameidata *nd, unsigned flags,
  		const struct open_flags *op,
  		struct file *file)
  {
@@ -494,7 +492,7 @@ index f4bc7a8..2614f40 100644
  	if (unlikely(error))
  		return error;
  	error = mnt_want_write(path.mnt);
-@@ -3818,24 +3975,61 @@ out2:
+@@ -3818,24 +3973,61 @@ out2:
  	mnt_drop_write(path.mnt);
  out:
  	path_put(&path);
@@ -556,7 +554,7 @@ index f4bc7a8..2614f40 100644
  	struct file *file;
  	int error;
  
-@@ -3852,10 +4046,33 @@ static struct file *path_openat(struct nameidata *nd,
+@@ -3852,10 +4044,33 @@ static struct file *path_openat(struct nameidata *nd,
  		while (!(error = link_path_walk(s, nd)) &&
  		       (s = open_last_lookups(nd, file, op)) != NULL)
  			;
@@ -590,7 +588,7 @@ index f4bc7a8..2614f40 100644
  	if (likely(!error)) {
  		if (likely(file->f_mode & FMODE_OPENED))
  			return file;
-@@ -5164,6 +5381,11 @@ out:
+@@ -5164,6 +5379,11 @@ out:
   *
   * Does not call security hook.
   */
@@ -602,7 +600,7 @@ index f4bc7a8..2614f40 100644
  int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  {
  	struct inode *inode = d_inode(dentry);
-@@ -5173,7 +5395,18 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
+@@ -5173,7 +5393,18 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  
  	if (unlikely(!(inode->i_opflags & IOP_DEFAULT_READLINK))) {
  		if (unlikely(inode->i_op->readlink))
@@ -621,7 +619,7 @@ index f4bc7a8..2614f40 100644
  
  		if (!d_is_symlink(dentry))
  			return -EINVAL;
-@@ -5189,6 +5422,15 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
+@@ -5189,6 +5420,15 @@ int vfs_readlink(struct dentry *dentry, char __user *buffer, int buflen)
  		if (IS_ERR(link))
  			return PTR_ERR(link);
  	}
@@ -1894,7 +1892,7 @@ index c8c46e2..45ed8dc 100644
  	if (error >= 0)
  		error = buf.error;
 diff --git a/fs/stat.c b/fs/stat.c
-index 69402e9..d4e989d 100644
+index 69402e9..b21b696 100644
 --- a/fs/stat.c
 +++ b/fs/stat.c
 @@ -20,12 +20,27 @@
@@ -1978,10 +1976,14 @@ index 69402e9..d4e989d 100644
  
  	generic_fillattr(idmap, request_mask, inode, stat);
  	return 0;
-@@ -200,6 +257,10 @@ int vfs_fstat(int fd, struct kstat *stat)
+@@ -200,6 +257,14 @@ int vfs_fstat(int fd, struct kstat *stat)
  	if (!f.file)
  		return -EBADF;
  	error = vfs_getattr(&f.file->f_path, stat, STATX_BASIC_STATS, 0);
++#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
++	if (!error)
++		stat->result_mask &= ~(STATX_SUS_KSTAT_FUSE | STATX_SUS_KSTAT);
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 +#ifdef CONFIG_KSU_SUSFS
 +	if (static_branch_unlikely(&ksu_is_init_rc_hook_enabled))
 +		ksu_handle_vfs_fstat(fd, &stat->size);
@@ -1989,7 +1991,7 @@ index 69402e9..d4e989d 100644
  	fdput(f);
  	return error;
  }
-@@ -240,6 +301,18 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
+@@ -240,6 +305,18 @@ static int vfs_statx(int dfd, struct filename *filename, int flags,
  	unsigned int lookup_flags = getname_statx_lookup_flags(flags);
  	int error;
  
@@ -2008,7 +2010,7 @@ index 69402e9..d4e989d 100644
  	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |
  		      AT_STATX_SYNC_TYPE))
  		return -EINVAL;
-@@ -253,7 +326,16 @@ retry:
+@@ -253,7 +330,16 @@ retry:
  	if (error)
  		goto out_path;
  
@@ -2184,11 +2186,12 @@ index 22686f4c7..761c62db1 100644
  	 * Always return at least 1 from get_anon_bdev.
 diff --git a/fs/susfs.c b/fs/susfs.c
 new file mode 100644
-index 0000000..1068ed6
+index 0000000..f627b00
 --- /dev/null
 +++ b/fs/susfs.c
-@@ -0,0 +1,2604 @@
+@@ -0,0 +1,2608 @@
 +#include <linux/version.h>
++#include <linux/atomic.h>
 +#include <linux/cred.h>
 +#include <linux/fs.h>
 +#include <linux/slab.h>
@@ -3625,12 +3628,14 @@ index 0000000..1068ed6
 +		goto out_copy_to_user;
 +	}
 +
-+	if (!fake_cmdline_or_bootconfig) {
-+		fake_cmdline_or_bootconfig = (char *)kzalloc(SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE, GFP_KERNEL);
-+		if (!fake_cmdline_or_bootconfig) {
++	if (!READ_ONCE(fake_cmdline_or_bootconfig)) {
++		char *buf = (char *)kzalloc(SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE, GFP_KERNEL);
++		if (!buf) {
 +			info->err = -ENOMEM;
 +			goto out_copy_to_user;
 +		}
++		if (cmpxchg(&fake_cmdline_or_bootconfig, NULL, buf) != NULL)
++			kfree(buf);
 +	}
 +
 +	write_seqlock(&susfs_fake_cmdline_or_bootconfig_seqlock);
@@ -3929,12 +3934,13 @@ index 0000000..1068ed6
 +		{
 +			SUSFS_LOGI("spoof path '%s' to '%s'\n",
 +					entry->info.target_pathname, entry->info.redirected_pathname);
-+			if (strlen(entry->info.redirected_pathname) >= buflen) {
++			if (buflen <= 0 || strlen(entry->info.redirected_pathname) >= (size_t)buflen) {
 +				SUSFS_LOGE("buflen not big enough\n");
 +				srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
-+				return -ENAMETOOLONG;
++				return buflen <= 0 ? -EINVAL : -ENAMETOOLONG;
 +			}
-+			strscpy(tmp_buf, entry->info.redirected_pathname, SUSFS_MAX_LEN_PATHNAME - 1);
++			strscpy(tmp_buf, entry->info.redirected_pathname,
++				min_t(size_t, (size_t)buflen, SUSFS_MAX_LEN_PATHNAME));
 +			srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
 +			return 0;
 +		}

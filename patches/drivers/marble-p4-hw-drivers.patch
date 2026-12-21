@@ -715,7 +715,7 @@ index dd4d415..ae3b22b 100644
  		kobject_put(kobj);
  	}
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
-index 700134c..25e0539 100644
+index 700134c..6faef9b 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
 @@ -417,11 +417,28 @@ static void goodix_devinfo_init(struct goodix_ts_core *cd)
@@ -806,7 +806,7 @@ index 700134c..25e0539 100644
  	mutex_unlock(&cd->game.lock);
  	return simple_read_from_buffer(buf, count, pos, line, len);
  }
-@@ -677,6 +720,305 @@ static const struct proc_ops goodix_fp_ops = {
+@@ -677,6 +720,311 @@ static const struct proc_ops goodix_fp_ops = {
  	.proc_lseek = default_llseek,
  };
  
@@ -839,14 +839,20 @@ index 700134c..25e0539 100644
 +static int goodix_game_apply_field(struct goodix_ts_core *cd,
 +				   int *field, int new_val)
 +{
-+	int prev, ret;
++	int prev, ret = 0;
 +
 +	mutex_lock(&cd->game.lock);
++	if (!cd->game.dir || cd->init_stage != CORE_INIT_STAGE2) {
++		mutex_unlock(&cd->game.lock);
++		return -ENODEV;
++	}
 +	prev = *field;
 +	*field = new_val;
-+	ret = goodix_game_apply(cd, cd->game.level, cd->game.direction);
-+	if (ret)
-+		*field = prev;
++	if (cd->game.level) {
++		ret = goodix_game_apply(cd, cd->game.level, cd->game.direction);
++		if (ret)
++			*field = prev;
++	}
 +	mutex_unlock(&cd->game.lock);
 +	return ret;
 +}
@@ -1112,7 +1118,7 @@ index 700134c..25e0539 100644
  static void goodix_game_init(struct goodix_ts_core *cd)
  {
  	struct device_node *np = cd->bus->dev->of_node;
-@@ -706,24 +1048,51 @@ static void goodix_game_init(struct goodix_ts_core *cd)
+@@ -706,24 +1054,51 @@ static void goodix_game_init(struct goodix_ts_core *cd)
  	     strcmp(b->cfg_bin_name, "goodix_cfg_group_TM_Second.bin")))
  		return;
  
@@ -1177,7 +1183,7 @@ index 700134c..25e0539 100644
  	}
  	mutex_lock(&cd->game.lock);
  	cd->game.dir = dir;
-@@ -738,6 +1107,7 @@ static void goodix_game_exit(struct goodix_ts_core *cd)
+@@ -738,6 +1113,7 @@ static void goodix_game_exit(struct goodix_ts_core *cd)
  	dir = cd->game.dir;
  	cd->game.dir = NULL;
  	cd->game.configured = false;
@@ -1185,8 +1191,7 @@ index 700134c..25e0539 100644
  	mutex_unlock(&cd->game.lock);
  	proc_remove(dir);
  }
-@@ -2483,17 +2853,17 @@ static int goodix_set_cur_value(void *private, enum touch_mode mode, int value)
- 	case TOUCH_MODE_NONUI_MODE:
+@@ -2484,8 +2860,9 @@ static int goodix_set_cur_value(void *private, enum touch_mode mode, int value)
  		ts_core->nonui_enabled = value != 0;
  		break;
  	case TOUCH_MODE_REPORT_RATE:
@@ -1198,14 +1203,14 @@ index 700134c..25e0539 100644
  	default:
  		ts_err("handler got mode %d with value %d, not implemented",
  		       mode, value);
- 		return -EINVAL;
- 	}
- 
+@@ -2495,7 +2872,6 @@ static int goodix_set_cur_value(void *private, enum touch_mode mode, int value)
  	queue_delayed_work(ts_core->gesture_wq, &ts_core->gesture_work,
  			   msecs_to_jiffies(GOODIX_NORMAL_GESTURE_DELAY_MS));
  
 -exit:
  	return 0;
+ }
+ static int goodix_get_mode_value(void *private, enum touch_mode mode)
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
 index 0f91168..f229eaa 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h

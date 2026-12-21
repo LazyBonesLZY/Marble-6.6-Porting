@@ -331,10 +331,18 @@ index 1e723e9..cd145b9 100644
  		cancel_work_sync(&awinic->aw8622x->haptic_audio.work);
  		hrtimer_cancel(&awinic->aw8622x->haptic_audio.timer);
 diff --git a/drivers/input/misc/aw86927_haptic/aw86927.c b/drivers/input/misc/aw86927_haptic/aw86927.c
-index a5e1546..a0fbf6e 100644
+index a5e1546..ecd19cf 100644
 --- a/drivers/input/misc/aw86927_haptic/aw86927.c
 +++ b/drivers/input/misc/aw86927_haptic/aw86927.c
-@@ -4630,3 +4630,101 @@ void aw86927_haptics_set_gain(struct input_dev *dev, u16 gain)
+@@ -4416,7 +4416,6 @@ int aw86927_haptics_upload_effect(struct input_dev *dev,
+ 			atomic_read(&aw86927->exit_in_rtp_loop) == 0);
+ 		aw_info("%s wakeup\n", __func__);
+ 		if (ret == -ERESTARTSYS) {
+-			mutex_unlock(&aw86927->lock);
+ 			aw_err("%s wake up by signal return erro\n", __func__);
+ 			return ret;
+ 		}
+@@ -4630,3 +4629,125 @@ void aw86927_haptics_set_gain(struct input_dev *dev, u16 gain)
  	aw86927->new_gain = gain;
  	queue_work(aw86927->work_queue, &aw86927->set_gain_work);
  }
@@ -364,9 +372,11 @@ index a5e1546..a0fbf6e 100644
 +		*val = (int)aw86927->rtp_cnt;
 +		return 0;
 +	case MARBLE_HAPTIC_INDEX:
++		mutex_lock(&aw86927->lock);
 +		aw86927_haptic_get_wav_seq(aw86927, 0x00, &seq);
 +		aw86927->index = seq;
 +		*val = aw86927->index;
++		mutex_unlock(&aw86927->lock);
 +		return 0;
 +	case MARBLE_HAPTIC_ACTIVATE_MODE:
 +		*val = aw86927->activate_mode;
@@ -404,22 +414,44 @@ index a5e1546..a0fbf6e 100644
 +			val = 0x80;
 +		mutex_lock(&aw86927->lock);
 +		aw86927->gain = (int)val;
++		aw86927->level = (int)val;
++		aw86927->play.vmax_mv = (val >= 0x80) ? 0x7FFF :
++					(val <= 0x1E) ? 0x3FFF :
++					(int)(val * 128U + 16383U);
 +		aw86927_haptic_set_gain(aw86927, aw86927->gain);
 +		mutex_unlock(&aw86927->lock);
 +		return 0;
 +	case MARBLE_HAPTIC_RTP:
++		if (val > 0 && (awinic_rtp_name_len <= 0 ||
++				val >= (unsigned int)awinic_rtp_name_len))
++			return -EINVAL;
 +		mutex_lock(&aw86927->lock);
 +		aw86927_haptic_stop(aw86927);
 +		aw86927_haptic_set_rtp_aei(aw86927, false);
 +		aw86927_interrupt_clear(aw86927);
-+		if (val > 0)
++		aw86927->rtp_file_num = val;
++		if (val > 0) {
++			aw86927->state = 1;
++			aw86927->is_custom_wave = 0;
++			aw86927->effect_id =
++				(int)(aw86927->info.effect_id_boundary + val);
 +			queue_work(aw86927->work_queue, &aw86927->rtp_work);
++		} else {
++			aw86927->state = 0;
++			atomic_set(&aw86927->exit_in_rtp_loop, 1);
++			rb_force_exit();
++			wake_up_interruptible(&aw86927->wait_q);
++			wake_up_interruptible(&aw86927->stop_wait_q);
++			queue_work(aw86927->work_queue, &aw86927->rtp_work);
++		}
 +		mutex_unlock(&aw86927->lock);
 +		return 0;
 +	case MARBLE_HAPTIC_INDEX:
-+		if (val > aw86927->ram.ram_num)
-+			return -EINVAL;
 +		mutex_lock(&aw86927->lock);
++		if (val > aw86927->ram.ram_num) {
++			mutex_unlock(&aw86927->lock);
++			return -EINVAL;
++		}
 +		aw86927->index = (int)val;
 +		aw86927_haptic_set_repeat_wav_seq(aw86927, aw86927->index);
 +		mutex_unlock(&aw86927->lock);

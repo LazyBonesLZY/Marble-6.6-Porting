@@ -18,6 +18,7 @@
 #define LAST_BOOT_REASON_MAX_SIZE	512
 
 static DEFINE_MUTEX(lbr_lock);
+static DEFINE_MUTEX(lbr_reg_lock);
 static char lbr_buffer[LAST_BOOT_REASON_MAX_SIZE];
 static bool shutdown_recorder_enable;
 static bool ufs_flag = true;
@@ -102,9 +103,8 @@ static const struct proc_ops lbr_fops = {
 
 static int rec_show(struct seq_file *m, void *v)
 {
-	mutex_lock(&lbr_lock);
-	seq_printf(m, "shutdown_recorder_enable:%d\n", shutdown_recorder_enable);
-	mutex_unlock(&lbr_lock);
+	seq_printf(m, "shutdown_recorder_enable:%d\n",
+		   READ_ONCE(shutdown_recorder_enable));
 	return 0;
 }
 
@@ -128,16 +128,16 @@ static ssize_t rec_write(struct file *file, const char __user *ubuf,
 	if (ret)
 		return ret;
 
-	mutex_lock(&lbr_lock);
-	if (val && !shutdown_recorder_enable) {
+	mutex_lock(&lbr_reg_lock);
+	if (val && !READ_ONCE(shutdown_recorder_enable)) {
 		ret = register_reboot_notifier(&lbr_reboot_nb);
 		if (!ret)
-			shutdown_recorder_enable = true;
-	} else if (!val && shutdown_recorder_enable) {
+			WRITE_ONCE(shutdown_recorder_enable, true);
+	} else if (!val && READ_ONCE(shutdown_recorder_enable)) {
 		unregister_reboot_notifier(&lbr_reboot_nb);
-		shutdown_recorder_enable = false;
+		WRITE_ONCE(shutdown_recorder_enable, false);
 	}
-	mutex_unlock(&lbr_lock);
+	mutex_unlock(&lbr_reg_lock);
 	return ret ? ret : (ssize_t)cnt;
 }
 
@@ -174,12 +174,12 @@ static void __exit oplus_lbr_exit(void)
 	p_rec = NULL;
 	p_lbr = NULL;
 
-	mutex_lock(&lbr_lock);
-	if (shutdown_recorder_enable) {
+	mutex_lock(&lbr_reg_lock);
+	if (READ_ONCE(shutdown_recorder_enable)) {
 		unregister_reboot_notifier(&lbr_reboot_nb);
-		shutdown_recorder_enable = false;
+		WRITE_ONCE(shutdown_recorder_enable, false);
 	}
-	mutex_unlock(&lbr_lock);
+	mutex_unlock(&lbr_reg_lock);
 }
 
 module_init(oplus_lbr_init);
