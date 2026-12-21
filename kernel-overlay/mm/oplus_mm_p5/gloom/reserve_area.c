@@ -90,7 +90,8 @@ void get_unmapped_area_exclude_reserved_zone_handler(void *data, struct mm_struc
 	va_metadata_tmp = oplus_gloom_va_feature_search_hash(pid);
 
 	if (va_metadata_tmp) {
-		if (va_metadata_tmp->va_feature & RESERVE_AREA)
+		if ((va_metadata_tmp->va_feature & RESERVE_AREA) &&
+		    info->high_limit > GET_UNMMAPED_AREA_FIRST_LOW_LIMIT)
 			info->low_limit = max_t(unsigned long, GET_UNMMAPED_AREA_FIRST_LOW_LIMIT, info->low_limit);
 	}
 	rcu_read_unlock();
@@ -365,6 +366,7 @@ static void dump_mm_info(unsigned long len, unsigned long flags, int dump_vma)
 	unsigned long swap, anon, file, shmem;
 	unsigned long total_vm, total_rss;
 	struct vm_area_struct *vma;
+	struct vma_iterator vmi;
 	unsigned long chunk, chunk_start;
 	unsigned long used_size, lastend;
 	int dump_num = 0;
@@ -381,7 +383,6 @@ static void dump_mm_info(unsigned long len, unsigned long flags, int dump_vma)
 	chunk_start = 0;
 	used_size = 0;
 
-	struct vma_iterator vmi;
 	vma_iter_init(&vmi, mm, 0);
 	for_each_vma(vmi, vma) {
 		if ((vma->vm_start - lastend) >	chunk) {

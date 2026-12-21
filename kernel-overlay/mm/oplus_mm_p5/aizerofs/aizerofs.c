@@ -115,6 +115,8 @@ static int aizerofs_io_task(void *data)
 	bool is_overlay_fs = is_overlayfs(io->filp);
 
 	complete(&io->started);
+	if (kthread_should_stop())
+		return 0;
 	if (is_overlay_fs) {
 		if (!io->cred) {
 			pr_err("aizerofs_io_task cred is NULL\n");
@@ -231,6 +233,7 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			if (!dbuf_cache->pages || req_end > max_bytes) {
 				spin_unlock(&dbuf_cache->lock);
 				mutex_unlock(&aizerofs_mutex);
+				put_dmabuf_cache(dbuf_cache);
 				dma_buf_put(dbuf);
 				filp_close(bin_file, NULL);
 				return -EINVAL;
@@ -243,11 +246,13 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			}
 		}
 
-		if (!(dbuf_cache->flags & DBUF_CACHE_DISABLE_SHRINK)) {
-			pr_err("ERROR!!! %s calling pass-through on %s whose dma-buf has been closed\n",
+		if (!(dbuf_cache->flags & DBUF_CACHE_DISABLE_SHRINK) ||
+		    dbuf_cache->dbuf != dbuf) {
+			pr_err("ERROR!!! %s calling pass-through on %s whose dma-buf is mismatched or closed\n",
 				__func__, buf.bin_path);
 			spin_unlock(&dbuf_cache->lock);
 			mutex_unlock(&aizerofs_mutex);
+			put_dmabuf_cache(dbuf_cache);
 			dma_buf_put(dbuf);
 			filp_close(bin_file, NULL);
 			return -EINVAL;
@@ -265,6 +270,7 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			pr_info("%s bypass sync read: dbuf_cache:%lx remained_pages:%ld read_pages:%ld total_pages:%ld\n",
 				__func__, (unsigned long)dbuf_cache, remained_pages, read_pages,
 				total_pages);
+			put_dmabuf_cache(dbuf_cache);
 			dma_buf_put(dbuf);
 			filp_close(bin_file, NULL);
 
@@ -444,6 +450,7 @@ out:
 			__func__, (unsigned long)dbuf_cache, remained_pages, read_pages,
 			total_pages, ret);
 	}
+	put_dmabuf_cache(dbuf_cache);
 	dma_buf_put(dbuf);
 	filp_close(bin_file, NULL);
 
@@ -469,26 +476,23 @@ static struct miscdevice aizerofs_misc_device = {
 
 static inline int run_trim(char cmd, char *path, unsigned long nr_pages)
 {
-	struct aizerofs_dma_buf_cache *target_cache;
-
-	if (!path[0]) {
-		target_cache = NULL;
-	} else {
-		target_cache = find_dmabuf_cache_by_path(path, false);
-		if (!target_cache)
-			return -ENOENT;
-	}
+	struct aizerofs_dma_buf_cache *target_cache = NULL;
 
 	switch (cmd) {
 	case AIZEROFS_TRIM_CACHE:
+		if (path[0]) {
+			target_cache = find_dmabuf_cache_by_path(path, false);
+			if (!target_cache)
+				return -ENOENT;
+		}
 		/* only drop dbuf cache */
 		dmabuf_cache_shrink(0, nr_pages, target_cache);
+		put_dmabuf_cache(target_cache);
 		break;
 	case AIZEROFS_TRIM_CLEAN:
 		if (path[0])
 			return dbuf_cache_drop_by_path(path);
 		return dbuf_cache_drop_all();
-		break;
 	default:
 		return -EINVAL;
 	}
@@ -632,7 +636,7 @@ static ssize_t drop_caches_store(struct kobject *kobj,
 	while ((cur = strsep(&next, ",;\n"))) {
 		int n;
 		char cmd;
-		int end;
+		int end = 0;
 
 		cur = skip_spaces(cur);
 		if (!*cur)
@@ -744,6 +748,8 @@ MODULE_PARM_DESC(enabled,
 
 static void fsnotify_open_hook(void *data, struct file *file, __u32 *mask)
 {
+	if (!aizerofs_enabled())
+		return;
 	if (file->f_mode & FMODE_WRITE)
 		*mask |= FS_OPEN_WRITE;
 }

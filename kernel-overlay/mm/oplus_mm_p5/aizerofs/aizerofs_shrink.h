@@ -8,6 +8,7 @@
 #include <linux/mm_types.h>
 #include <linux/types.h>
 #include <linux/completion.h>
+#include <linux/kref.h>
 
 #define DBUF_CACHE_DISABLE_SHRINK	0x1
 #define DBUF_CACHE_THREAD_IO_ERR	0x2
@@ -35,6 +36,7 @@
  * bin_path: associated file path.
  */
 struct aizerofs_dma_buf_cache {
+	struct kref ref;
 	unsigned long flags;
 	struct list_head list;
 	struct rcu_head rcu;
@@ -56,7 +58,7 @@ struct aizerofs_dma_buf_cache {
 	struct inode *inode, *parent_inode;
 };
 
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_AIZEROCOPY)
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_AIZEROFS)
 static inline bool aizerofs_enabled(void)
 {
 	DECLARE_STATIC_KEY_FALSE(aizerofs_enable);
@@ -80,5 +82,6 @@ extern inline void dbuf_cache_init_dbuf(struct aizerofs_dma_buf_cache *dbuf_cach
 
 extern void dbuf_cache_terminate_io_worker(struct aizerofs_dma_buf_cache *dbuf_cache);
 extern void dmabuf_caches_destroy_all(void);
+extern void put_dmabuf_cache(struct aizerofs_dma_buf_cache *dbuf_cache);
 
 #endif /* ___AIZEROFS_SHRINK_H */

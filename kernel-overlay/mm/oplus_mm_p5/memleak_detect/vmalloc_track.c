@@ -168,27 +168,32 @@ static ssize_t vmalloc_debug_enable_write(struct file *file,
 
 	mutex_lock(&vmalloc_debug_lock);
 	if (val) {
-		if (!vm_stack_ring) {
-			unsigned long *ring = kvcalloc(VM_STACK_XA_MAX,
-						       sizeof(*ring), GFP_KERNEL);
-			unsigned long flags;
+		unsigned long *new_ring = NULL;
 
-			if (!ring) {
+		if (!vm_stack_ring) {
+			new_ring = kvcalloc(VM_STACK_XA_MAX,
+					    sizeof(*new_ring), GFP_KERNEL);
+			if (!new_ring) {
 				mutex_unlock(&vmalloc_debug_lock);
 				return -ENOMEM;
 			}
-			spin_lock_irqsave(&vm_stack_ring_lock, flags);
-			vm_stack_ring = ring;
-			vm_stack_ring_head = 0;
-			spin_unlock_irqrestore(&vm_stack_ring_lock, flags);
 		}
 		if (!vmalloc_hooks_registered) {
 			ret = init_vmalloc_debug();
 			if (ret) {
+				kvfree(new_ring);
 				mutex_unlock(&vmalloc_debug_lock);
 				return ret;
 			}
 			vmalloc_hooks_registered = true;
+		}
+		if (new_ring) {
+			unsigned long flags;
+
+			spin_lock_irqsave(&vm_stack_ring_lock, flags);
+			vm_stack_ring = new_ring;
+			vm_stack_ring_head = 0;
+			spin_unlock_irqrestore(&vm_stack_ring_lock, flags);
 		}
 		WRITE_ONCE(vmalloc_debug_enable, 1);
 	} else {

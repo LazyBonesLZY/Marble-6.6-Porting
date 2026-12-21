@@ -138,13 +138,21 @@ static void dest_repeat_overlap(
 		COPY_MIN = R_COPY_MIN >> 1,
 		OFFSET_LIMIT = COPY_MIN >> 1
 	};
-	LZ4_memcpy(dest_at, dest_from, COPY_MIN);
+	size_t i;
+
+	for (i = 0; i < COPY_MIN; i++)
+		dest_at[i] = dest_from[i];
 /* (1 < offset < R_COPY_MIN/2) && dest_copy_end + R_COPY_SAFE_2X  <= dest_end */
 	dest_at += offset;
 	if (offset <= OFFSET_LIMIT)
 		offset <<= 1;
 	do {
-		LZ4_memcpy(dest_at, dest_from, COPY_MIN);
+		if ((size_t)(dest_at - dest_from) < COPY_MIN) {
+			for (i = 0; i < COPY_MIN; i++)
+				dest_at[i] = dest_from[i];
+		} else {
+			LZ4_memcpy(dest_at, dest_from, COPY_MIN);
+		}
 		dest_at += offset;
 		if (offset <= OFFSET_LIMIT)
 			offset <<= 1;

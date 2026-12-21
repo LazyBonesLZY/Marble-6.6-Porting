@@ -17,6 +17,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/sort.h>
 #include <linux/types.h>
 #include <linux/device.h>
@@ -807,8 +808,18 @@ static bool io_monitor_status_set(io_monitor_status status,
 
 static void trace_android_vh_filemap_read_hook(void *data, struct file *file, loff_t pos, size_t size)
 {
-	pgoff_t index = pos >> PAGE_SHIFT;
-	pgoff_t last_index = (pos + size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	u64 end_pos;
+	pgoff_t index, last_index;
+
+	if (pos < 0 || !size)
+		return;
+	if (check_add_overflow((u64)pos, (u64)size, &end_pos) ||
+	    check_add_overflow(end_pos, (u64)(PAGE_SIZE - 1), &end_pos))
+		return;
+	index = (pgoff_t)((u64)pos >> PAGE_SHIFT);
+	last_index = (pgoff_t)(end_pos >> PAGE_SHIFT);
+	if (last_index <= index)
+		return;
 
 	io_monitor_record(file, index, last_index - index, IO_MONITOR_TYPE_READ);
 }
@@ -817,15 +828,23 @@ static void trace_android_vh_filemap_read_hook(void *data, struct file *file, lo
 static void trace_android_vh_filemap_map_pages_hook(void *data, struct file *file,
 	pgoff_t orig_start_pgoff, pgoff_t last_pgoff, vm_fault_t ret)
 {
-	io_monitor_record(file, orig_start_pgoff, last_pgoff - orig_start_pgoff + 1,
-		IO_MONITOR_TYPE_READ);
+	pgoff_t nr;
+
+	if (last_pgoff < orig_start_pgoff ||
+	    check_add_overflow(last_pgoff - orig_start_pgoff, (pgoff_t)1, &nr))
+		return;
+	io_monitor_record(file, orig_start_pgoff, nr, IO_MONITOR_TYPE_READ);
 }
 #else
 static void trace_android_vh_filemap_map_pages_hook(void *data, struct file *file,
 	pgoff_t orig_start_pgoff, pgoff_t first_pgoff, pgoff_t last_pgoff, vm_fault_t ret)
 {
-	io_monitor_record(file, orig_start_pgoff, last_pgoff - orig_start_pgoff + 1,
-		IO_MONITOR_TYPE_READ);
+	pgoff_t nr;
+
+	if (last_pgoff < orig_start_pgoff ||
+	    check_add_overflow(last_pgoff - orig_start_pgoff, (pgoff_t)1, &nr))
+		return;
+	io_monitor_record(file, orig_start_pgoff, nr, IO_MONITOR_TYPE_READ);
 }
 #endif
 

@@ -571,7 +571,13 @@ static long osv_dev_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 					struct osv_log_hdr h;
 
 					osv_ring_read(rd->r_seq, &h, sizeof(h));
-					ret = h.len;
+					if (h.len && h.len <= OSV_LOG_MAX_ENTRY &&
+					    osv_seq_tail - rd->r_seq >= sizeof(h) + h.len) {
+						ret = h.len;
+					} else {
+						WRITE_ONCE(rd->r_seq, osv_seq_tail);
+						ret = 0;
+					}
 				}
 			}
 			break;

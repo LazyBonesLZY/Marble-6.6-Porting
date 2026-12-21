@@ -21,6 +21,8 @@
 #include <linux/namei.h>
 #include <linux/vmalloc.h>
 #include <linux/timer.h>
+#include <linux/sizes.h>
+#include <linux/math64.h>
 #include "aizerofs_internal.h"
 
 /*
@@ -446,6 +448,7 @@ static int aizerofs_register_fsnotify_mark(void *data,
 	struct fsnotify_mark *mark;
 	struct fsnotify_inode_data *inode_data;
 	struct aizerofs_dma_buf_cache *dbuf_cache;
+	int retries = 0;
 
 	if (is_parent)
 		inode_data = (struct fsnotify_inode_data *)data;
@@ -458,8 +461,6 @@ static int aizerofs_register_fsnotify_mark(void *data,
 		return -ENOMEM;
 	}
 	pr_debug("%s:%d alloc mark:%lx  \n", __func__, __LINE__, (unsigned long)mark);
-
-	int retries = 0;
 
 retry:
 	group = fsnotify_alloc_group(&aizerofs_fsnotify_ops, 0);
@@ -600,7 +601,8 @@ inline struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_path(char *path, bool
 		if (!strcmp(dbuf_cache->bin_path, path)) {
 			if (!allocate) {
 				spin_lock(&dbuf_cache->lock);
-				if (dbuf_cache->is_destroying) {
+				if (dbuf_cache->is_destroying ||
+				    !kref_get_unless_zero(&dbuf_cache->ref)) {
 					pr_err("ERROR!!!%s search %s during destoying\n", __func__, path);
 					spin_unlock(&dbuf_cache->lock);
 					dbuf_cache = NULL;
@@ -648,6 +650,7 @@ inline struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_path(char *path, bool
 static struct aizerofs_dma_buf_cache *find_and_prep_destroy_dmabuf_cache_by_path(char *path)
 {
 	struct aizerofs_dma_buf_cache *dbuf_cache = NULL;
+	bool saw_destroying = false;
 
 	if (!path)
 		return NULL;
@@ -667,20 +670,21 @@ static struct aizerofs_dma_buf_cache *find_and_prep_destroy_dmabuf_cache_by_path
 			if (dbuf_cache->is_destroying) {
 				pr_err("ERROR!!!%s search %s during destoying\n", __func__, path);
 				spin_unlock(&dbuf_cache->lock);
-				dbuf_cache = ERR_PTR(-EBUSY);
-			} else {
-				pr_info("%s for %s inode:%lx enter stage1\n", __func__, path,
-					(unsigned long)dbuf_cache->inode);
-				dbuf_cache->is_destroying = DESTROY_STAGE1;
-				spin_unlock(&dbuf_cache->lock);
+				saw_destroying = true;
+				continue;
 			}
+
+			pr_info("%s for %s inode:%lx enter stage1\n", __func__, path,
+				(unsigned long)dbuf_cache->inode);
+			dbuf_cache->is_destroying = DESTROY_STAGE1;
+			spin_unlock(&dbuf_cache->lock);
 			rcu_read_unlock();
 			return dbuf_cache;
 		}
 	}
 	rcu_read_unlock();
 
-	return NULL;
+	return saw_destroying ? ERR_PTR(-EBUSY) : NULL;
 }
 
 static struct aizerofs_dma_buf_cache *find_and_prep_destroy_dmabuf_cache_by_inode(struct inode *inode)
@@ -731,7 +735,8 @@ inline struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_dmabuf(struct dma_buf
 	list_for_each_entry_rcu(dbuf_cache, &dbuf_cache_list, list) {
 		if (dbuf_cache->dbuf == dbuf) {
 			spin_lock(&dbuf_cache->lock);
-			if (dbuf_cache->is_destroying == DESTROY_STAGE2) {
+			if (dbuf_cache->is_destroying == DESTROY_STAGE2 ||
+			    !kref_get_unless_zero(&dbuf_cache->ref)) {
 				pr_err("ERROR!!!%s search %s during destoying\n",
 					__func__, dbuf_cache->bin_path);
 				spin_unlock(&dbuf_cache->lock);
@@ -1018,7 +1023,7 @@ static struct aizerofs_dma_buf_cache *create_dbuf_cache(char *path,
 	unsigned int nr_pages;
 	struct aizerofs_dma_buf_cache *dbuf_cache;
 
-	if (!path || size <= 0)
+	if (!path || size <= 0 || (u64)size > SZ_2G)
 		return NULL;
 
 	/* create new dbuf_cache */
@@ -1027,7 +1032,7 @@ static struct aizerofs_dma_buf_cache *create_dbuf_cache(char *path,
 		return NULL;
 
 	/* add data to dbuf_cache */
-	nr_pages = DIV_ROUND_UP(size, PAGE_SIZE);
+	nr_pages = (unsigned int)DIV_ROUND_UP_ULL((u64)size, PAGE_SIZE);
 	if (!nr_pages) {
 		kfree(dbuf_cache);
 		return NULL;
@@ -1042,7 +1047,9 @@ static struct aizerofs_dma_buf_cache *create_dbuf_cache(char *path,
 	dbuf_cache->total_pages = nr_pages;
 	strscpy(dbuf_cache->bin_path, path, sizeof(dbuf_cache->bin_path));
 	memset(dbuf_cache->pages, 0, nr_pages * sizeof(struct page *));
+	kref_init(&dbuf_cache->ref);
 	spin_lock_init(&dbuf_cache->lock);
+	INIT_WORK(&dbuf_cache->io_worker, io_work);
 	/* forbit shrink..., until call handle_dbuf_cache_release */
 	dbuf_cache->flags |= DBUF_CACHE_DISABLE_SHRINK;
 	smp_mb();
@@ -1172,6 +1179,7 @@ bool handle_dbuf_cache_release(struct dma_buf *dmabuf)
 				dmabuf_cache_destroy(dbuf_cache);
 				mutex_unlock(&dbuf_cache_fsnotify_mutex);
 			}
+			put_dmabuf_cache(dbuf_cache);
 
 			return true;
 		}
@@ -1193,6 +1201,7 @@ bool handle_dbuf_cache_release(struct dma_buf *dmabuf)
 #if AIZEROFS_DISABLE_DCACHE
 	dmabuf_cache_shrink(0, PAGE_COUNTER_MAX, dbuf_cache);
 #endif
+	put_dmabuf_cache(dbuf_cache);
 	return true;
 }
 EXPORT_SYMBOL_GPL(handle_dbuf_cache_release);
@@ -1224,7 +1233,6 @@ struct aizerofs_dma_buf_cache *find_or_create_dbuf_cache(unsigned long *len)
 				aizerofs_handle_put_param_idx(param_idx);
 				return ERR_PTR(-ENOMEM);
 			}
-			INIT_WORK(&dbuf_cache->io_worker, io_work);
 		} else if (IS_ERR(dbuf_cache)) {
 			aizerofs_handle_put_param_idx(param_idx);
 			goto out;
@@ -1337,6 +1345,24 @@ void dbuf_cache_terminate_io_worker(struct aizerofs_dma_buf_cache *dbuf_cache)
 EXPORT_SYMBOL_GPL(dbuf_cache_terminate_io_worker);
 
 /********************* shrink func *********************/
+static void dbuf_cache_release(struct kref *kref)
+{
+	struct aizerofs_dma_buf_cache *dbuf_cache =
+		container_of(kref, struct aizerofs_dma_buf_cache, ref);
+
+	vfree(dbuf_cache->pages);
+	if (dbuf_cache->cred)
+		put_cred(dbuf_cache->cred);
+	kfree(dbuf_cache);
+}
+
+void put_dmabuf_cache(struct aizerofs_dma_buf_cache *dbuf_cache)
+{
+	if (dbuf_cache)
+		kref_put(&dbuf_cache->ref, dbuf_cache_release);
+}
+EXPORT_SYMBOL_GPL(put_dmabuf_cache);
+
 void dmabuf_cache_destroy(struct aizerofs_dma_buf_cache *target_cache)
 {
 	struct aizerofs_dma_buf_cache *dbuf_cache, *sync_dbuf_cache = NULL;
@@ -1384,10 +1410,7 @@ unlock:
 		pr_info("%s dropping metadata for %s marks:%lx \n", __func__,
 			sync_dbuf_cache->bin_path, (unsigned long)sync_dbuf_cache->mark);
 		async_free_mark(sync_dbuf_cache->mark);
-		vfree(sync_dbuf_cache->pages);
-		if (sync_dbuf_cache->cred)
-			put_cred(sync_dbuf_cache->cred);
-		kfree(sync_dbuf_cache);
+		put_dmabuf_cache(sync_dbuf_cache);
 		/* we are destroying all */
 		if (!target_cache) {
 			sync_dbuf_cache = NULL;
@@ -1604,8 +1627,8 @@ void dmabuf_cache_exit(void)
 		g_dbuf_shrinker_registered = false;
 	}
 	dmabuf_caches_destroy_all();
-	flush_work(&deferred_remove_marks);
 	flush_work(&deferred_fsnotify_work);
+	flush_work(&deferred_remove_marks);
 	{
 		struct aizerofs_param_data *param_data;
 		int id;
