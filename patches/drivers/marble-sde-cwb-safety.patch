@@ -1,0 +1,275 @@
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_encoder_phys_wb.c b/qcom/opensource/display-drivers/msm/sde/sde_encoder_phys_wb.c
+index e059151..23465cd 100644
+--- a/qcom/opensource/display-drivers/msm/sde/sde_encoder_phys_wb.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_encoder_phys_wb.c
+@@ -1887,8 +1887,11 @@ static void sde_encoder_phys_cwb_ovflow(void *arg, int irq_idx)
+ 		return;
+ 	}
+ 	spin_lock_irqsave(&eng->lock, flags);
+-	if (eng->state.owner)
++	if (eng->state.owner) {
+ 		cwb_timeout(&eng->state, eng->state.owner->seq);
++		if (eng->wb2_stop_required && eng->state.phase == CWB_QUARANTINED)
++			sde_hw_ctl_stop_wb2(eng->latch_ctl, eng->state.owner->seq);
++	}
+ 	spin_unlock_irqrestore(&eng->lock, flags);
+ 	wake_up_all(&eng->wait);
+ }
+@@ -2463,9 +2466,53 @@ void sde_cwb_engine_init(struct sde_hw_wb *hw)
+ 
+ void sde_cwb_engine_stop(struct sde_hw_wb *hw)
+ {
+-	cancel_delayed_work_sync(&hw->cwb.watchdog);
+-	if (cancel_work_sync(&hw->cwb.retire))
+-		sde_cwb_retire(&hw->cwb.retire);
++	struct sde_cwb_engine *eng = &hw->cwb;
++	struct sde_cwb_job *orphan_irq_job = NULL;
++	struct dma_fence *orphan_fence = NULL;
++	struct sde_hw_ctl *ctl;
++	unsigned long flags;
++	int orphan_status = -ECANCELED;
++	bool drain_completed = false;
++
++	/* Seal the channel and clear latch_ctl first so no WB_DONE IRQ can schedule retire. */
++	spin_lock_irqsave(&eng->lock, flags);
++	eng->state.suspending = true;
++	ctl = eng->latch_ctl;
++	eng->latch_ctl = NULL;
++	if (eng->state.owner)
++		cwb_timeout(&eng->state, eng->state.owner->seq);
++	spin_unlock_irqrestore(&eng->lock, flags);
++
++	sde_hw_ctl_wb2_detach_retire(ctl, &eng->retire);
++	cancel_delayed_work_sync(&eng->watchdog);
++	cancel_work_sync(&eng->retire);
++
++	/* Drain any completed owner parked waiting for a WB2 stop latch at teardown,
++	 * or signal/detach any quarantined owner's fence and IRQ callback outside eng->lock.
++	 */
++	spin_lock_irqsave(&eng->lock, flags);
++	if (eng->state.owner) {
++		if (eng->state.phase == CWB_DONE_AWAITING_ACK) {
++			WRITE_ONCE(eng->wb2_stop_required, false);
++			drain_completed = true;
++		} else {
++			orphan_fence = eng->state.owner->fence;
++			eng->state.owner->fence = NULL;
++			orphan_status = eng->state.owner->status ?
++					eng->state.owner->status : -ECANCELED;
++			orphan_irq_job = container_of(eng->state.owner,
++					struct sde_cwb_job, tx);
++		}
++	}
++	spin_unlock_irqrestore(&eng->lock, flags);
++
++	if (drain_completed) {
++		sde_cwb_retire(&eng->retire);
++	} else if (orphan_irq_job) {
++		if (orphan_fence)
++			sde_cwb_fence_finish(orphan_fence, orphan_status);
++		sde_cwb_put_done_irq(orphan_irq_job);
++	}
+ }
+ 
+ static bool sde_cwb_admission_ready(struct sde_cwb_engine *eng)
+@@ -2569,14 +2616,17 @@ static int sde_encoder_phys_wb_prepare_for_kickoff(struct sde_encoder_phys *phys
+ 
+ 	struct sde_cwb_engine *eng = &wb_enc->hw_wb->cwb;
+ 	struct sde_cwb_job *job = NULL;
++	struct sde_virtual_retire *retire_req = NULL;
+ 	unsigned long flags;
+ 
+ 	if (phys_enc->in_clone_mode) {
+ 		struct drm_connector_state *cs = params && params->atomic_state ?
+ 			drm_atomic_get_new_connector_state(params->atomic_state, phys_enc->connector) : NULL;
+ 
+-		if (cs && phys_enc->enable_state != SDE_ENC_DISABLING)
++		if (cs && phys_enc->enable_state != SDE_ENC_DISABLING) {
++			retire_req = &to_sde_connector_state(cs)->virtual_retire;
+ 			job = sde_cwb_prepare_target(phys_enc, cs);
++		}
+ 		if (!job) {
+ 			if (eng->connected) {
+ 				_sde_encoder_phys_wb_setup_cwb(phys_enc, false);
+@@ -2602,8 +2652,12 @@ static int sde_encoder_phys_wb_prepare_for_kickoff(struct sde_encoder_phys *phys
+ 	/* set OT limit & enable traffic shaper */
+ 	sde_encoder_phys_wb_setup(phys_enc, job ? job->tx.fb : NULL);
+ 	if (job) {
++		bool hold_failed = false;
++
+ 		spin_lock_irqsave(&eng->lock, flags);
+ 		if (wb_enc->wb_fb) {
++			bool held = true;
++
+ 			eng->irq_idx = job->wb2_irq_idx >= 0 ? job->wb2_irq_idx :
+ 					phys_enc->irq[INTR_IDX_WB_DONE].irq_idx;
+ 			eng->latch_ctl = to_sde_crtc(wb_enc->crtc)->mixers[0].hw_ctl;
+@@ -2611,24 +2665,53 @@ static int sde_encoder_phys_wb_prepare_for_kickoff(struct sde_encoder_phys *phys
+ 			    test_bit(SDE_WB_DCWB_CTRL, &wb_enc->hw_wb->caps->features)) {
+ 				struct sde_crtc *src = to_sde_crtc(wb_enc->crtc);
+ 
+-				WRITE_ONCE(eng->wb2_stop_required, true);
+-				if (!phys_enc->hw_pp ||
+-				    !sde_hw_ctl_hold_wb2(eng->latch_ctl, job->tx.seq,
+-						phys_enc->hw_pp->dcwb_idx, src->num_mixers))
+-					cwb_timeout(&eng->state, job->tx.seq);
++				held = phys_enc->hw_pp &&
++					sde_hw_ctl_hold_wb2(eng->latch_ctl, job->tx.seq,
++							phys_enc->hw_pp->dcwb_idx,
++							src->num_mixers);
++				if (held)
++					WRITE_ONCE(eng->wb2_stop_required, true);
++			}
++			if (held) {
++				eng->connected = true;
++				schedule_delayed_work(&eng->watchdog, msecs_to_jiffies(
++						max_t(u32, 1, max(wb_enc->wbdone_timeout,
++								phys_enc->kickoff_timeout_ms))));
++			} else {
++				hold_failed = true;
++				eng->connected = false;
+ 			}
+-			eng->connected = true;
+-			schedule_delayed_work(&eng->watchdog, msecs_to_jiffies(
+-					max_t(u32, 1, max(wb_enc->wbdone_timeout,
+-							phys_enc->kickoff_timeout_ms))));
+ 		} else {
+ 			/* Setup stopped before enabling the route. */
++			if (retire_req)
++				retire_req->cwb_seq = 0;
+ 			job->tx.status = -EIO;
+ 			eng->state.phase = CWB_DONE_AWAITING_ACK;
+ 			schedule_work(&eng->retire);
+ 			eng->connected = false;
+ 		}
+ 		spin_unlock_irqrestore(&eng->lock, flags);
++
++		if (hold_failed) {
++			struct drm_framebuffer *failed_fb = wb_enc->wb_fb;
++			struct msm_gem_address_space *failed_aspace = wb_enc->wb_aspace;
++
++			/* Abort unstarted WB2 setup before CTL_FLUSH can arm the route. */
++			if (retire_req)
++				retire_req->cwb_seq = 0;
++			_sde_encoder_phys_wb_setup_cwb(phys_enc, false);
++			wb_enc->wb_fb = NULL;
++			wb_enc->wb_aspace = NULL;
++			if (failed_fb && failed_aspace) {
++				msm_framebuffer_cleanup(failed_fb, failed_aspace);
++				drm_framebuffer_put(failed_fb);
++			}
++			spin_lock_irqsave(&eng->lock, flags);
++			job->tx.status = -EIO;
++			eng->state.phase = CWB_DONE_AWAITING_ACK;
++			schedule_work(&eng->retire);
++			spin_unlock_irqrestore(&eng->lock, flags);
++		}
+ 	}
+ 
+ 	_sde_encoder_phys_wb_update_flush(phys_enc);
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_hw_ctl.c b/qcom/opensource/display-drivers/msm/sde/sde_hw_ctl.c
+index ec7b5a4..7098664 100644
+--- a/qcom/opensource/display-drivers/msm/sde/sde_hw_ctl.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_hw_ctl.c
+@@ -847,7 +847,7 @@ bool sde_hw_ctl_hold_wb2(struct sde_hw_ctl *ctl, u64 seq, enum sde_dcwb first, u
+ 	u32 i, active = 0, flush = 0;
+ 	bool held = false;
+ 
+-	if (!seq || first < DCWB_0 || first >= DCWB_MAX || !count ||
++	if (!ctl || !seq || first < DCWB_0 || first >= DCWB_MAX || !count ||
+ 	    count > DCWB_MAX - first)
+ 		return false;
+ 	for (i = first; i < first + count; ++i) {
+@@ -872,6 +872,8 @@ void sde_hw_ctl_stop_wb2(struct sde_hw_ctl *ctl, u64 seq)
+ {
+ 	unsigned long flags;
+ 
++	if (!ctl)
++		return;
+ 	spin_lock_irqsave(&ctl->wb2.lock, flags);
+ 	if (seq && seq == ctl->wb2.seq)
+ 		ctl->wb2.stop_requested = true;
+@@ -886,6 +888,8 @@ bool sde_hw_ctl_wb2_complete(struct sde_hw_ctl *ctl, u64 seq, struct work_struct
+ 	unsigned long flags;
+ 	bool matched;
+ 
++	if (!ctl)
++		return false;
+ 	spin_lock_irqsave(&ctl->wb2.lock, flags);
+ 	matched = seq && ctl->wb2.seq == seq && !ctl->wb2.stop_requested;
+ 	if (matched) {
+@@ -920,6 +924,8 @@ bool sde_hw_ctl_wb2_release(struct sde_hw_ctl *ctl, u64 seq)
+ 	unsigned long flags;
+ 	bool ready;
+ 
++	if (!ctl)
++		return false;
+ 	spin_lock_irqsave(&ctl->wb2.lock, flags);
+ 	ready = seq && ctl->wb2.seq == seq && ctl->wb2.stop_latched;
+ 	if (ready) {
+@@ -935,6 +941,25 @@ bool sde_hw_ctl_wb2_release(struct sde_hw_ctl *ctl, u64 seq)
+ 	return ready;
+ }
+ 
++void sde_hw_ctl_wb2_detach_retire(struct sde_hw_ctl *ctl, struct work_struct *retire)
++{
++	unsigned long flags;
++
++	if (!ctl)
++		return;
++	spin_lock_irqsave(&ctl->wb2.lock, flags);
++	if (ctl->wb2.retire == retire) {
++		ctl->wb2.retire = NULL;
++		ctl->wb2.stop_latched = false;
++		ctl->wb2.stop_submitted = false;
++		ctl->wb2.stop_requested = false;
++		ctl->wb2.cwb_active = 0;
++		ctl->wb2.cwb_flush = 0;
++		ctl->wb2.seq = 0;
++	}
++	spin_unlock_irqrestore(&ctl->wb2.lock, flags);
++}
++
+ /* Called with wb2.lock held at every software writer of these two words. */
+ static u32 sde_hw_ctl_owned_active(struct sde_hw_ctl *ctl, u32 reg, u32 value)
+ {
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_hw_ctl.h b/qcom/opensource/display-drivers/msm/sde/sde_hw_ctl.h
+index d27978e..79ee912 100644
+--- a/qcom/opensource/display-drivers/msm/sde/sde_hw_ctl.h
++++ b/qcom/opensource/display-drivers/msm/sde/sde_hw_ctl.h
+@@ -632,6 +632,7 @@ bool sde_hw_ctl_hold_wb2(struct sde_hw_ctl *ctl, u64 seq, enum sde_dcwb first, u
+ bool sde_hw_ctl_wb2_complete(struct sde_hw_ctl *ctl, u64 seq, struct work_struct *retire);
+ void sde_hw_ctl_wb2_check_latch(struct sde_hw_ctl *ctl);
+ bool sde_hw_ctl_wb2_release(struct sde_hw_ctl *ctl, u64 seq);
++void sde_hw_ctl_wb2_detach_retire(struct sde_hw_ctl *ctl, struct work_struct *retire);
+ void sde_hw_ctl_stop_wb2(struct sde_hw_ctl *ctl, u64 seq);
+ void sde_hw_ctl_trace_cwb_route(struct sde_hw_ctl *ctl, u64 seq);
+ bool sde_hw_ctl_wb_flush_pending(struct sde_hw_ctl *ctl, enum sde_wb wb);
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_rm.c b/qcom/opensource/display-drivers/msm/sde/sde_rm.c
+index 2e8a3bf..36fd2b1 100644
+--- a/qcom/opensource/display-drivers/msm/sde/sde_rm.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_rm.c
+@@ -583,6 +583,15 @@ static void _deinit_hw_fences(struct sde_rm *rm)
+ 	}
+ }
+ 
++static void _stop_cwb_engines(struct sde_rm *rm)
++{
++	struct sde_rm_hw_iter iter;
++
++	sde_rm_init_hw_iter(&iter, 0, SDE_HW_BLK_WB);
++	while (_sde_rm_get_hw_locked(rm, &iter))
++		sde_cwb_engine_stop(to_sde_hw_wb(iter.blk->hw));
++}
++
+ int sde_rm_destroy(struct sde_rm *rm)
+ {
+ 
+@@ -595,6 +604,7 @@ int sde_rm_destroy(struct sde_rm *rm)
+ 		return -EINVAL;
+ 	}
+ 
++	_stop_cwb_engines(rm);
+ 	_deinit_hw_fences(rm);
+ 
+ 	list_for_each_entry_safe(rsvp_cur, rsvp_nxt, &rm->rsvps, list) {
