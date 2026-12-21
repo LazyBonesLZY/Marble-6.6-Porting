@@ -179,7 +179,7 @@ index 114de08..3623eb2 100644
  	*(void ***)envp_arg = (void **)envp_array_p;
  	pr_info("%s: new envp array blasted to userspace\n", __func__);
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index 3a54664..19378ec 100644
+index 3a54664..0389452 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -31,7 +31,7 @@
@@ -195,13 +195,34 @@ index 3a54664..19378ec 100644
  static struct page *ksu_fake_status_page __read_mostly = nullptr;
  static int ksu_prepare_fake_status_page()
  {
-+	if (ksu_fake_status_page)
++	if (READ_ONCE(ksu_fake_status_page))
 +		return 0;
 +
  	struct page *real_page = ksu_selinux_kernel_status_page();
  	if (!real_page)
  		return -ENOMEM;
-@@ -458,7 +461,6 @@ static const struct ksu_feature_handler selinux_hide_handler = {
+@@ -249,7 +252,10 @@ static int ksu_prepare_fake_status_page()
+ 	fake_status->policyload = 0;
+ #endif
+ 
+-	ksu_fake_status_page = new_page;
++	if (cmpxchg(&ksu_fake_status_page, NULL, new_page) != NULL) {
++		__free_page(new_page);
++		return 0;
++	}
+     
+ 	pr_info("selinux_hide: ksu_fake_status_page ready! seq=%d\n", fake_status->sequence);
+             
+@@ -289,7 +295,7 @@ void initialize_fake_status(void)
+ 		return;
+ 
+ 	if (!ksu_prepare_fake_status_page())
+-		fake_status = ksu_fake_status_page;
++		fake_status = READ_ONCE(ksu_fake_status_page);
+ }
+ #endif // CONFIG_KSU_SUSFS
+ 
+@@ -458,7 +464,6 @@ static const struct ksu_feature_handler selinux_hide_handler = {
  
  void __init ksu_selinux_hide_init()
  {
@@ -210,7 +231,7 @@ index 3a54664..19378ec 100644
  #ifdef CONFIG_KSU_SUSFS
  	// allow selinuxfs.c to lazily build the fake status page on first open
 diff --git a/kernel/feature/selinux_hide.h b/kernel/feature/selinux_hide.h
-index a43d579..e4d7039 100644
+index a43d579..aa87d11 100644
 --- a/kernel/feature/selinux_hide.h
 +++ b/kernel/feature/selinux_hide.h
 @@ -21,82 +21,29 @@ void ksu_selinux_hide_exit();
@@ -299,8 +320,8 @@ index a43d579..e4d7039 100644
 -	}
 -
 -	kfree(old_ptr);
-+	return entry[0] == ':' && !memcmp(entry + 1, name, n) &&
-+	       entry[n + 1] == ':' && entry[n + 2] == '\0';
++	return strlen(entry) == n + 2 && entry[0] == ':' &&
++	       entry[n + 1] == ':' && !memcmp(entry + 1, name, n);
  }
  
  static noinline void ksu_add_shit_to_list(u32 cmd, const char *args[])
