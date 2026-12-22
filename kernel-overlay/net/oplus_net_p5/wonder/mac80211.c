@@ -514,12 +514,15 @@ static void wonder_tx(struct ieee80211_hw *hw,
 		      struct sk_buff *skb)
 {
 	struct wonder_data *wonder = hw->priv;
-	struct net_device *pdev = READ_ONCE(wonder->pdev);
-	struct net_device *vdev = READ_ONCE(wonder->vdev);
+	struct net_device *pdev;
+	struct net_device *vdev;
 	struct ieee80211_radiotap_header *radhdr;
 	struct ieee80211_hdr *hdr;
 	struct wonder_txd *txd;
 
+	rcu_read_lock();
+	pdev = READ_ONCE(wonder->pdev);
+	vdev = READ_ONCE(wonder->vdev);
 	if (unlikely(!pdev) || unlikely(!vdev)) {
 		wonder_err_rl("Physical device does not exist, dropping packet.\n");
 		goto drop;
@@ -568,6 +571,7 @@ static void wonder_tx(struct ieee80211_hw *hw,
 	skb_pull(skb, sizeof(struct wonder_txd));
 	/* Monitor mode requires non-zero length of radiotap. */
 	radhdr = (struct ieee80211_radiotap_header *)skb->data;
+	memset(radhdr, 0, sizeof(*radhdr) + 1);
 	radhdr->it_version = 0;
 	radhdr->it_pad = 0;
 	radhdr->it_len = cpu_to_le16(sizeof(struct ieee80211_radiotap_header) + 1);
@@ -585,10 +589,12 @@ static void wonder_tx(struct ieee80211_hw *hw,
 	vdev->stats.tx_bytes += skb->len;
 	/* Call the physical device's transmit handler */
 	dev_queue_xmit(skb);
+	rcu_read_unlock();
 	return;
 drop:
 	if (vdev)
 		dev_core_stats_tx_dropped_inc(vdev);
+	rcu_read_unlock();
 	dev_kfree_skb_any(skb);
 }
 

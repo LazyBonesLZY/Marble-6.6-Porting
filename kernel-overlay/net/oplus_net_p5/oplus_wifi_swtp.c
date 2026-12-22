@@ -227,12 +227,14 @@ static void swtp_probe_dt(void)
 			continue;
 		g_swtp.gpio[i] = gpio;
 		g_swtp.eint_type[i] = ints[1] ? ints[1] : IRQ_TYPE_LEVEL_LOW;
+		WRITE_ONCE(g_swtp.irq[i], irq);
 		ret = request_threaded_irq(irq, NULL, swtp_irq_handler,
 					   IRQF_ONESHOT | IRQF_TRIGGER_NONE,
 					   swtp_irq_names[i], &g_swtp);
 		if (!ret) {
-			g_swtp.irq[i] = irq;
 			g_swtp.dt_bound = true;
+		} else {
+			WRITE_ONCE(g_swtp.irq[i], 0);
 		}
 	}
 }
