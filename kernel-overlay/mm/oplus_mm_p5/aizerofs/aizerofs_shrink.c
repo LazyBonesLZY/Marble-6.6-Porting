@@ -614,7 +614,7 @@ struct page *get_page_from_dbuf_cache(struct aizerofs_dma_buf_cache *dbuf_cache,
 }
 EXPORT_SYMBOL_GPL(get_page_from_dbuf_cache);
 
-inline struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_path(char *path, bool allocate)
+struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_path(char *path, bool allocate)
 {
 	struct aizerofs_dma_buf_cache *dbuf_cache = NULL;
 
@@ -755,7 +755,7 @@ static struct aizerofs_dma_buf_cache *find_and_prep_destroy_dmabuf_cache_by_inod
 	return NULL;
 }
 
-inline struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_dmabuf(struct dma_buf *dbuf)
+struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_dmabuf(struct dma_buf *dbuf)
 {
 	struct aizerofs_dma_buf_cache *dbuf_cache;
 
@@ -809,18 +809,22 @@ bool is_overlayfs(struct file *filp) {
 
 static int aizerofs_do_batch_io(struct aizerofs_io *io, struct aizerofs_dma_buf_cache *dbuf_cache)
 {
-	for (unsigned long len = 0; len < io->len; len += BATCH_SIZE) {
+	unsigned long len;
+
+	for (len = 0; len < io->len; len += BATCH_SIZE) {
 		struct bio_vec *bvec = io->bvec;
 		struct iov_iter iter;
 		struct kiocb kiocb;
+		loff_t start_pos;
 		int nr = (io->len - len) >= BATCH_SIZE ?  BATCH_IO : (io->len - len) / PAGE_SIZE;
 		int retries = 0;
 		int ret;
+		int i;
 
 retry:
 		if (!io->filp->f_op || !io->filp->f_op->read_iter)
 			return -EINVAL;
-		for (int i = 0; i < nr; i++) {
+		for (i = 0; i < nr; i++) {
 			unsigned long base_pgoff = dbuf_cache->pos >> PAGE_SHIFT;
 			unsigned long abs_pgoff = (io->pos + len) >> PAGE_SHIFT;
 			unsigned long idx;
@@ -848,7 +852,7 @@ retry:
 			bvec[i].bv_len = PAGE_SIZE;
 		}
 
-		loff_t start_pos = io->pos + len;
+		start_pos = io->pos + len;
 
 		init_sync_kiocb(&kiocb, io->filp);
 		kiocb.ki_pos = start_pos;
@@ -1431,8 +1435,9 @@ void dbuf_cache_terminate_io_worker(struct aizerofs_dma_buf_cache *dbuf_cache)
 		 * NOTE: we need clear dbuf_cache->pages,
 		 * check in dbuf_cache_add_pages.
 		 */
-		memset(dbuf_cache->pages, 0,
-			dbuf_cache->total_pages * sizeof(struct page *));
+		if (dbuf_cache->pages)
+			memset(dbuf_cache->pages, 0,
+			       dbuf_cache->total_pages * sizeof(struct page *));
 		/* for drop metadata */
 		dbuf_cache->flags &= ~DBUF_CACHE_DISABLE_SHRINK;
 		spin_unlock(&dbuf_cache->lock);
@@ -1558,6 +1563,10 @@ unsigned long dmabuf_cache_shrink(gfp_t gfp_mask, unsigned long nr_to_scan,
 					break;
 				}
 
+				if (unlikely(!dbuf_cache->pages)) {
+					spin_unlock(&dbuf_cache->lock);
+					break;
+				}
 				last_valid_idx = dbuf_cache->remained_pages - 1;
 				page = dbuf_cache->pages[last_valid_idx];
 				AIZEROFS_BUG_ON(!page);
@@ -1581,7 +1590,7 @@ unsigned long dmabuf_cache_shrink(gfp_t gfp_mask, unsigned long nr_to_scan,
 
 				spin_unlock(&dbuf_cache->lock);
 
-				mod_node_page_state(page_pgdat(head), NR_KERNEL_MISC_RECLAIMABLE, -nr);
+				mod_node_page_state(page_pgdat(head), NR_KERNEL_MISC_RECLAIMABLE, -(long)nr);
 				__free_pages(head, order);
 
 				nr_total += nr;
