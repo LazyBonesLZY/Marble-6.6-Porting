@@ -255,7 +255,7 @@ new file mode 100644
 index 0000000..d3351a1
 --- /dev/null
 +++ b/fs/erofs/decompressor_zstd.c
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,239 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include <linux/zstd.h>
 +#include "compress.h"
@@ -452,6 +452,8 @@ index 0000000..d3351a1
 +	dctx.bounce = strm->bounce;
 +
 +	do {
++		size_t prev_in, prev_out;
++
 +		dctx.avail_out = out_buf.size - out_buf.pos;
 +		dctx.inbuf_sz = in_buf.size;
 +		dctx.inbuf_pos = in_buf.pos;
@@ -467,8 +469,12 @@ index 0000000..d3351a1
 +		in_buf.size = dctx.inbuf_sz;
 +		in_buf.pos = dctx.inbuf_pos;
 +
++		prev_in = in_buf.pos;
++		prev_out = out_buf.pos;
 +		zerr = zstd_decompress_stream(stream, &out_buf, &in_buf);
-+		if (zstd_is_error(zerr) || (!zerr && rq->outputsize)) {
++		if (zstd_is_error(zerr) || (!zerr && rq->outputsize) ||
++		    (zerr > 0 && !rq->inputsize && in_buf.pos == in_buf.size &&
++		     in_buf.pos == prev_in && out_buf.pos == prev_out)) {
 +			erofs_err(sb, "failed to decompress in[%u] out[%u]: %s",
 +				  rq->inputsize, rq->outputsize,
 +				  zerr ? zstd_get_error_name(zerr) : "unexpected end of stream");

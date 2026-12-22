@@ -118,7 +118,7 @@ index c7812af..f58bd2b 100644
  		break;
  	}
  	mutex_unlock(&cd->game.lock);
-@@ -728,6 +799,83 @@ static const struct proc_ops goodix_double_tap_ops = {
+@@ -728,6 +799,84 @@ static const struct proc_ops goodix_double_tap_ops = {
  	.proc_lseek = default_llseek,
  };
  
@@ -141,7 +141,7 @@ index c7812af..f58bd2b 100644
 +	struct goodix_ts_core *cd = pde_data(file_inode(file));
 +	char text[24];
 +	u32 bitmap;
-+	bool dt, st;
++	bool dt, st, nonui;
 +
 +	if (!goodix_game_privileged())
 +		return -EPERM;
@@ -165,10 +165,11 @@ index c7812af..f58bd2b 100644
 +		mutex_unlock(&cd->game.lock);
 +		return -EBUSY;
 +	}
++	nonui = READ_ONCE(cd->nonui_enabled) || cd->game.double_tap_enable == 2;
 +	cd->game.indep_configured = true;
 +	cd->game.gesture_bitmap = bitmap;
-+	cd->game.double_tap_enable = (!dt && !st) ? 0 : 1;
-+	goodix_apply_oplus_gestures_locked(cd, false, dt, st);
++	cd->game.double_tap_enable = (!dt && !st) ? 0 : (nonui ? 2 : 1);
++	goodix_apply_oplus_gestures_locked(cd, nonui, dt, st);
 +	mutex_unlock(&cd->game.lock);
 +	return count;
 +}
@@ -373,3 +374,12 @@ index 201608e..a75852f 100644
  		return EVT_CONTINUE;
  
  	ret = hw_ops->gesture(cd, 0);
+@@ -346,7 +382,7 @@ static int gsx_gesture_before_resume(struct goodix_ts_core *cd,
+ 
+ 	goodix_ts_set_irq_wake(cd, false);
+ 
+-	if (cd->gesture_type == 0)
++	if (goodix_effective_gesture_type(cd) == 0)
+ 		return EVT_CONTINUE;
+ 
+ 	hw_ops->reset(cd, GOODIX_NORMAL_RESET_DELAY_MS);
