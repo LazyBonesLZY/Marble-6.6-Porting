@@ -38,7 +38,9 @@ typedef uint8_t u8;
 #define SCHED_BATCH 3
 #define MAX_RT_PRIO 100
 #define TF_ONE_WAY 1
-#define WALT_LL_MVP 3
+#define WALT_LL_MVP_BASE 3
+#define WALT_LL_MVP_MAX 13
+#define WALT_LL_MVP WALT_LL_MVP_BASE
 #define WALT_BINDER_MVP 1
 #define WALT_NOT_MVP -1
 #define TASK_BOOST_STRICT_MAX 1000
@@ -171,7 +173,7 @@ int main(void)
 		binder_set_priority_hook(NULL, &s.outer, &s.dst);
 		bool scoped = tagged && synchronous && !oneway && plain_fair &&
 			      valid_id && !target_is_current;
-		bool legacy = tagged && !scoped && !target_is_current;
+		bool legacy = tagged && !scoped && !(synchronous && !oneway && !plain_fair) && !target_is_current;
 		assert(s.to.binder_sync_ux_id == (scoped ? 14u : 0u));
 		assert(s.to.binder_legacy_ux == legacy);
 		assert(!(s.to.low_latency & WALT_LOW_LATENCY_BINDER_BIT));
@@ -213,13 +215,13 @@ int main(void)
 	rt.dst.prio = 50;
 	rt.src.tagged = true;
 	binder_set_priority_hook(NULL, &rt.outer, &rt.dst);
-	assert(rt.to.binder_sync_ux_id == 0 && rt.dst.prio == 50);
+	assert(rt.to.binder_sync_ux_id == 0 && !rt.to.binder_legacy_ux && rt.dst.prio == 50);
 	printf("PASS: %u real WALT sync Binder UX cases plus unchanged FIFO route\n", checks);
 	return 0;
 }
 """
     functions = "\n".join(c_function(walt, name) for name in (
-        "walt_binder_sync_ux_policy", "walt_binder_sync_ux_active",
+        "walt_mvp_is_sa_ux", "walt_binder_sync_ux_policy", "walt_binder_sync_ux_active",
         "walt_low_latency_task", "walt_binder_low_latency_task",
     ))
     functions += "\n" + "\n".join(c_function(source, name) for name in (

@@ -87,13 +87,18 @@ static void walt_cfs_insert_mvp_task(struct walt_rq *wrq,
 int main(void)
 {
 	const int classes[] = { WALT_RTG_MVP, WALT_BINDER_MVP, WALT_TASK_BOOST_MVP,
-				WALT_LL_MVP, WALT_PIPELINE_MVP };
+				WALT_LL_MVP, WALT_LL_MVP + 4, WALT_LL_MVP + 8, WALT_PIPELINE_MVP };
 	const u64 times[] = { 0, 1, 100000, 1000000, 2999999, 3000000, 3000001,
-			      11999999, 12000000, 12000001, 23999999, 24000000, 24000001 };
-	const unsigned int limits[] = {12000000, 3000000, 12000000, 12000000, 24000000};
+			      5999999, 6000000, 6000001,
+			      11999999, 12000000, 12000001,
+			      17999999, 18000000, 18000001,
+			      23999999, 24000000, 24000001 };
+	const unsigned int limits[] = {12000000, 3000000, 12000000,
+				       6000000, 12000000, 18000000, 24000000};
+	const unsigned int n_classes = sizeof(classes) / sizeof(classes[0]);
 	unsigned int checks = 0;
-	for (unsigned int old = 0; old < 5; ++old)
-		for (unsigned int c = 0; c < 5; ++c)
+	for (unsigned int old = 0; old < n_classes; ++old)
+		for (unsigned int c = 0; c < n_classes; ++c)
 			for (unsigned int i = 0; i < sizeof(times)/sizeof(times[0]); ++i)
 				for (unsigned int j = 0; j <= i; ++j) {
 					const u64 t = times[i], accounted = times[j];
@@ -118,7 +123,7 @@ int main(void)
 					assert(s.sum_exec_snapshot_for_total == RUNTIME_BASE + t);
 					checks++;
 				}
-	for (unsigned int c = 0; c < 5; ++c)
+	for (unsigned int c = 0; c < n_classes; ++c)
 		for (unsigned int i = 0; i < sizeof(times)/sizeof(times[0]); ++i) {
 			const u64 t = times[i];
 			struct walt_task_struct s = { .sum_exec_snapshot_for_total=RUNTIME_BASE,
@@ -141,7 +146,7 @@ int main(void)
 }
 """
     source = "\n".join(
-        [values, stub, "#define MAX_MVP_TIME_NS 500000000ULL",
+        [values, stub, c_function(header, "walt_mvp_is_sa_ux"), "#define MAX_MVP_TIME_NS 500000000ULL",
          "#define MVP_THROTTLE_TIME_NS 100000000ULL"]
         + [c_function(cfs, name) for name in (
             "walt_cfs_mvp_prio_limit", "walt_cfs_mvp_task_limit",

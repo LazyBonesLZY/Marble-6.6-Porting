@@ -129,10 +129,10 @@ static int __init oplus_freeze_debug_init(void)
 	if (!freeze_dir)
 		return -ENOMEM;
 
-	e = proc_create("freezing_logging_on", 0664, freeze_dir, &logging_fops);
+	e = proc_create("freezing_logging_on", 0660, freeze_dir, &logging_fops);
 	if (e)
 		proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
-	e = proc_create("system_server_order_adv_enable", 0664, freeze_dir, &ss_adv_fops);
+	e = proc_create("system_server_order_adv_enable", 0660, freeze_dir, &ss_adv_fops);
 	if (e)
 		proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	proc_create_single("unfrozen_count", 0444, freeze_dir, unfrozen_cnt_show);

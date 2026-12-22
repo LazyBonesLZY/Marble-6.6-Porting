@@ -53,6 +53,8 @@ struct aizerofs_io {
 typedef struct file *(*filp_open_t)(const char *filename, int flags, umode_t mode);
 
 static struct page **io_pages;
+static unsigned long io_base_pgoff;
+static unsigned long io_total_pages;
 static struct task_struct *tasks[AIIO_THREADS];
 static struct aizerofs_io io[AIIO_THREADS + 1];
 static DEFINE_MUTEX(aizerofs_mutex);
@@ -76,7 +78,15 @@ static int aizerofs_do_batch_io(struct aizerofs_io *io)
 
 retry:
 		for (int i = 0; i < BATCH_IO; i++) {
-			bvec[i].bv_page = io_pages[(io->pos + len)/ PAGE_SIZE + i];
+			unsigned long abs_pgoff = (io->pos + len) >> PAGE_SHIFT;
+			unsigned long idx;
+
+			if (abs_pgoff < io_base_pgoff)
+				return -EINVAL;
+			idx = abs_pgoff - io_base_pgoff + i;
+			if (idx >= io_total_pages)
+				return -EINVAL;
+			bvec[i].bv_page = io_pages[idx];
 			bvec[i].bv_offset = 0;
 			bvec[i].bv_len = PAGE_SIZE;
 		}
@@ -223,14 +233,16 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		off = dbuf_cache->read_pages << PAGE_SHIFT;
 #endif
 
-		/* Clamp unread span [pos, pos + buf.size) against cached prefix [0, off)
-		 * and validate against dbuf_cache->total_pages to prevent io_pages[] OOB.
+		/* Clamp unread span [pos, pos + buf.size) against cached prefix [base, base + off)
+		 * and validate against [base, base + max_bytes) to prevent io_pages[] OOB.
 		 */
 		{
+			u64 base_bytes = (u64)dbuf_cache->pos;
+			u64 cached_end = base_bytes + off;
 			u64 req_end = (u64)pos + buf.size;
-			u64 max_bytes = (u64)dbuf_cache->total_pages << PAGE_SHIFT;
+			u64 max_end = base_bytes + ((u64)dbuf_cache->total_pages << PAGE_SHIFT);
 
-			if (!dbuf_cache->pages || req_end > max_bytes) {
+			if (!dbuf_cache->pages || (u64)pos < base_bytes || req_end > max_end) {
 				spin_unlock(&dbuf_cache->lock);
 				mutex_unlock(&aizerofs_mutex);
 				put_dmabuf_cache(dbuf_cache);
@@ -238,11 +250,11 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 				filp_close(bin_file, NULL);
 				return -EINVAL;
 			}
-			if (off >= req_end) {
+			if (cached_end >= req_end) {
 				buf.size = 0;
-			} else if (off > (u64)pos) {
-				pos = (loff_t)off;
-				buf.size = req_end - off;
+			} else if (cached_end > (u64)pos) {
+				pos = (loff_t)cached_end;
+				buf.size = req_end - cached_end;
 			}
 		}
 
@@ -278,6 +290,8 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		}
 
 		io_pages = dbuf_cache->pages;
+		io_base_pgoff = dbuf_cache->pos >> PAGE_SHIFT;
+		io_total_pages = dbuf_cache->total_pages;
 		dbuf_cache->stop_io_worker = 1;
 		spin_unlock(&dbuf_cache->lock);
 		flush_work(&dbuf_cache->io_worker);
@@ -378,10 +392,16 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			int retries = 0;
 
 io_retry:
-			for (i = 0; i < npages; i++) {
-				bvec[i].bv_page = io_pages[pos / PAGE_SIZE + i];
-				bvec[i].bv_offset = 0;
-				bvec[i].bv_len = PAGE_SIZE;
+			for (int k = 0; k < npages; k++) {
+				unsigned long idx = (pos >> PAGE_SHIFT) - io_base_pgoff + k;
+
+				if ((pos >> PAGE_SHIFT) < io_base_pgoff || idx >= io_total_pages) {
+					ret = -EINVAL;
+					goto out;
+				}
+				bvec[k].bv_page = io_pages[idx];
+				bvec[k].bv_offset = 0;
+				bvec[k].bv_len = PAGE_SIZE;
 			}
 			init_sync_kiocb(&kiocb, bin_file);
 			kiocb.ki_pos = pos;

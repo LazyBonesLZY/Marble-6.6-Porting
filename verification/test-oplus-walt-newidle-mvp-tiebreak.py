@@ -104,6 +104,15 @@ static unsigned limit(int type)
 		return WALT_MVP_SLICE;
 	if (type == WALT_PIPELINE_MVP)
 		return 2 * WALT_MVP_LIMIT;
+	if (type >= WALT_LL_MVP_BASE && type <= WALT_LL_MVP_MAX) {
+		int up = type - WALT_LL_MVP_BASE;
+
+		if (up >= 8)
+			return 6 * WALT_MVP_SLICE;
+		if (up >= 4)
+			return 4 * WALT_MVP_SLICE;
+		return 2 * WALT_MVP_SLICE;
+	}
 	return WALT_MVP_LIMIT;
 }
 
@@ -195,7 +204,7 @@ static void verify(struct fixture *f, bool prefer, bool to_lower, bool to_higher
 int main(void)
 {
 	const int types[] = {WALT_RTG_MVP, WALT_BINDER_MVP, WALT_TASK_BOOST_MVP,
-			     WALT_LL_MVP, WALT_PIPELINE_MVP};
+			     WALT_LL_MVP, WALT_LL_MVP + 4, WALT_LL_MVP + 8, WALT_PIPELINE_MVP};
 	struct fixture f;
 	unsigned t, cap, i, j, a, u, candidate, mode;
 
@@ -261,7 +270,7 @@ int main(void)
     with tempfile.TemporaryDirectory(prefix="marble-fair-idle-pull-") as temporary:
         path = Path(temporary) / "model.c"
         binary = Path(temporary) / "model"
-        path.write_text(limits + "\n" + stub + body + checks)
+        path.write_text(limits + "\n" + stub + function(header, "walt_mvp_is_sa_ux") + "\n" + body + checks)
         subprocess.run([os.environ.get("HOSTCC", "cc"), "-std=c11", "-Wall", "-Wextra",
                         "-Werror", "-O2", "-fsanitize=undefined", str(path), "-o", str(binary)],
                        check=True)

@@ -263,65 +263,58 @@ static struct aizerofs_dma_buf_cache *create_dbuf_cache_by_idx(int param_idx)
 static LIST_HEAD(marks);
 static DEFINE_SPINLOCK(marks_list_lock);
 
-struct async_free_marks {
-	struct list_head node;
-	struct fsnotify_mark *mark;
+struct aizerofs_fsnotify_mark {
+	struct fsnotify_mark mark;
+	struct list_head free_node;
+	bool queued_free;
 };
 
 static void free_marks(struct work_struct *work)
 {
-	struct async_free_marks *m = NULL;
+	struct aizerofs_fsnotify_mark *amark = NULL;
 	unsigned long flags;
 
 again:
-	m = NULL;
+	amark = NULL;
 	spin_lock_irqsave(&marks_list_lock, flags);
 	if (!list_empty(&marks)) {
-		list_for_each_entry(m, &marks, node) {
-			list_del(&m->node);
-			break;
-		}
+		amark = list_first_entry(&marks, struct aizerofs_fsnotify_mark,
+					 free_node);
+		list_del_init(&amark->free_node);
 	}
 	spin_unlock_irqrestore(&marks_list_lock, flags);
-	if (!m)
+	if (!amark)
 		return;
 
-	if (m->mark) {
-		struct fsnotify_mark *mark = m->mark;
+	{
+		struct fsnotify_mark *mark = &amark->mark;
 		struct fsnotify_group *group = mark->group;
+		unsigned long mark_addr = (unsigned long)mark;
 
 		fsnotify_destroy_mark(mark, group);
 		fsnotify_put_mark(mark);
-		fsnotify_put_group(group);
+		if (group)
+			fsnotify_put_group(group);
+		pr_info("%s dropping marks:%lx", __func__, mark_addr);
 	}
-
-	pr_info("%s dropping marks:%lx", __func__,
-		(unsigned long)m->mark);
-
-	kfree(m);
 	goto again;
 }
 static DECLARE_WORK(deferred_remove_marks, free_marks);
 
 static void async_free_mark(struct fsnotify_mark *mark)
 {
-	struct async_free_marks *m;
+	struct aizerofs_fsnotify_mark *amark;
 	unsigned long flags;
 
 	if (!mark)
 		return;
-	m = kzalloc(sizeof(*m), GFP_NOWAIT | __GFP_NOWARN);
-	if (!m && preemptible())
-		m = kzalloc(sizeof(*m), GFP_KERNEL);
-	if (!m) {
-		pr_err("aizerofs: async_free_mark alloc failed\n");
-		return;
-	}
-
+	amark = container_of(mark, struct aizerofs_fsnotify_mark, mark);
 	spin_lock_irqsave(&marks_list_lock, flags);
-	m->mark = mark;
-	list_add_tail(&m->node, &marks);
-	queue_work(system_power_efficient_wq, &deferred_remove_marks);
+	if (!amark->queued_free) {
+		amark->queued_free = true;
+		list_add_tail(&amark->free_node, &marks);
+		queue_work(system_power_efficient_wq, &deferred_remove_marks);
+	}
 	spin_unlock_irqrestore(&marks_list_lock, flags);
 }
 
@@ -457,9 +450,12 @@ static int aizerofs_fsnotify_handle_event(
 
 static void aizerofs_free_mark(struct fsnotify_mark *mark)
 {
+	struct aizerofs_fsnotify_mark *amark =
+		container_of(mark, struct aizerofs_fsnotify_mark, mark);
+
 	pr_debug("%s:%d kfree mark:%lx  refcnt:%d \n", __func__, __LINE__,
 		(unsigned long)mark, refcount_read(&mark->refcnt));
-	kfree(mark);
+	kfree(amark);
 }
 
 static const struct fsnotify_ops aizerofs_fsnotify_ops = {
@@ -472,6 +468,7 @@ static int aizerofs_register_fsnotify_mark(void *data,
 {
 	int ret;
 	struct fsnotify_group *group;
+	struct aizerofs_fsnotify_mark *amark;
 	struct fsnotify_mark *mark;
 	struct fsnotify_inode_data *inode_data;
 	struct aizerofs_dma_buf_cache *dbuf_cache;
@@ -482,11 +479,13 @@ static int aizerofs_register_fsnotify_mark(void *data,
 	else
 		dbuf_cache = (struct aizerofs_dma_buf_cache *)data;
 
-	mark = kzalloc(sizeof(struct fsnotify_mark), GFP_KERNEL);
-	if (!mark) {
+	amark = kzalloc(sizeof(*amark), GFP_KERNEL);
+	if (!amark) {
 		pr_err("aizerofs: failed to alloc mark\n");
 		return -ENOMEM;
 	}
+	INIT_LIST_HEAD(&amark->free_node);
+	mark = &amark->mark;
 	pr_debug("%s:%d alloc mark:%lx  \n", __func__, __LINE__, (unsigned long)mark);
 
 retry:
@@ -495,7 +494,7 @@ retry:
 		if (++retries >= 50) {
 			pr_err("aizerofs: fsnotify_alloc_group failed after %d retries (%ld)\n",
 			       retries, PTR_ERR(group));
-			kfree(mark);
+			kfree(amark);
 			return PTR_ERR(group);
 		}
 		schedule_timeout_uninterruptible(1);
@@ -824,12 +823,22 @@ retry:
 		if (!io->filp->f_op || !io->filp->f_op->read_iter)
 			return -EINVAL;
 		for (int i = 0; i < nr; i++) {
-			struct page *page = io->pages[(io->pos + len) / PAGE_SIZE + i];
+			unsigned long base_pgoff = dbuf_cache->pos >> PAGE_SHIFT;
+			unsigned long abs_pgoff = (io->pos + len) >> PAGE_SHIFT;
+			unsigned long idx;
+			struct page *page;
+
+			if (abs_pgoff < base_pgoff)
+				return -EINVAL;
+			idx = abs_pgoff - base_pgoff + i;
+			if (idx >= dbuf_cache->total_pages)
+				return -EINVAL;
+			page = io->pages[idx];
 
 			if (!page) {
 				pr_err("!!!!!!!ERROR %s for %s pos: %ld allocated_pages %ld read_pages:%lx nr_reclaimed:%ld flags:%lx\n",
 					__func__, dbuf_cache->bin_path,
-					(unsigned long)((io->pos + len) / PAGE_SIZE + i),
+					idx,
 					READ_ONCE(dbuf_cache->allocated_pages),
 					READ_ONCE(dbuf_cache->read_pages),
 					dbuf_cache->nr_reclaimed,
@@ -1155,7 +1164,7 @@ bool handle_dbuf_cache_release(struct dma_buf *dmabuf)
 {
 	struct aizerofs_dma_buf_cache *dbuf_cache;
 
-	if (!aizerofs_enabled())
+	if (!dmabuf)
 		return false;
 
 	dbuf_cache = find_dmabuf_cache_by_dmabuf(dmabuf);
@@ -1377,7 +1386,7 @@ EXPORT_SYMBOL_GPL(dbuf_cache_init_dbuf);
 
 void dbuf_cache_terminate_io_worker(struct aizerofs_dma_buf_cache *dbuf_cache)
 {
-	if (!aizerofs_enabled() || !dbuf_cache)
+	if (!dbuf_cache)
 		return;
 
 	spin_lock(&dbuf_cache->lock);

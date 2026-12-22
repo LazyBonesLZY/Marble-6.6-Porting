@@ -32,6 +32,9 @@ static struct proc_dir_entry *ctl_file;
 static struct log_entry *log_buffer;
 static unsigned int log_index;
 static atomic_t log_enabled = ATOMIC_INIT(0);
+static bool allow_dynamic_kprobe;
+module_param(allow_dynamic_kprobe, bool, 0444);
+MODULE_PARM_DESC(allow_dynamic_kprobe, "Allow attaching arbitrary kprobes via /proc/kprobe_ctl (default 0)");
 static LIST_HEAD(hook_list);
 static DEFINE_MUTEX(hook_list_lock);
 static DEFINE_SPINLOCK(log_lock);
@@ -363,6 +366,8 @@ static ssize_t ctl_write(struct file *file, const char __user *buf,
 	} else if (strcmp(cmd, "disable_all") == 0) {
 		hook_disable_all();
 	} else if (strncmp(cmd, "enable_kprobe:", 14) == 0) {
+		if (!allow_dynamic_kprobe)
+			return -EPERM;
 		sym = cmd + 14;
 		if (!is_valid_symbol_name(sym))
 			return -EINVAL;
@@ -375,6 +380,8 @@ static ssize_t ctl_write(struct file *file, const char __user *buf,
 			return -EINVAL;
 		hook_disable(sym, KPROBE_TYPE_KPROBE);
 	} else if (strncmp(cmd, "enable_kretprobe:", 17) == 0) {
+		if (!allow_dynamic_kprobe)
+			return -EPERM;
 		sym = cmd + 17;
 		if (!is_valid_symbol_name(sym))
 			return -EINVAL;

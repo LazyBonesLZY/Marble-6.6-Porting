@@ -25,10 +25,13 @@ typedef uint64_t u64;
 #define MAX_RT_PRIO 100
 #define PF_EXITING 1
 #define TF_ONE_WAY 1
-#define WALT_NOT_MVP 0
-#define WALT_LL_MVP 1
-#define WALT_BINDER_MVP 2
-#define WALT_PIPELINE_MVP 3
+#define WALT_NOT_MVP (-1)
+#define WALT_BINDER_MVP 1
+#define WALT_LL_MVP_BASE 3
+#define WALT_LL_MVP_MAX 13
+#define WALT_LL_MVP WALT_LL_MVP_BASE
+#define WALT_PIPELINE_MVP 14
+#define WALT_DDL_MVP 15
 #define WALT_MVP_SLICE 3000000
 #define WALT_MVP_LIMIT 12000000
 #define U64_MAX UINT64_MAX
@@ -39,13 +42,14 @@ typedef uint64_t u64;
 struct list_head { struct list_head *next; };
 struct walt_task_struct {
 	struct list_head mvp_list;
+	int mvp_prio;
 	u32 binder_sync_ux_id;
 	u64 sum_exec_snapshot_for_total, sum_exec_snapshot_for_slice, total_exec;
 };
 struct task_struct {
 	int policy, prio, flags, refs;
 	bool scoped_tag, fair, queued, other_mvp;
-	u64 runtime;
+	struct { u64 sum_exec_runtime; } se;
 	struct walt_task_struct *w;
 };
 struct binder_thread { struct task_struct *task; };
@@ -56,7 +60,11 @@ struct binder_transaction {
 };
 struct rq { struct task_struct *curr; };
 struct rq_flags { bool locked; };
+struct walt_rq { int unused; };
 static struct rq mock_rq;
+static struct walt_rq mock_wrq;
+#define per_cpu(name, cpu) (*((void)(cpu), &mock_wrq))
+static int cpu_of(struct rq *rq) { (void)rq; return 0; }
 static struct list_head already_on_list;
 static struct task_struct *receiver_for_lock;
 static unsigned int acquisitions, releases, rq_entries, enqueues;
@@ -113,15 +121,13 @@ static int walt_get_mvp_task_prio(struct task_struct *t)
 	return WALT_NOT_MVP;
 }
 static bool walt_cfs_mvp_admit(struct walt_task_struct *wts, int prio, u64 runtime);
-static void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
+static void walt_cfs_insert_mvp_task(struct walt_rq *wrq, struct walt_task_struct *wts,
+				     bool at_front)
 {
-	assert(rq_lock && !binder_lock && rq->curr == p && p->queued);
-	assert(list_empty(&p->w->mvp_list));
-	assert(walt_get_mvp_task_prio(p) == WALT_BINDER_MVP);
-	if (walt_cfs_mvp_admit(p->w, WALT_BINDER_MVP, p->runtime)) {
-		enqueues++;
-		p->w->mvp_list.next = &already_on_list;
-	}
+	assert(wrq == &mock_wrq && at_front && rq_lock && !binder_lock);
+	assert(wts->mvp_prio == WALT_BINDER_MVP);
+	enqueues++;
+	wts->mvp_list.next = &already_on_list;
 }
 """
 
@@ -131,7 +137,8 @@ int main(void)
 {
 	unsigned int accepted = 0, marked_only = 0;
 	for (unsigned int v = 0; v < BIT(20); v++) {
-		struct walt_task_struct source = {0}, target = {0};
+		struct walt_task_struct source = { .mvp_prio = WALT_NOT_MVP },
+					target = { .mvp_prio = WALT_NOT_MVP };
 		struct task_struct sender = {
 			.policy = v & BIT(7) ? SCHED_FIFO : SCHED_NORMAL,
 			.prio = v & BIT(7) ? 50 : 120,
@@ -142,7 +149,7 @@ int main(void)
 			.policy = v & BIT(9) ? SCHED_FIFO : SCHED_NORMAL,
 			.prio = v & BIT(9) ? 50 : 120,
 			.queued = !(v & BIT(10)), .fair = !(v & BIT(13)),
-			.other_mvp = !!(v & BIT(15)), .runtime = BIT(24),
+			.other_mvp = !!(v & BIT(15)), .se = { BIT(24) },
 			.w = &target,
 		};
 		struct binder_thread from = { .task = v & BIT(5) ? &receiver : &sender };
@@ -157,7 +164,7 @@ int main(void)
 				       (v & BIT(17) ? NULL : &target.mvp_list);
 		target.total_exec = v & BIT(16) ? WALT_MVP_SLICE : 0;
 		target.sum_exec_snapshot_for_total = v & BIT(16) ?
-			receiver.runtime - WALT_MVP_SLICE : U64_MAX;
+			receiver.se.sum_exec_runtime - WALT_MVP_SLICE : U64_MAX;
 		receiver_for_lock = &receiver;
 		mock_rq.curr = v & BIT(11) ? &sender : &receiver;
 		walt_disabled = !!(v & BIT(18));
@@ -180,9 +187,10 @@ int main(void)
 		}
 	}
 	/* A different owner becoming active before the RQ recheck isn't replaced. */
-	struct walt_task_struct a = {0}, b = {0};
-	struct task_struct sender = { SCHED_NORMAL, 120, 0, 0, true, true, true, false, 0, &a };
-	struct task_struct receiver = { SCHED_NORMAL, 120, 0, 0, false, true, true, false, 0, &b };
+	struct walt_task_struct a = { .mvp_prio = WALT_NOT_MVP },
+				b = { .mvp_prio = WALT_NOT_MVP };
+	struct task_struct sender = { SCHED_NORMAL, 120, 0, 0, true, true, true, false, { 0 }, &a };
+	struct task_struct receiver = { SCHED_NORMAL, 120, 0, 0, false, true, true, false, { 0 }, &b };
 	struct binder_thread thread = { &sender };
 	struct binder_transaction tx = { 0, 1, 88, 0, &thread };
 	b.mvp_list.next = &b.mvp_list;
@@ -203,7 +211,7 @@ int main(void)
 
 
 def function(source, name):
-    m = re.search(r"^static (?:inline )?[\w ]+ " + re.escape(name) + r"\(", source, re.M)
+    m = re.search(r"^static (?:inline )?[\w ]+ " + re.escape(name) + r"\([^;]*?\)\n\{", source, re.M)
     if m is None:
         raise ValueError(f"missing native function {name}")
     return source[m.start():source.index("\n}", m.end()) + 2]
@@ -220,7 +228,7 @@ def main():
         "walt_binder_admit_late_sync_ux", "walt_cfs_mvp_prio_limit", "walt_cfs_mvp_total_exec",
         "walt_cfs_mvp_update_exec", "walt_cfs_mvp_admit",
     )
-    body = function(header, "walt_binder_sync_ux_policy")
+    body = function(header, "walt_mvp_is_sa_ux") + "\n" + function(header, "walt_binder_sync_ux_policy")
     body += "\n".join(function(native, n) for n in names)
     with tempfile.TemporaryDirectory(prefix="marble-binder-late-") as temp:
         src = Path(temp) / "test.c"

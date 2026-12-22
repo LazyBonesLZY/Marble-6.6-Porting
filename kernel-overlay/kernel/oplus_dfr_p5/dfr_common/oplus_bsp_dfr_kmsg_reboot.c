@@ -185,7 +185,7 @@ static int __init oplus_kmsg_reboot_init(void)
 	}
 
 	p_kmsg_wb = proc_create_single("oplus_kmsg_wb", 0440, NULL, kmsg_wb_show);
-	p_reboot_speed = proc_create("oplus_reboot_speed", 0664, NULL, &reboot_speed_fops);
+	p_reboot_speed = proc_create("oplus_reboot_speed", 0660, NULL, &reboot_speed_fops);
 	if (p_kmsg_wb)
 		proc_set_user(p_kmsg_wb, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	if (p_reboot_speed)

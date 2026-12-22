@@ -151,12 +151,12 @@ static const struct proc_ops rec_fops = {
 
 static int __init oplus_lbr_init(void)
 {
-	p_lbr = proc_create("last_boot_reason", 0664, NULL, &lbr_fops);
+	p_lbr = proc_create("last_boot_reason", 0660, NULL, &lbr_fops);
 	if (!p_lbr)
 		return -ENOMEM;
 	proc_set_user(p_lbr, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
-	p_rec = proc_create("shutdown_recorder", 0664, NULL, &rec_fops);
+	p_rec = proc_create("shutdown_recorder", 0660, NULL, &rec_fops);
 	if (!p_rec) {
 		proc_remove(p_lbr);
 		p_lbr = NULL;

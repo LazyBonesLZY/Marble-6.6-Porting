@@ -182,10 +182,10 @@ static int __init oplus_smp2p_stats_init(void)
 	if (!smp2p_dir)
 		return -ENOMEM;
 
-	e = proc_create("oplus_smp2p_stats", 0664, smp2p_dir, &stats_fops);
+	e = proc_create("oplus_smp2p_stats", 0660, smp2p_dir, &stats_fops);
 	if (e)
 		proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
-	e = proc_create("oplus_smp2p_stats_switch", 0664, smp2p_dir, &switch_fops);
+	e = proc_create("oplus_smp2p_stats_switch", 0660, smp2p_dir, &switch_fops);
 	if (e)
 		proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	return 0;

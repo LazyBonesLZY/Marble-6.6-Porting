@@ -1,3 +1,24 @@
+diff --git a/drivers/soc/qcom/ice.c b/drivers/soc/qcom/ice.c
+index f89124b0c..16bd70f60 100644
+--- a/drivers/soc/qcom/ice.c
++++ b/drivers/soc/qcom/ice.c
+@@ -332,7 +332,13 @@ int qcom_ice_resume(struct qcom_ice *ice)
+ 
+ 	qcom_ice_enable_standard_mode(ice);
+ 	qcom_ice_hwkm_init(ice);
+-	return qcom_ice_wait_bist_status(ice);
++
++	err = qcom_ice_wait_bist_status(ice);
++	if (err && ice->handle_clks) {
++		clk_disable_unprepare(ice->iface_clk);
++		clk_disable_unprepare(ice->core_clk);
++	}
++	return err;
+ }
+ EXPORT_SYMBOL_GPL(qcom_ice_resume);
+ 
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+index b5dd41586..446271f86 100644
 --- a/drivers/ufs/host/ufs-qcom.c
 +++ b/drivers/ufs/host/ufs-qcom.c
 @@ -637,13 +637,8 @@ static inline int ufs_qcom_ice_resume(struct ufs_qcom_host *host)
@@ -25,7 +46,88 @@
  		/*
  		 * ICE enable needs to be called before ufshcd_crypto_enable
  		 * during resume as it is needed before reprogramming all
-@@ -2111,20 +2108,48 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
+@@ -1689,8 +1686,10 @@ static int ufs_qcom_enable_vreg(struct device *dev, struct ufs_vreg *vreg)
+ 		goto out;
+ 
+ 	ret = regulator_enable(vreg->reg);
+-	if (ret)
++	if (ret) {
++		ufs_qcom_config_vreg(dev, vreg, false);
+ 		goto out;
++	}
+ 
+ 	vreg->enabled = true;
+ out:
+@@ -1708,11 +1707,8 @@ static int ufs_qcom_disable_vreg(struct device *dev, struct ufs_vreg *vreg)
+ 	if (ret)
+ 		goto out;
+ 
+-	ret = ufs_qcom_config_vreg(dev, vreg, false);
+-	if (ret)
+-		goto out;
+-
+ 	vreg->enabled = false;
++	ret = ufs_qcom_config_vreg(dev, vreg, false);
+ out:
+ 	return ret;
+ }
+@@ -2054,6 +2050,9 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
+ 	enum ufs_notify_change_status status)
+ {
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
++	bool lanes_were_enabled = host->is_lane_clks_enabled;
++	bool ref_vreg_disabled = false;
++	bool parent_vreg_disabled = false;
+ 	int err = 0;
+ 
+ 	if (status == PRE_CHANGE)
+@@ -2066,13 +2065,31 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
+ 	 */
+ 	if (!ufs_qcom_is_link_active(hba)) {
+ 		ufs_qcom_disable_lane_clks(host);
+-		if (host->vddp_ref_clk && ufs_qcom_is_link_off(hba))
++		if (host->vddp_ref_clk && ufs_qcom_is_link_off(hba)) {
++			bool was_enabled = host->vddp_ref_clk->enabled;
++
+ 			err = ufs_qcom_disable_vreg(hba->dev,
+ 					host->vddp_ref_clk);
+-		if (host->parent_vreg && !hba->auto_bkops_enabled)
++			if (was_enabled && !host->vddp_ref_clk->enabled)
++				ref_vreg_disabled = true;
++		}
++		if (!err && host->parent_vreg && !hba->auto_bkops_enabled) {
++			bool was_enabled = host->parent_vreg->enabled;
++
+ 			ufs_qcom_disable_vreg(hba->dev, host->parent_vreg);
++			if (was_enabled && !host->parent_vreg->enabled)
++				parent_vreg_disabled = true;
++		}
+ 		if (!err)
+ 			err = ufs_qcom_unvote_qos_all(hba);
++		if (err) {
++			if (parent_vreg_disabled)
++				ufs_qcom_enable_vreg(hba->dev, host->parent_vreg);
++			if (ref_vreg_disabled)
++				ufs_qcom_enable_vreg(hba->dev, host->vddp_ref_clk);
++			if (lanes_were_enabled)
++				ufs_qcom_enable_lane_clks(host);
++		}
+ 	}
+ 
+ 	if (!err && ufs_qcom_is_link_off(hba) && host->device_reset) {
+@@ -2103,28 +2120,58 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
+ 			hba->spm_lvl, hba->uic_link_state,
+ 			hba->curr_dev_pwr_mode, err);
+ 
+-	cancel_dwork_unvote_cpufreq(hba);
+-	ufs_qcom_ice_suspend(host);
++	if (!err) {
++		cancel_dwork_unvote_cpufreq(hba);
++		ufs_qcom_ice_suspend(host);
++	}
+ 	return err;
+ }
+ 
  static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
  {
  	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
@@ -82,7 +184,7 @@
  
  	ufs_qcom_log_str(host, "$,%d,%d,%d,%d,%d,%d\n",
  			pm_op, hba->rpm_lvl, hba->spm_lvl, hba->uic_link_state,
-@@ -2132,7 +2157,15 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
+@@ -2132,7 +2179,15 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
  	if (host->dbg_en)
  		trace_ufs_qcom_resume(dev_name(hba->dev), pm_op, hba->rpm_lvl, hba->spm_lvl,
  				hba->uic_link_state, hba->curr_dev_pwr_mode, err);
@@ -99,7 +201,7 @@
  }
  
  static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_bw)
-@@ -2499,6 +2532,25 @@ ufshcd_is_valid_pm_lvl(enum ufs_pm_level lvl)
+@@ -2499,6 +2554,25 @@ ufshcd_is_valid_pm_lvl(enum ufs_pm_level lvl)
  	return lvl >= 0 && lvl < UFS_PM_LVL_MAX;
  }
  
@@ -125,7 +227,7 @@
  static void ufs_qcom_parse_pm_levels(struct ufs_hba *hba)
  {
  	struct device *dev = hba->dev;
-@@ -2515,6 +2567,13 @@ static void ufs_qcom_parse_pm_levels(struct ufs_hba *hba)
+@@ -2515,6 +2589,13 @@ static void ufs_qcom_parse_pm_levels(struct ufs_hba *hba)
  		ufshcd_is_valid_pm_lvl(spm_lvl))
  		hba->spm_lvl = spm_lvl;
  
@@ -139,9 +241,13 @@
  }
  
  static void ufs_qcom_override_pa_tx_hsg1_sync_len(struct ufs_hba *hba)
-@@ -2772,23 +2831,25 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
+@@ -2771,24 +2852,35 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
+ 	switch (status) {
  	case PRE_CHANGE:
  		if (on) {
++			bool lanes_were_enabled = host->is_lane_clks_enabled;
++			bool switched_h8_mux = false;
++
  			ufs_qcom_icc_update_bw(host);
 -			if (ufs_qcom_is_link_hibern8(hba)) {
 +			if (ufs_qcom_is_link_hibern8(hba) || ufs_qcom_is_link_off(hba)) {
@@ -152,8 +258,10 @@
  					return err;
  				}
 -				ufs_qcom_phy_set_src_clk_h8_exit(phy);
-+				if (phy)
++				if (phy) {
 +					ufs_qcom_phy_set_src_clk_h8_exit(phy);
++					switched_h8_mux = true;
++				}
  			}
  
  			if (!host->ref_clki->enabled) {
@@ -164,26 +272,23 @@
 +				if (err) {
  					dev_err(hba->dev, "%s: Fail dev-ref-clk enabled, ret=%d\n",
  						__func__, err);
++					if (switched_h8_mux)
++						ufs_qcom_phy_set_src_clk_h8_enter(phy);
++					if (!lanes_were_enabled)
++						ufs_qcom_disable_lane_clks(host);
 +					return err;
 +				}
 +				host->ref_clki->enabled = true;
  			}
  
  			if (!host->core_unipro_clki->enabled) {
---- a/drivers/soc/qcom/ice.c
-+++ b/drivers/soc/qcom/ice.c
-@@ -332,7 +332,13 @@ int qcom_ice_resume(struct qcom_ice *ice)
- 
- 	qcom_ice_enable_standard_mode(ice);
- 	qcom_ice_hwkm_init(ice);
--	return qcom_ice_wait_bist_status(ice);
-+
-+	err = qcom_ice_wait_bist_status(ice);
-+	if (err && ice->handle_clks) {
-+		clk_disable_unprepare(ice->iface_clk);
-+		clk_disable_unprepare(ice->core_clk);
-+	}
-+	return err;
- }
- EXPORT_SYMBOL_GPL(qcom_ice_resume);
- 
+@@ -2821,7 +2913,8 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
+ 	case POST_CHANGE:
+ 		if (!on) {
+ 			if ((ufs_qcom_is_link_hibern8(hba)) || (ufs_qcom_is_link_off(hba))) {
+-				ufs_qcom_phy_set_src_clk_h8_enter(phy);
++				if (phy)
++					ufs_qcom_phy_set_src_clk_h8_enter(phy);
+ 				/*
+ 				 * As XO is set to the source of lane clocks, hence
+ 				 * disable lane clocks to unvote on XO and allow XO shutdown

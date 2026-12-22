@@ -109,6 +109,30 @@ jobs:
           python3 verification/test-marble-early-archive.py ci config/module-layout-reference.json
           python3 verification/test-marble-ufs-devinfo.py
           python3 verification/test-marble-ci-artifact-manifest.py
+          python3 verification/test-rootless-kheaders-tools.py
+          python3 verification/test-coloros-oplus-cpu-load.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-coloros-oplus-jank-freq-duration.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-coloros-oplus-shmem-swapped.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-coloros-oplus-storage-block.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-coloros-oplus-sync-abi.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-coloros-oplus-ufs.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-coloros-oplus-zstdn.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-marble-erofs-zstd.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-marble-walt-binder-late-sync-ux.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-marble-walt-cgroup-destinations.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-marble-walt-newidle-rt-source-retry.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-marble-walt-pipeline-admission.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-native-walt-mvp-cooldown.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-oplus-cold-unmap.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-oplus-demand-readaround.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-oplus-direct-slab-goal.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-oplus-idle-shortcut.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-oplus-walt-bulk-wakeup.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-oplus-walt-mvp-runnable-budget.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-oplus-walt-newidle-mvp-tiebreak.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-oplus-walt-pipeline-candidates.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-oplus-walt-rt-class-order.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-oplus-walt-sync-binder-ux.py "$RUNNER_TEMP/marble/src"
 
       - name: Build Image and in-tree modules
         run: |

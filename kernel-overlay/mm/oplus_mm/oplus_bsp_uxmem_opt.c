@@ -74,6 +74,7 @@ static unsigned long fill_backoff_until;
 static atomic_long_t ux_alloc_hits = ATOMIC_LONG_INIT(0);
 static atomic_long_t ux_alloc_fails = ATOMIC_LONG_INIT(0);
 static bool ux_pool_enabled;
+static bool ux_inited;
 static bool fillthread_enabled = true;
 static struct proc_dir_entry *ux_proc_entry;
 
@@ -602,6 +603,7 @@ static int __init marble_uxmem_init(void)
 		if (ux_proc_entry)
 			proc_set_user(ux_proc_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	}
+	ux_inited = true;
 	wakeup_fillthread();
 	return 0;
 
@@ -622,6 +624,8 @@ err_h1:
 	tracepoint_synchronize_unregister();
 err_kth:
 	WRITE_ONCE(ux_pool_enabled, false);
+	irq_work_sync(&ux_wake_irq);
+	cancel_work_sync(&ux_wake_work);
 	kthread_stop(fill_tsk);
 	fill_tsk = NULL;
 err_pools:
@@ -632,8 +636,9 @@ err_pools:
 
 static void __exit marble_uxmem_exit(void)
 {
-	if (!enable)
+	if (!ux_inited)
 		return;
+	ux_inited = false;
 	proc_remove(ux_proc_entry);
 	ux_proc_entry = NULL;
 	WRITE_ONCE(ux_pool_enabled, false);

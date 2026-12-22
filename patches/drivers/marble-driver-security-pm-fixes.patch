@@ -1,0 +1,76 @@
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c b/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
+index 20e2a09..8af3c43 100644
+--- a/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
+@@ -1606,7 +1606,7 @@ static int wcd_mbhc_initialise(struct wcd_mbhc *mbhc)
+ 	mbhc_debugfs_dir = debugfs_create_dir(DEBUGFS_DIR_NAME, NULL);
+ 	if (!IS_ERR(mbhc_debugfs_dir)) {
+ 		pr_debug("%s,mbhc_debug enter\n", __func__);
+-		debugfs_create_file(DEBUGFS_HEADSET_STATUS_FILE_NAME, 0666,
++		debugfs_create_file(DEBUGFS_HEADSET_STATUS_FILE_NAME, 0600,
+ 				    mbhc_debugfs_dir, NULL,
+ 				    &mbhc_headset_status_fops);
+ 	}
+diff --git a/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c b/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
+index 6c1bdea..1f2eb08 100644
+--- a/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
++++ b/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
+@@ -2478,11 +2478,13 @@ static int marshal_out_tzcb_req(const struct smcinvoke_accept *user_req,
+ 
+ 	FOR_ARGS(i, tzcb_req->hdr.counts, OO) {
+ 		union smcinvoke_arg tmp_arg;
+-		int slot = i;
++		int slot = i - (OBJECT_COUNTS_TOTAL(tzcb_req->hdr.counts) -
++				OBJECT_COUNTS_NUM_OO(tzcb_req->hdr.counts));
+ 
+-		if (legacy)
+-			slot -= OBJECT_COUNTS_TOTAL(tzcb_req->hdr.counts) -
+-				OBJECT_COUNTS_NUM_OO(tzcb_req->hdr.counts);
++		if (slot < 0 || slot >= OBJECT_COUNTS_MAX_OO) {
++			ret = -EINVAL;
++			goto out;
++		}
+ 
+ 		if (smcinvoke_arg_from_user(&tmp_arg, user_req->buf_addr + i * stride,
+ 					   false, legacy)) {
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+index 86eefba..9a800bb 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -2596,7 +2596,7 @@ static void goodix_ts_esd_work(struct work_struct *work)
+ 		usleep_range(5000, 5100);
+ 		ret = goodix_ts_power_on(cd);
+ 		mutex_lock(&cd->game.lock);
+-		if (!atomic_read(&cd->suspended)) {
++		if (!cd->game.sys_suspended && !atomic_read(&cd->suspended)) {
+ 			cd->game.paused = false;
+ 			if (!ret)
+ 				goodix_game_restore(cd);
+@@ -2741,6 +2741,7 @@ static int goodix_ts_suspend(struct goodix_ts_core *core_data)
+ 
+ 	ts_info("Suspend start");
+ 	mutex_lock(&core_data->game.lock);
++	core_data->game.sys_suspended = true;
+ 	core_data->game.paused = true;
+ 	mutex_unlock(&core_data->game.lock);
+ 	cancel_delayed_work_sync(&core_data->gesture_work);
+@@ -2887,6 +2888,7 @@ out:
+ 	}
+ 	/* Also reached from a gesture module's EVT_CANCEL_RESUME reset. */
+ 	mutex_lock(&core_data->game.lock);
++	core_data->game.sys_suspended = false;
+ 	core_data->game.paused = false;
+ 	goodix_game_restore(core_data);
+ 	mutex_unlock(&core_data->game.lock);
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+index aa13c80..ccbc8ba 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+@@ -528,6 +528,7 @@ struct goodix_game_state {
+ 	bool charger_configured;
+ 	bool palm_configured;
+ 	bool paused;
++	bool sys_suspended;
+ 	bool updating;
+ };
+ 
