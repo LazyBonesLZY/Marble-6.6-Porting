@@ -92,7 +92,13 @@ static void sa_put_pid_drain(void)
 
 static void sa_put_pid_work_fn(struct work_struct *work)
 {
+	u64 drops;
+
 	sa_put_pid_drain();
+	drops = atomic64_xchg(&sa_put_pid_drops, 0);
+	if (unlikely(drops))
+		pr_warn_ratelimited("sa_locking: deferred put_pid ring overflowed (%llu drops)\n",
+				    drops);
 }
 
 static DECLARE_WORK(sa_put_pid_work, sa_put_pid_work_fn);

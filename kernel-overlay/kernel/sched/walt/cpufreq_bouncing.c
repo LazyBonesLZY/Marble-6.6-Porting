@@ -96,7 +96,7 @@ static void marble_cb_stuff_init(struct cpufreq_policy *policy)
 			continue;
 		c->freqs[c->nr_freqs++] = pos->frequency;
 	}
-	c->cur_idx = cb_find_idx(c, policy->cur);
+	c->cur_idx = cb_find_idx(c, READ_ONCE(policy->cur));
 	if (c->req_limit_freq >= 1000U)
 		c->req_min_limit_idx = cb_find_idx(c, c->req_limit_freq);
 	c->min_limit_idx = c->nr_freqs ?
