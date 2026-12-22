@@ -455,7 +455,7 @@ static int hans_check(const struct hans_message *req)
 		}
 		if (name) {
 			strscpy(msg.rpc_name, name, sizeof(msg.rpc_name));
-			ret = hans_queue(hans_portid, &msg);
+			ret = hans_queue(READ_ONCE(hans_portid), &msg);
 			if (ret)
 				break;
 		}

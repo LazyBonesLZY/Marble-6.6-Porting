@@ -340,8 +340,8 @@ index 0000000..d3351a1
 +	struct z_erofs_zstd *strm, *s, *head = NULL;
 +	void *wksp;
 +
-+	if (!zstd || size < sizeof(struct z_erofs_zstd_cfgs) || zstd->format) {
-+		erofs_err(sb, "unsupported zstd format, size=%u", size);
++	if (!zstd || size < 0 || (size_t)size < sizeof(struct z_erofs_zstd_cfgs) || zstd->format) {
++		erofs_err(sb, "unsupported zstd format, size=%d", size);
 +		return -EINVAL;
 +	}
 +
