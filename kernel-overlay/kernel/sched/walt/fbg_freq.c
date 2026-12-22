@@ -23,6 +23,7 @@
 #define FBG_KICK_MIN_INTERVAL_NS	(2ULL * NSEC_PER_MSEC)
 #define FBG_ED_SIG_COOLDOWN_NS		(50ULL * NSEC_PER_MSEC)
 #define FBG_DEFAULT_GAME_ED_NS		9500000ULL
+#define FBG_ED_DURATION_MAX_NS		100000000
 
 static const char * const stune_names[BOOST_MAX_TYPE] = {
 	[BOOST_DEF_MIGR] = "boost_def_migr",
@@ -58,7 +59,8 @@ void fbg_freq_set_cfbt_util_down(unsigned int q10)
 static DEFINE_RAW_SPINLOCK(fbg_ed_lock);
 static u64 game_ed_duration_ns = FBG_DEFAULT_GAME_ED_NS;
 static pid_t game_ed_user_pid = -1;
-static struct task_struct *game_ed_user_task;
+static struct pid *game_ed_user_pid_ref;
+static u64 game_ed_user_start;
 static u64 game_ed_last_sig_ns;
 static struct irq_work game_ed_irq_work;
 static struct work_struct game_ed_sig_work;
@@ -211,20 +213,45 @@ static bool fbg_is_ed_task(struct task_struct *tsk, u64 wall_clock)
 
 static void fbg_game_ed_sig_work_fn(struct work_struct *work)
 {
+	struct pid *id = NULL;
 	struct task_struct *t = NULL;
+	u64 start = 0;
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&fbg_ed_lock, flags);
-	if (game_ed_user_task) {
-		t = game_ed_user_task;
-		get_task_struct(t);
+	if (game_ed_user_pid_ref) {
+		id = get_pid(game_ed_user_pid_ref);
+		start = game_ed_user_start;
 	}
 	raw_spin_unlock_irqrestore(&fbg_ed_lock, flags);
+	if (!id)
+		return;
+
+	rcu_read_lock();
+	t = pid_task(id, PIDTYPE_PID);
+	if (t && t->start_time == start && !(READ_ONCE(t->flags) & PF_EXITING))
+		get_task_struct(t);
+	else
+		t = NULL;
+	rcu_read_unlock();
 
 	if (t) {
 		send_sig_info(FBG_SIG_ED_TO_GPA, SEND_SIG_PRIV, t);
 		put_task_struct(t);
+	} else {
+		struct pid *stale = NULL;
+
+		raw_spin_lock_irqsave(&fbg_ed_lock, flags);
+		if (game_ed_user_pid_ref == id && game_ed_user_start == start) {
+			stale = game_ed_user_pid_ref;
+			game_ed_user_pid_ref = NULL;
+			game_ed_user_start = 0;
+			game_ed_user_pid = -1;
+		}
+		raw_spin_unlock_irqrestore(&fbg_ed_lock, flags);
+		put_pid(stale);
 	}
+	put_pid(id);
 }
 
 static void fbg_game_ed_irq_fn(struct irq_work *work)
@@ -244,7 +271,7 @@ static void fbg_game_ed_tick(struct task_struct *p)
 	if (!(READ_ONCE(ext->fbg_state) & BIT(GAME_FRAME_GROUP_ID)))
 		return;
 	dur = READ_ONCE(game_ed_duration_ns);
-	if (!dur || !READ_ONCE(game_ed_user_task))
+	if (!dur || !READ_ONCE(game_ed_user_pid_ref))
 		return;
 
 	now = ktime_get_ns();
@@ -254,7 +281,7 @@ static void fbg_game_ed_tick(struct task_struct *p)
 		return;
 
 	raw_spin_lock_irqsave(&fbg_ed_lock, flags);
-	if (game_ed_user_task && now - game_ed_last_sig_ns >= FBG_ED_SIG_COOLDOWN_NS) {
+	if (game_ed_user_pid_ref && now - game_ed_last_sig_ns >= FBG_ED_SIG_COOLDOWN_NS) {
 		game_ed_last_sig_ns = now;
 		irq_work_queue(&game_ed_irq_work);
 	}
@@ -371,15 +398,18 @@ int fbg_freq_apply_stune(const struct ofb_stune_data *d)
 	if (d->util_min_timeout >= 0 && d->util_min_timeout != STUNE_DEF)
 		fbg_rt[id].stune[BOOST_UTIL_MIN_TIMEOUT] = clamp(d->util_min_timeout, 0, 1024);
 	if (d->ed_task_boost_mid_duration >= 0 && d->ed_task_boost_mid_duration != STUNE_DEF)
-		fbg_rt[id].stune[BOOST_ED_TASK_MID_DURATION] = d->ed_task_boost_mid_duration;
+		fbg_rt[id].stune[BOOST_ED_TASK_MID_DURATION] =
+			clamp(d->ed_task_boost_mid_duration, 0, FBG_ED_DURATION_MAX_NS);
 	if (d->ed_task_boost_mid_util >= 0 && d->ed_task_boost_mid_util != STUNE_DEF)
 		fbg_rt[id].stune[BOOST_ED_TASK_MID_UTIL] = clamp(d->ed_task_boost_mid_util, 0, 1024);
 	if (d->ed_task_boost_max_duration >= 0 && d->ed_task_boost_max_duration != STUNE_DEF)
-		fbg_rt[id].stune[BOOST_ED_TASK_MAX_DURATION] = d->ed_task_boost_max_duration;
+		fbg_rt[id].stune[BOOST_ED_TASK_MAX_DURATION] =
+			clamp(d->ed_task_boost_max_duration, 0, FBG_ED_DURATION_MAX_NS);
 	if (d->ed_task_boost_max_util >= 0 && d->ed_task_boost_max_util != STUNE_DEF)
 		fbg_rt[id].stune[BOOST_ED_TASK_MAX_UTIL] = clamp(d->ed_task_boost_max_util, 0, 1024);
 	if (d->ed_task_boost_timeout_duration >= 0 && d->ed_task_boost_timeout_duration != STUNE_DEF)
-		fbg_rt[id].stune[BOOST_ED_TASK_TIME_OUT_DURATION] = d->ed_task_boost_timeout_duration;
+		fbg_rt[id].stune[BOOST_ED_TASK_TIME_OUT_DURATION] =
+			clamp(d->ed_task_boost_timeout_duration, 0, FBG_ED_DURATION_MAX_NS);
 	if (d->boost_sf_freq_nongpu >= 0 && d->boost_sf_freq_nongpu != STUNE_DEF)
 		fbg_rt[id].stune[BOOST_SF_FREQ_NONGPU] = clamp(d->boost_sf_freq_nongpu, 0, 100);
 	if (d->boost_sf_migr_nongpu >= 0 && d->boost_sf_migr_nongpu != STUNE_DEF)
@@ -462,7 +492,7 @@ static ssize_t stune_write(struct file *file, const char __user *buf, size_t cou
 		 boost_type == BOOST_ED_TASK_MID_UTIL || boost_type == BOOST_ED_TASK_MAX_UTIL)
 		boost_val = clamp(boost_val, 0, 1024);
 	else
-		boost_val = max(0, boost_val);
+		boost_val = clamp(boost_val, 0, FBG_ED_DURATION_MAX_NS);
 
 	raw_spin_lock_irqsave(&fbg_rt_lock, flags);
 	fbg_rt[grp_id].stune[boost_type] = boost_val;
@@ -503,8 +533,8 @@ static ssize_t game_ed_write(struct file *file, const char __user *buf, size_t c
 {
 	char text[64];
 	int dur, pid;
-	struct pid *id = NULL;
-	struct task_struct *next = NULL, *old;
+	struct pid *next_id = NULL, *old_id;
+	u64 start_time = 0;
 	unsigned long flags;
 
 	if (!fb_system())
@@ -518,24 +548,36 @@ static ssize_t game_ed_write(struct file *file, const char __user *buf, size_t c
 	text[count] = '\0';
 	if (sscanf(strim(text), "%d %d", &dur, &pid) != 2 || dur < 0)
 		return -EINVAL;
+	dur = clamp(dur, 0, FBG_ED_DURATION_MAX_NS);
 
 	if (pid > 0) {
-		id = find_get_pid(pid);
-		next = id ? get_pid_task(id, PIDTYPE_PID) : NULL;
-		put_pid(id);
-		if (!next)
+		struct task_struct *t;
+
+		next_id = find_get_pid(pid);
+		if (!next_id)
 			return -ESRCH;
+		rcu_read_lock();
+		t = pid_task(next_id, PIDTYPE_PID);
+		if (t && !(READ_ONCE(t->flags) & PF_EXITING))
+			start_time = t->start_time;
+		else
+			t = NULL;
+		rcu_read_unlock();
+		if (!t) {
+			put_pid(next_id);
+			return -ESRCH;
+		}
 	}
 
 	raw_spin_lock_irqsave(&fbg_ed_lock, flags);
 	game_ed_duration_ns = (u64)dur;
-	game_ed_user_pid = next ? pid : -1;
-	old = game_ed_user_task;
-	game_ed_user_task = next;
+	game_ed_user_pid = next_id ? pid : -1;
+	old_id = game_ed_user_pid_ref;
+	game_ed_user_pid_ref = next_id;
+	game_ed_user_start = start_time;
 	raw_spin_unlock_irqrestore(&fbg_ed_lock, flags);
 
-	if (old)
-		put_task_struct(old);
+	put_pid(old_id);
 	return count;
 }
 
@@ -580,7 +622,7 @@ int fbg_freq_init(struct proc_dir_entry *fb_dir)
 
 void fbg_freq_exit(void)
 {
-	struct task_struct *old;
+	struct pid *old;
 	unsigned long flags;
 
 	/* Parent fb_dir subtree was already removed by proc_remove(fb_dir). */
@@ -590,10 +632,10 @@ void fbg_freq_exit(void)
 	cancel_work_sync(&game_ed_sig_work);
 
 	raw_spin_lock_irqsave(&fbg_ed_lock, flags);
-	old = game_ed_user_task;
-	game_ed_user_task = NULL;
+	old = game_ed_user_pid_ref;
+	game_ed_user_pid_ref = NULL;
+	game_ed_user_start = 0;
 	game_ed_user_pid = -1;
 	raw_spin_unlock_irqrestore(&fbg_ed_lock, flags);
-	if (old)
-		put_task_struct(old);
+	put_pid(old);
 }

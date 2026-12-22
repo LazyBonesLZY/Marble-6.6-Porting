@@ -197,6 +197,7 @@ static_assert(sizeof(struct tlt_info) == 776);
 
 struct tlt_slot {
 	pid_t tid;
+	u64 start_time;
 	u64 demand_ns;
 	u64 run_start_ns;
 };
@@ -206,7 +207,8 @@ static bool tlt_enabled;
 static struct tlt_slot tlt_slots[TLT_MAX_TASKS];
 
 static DEFINE_RAW_SPINLOCK(tt_lock);
-static struct task_struct *tt_target_task;
+static struct pid *tt_target_pid_ref;
+static u64 tt_target_start;
 static pid_t tt_target_pid = -1;
 static unsigned int tt_loops;
 static bool tt_cancel;
@@ -216,18 +218,30 @@ static struct work_struct tt_sig_work;
 
 static void tt_sig_work_fn(struct work_struct *work)
 {
+	struct pid *id = NULL;
 	struct task_struct *t = NULL;
 	struct kernel_siginfo info;
+	u64 start = 0;
 	unsigned long flags;
 	bool cancel;
 
 	raw_spin_lock_irqsave(&tt_lock, flags);
-	if (tt_target_task) {
-		t = tt_target_task;
-		get_task_struct(t);
+	if (tt_target_pid_ref) {
+		id = get_pid(tt_target_pid_ref);
+		start = tt_target_start;
 	}
 	cancel = tt_cancel;
 	raw_spin_unlock_irqrestore(&tt_lock, flags);
+	if (!id)
+		return;
+
+	rcu_read_lock();
+	t = pid_task(id, PIDTYPE_PID);
+	if (t && t->start_time == start && !(READ_ONCE(t->flags) & PF_EXITING))
+		get_task_struct(t);
+	else
+		t = NULL;
+	rcu_read_unlock();
 
 	if (t) {
 		clear_siginfo(&info);
@@ -237,6 +251,7 @@ static void tt_sig_work_fn(struct work_struct *work)
 		send_sig_info(TT_USER_SIG, &info, t);
 		put_task_struct(t);
 	}
+	put_pid(id);
 }
 
 static void tt_irq_fn(struct irq_work *work)
@@ -250,7 +265,7 @@ static enum hrtimer_restart tt_timer_fn(struct hrtimer *timer)
 	enum hrtimer_restart res = HRTIMER_NORESTART;
 
 	raw_spin_lock_irqsave(&tt_lock, flags);
-	if (tt_target_task && tt_loops < TT_MAX_LOOPS) {
+	if (tt_target_pid_ref && tt_loops < TT_MAX_LOOPS) {
 		tt_loops++;
 		irq_work_queue(&tt_irq_work);
 		if (tt_loops < TT_MAX_LOOPS) {
@@ -275,7 +290,9 @@ static void game_on_sched_switch(void *unused, bool preempt, struct task_struct 
 		for (i = 0; i < TLT_MAX_TASKS; i++) {
 			if (!tlt_slots[i].tid)
 				continue;
-			if (tlt_slots[i].tid == prev->pid && tlt_slots[i].run_start_ns) {
+			if (tlt_slots[i].tid == prev->pid &&
+			    tlt_slots[i].start_time == prev->start_time &&
+			    tlt_slots[i].run_start_ns) {
 				u64 delta = now > tlt_slots[i].run_start_ns ?
 					    now - tlt_slots[i].run_start_ns : 0;
 				unsigned int cpu = task_cpu(prev);
@@ -288,7 +305,8 @@ static void game_on_sched_switch(void *unused, bool preempt, struct task_struct 
 				tlt_slots[i].demand_ns += delta;
 				tlt_slots[i].run_start_ns = 0;
 			}
-			if (tlt_slots[i].tid == next->pid)
+			if (tlt_slots[i].tid == next->pid &&
+			    tlt_slots[i].start_time == next->start_time)
 				tlt_slots[i].run_start_ns = now;
 		}
 		raw_spin_unlock_irqrestore(&tlt_lock, flags);
@@ -469,30 +487,41 @@ static ssize_t gcl_write(struct file *file, const char __user *buf, size_t count
 		raw_spin_unlock_irqrestore(&ctb_lock, flags);
 	} else if (node == GCL_TT_USER) {
 		int pid, kind, set;
-		struct pid *id;
-		struct task_struct *next = NULL, *old;
+		struct pid *next_id = NULL, *old_id;
+		u64 start_time = 0;
 
 		if (sscanf(strim(text), "%d %d %d", &pid, &kind, &set) != 3)
 			return -EINVAL;
 		if (pid > 0 && set) {
-			id = find_get_pid(pid);
-			next = id ? get_pid_task(id, PIDTYPE_PID) : NULL;
-			put_pid(id);
-			if (!next)
+			struct task_struct *t;
+
+			next_id = find_get_pid(pid);
+			if (!next_id)
 				return -ESRCH;
+			rcu_read_lock();
+			t = pid_task(next_id, PIDTYPE_PID);
+			if (t && !(READ_ONCE(t->flags) & PF_EXITING))
+				start_time = t->start_time;
+			else
+				t = NULL;
+			rcu_read_unlock();
+			if (!t) {
+				put_pid(next_id);
+				return -ESRCH;
+			}
 		}
 		hrtimer_cancel(&tt_timer);
 		raw_spin_lock_irqsave(&tt_lock, flags);
-		old = tt_target_task;
-		tt_target_task = next;
-		tt_target_pid = next ? pid : -1;
+		old_id = tt_target_pid_ref;
+		tt_target_pid_ref = next_id;
+		tt_target_start = start_time;
+		tt_target_pid = next_id ? pid : -1;
 		tt_loops = 0;
 		tt_cancel = !set;
-		if (next)
+		if (next_id)
 			hrtimer_start(&tt_timer, ns_to_ktime(5ULL * NSEC_PER_MSEC), HRTIMER_MODE_REL);
 		raw_spin_unlock_irqrestore(&tt_lock, flags);
-		if (old)
-			put_task_struct(old);
+		put_pid(old_id);
 	}
 	return count;
 }
@@ -588,25 +617,63 @@ static long tlt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (!tlt_enabled)
 			memset(tlt_slots, 0, sizeof(tlt_slots));
 	} else if (cmd == CMD_ID_TLT_ADD_TASK) {
+		rcu_read_lock();
 		for (i = 0; i < info.size; i++) {
-			pid_t tid = (pid_t)info.data[i];
+			pid_t req_tid = (pid_t)info.data[i], tid;
+			struct task_struct *t;
+			u64 start_time;
 
-			if (tid <= 0)
+			if (req_tid <= 0)
 				continue;
-			for (j = 0; j < TLT_MAX_TASKS; j++)
-				if (tlt_slots[j].tid == tid)
-					break;
-			if (j < TLT_MAX_TASKS)
+			t = find_task_by_vpid(req_tid);
+			if (!t || (READ_ONCE(t->flags) & PF_EXITING))
 				continue;
+			tid = task_pid_nr(t);
+			start_time = t->start_time;
+
 			for (j = 0; j < TLT_MAX_TASKS; j++) {
-				if (!tlt_slots[j].tid) {
-					tlt_slots[j].tid = tid;
-					tlt_slots[j].demand_ns = 0;
-					tlt_slots[j].run_start_ns = 0;
+				if (tlt_slots[j].tid == tid) {
+					if (tlt_slots[j].start_time != start_time) {
+						tlt_slots[j].start_time = start_time;
+						tlt_slots[j].demand_ns = 0;
+						tlt_slots[j].run_start_ns = 0;
+					}
 					break;
 				}
 			}
+			if (j < TLT_MAX_TASKS)
+				continue;
+
+			for (j = 0; j < TLT_MAX_TASKS; j++) {
+				if (!tlt_slots[j].tid)
+					break;
+			}
+			if (j == TLT_MAX_TASKS) {
+				int free_idx = -1, k;
+
+				for (k = 0; k < TLT_MAX_TASKS; k++) {
+					struct task_struct *st =
+						pid_task(find_pid_ns(tlt_slots[k].tid, &init_pid_ns),
+							 PIDTYPE_PID);
+
+					if (!st || st->start_time != tlt_slots[k].start_time ||
+					    (READ_ONCE(st->flags) & PF_EXITING)) {
+						memset(&tlt_slots[k], 0, sizeof(tlt_slots[k]));
+						if (free_idx < 0)
+							free_idx = k;
+					}
+				}
+				if (free_idx >= 0)
+					j = free_idx;
+			}
+			if (j < TLT_MAX_TASKS) {
+				tlt_slots[j].tid = tid;
+				tlt_slots[j].start_time = start_time;
+				tlt_slots[j].demand_ns = 0;
+				tlt_slots[j].run_start_ns = 0;
+			}
 		}
+		rcu_read_unlock();
 	} else if (cmd == CMD_ID_TLT_REMOVE_TASK) {
 		for (i = 0; i < info.size; i++) {
 			pid_t tid = (pid_t)info.data[i];
@@ -765,23 +832,23 @@ err:
 	irq_work_sync(&tt_irq_work);
 	cancel_work_sync(&tt_sig_work);
 	{
-		struct task_struct *old;
+		struct pid *old;
 		unsigned long flags;
 
 		raw_spin_lock_irqsave(&tt_lock, flags);
-		old = tt_target_task;
-		tt_target_task = NULL;
+		old = tt_target_pid_ref;
+		tt_target_pid_ref = NULL;
+		tt_target_start = 0;
 		tt_target_pid = -1;
 		raw_spin_unlock_irqrestore(&tt_lock, flags);
-		if (old)
-			put_task_struct(old);
+		put_pid(old);
 	}
 	return ret ? ret : -ENOMEM;
 }
 
 void game_cpu_load_exit(void)
 {
-	struct task_struct *old;
+	struct pid *old;
 	unsigned long flags;
 
 	if (hfs_sysctl_hdr) {
@@ -802,10 +869,10 @@ void game_cpu_load_exit(void)
 	irq_work_sync(&tt_irq_work);
 	cancel_work_sync(&tt_sig_work);
 	raw_spin_lock_irqsave(&tt_lock, flags);
-	old = tt_target_task;
-	tt_target_task = NULL;
+	old = tt_target_pid_ref;
+	tt_target_pid_ref = NULL;
+	tt_target_start = 0;
 	tt_target_pid = -1;
 	raw_spin_unlock_irqrestore(&tt_lock, flags);
-	if (old)
-		put_task_struct(old);
+	put_pid(old);
 }

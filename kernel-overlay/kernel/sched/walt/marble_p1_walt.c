@@ -262,7 +262,7 @@ void marble_p1_stune_dequeue(struct rq *rq, struct task_struct *p)
  * hooks never take rq->__lock while holding wait_lock / hb->lock / proc->lock.
  */
 #define MSA_REFRESH_RING 32
-#define MSA_PUT_RING 512
+#define MSA_PUT_RING 2048
 struct msa_refresh_cpu {
 	raw_spinlock_t lock;
 	struct irq_work work;
@@ -311,10 +311,9 @@ static void msa_put_task_from_irq(struct task_struct *p)
 		queued = true;
 	}
 	raw_spin_unlock_irqrestore(&msa_put_lock, flags);
-	if (queued)
-		schedule_work(&msa_put_work);
-	else
-		WARN_ON_ONCE(1);
+	queue_work(system_highpri_wq, &msa_put_work);
+	if (unlikely(!queued))
+		pr_warn_ratelimited("marble_sa: msa_put_ring full (%u)\n", MSA_PUT_RING);
 }
 
 static void msa_refresh_irq_fn(struct irq_work *work)

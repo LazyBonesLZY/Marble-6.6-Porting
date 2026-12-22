@@ -289,13 +289,12 @@ again:
 	{
 		struct fsnotify_mark *mark = &amark->mark;
 		struct fsnotify_group *group = mark->group;
-		unsigned long mark_addr = (unsigned long)mark;
 
+		pr_info_ratelimited("%s dropping marks:%pK\n", __func__, mark);
 		fsnotify_destroy_mark(mark, group);
 		fsnotify_put_mark(mark);
 		if (group)
 			fsnotify_put_group(group);
-		pr_info("%s dropping marks:%lx", __func__, mark_addr);
 	}
 	goto again;
 }
@@ -453,8 +452,8 @@ static void aizerofs_free_mark(struct fsnotify_mark *mark)
 	struct aizerofs_fsnotify_mark *amark =
 		container_of(mark, struct aizerofs_fsnotify_mark, mark);
 
-	pr_debug("%s:%d kfree mark:%lx  refcnt:%d \n", __func__, __LINE__,
-		(unsigned long)mark, refcount_read(&mark->refcnt));
+	pr_debug("%s:%d kfree mark:%pK  refcnt:%d\n", __func__, __LINE__,
+		mark, refcount_read(&mark->refcnt));
 	kfree(amark);
 }
 
@@ -486,7 +485,7 @@ static int aizerofs_register_fsnotify_mark(void *data,
 	}
 	INIT_LIST_HEAD(&amark->free_node);
 	mark = &amark->mark;
-	pr_debug("%s:%d alloc mark:%lx  \n", __func__, __LINE__, (unsigned long)mark);
+	pr_debug("%s:%d alloc mark:%pK\n", __func__, __LINE__, mark);
 
 retry:
 	group = fsnotify_alloc_group(&aizerofs_fsnotify_ops, 0);
@@ -500,7 +499,7 @@ retry:
 		schedule_timeout_uninterruptible(1);
 		goto retry;
 	}
-	pr_debug("%s:%d alloc group:%lx  \n", __func__, __LINE__, (unsigned long)group);
+	pr_debug("%s:%d alloc group:%pK\n", __func__, __LINE__, group);
 
 	fsnotify_init_mark(mark, group);
 	if (is_parent)
@@ -518,11 +517,10 @@ retry:
 	else
 		dbuf_cache->mark = mark;
 
-	pr_info("%s:%d is_parent:%d mark:%lx %s:%lx \n",
-		__func__, __LINE__, is_parent, (unsigned long)mark,
+	pr_info_ratelimited("%s:%d is_parent:%d mark:%pK %s:%pK\n",
+		__func__, __LINE__, is_parent, mark,
 		is_parent ? "inode_data->mark" : "dbuf_cache->mark",
-		is_parent ? (unsigned long)inode_data->mark :
-		(unsigned long)dbuf_cache->mark);
+		is_parent ? inode_data->mark : dbuf_cache->mark);
 
 	return 0;
 
@@ -703,8 +701,8 @@ static struct aizerofs_dma_buf_cache *find_and_prep_destroy_dmabuf_cache_by_path
 				continue;
 			}
 
-			pr_info("%s for %s inode:%lx enter stage1\n", __func__, path,
-				(unsigned long)dbuf_cache->inode);
+			pr_info_ratelimited("%s for %s inode:%pK enter stage1\n", __func__, path,
+				dbuf_cache->inode);
 			dbuf_cache->is_destroying = DESTROY_STAGE1;
 			spin_unlock(&dbuf_cache->lock);
 			rcu_read_unlock();
@@ -743,8 +741,8 @@ static struct aizerofs_dma_buf_cache *find_and_prep_destroy_dmabuf_cache_by_inod
 				spin_unlock(&dbuf_cache->lock);
 				dbuf_cache = ERR_PTR(-EBUSY);
 			} else {
-				pr_info("%s for %s inode:%lx enter stage1\n", __func__, dbuf_cache->bin_path,
-					(unsigned long)dbuf_cache->inode);
+				pr_info_ratelimited("%s for %s inode:%pK enter stage1\n", __func__, dbuf_cache->bin_path,
+					dbuf_cache->inode);
 				dbuf_cache->is_destroying = DESTROY_STAGE1;
 				spin_unlock(&dbuf_cache->lock);
 			}
@@ -897,8 +895,8 @@ static void io_work(struct work_struct *work)
 
 	/* everything is still in memory */
 	if (dbuf_cache->remained_pages == dbuf_cache->total_pages) {
-		pr_info("%s bypass async read: dbuf_cache:%lx remained_pages:%ld read_pages:%ld total_pages:%ld\n",
-			__func__, (unsigned long)dbuf_cache, dbuf_cache->remained_pages, dbuf_cache->read_pages,
+		pr_info_ratelimited("%s bypass async read: dbuf_cache:%pK remained_pages:%ld read_pages:%ld total_pages:%ld\n",
+			__func__, dbuf_cache, dbuf_cache->remained_pages, dbuf_cache->read_pages,
 			dbuf_cache->total_pages);
 		return;
 	}
@@ -912,7 +910,7 @@ static void io_work(struct work_struct *work)
 	}
 
 	old_cred = override_creds(worker_cred);
-	pr_info("override_dbuf_cache_creds\n");
+	pr_debug("override_dbuf_cache_creds\n");
 
 	bin_file = filp_open(dbuf_cache->bin_path, O_RDONLY | O_DIRECT, 0);
 	if (IS_ERR(bin_file)) {
@@ -923,8 +921,8 @@ static void io_work(struct work_struct *work)
 	offs = dbuf_cache->pos / PAGE_SIZE;
 	pos = offs + dbuf_cache->remained_pages;
 
-	pr_info("%s start async read: dbuf_cache:%lx pos:%lx offs:%lx remained_pages:%ld read_pages:%ld total_pages:%ld allocated_pages:%ld\n",
-		__func__, (unsigned long)dbuf_cache, pos, offs, dbuf_cache->remained_pages, dbuf_cache->read_pages,
+	pr_info_ratelimited("%s start async read: dbuf_cache:%pK pos:%lx offs:%lx remained_pages:%ld read_pages:%ld total_pages:%ld allocated_pages:%ld\n",
+		__func__, dbuf_cache, pos, offs, dbuf_cache->remained_pages, dbuf_cache->read_pages,
 		dbuf_cache->total_pages, dbuf_cache->allocated_pages);
 
 	while (1) {
@@ -1011,7 +1009,7 @@ static inline int register_fsnotify_for_parent_dir(
 		mutex_unlock(&dir_inode_mutex);
 		return -ENOMEM;
 	}
-	pr_debug("%s:%d  alloc inode_data:%lx \n", __func__, __LINE__, (unsigned long)inode_data);
+	pr_debug("%s:%d alloc inode_data:%pK\n", __func__, __LINE__, inode_data);
 	inode_data->parent_inode = parent_inode;
 	list_add_tail(&inode_data->list, &dir_inode_list);
 
@@ -1140,9 +1138,9 @@ static struct aizerofs_dma_buf_cache *create_dbuf_cache(char *path,
 	list_add_tail_rcu(&dbuf_cache->list, &dbuf_cache_list);
 	spin_unlock(&dbuf_cache_lock);
 
-	pr_info("%s create dbuf_cache for %s total_pages:%ld pages:%lx [0]:%lx [nr_pages -1]:%lx\n",
-		__func__, path, dbuf_cache->total_pages, (unsigned long)dbuf_cache->pages,
-		(unsigned long)dbuf_cache->pages[0], (unsigned long)dbuf_cache->pages[nr_pages - 1]);
+	pr_info_ratelimited("%s create dbuf_cache for %s total_pages:%ld pages:%pK [0]:%pK [nr_pages -1]:%pK\n",
+		__func__, path, dbuf_cache->total_pages, dbuf_cache->pages,
+		dbuf_cache->pages[0], dbuf_cache->pages[nr_pages - 1]);
 
 	return dbuf_cache;
 }
@@ -1456,8 +1454,8 @@ again:
 		if (!(target_cache->flags & DBUF_CACHE_DISABLE_SHRINK)
 		    && !target_cache->remained_pages &&
 		    target_cache->is_destroying ==  DESTROY_STAGE1) {
-			pr_info("%s for %s inode:%lx enter stage2\n", __func__, target_cache->bin_path,
-				(unsigned long)target_cache->inode);
+			pr_info_ratelimited("%s for %s inode:%pK enter stage2\n", __func__, target_cache->bin_path,
+				target_cache->inode);
 			target_cache->is_destroying = DESTROY_STAGE2;
 			sync_dbuf_cache = target_cache;
 			list_del_rcu(&target_cache->list);
@@ -1472,8 +1470,8 @@ again:
 			if (!(dbuf_cache->flags & DBUF_CACHE_DISABLE_SHRINK)
 					&& !dbuf_cache->remained_pages &&
 					dbuf_cache->is_destroying == DESTROY_STAGE1) {
-				pr_info("%s for %s inode:%lx enter stage2\n", __func__, dbuf_cache->bin_path,
-						(unsigned long)dbuf_cache->inode);
+				pr_info_ratelimited("%s for %s inode:%pK enter stage2\n", __func__, dbuf_cache->bin_path,
+						dbuf_cache->inode);
 				sync_dbuf_cache = dbuf_cache;
 				dbuf_cache->is_destroying = DESTROY_STAGE2;
 				list_del_rcu(&dbuf_cache->list);
@@ -1489,8 +1487,8 @@ unlock:
 
 	if (sync_dbuf_cache) {
 		synchronize_rcu();
-		pr_info("%s dropping metadata for %s marks:%lx \n", __func__,
-			sync_dbuf_cache->bin_path, (unsigned long)sync_dbuf_cache->mark);
+		pr_info_ratelimited("%s dropping metadata for %s marks:%pK\n", __func__,
+			sync_dbuf_cache->bin_path, sync_dbuf_cache->mark);
 		async_free_mark(sync_dbuf_cache->mark);
 		put_dmabuf_cache(sync_dbuf_cache);
 		/* we are destroying all */

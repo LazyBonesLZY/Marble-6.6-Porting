@@ -367,7 +367,9 @@ static void sb_binder_txn_received(void *unused, struct binder_transaction *t,
 	if (!(oem & MBUX_ASYNC_ENABLE) || (oem & MBUX_ASYNC_INHERITED))
 		return;
 	if (mbux_oem_test_and_set(t, MBUX_ASYNC_INHERITED)) {
-		if (sb_async_grant(current, mbux_prio(oem), mbux_depth(oem)))
+		struct task_struct *dst = (thread && thread->task) ? thread->task : current;
+
+		if (sb_async_grant(dst, mbux_prio(oem), mbux_depth(oem)))
 			atomic64_inc(&stat_async_inherited);
 		else
 			mbux_oem_test_and_clear(t, MBUX_ASYNC_INHERITED);
@@ -380,7 +382,7 @@ static void sb_binder_buffer_release(void *unused, struct binder_proc *proc,
 {
 	if (!buffer || !buffer->async_transaction)
 		return;
-	sb_async_release(current, false);
+	sb_async_release((thread && thread->task) ? thread->task : current, false);
 }
 
 enum sb_node { SB_ASYNC_EN, SB_SYNC_EN, SB_STS };

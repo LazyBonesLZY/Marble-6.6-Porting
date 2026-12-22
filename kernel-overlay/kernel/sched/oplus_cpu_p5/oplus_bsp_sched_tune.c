@@ -11,12 +11,9 @@
 #include <linux/module.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
-#include <linux/hash.h>
-#include <linux/spinlock.h>
 #include <linux/uaccess.h>
 
 #define STUNE_DEFAULT_BOOST	0
-#define STUNE_BUCKETS		256U
 
 struct stune_cpu_state {
 	int runnable_cnt;
@@ -24,16 +21,7 @@ struct stune_cpu_state {
 	u64 dequeues;
 };
 
-struct stune_task_slot {
-	pid_t pid;
-	s8 boost;
-	bool used;
-};
-
 static DEFINE_PER_CPU(struct stune_cpu_state, stune_cpu);
-static DEFINE_RAW_SPINLOCK(stune_map_lock);
-static struct stune_task_slot stune_task_map[STUNE_BUCKETS];
-static atomic_t stune_map_used = ATOMIC_INIT(0);
 static unsigned int stune_enable;
 static int stune_global_boost = STUNE_DEFAULT_BOOST;
 static bool stune_registered;
@@ -49,49 +37,20 @@ enum stune_node {
 static void stune_on_enqueue(struct task_struct *p, int cpu)
 {
 	struct stune_cpu_state *st;
-	int boost;
 
 	if (!READ_ONCE(stune_enable) || !p || cpu < 0 || cpu >= nr_cpu_ids)
 		return;
-	boost = READ_ONCE(stune_global_boost);
 	st = &per_cpu(stune_cpu, cpu);
 	WRITE_ONCE(st->runnable_cnt, READ_ONCE(st->runnable_cnt) + 1);
 	WRITE_ONCE(st->enqueues, READ_ONCE(st->enqueues) + 1);
-	if (boost) {
-		unsigned long flags;
-		struct stune_task_slot *slot = &stune_task_map[hash_32((u32)p->pid, 8)];
-
-		raw_spin_lock_irqsave(&stune_map_lock, flags);
-		if (READ_ONCE(stune_enable)) {
-			if (!slot->used)
-				atomic_inc(&stune_map_used);
-			slot->pid = p->pid;
-			slot->boost = (s8)clamp(boost, -100, 100);
-			slot->used = true;
-		}
-		raw_spin_unlock_irqrestore(&stune_map_lock, flags);
-	}
 }
 
 static void stune_on_dequeue(struct task_struct *p, int cpu)
 {
 	struct stune_cpu_state *st;
-	unsigned long flags;
-	struct stune_task_slot *slot;
 	int cnt;
 
-	if (!p || cpu < 0 || cpu >= nr_cpu_ids)
-		return;
-	if (atomic_read(&stune_map_used)) {
-		slot = &stune_task_map[hash_32((u32)p->pid, 8)];
-		raw_spin_lock_irqsave(&stune_map_lock, flags);
-		if (slot->used && slot->pid == p->pid) {
-			slot->used = false;
-			atomic_add_unless(&stune_map_used, -1, 0);
-		}
-		raw_spin_unlock_irqrestore(&stune_map_lock, flags);
-	}
-	if (!READ_ONCE(stune_enable))
+	if (!READ_ONCE(stune_enable) || !p || cpu < 0 || cpu >= nr_cpu_ids)
 		return;
 	st = &per_cpu(stune_cpu, cpu);
 	cnt = READ_ONCE(st->runnable_cnt);
@@ -180,8 +139,6 @@ static ssize_t stune_write(struct file *f, const char __user *buf, size_t n, lof
 	if (kstrtoint(strim(text), 10, &val))
 		return -EINVAL;
 	if (node == ST_ENABLE) {
-		unsigned long flags;
-
 		if (val != 0 && val != 1)
 			return -EINVAL;
 		WRITE_ONCE(stune_enable, (unsigned int)val);
@@ -189,10 +146,6 @@ static ssize_t stune_write(struct file *f, const char __user *buf, size_t n, lof
 			int cpu;
 
 			synchronize_rcu();
-			raw_spin_lock_irqsave(&stune_map_lock, flags);
-			memset(stune_task_map, 0, sizeof(stune_task_map));
-			atomic_set(&stune_map_used, 0);
-			raw_spin_unlock_irqrestore(&stune_map_lock, flags);
 			for_each_possible_cpu(cpu)
 				WRITE_ONCE(per_cpu(stune_cpu, cpu).runnable_cnt, 0);
 		}
@@ -227,8 +180,6 @@ static void stune_cleanup(void)
 		walt_unregister_stune_ops(&marble_stune_hooks);
 		stune_registered = false;
 	}
-	memset(stune_task_map, 0, sizeof(stune_task_map));
-	atomic_set(&stune_map_used, 0);
 }
 
 static void __exit stune_exit(void)

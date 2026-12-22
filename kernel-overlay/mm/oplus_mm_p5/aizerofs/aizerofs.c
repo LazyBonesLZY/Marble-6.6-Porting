@@ -97,14 +97,14 @@ retry:
 		ret = io->filp->f_op->read_iter(&kiocb, &iter);
 		io->comp_len += BATCH_SIZE;
 		if (ret < 0 && ret != -EAGAIN) {
-			pr_err("%s-%s io error at %llx ret:%d\n",
+			pr_err_ratelimited("%s-%s io error at %llx ret:%d\n",
 				__func__, current->comm, io->pos + len, ret);
 			return ret;
 		}
 		if (ret == -EAGAIN) {
 			if (retries++ >= 200 || kthread_should_stop() ||
 			    fatal_signal_pending(current)) {
-				pr_err("%s-%s IO retry aborted @%llx\n",
+				pr_err_ratelimited("%s-%s IO retry aborted @%llx\n",
 					__func__, current->comm, io->pos + len);
 				return -EAGAIN;
 			}
@@ -145,7 +145,7 @@ static int aizerofs_io_task(void *data)
 static int aizerofs_open(struct inode *inode, struct file *file)
 {
 	if (!aizerofs_enabled() || READ_ONCE(rus_disable)) {
-		pr_err("ERROR!!! call %s when aizerofs is disable!\n", __func__);
+		pr_err_ratelimited("ERROR!!! call %s when aizerofs is disable!\n", __func__);
 		return -EINVAL;
 	}
 
@@ -164,7 +164,7 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	unsigned long off;
 
 	if (!aizerofs_enabled() || READ_ONCE(rus_disable)) {
-		pr_err("ERROR!!! call %s when aizerofs is disable!\n", __func__);
+		pr_err_ratelimited("ERROR!!! call %s when aizerofs is disable!\n", __func__);
 		return -EINVAL;
 	}
 
@@ -279,8 +279,8 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			spin_unlock(&dbuf_cache->lock);
 			flush_work(&dbuf_cache->io_worker);
 			mutex_unlock(&aizerofs_mutex);
-			pr_info("%s bypass sync read: dbuf_cache:%lx remained_pages:%ld read_pages:%ld total_pages:%ld\n",
-				__func__, (unsigned long)dbuf_cache, remained_pages, read_pages,
+			pr_info_ratelimited("%s bypass sync read: dbuf_cache:%pK remained_pages:%ld read_pages:%ld total_pages:%ld\n",
+				__func__, dbuf_cache, remained_pages, read_pages,
 				total_pages);
 			put_dmabuf_cache(dbuf_cache);
 			dma_buf_put(dbuf);
@@ -303,8 +303,8 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		return -EINVAL;
 	}
 
-	pr_info("%s start sync read: dbuf_cache:%lx remained_pages:%ld read_pages:%ld total_pages:%ld\n",
-		__func__, (unsigned long)dbuf_cache, dbuf_cache->remained_pages, dbuf_cache->read_pages,
+	pr_info_ratelimited("%s start sync read: dbuf_cache:%pK remained_pages:%ld read_pages:%ld total_pages:%ld\n",
+		__func__, dbuf_cache, dbuf_cache->remained_pages, dbuf_cache->read_pages,
 		dbuf_cache->total_pages);
 
 	do {
@@ -466,8 +466,8 @@ out:
 		spin_unlock(&dbuf_cache->lock);
 		mutex_unlock(&aizerofs_mutex);
 
-		pr_info("%s end sync read: dbuf_cache:%lx remained_pages:%ld read_pages:%ld total_pages:%ld ret:%d\n",
-			__func__, (unsigned long)dbuf_cache, remained_pages, read_pages,
+		pr_info_ratelimited("%s end sync read: dbuf_cache:%pK remained_pages:%ld read_pages:%ld total_pages:%ld ret:%d\n",
+			__func__, dbuf_cache, remained_pages, read_pages,
 			total_pages, ret);
 	}
 	put_dmabuf_cache(dbuf_cache);

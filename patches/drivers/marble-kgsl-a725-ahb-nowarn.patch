@@ -1,7 +1,31 @@
 diff --git a/qcom/opensource/graphics-kernel/adreno_gen7.c b/qcom/opensource/graphics-kernel/adreno_gen7.c
+index 4dbf634..3459b12 100644
 --- a/qcom/opensource/graphics-kernel/adreno_gen7.c
 +++ b/qcom/opensource/graphics-kernel/adreno_gen7.c
-@@ -1439,9 +1439,14 @@
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/io.h>
++#include <linux/percpu.h>
+ #include <linux/of.h>
+ #include <linux/of_fdt.h>
+ #include <linux/of_device.h>
+@@ -1106,12 +1107,12 @@ void gen7_spin_idle_debug(struct adreno_device *adreno_dev,
+ 	kgsl_regread(device, GEN7_RBBM_INT_0_STATUS, &intstatus);
+ 	kgsl_regread(device, GEN7_CP_HW_FAULT, &hwfault);
+ 
+-	dev_err(device->dev,
++	dev_err_ratelimited(device->dev,
+ 		"rb=%d pos=%X/%X rbbm_status=%8.8X/%8.8X int_0_status=%8.8X\n",
+ 		adreno_dev->cur_rb ? adreno_dev->cur_rb->id : -1, rptr, wptr,
+ 		status, status3, intstatus);
+ 
+-	dev_err(device->dev, " hwfault=%8.8X\n", hwfault);
++	dev_err_ratelimited(device->dev, " hwfault=%8.8X\n", hwfault);
+ 
+ 	kgsl_device_snapshot(device, NULL, NULL, false);
+ }
+@@ -1439,9 +1440,14 @@ static void gen7_err_callback(struct adreno_device *adreno_dev, int bit)
  
  		kgsl_regread(device, GEN7_CP_RL_ERROR_DETAILS_0, &err_details_0);
  		kgsl_regread(device, GEN7_CP_RL_ERROR_DETAILS_1, &err_details_1);
@@ -19,10 +43,75 @@ diff --git a/qcom/opensource/graphics-kernel/adreno_gen7.c b/qcom/opensource/gra
  		break;
  		}
  	case GEN7_INT_ATBASYNCFIFOOVERFLOW:
+@@ -1542,11 +1548,13 @@ fail:
+ 	return str;
+ }
+ 
++static DEFINE_PER_CPU(char[36], gen7_fault_block_str);
++
+ static const char *gen7_iommu_fault_block(struct kgsl_device *device,
+ 		unsigned int fsynr1)
+ {
+ 	unsigned int mid = fsynr1 & 0xff;
+-	static char str[36];
++	char *str = raw_cpu_ptr(gen7_fault_block_str);
+ 
+ 	switch (mid) {
+ 	case 0x0:
+@@ -1556,7 +1564,7 @@ static const char *gen7_iommu_fault_block(struct kgsl_device *device,
+ 	case 0x2:
+ 		return "UCHE_LPAC: Unknown";
+ 	case 0x3:
+-		return gen7_fault_block_uche(device, str, sizeof(str), false);
++		return gen7_fault_block_uche(device, str, sizeof(gen7_fault_block_str), false);
+ 	case 0x4:
+ 		return "CCU";
+ 	case 0x5:
+@@ -1566,10 +1574,10 @@ static const char *gen7_iommu_fault_block(struct kgsl_device *device,
+ 	case 0x7:
+ 		return "GMU";
+ 	case 0x8:
+-		return gen7_fault_block_uche(device, str, sizeof(str), true);
++		return gen7_fault_block_uche(device, str, sizeof(gen7_fault_block_str), true);
+ 	}
+ 
+-	snprintf(str, sizeof(str), "Unknown (mid: %u)", mid);
++	snprintf(str, sizeof(gen7_fault_block_str), "Unknown (mid: %u)", mid);
+ 	return str;
+ }
+ 
+@@ -1596,7 +1604,7 @@ static void gen7_gpc_err_int_callback(struct adreno_device *adreno_dev, int bit)
+ 	 * with help of register dump.
+ 	 */
+ 
+-	dev_crit(device->dev, "RBBM: GPC error\n");
++	dev_crit_ratelimited(device->dev, "RBBM: GPC error\n");
+ 	adreno_irqctrl(adreno_dev, 0);
+ 
+ 	/* Trigger a fault in the dispatcher - this will effect a restart */
 diff --git a/qcom/opensource/graphics-kernel/adreno_hwsched.c b/qcom/opensource/graphics-kernel/adreno_hwsched.c
+index 60b3f6a..833305c 100644
 --- a/qcom/opensource/graphics-kernel/adreno_hwsched.c
 +++ b/qcom/opensource/graphics-kernel/adreno_hwsched.c
-@@ -2489,9 +2489,14 @@
+@@ -1435,7 +1435,7 @@ static void do_fault_header(struct adreno_device *adreno_dev,
+ 	u32 ctxt_id = 0, ts = 0;
+ 	int rb_id = -1;
+ 
+-	dev_err(device->dev, "Fault id:%d and GX is %s\n", fault, gx_on ? "ON" : "OFF");
++	dev_err_ratelimited(device->dev, "Fault id:%d and GX is %s\n", fault, gx_on ? "ON" : "OFF");
+ 
+ 	if (!gx_on && !drawobj)
+ 		return;
+@@ -2345,7 +2345,7 @@ int adreno_hwsched_wait_ack_completion(struct adreno_device *adreno_dev,
+ 		return 0;
+ 	}
+ 
+-	dev_err(dev, "Ack timeout for id:%d sequence=%d ticks=0x%llx/0x%llx\n",
++	dev_err_ratelimited(dev, "Ack timeout for id:%d sequence=%d ticks=0x%llx/0x%llx\n",
+ 		MSG_HDR_GET_ID(ack->sent_hdr), MSG_HDR_GET_SEQNUM(ack->sent_hdr), start, end);
+ 	gmu_core_fault_snapshot(KGSL_DEVICE(adreno_dev), GMU_FAULT_WAIT_ACK_COMPLETION);
+ 	return -ETIMEDOUT;
+@@ -2489,9 +2489,14 @@ bool adreno_hwsched_log_nonfatal_gpu_fault(struct adreno_device *adreno_dev,
  
  		adreno_hwsched_lookup_key_value(adreno_dev, PAYLOAD_FAULT_REGS,
  						KEY_CP_AHB_ERROR, err_details, 2);

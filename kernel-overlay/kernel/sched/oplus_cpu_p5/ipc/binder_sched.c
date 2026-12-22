@@ -244,7 +244,7 @@ static struct obs_ux_entry *obs_ux_find_locked(pid_t pid, u64 start_time)
 	hash_for_each_possible(obs_ux_ht, e, node, (u32)pid) {
 		if (e->used && e->pid == pid) {
 			if (start_time && e->start_time != start_time)
-				return NULL;
+				continue;
 			return e;
 		}
 	}
@@ -316,6 +316,30 @@ int obs_ux_flag_set(pid_t pid, int enable)
 				obs_ux_next = (idx + 1) % OBS_UX_MAX;
 				break;
 			}
+		}
+		if (!e) {
+			/* Reclaim exited or PID-reused entries before evicting a live task. */
+			rcu_read_lock();
+			for (i = 0; i < OBS_UX_MAX; i++) {
+				unsigned int idx = (obs_ux_next + i) % OBS_UX_MAX;
+				struct obs_ux_entry *s = &obs_ux_pool[idx];
+				struct task_struct *st;
+
+				if (!s->used)
+					continue;
+				st = pid_task(find_pid_ns(s->pid, &init_pid_ns), PIDTYPE_PID);
+				if (!st || st->start_time != s->start_time ||
+				    (READ_ONCE(st->flags) & PF_EXITING)) {
+					if (st && st->start_time == s->start_time)
+						marble_sa_set_binder_ux_flag(st, 0);
+					obs_ux_remove_slot_locked(s);
+					if (!e) {
+						e = s;
+						obs_ux_next = (idx + 1) % OBS_UX_MAX;
+					}
+				}
+			}
+			rcu_read_unlock();
 		}
 		if (!e) {
 			/* Bounded table: reclaim oldest ring slot. */
@@ -510,7 +534,7 @@ static bool obs_inh_grant(struct task_struct *task, u8 prio, u8 depth)
 {
 	struct obs_inh_entry *e = NULL;
 	struct pid *pid_ref;
-	struct pid *stale_put[8];
+	struct pid *stale_put[32];
 	int n_put = 0;
 	unsigned long flags;
 	unsigned int i;
@@ -545,6 +569,8 @@ static bool obs_inh_grant(struct task_struct *task, u8 prio, u8 depth)
 			st = pid_task(s->pid_ref, PIDTYPE_PID);
 			if (!st || st->start_time != s->start_time ||
 			    (READ_ONCE(st->flags) & PF_EXITING)) {
+				if (st && st->start_time == s->start_time)
+					marble_sa_unset_inherit_ux(st, MSA_INH_BINDER_ASYNC);
 				hash_del(&s->node);
 				s->used = false;
 				obs_inh_count--;

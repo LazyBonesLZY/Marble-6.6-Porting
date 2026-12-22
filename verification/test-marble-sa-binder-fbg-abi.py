@@ -54,6 +54,7 @@ def check_static_invariants() -> None:
 
     sa_walt = SA_WALT_H.read_text()
     assert "if (im & MSA_IM_SS_LOCK_OWNER)" in sa_walt
+    assert "marble_sa_im_hit(MSA_IM_HIT_SS_LOCK);" in sa_walt
 
     p1 = P1_WALT_C.read_text()
     assert "EXPORT_SYMBOL_GPL(marble_sa_set_binder_ux_flag);" in p1
@@ -72,6 +73,9 @@ def check_static_invariants() -> None:
     assert "marble_sa_set_binder_ux_flag(task, (u8)enable);" in bsched
     assert "marble_sa_set_binder_ux_flag(evict_t, 0);" in bsched
     assert "marble_sa_clear_all_binder_ux_flag();" in bsched
+    assert "Reclaim exited or PID-reused entries before evicting a live task" in bsched
+    assert "marble_sa_unset_inherit_ux(st, MSA_INH_BINDER_ASYNC);" in bsched
+    assert "if (start_time && e->start_time != start_time)\n\t\t\t\tcontinue;" in bsched
 
     sab = SA_BINDER_C.read_text()
     assert "bflag = marble_sa_binder_ux_flag(current);" in sab
@@ -80,6 +84,7 @@ def check_static_invariants() -> None:
     assert "tag |= MBUX_INSERT_HEAD;" in sab
     # Ensure bit 0 (BINDER_TXN_OEM_UI_INHERIT_RT) is never written.
     assert "BIT_ULL(0)" not in sab
+    assert "sb_async_release((thread && thread->task) ? thread->task : current, false);" in sab
 
     fbm = FBG_MAIN_C.read_text()
     assert "OFB_MASK & ~BIT(id)" in fbm
@@ -95,6 +100,28 @@ def check_static_invariants() -> None:
     assert "adreno_is_gen7_4_0(adreno_dev) && err_details[0] == 0x10008e07" in kp
     assert "dev_warn_once(" in kp
     assert "marble-kgsl-a725-ahb-nowarn.patch" in SOURCES_SH.read_text()
+    assert "DEFINE_PER_CPU(char[36], gen7_fault_block_str)" in kp
+
+    fbg_c = FBG_FREQ_C.read_text()
+    assert "game_ed_user_pid_ref" in fbg_c and "game_ed_user_task" not in fbg_c
+
+    gcl_c = (REPO / "kernel-overlay/kernel/sched/walt/game_cpu_load.c").read_text()
+    assert "tt_target_pid_ref" in gcl_c and "tt_target_task" not in gcl_c
+
+    stune_c = (REPO / "kernel-overlay/kernel/sched/oplus_cpu_p5/oplus_bsp_sched_tune.c").read_text()
+    assert "stune_map_lock" not in stune_c and "stune_task_map" not in stune_c
+
+    for aiz_rel in (
+        "kernel-overlay/mm/oplus_mm_p5/aizerofs/aizerofs.c",
+        "kernel-overlay/mm/oplus_mm_p5/aizerofs/aizerofs_shrink.c",
+    ):
+        aiz_txt = (REPO / aiz_rel).read_text()
+        assert "(unsigned long)dbuf_cache" not in aiz_txt
+        assert "(unsigned long)mark" not in aiz_txt
+
+    sec_p = (REPO / "patches/drivers/marble-driver-security-pm-fixes.patch").read_text()
+    assert 'sscanf(buf + AWRW_HDR_LEN + 1 + i * 5, "0x%02x", &temp_data) != 1' in sec_p
+    assert "gpio_is_valid(aw882xx->irq_gpio)" in sec_p
 
 
 def run_host_c_tests() -> None:
@@ -129,6 +156,7 @@ typedef uint32_t u32;
 {update_im}
 
 #define STUNE_DEF 0x444546
+#define FBG_ED_DURATION_MAX_NS 100000000
 #define STUNE_SF 0x5346
 enum {{
     SF_FRAME_GROUP_ID = 2,
@@ -225,6 +253,18 @@ int main(void) {{
     vm.vutil_margin = STUNE_DEF;
     assert(fbg_freq_apply_stune(&vm) == 0);
     assert(fbg_rt[id].vutil_margin == 0);
+
+    /* Verify upper-bound clamp on ed_task_boost_*_duration */
+    struct ofb_stune_data ed = start;
+    ed.boost_freq = -1;
+    ed.boost_migr = -1;
+    ed.ed_task_boost_mid_duration = 500000000;
+    ed.ed_task_boost_max_duration = 600000000;
+    ed.ed_task_boost_timeout_duration = 700000000;
+    assert(fbg_freq_apply_stune(&ed) == 0);
+    assert(fbg_rt[id].stune[BOOST_ED_TASK_MID_DURATION] == FBG_ED_DURATION_MAX_NS);
+    assert(fbg_rt[id].stune[BOOST_ED_TASK_MAX_DURATION] == FBG_ED_DURATION_MAX_NS);
+    assert(fbg_rt[id].stune[BOOST_ED_TASK_TIME_OUT_DURATION] == FBG_ED_DURATION_MAX_NS);
 
     puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost, stune sentinels, KGSL patch");
     return 0;

@@ -416,7 +416,7 @@ static ssize_t msa_tl_read(enum msa_entry e, char __user *buf, size_t count, lof
 	};
 	static const char * const im_names[MSA_IM_HIT_MAX] = {
 		"camera", "input", "animation", "audio",
-		"hwbinder", "camera_suppressed", "app_ux",
+		"hwbinder", "camera_suppressed", "app_ux", "ss_lock_owner",
 	};
 	struct marble_ux_tl_snap snap;
 	char *out;

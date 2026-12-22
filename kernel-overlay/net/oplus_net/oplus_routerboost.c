@@ -66,7 +66,7 @@ static int routerboost_genl_nlmsg_handle(struct sk_buff *skb, struct genl_info *
 	if (!nla_ok(nla, rem))
 		return -EINVAL;
 
-	if (READ_ONCE(routerboost_debug))
+	if (READ_ONCE(routerboost_debug) && net_ratelimit())
 		pr_info("[oplus_routerboost] type=%u len=%u\n", nla_type(nla), nla_len(nla));
 
 	switch (nla_type(nla)) {
