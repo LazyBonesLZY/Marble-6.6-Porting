@@ -56,18 +56,18 @@ static int __init oplus_gloom_init(void)
 {
 	int ret;
 
-	ret = oplus_gloom_proc_init();
+	ret = pid_va_feature_hash_init();
 	if (ret)
 		return ret;
-	ret = pid_va_feature_hash_init();
+	ret = oplus_gloom_proc_init();
 	if (ret) {
-		oplus_gloom_proc_deinit();
+		pid_va_feature_hash_deinit();
 		return ret;
 	}
 	ret = register_gloom_vendor_hooks();
 	if (ret) {
-		pid_va_feature_hash_deinit();
 		oplus_gloom_proc_deinit();
+		pid_va_feature_hash_deinit();
 		return ret;
 	}
 	pr_info("oplus_bsp_gloom initialized (6.6 native hooks)\n");

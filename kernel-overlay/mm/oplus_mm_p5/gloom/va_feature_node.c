@@ -34,12 +34,12 @@ static ssize_t proc_va_feature_debug_read(struct file *file, char __user *buf,
 	struct task_struct* tsk = NULL;
 	struct va_metadata *va_metadata_p = NULL;
 
-	pid_t tgid_val, pid_val;
-	int nr_val, feat_val;
-	unsigned long rnd_val;
+	pid_t tgid_val = 0, pid_val = 0;
+	int nr_val = 0, feat_val = 0;
+	unsigned long rnd_val = 0;
 	bool found = false;
 
-	pid = pid_s;
+	pid = READ_ONCE(pid_s);
 	rcu_read_lock();
 	tsk = find_task_by_vpid(pid);
 	if (!tsk) {
@@ -87,9 +87,9 @@ fail:
 static ssize_t proc_va_feature_debug_write(struct file *file, const char __user *buf,
 				size_t count, loff_t *ppos)
 {
-	int pid;
+	int pid = -1;
 	int ret = -EINVAL;
-	struct task_struct* tsk = NULL;
+	struct task_struct *tsk = NULL;
 
 	ret = kstrtoint_from_user(buf, count, 0, &pid);
 	if (ret)
@@ -106,7 +106,7 @@ static ssize_t proc_va_feature_debug_write(struct file *file, const char __user 
 		goto fail;
 	}
 	rcu_read_unlock();
-	pid_s = pid;
+	WRITE_ONCE(pid_s, pid);
 	pr_info("gloom debug : echo pid:%d > /proc/oplus_mem/gloom_va_feature_debug succeed!\n", pid);
 	return count;
 fail:
@@ -122,12 +122,11 @@ static ssize_t proc_va_feature_read(struct file *file, char __user *buf,
 	char buffer[32] = {'\0'};
 	unsigned int heapsize = 0;
 	struct va_metadata *va_metadata_tmp = NULL;
-
-	pid = current->group_leader->pid;
-
 	int feat_val = 0;
 	unsigned int zheap_val = 0;
 	bool found = false;
+
+	pid = current->group_leader->pid;
 
 	/* search in the pid hash table to find metadata */
 	rcu_read_lock();
@@ -255,7 +254,10 @@ int __init oplus_gloom_proc_init(void)
 
 void oplus_gloom_proc_deinit(void)
 {
-	proc_remove(gloom_va_feature);
 	proc_remove(gloom_va_feature_debug);
+	gloom_va_feature_debug = NULL;
+	proc_remove(gloom_va_feature);
+	gloom_va_feature = NULL;
+	root_dir_entry = NULL;
 	pr_info("gloom oplus_gloom_proc_deinit succeed!\n");
 }

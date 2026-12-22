@@ -29,7 +29,7 @@ static int va_feature = RESERVE_FEATURES;
 
 int get_va_feature_value(unsigned int feature)
 {
-	return va_feature & (feature & ~RESERVE_LOGGING);
+	return READ_ONCE(va_feature) & (feature & ~RESERVE_LOGGING);
 }
 
 void get_unmapped_area_from_fragment_pool_handler(void *data, struct mm_struct *mm,
@@ -164,7 +164,7 @@ static ssize_t va_feature_write(struct file *file,
 	if (ret)
 		return -EINVAL;
 
-	va_feature = val & RESERVE_FEATURES;
+	WRITE_ONCE(va_feature, (int)(val & RESERVE_FEATURES));
 	return len;
 }
 
@@ -209,7 +209,7 @@ void trigger_svm_oom_event(struct va_metadata *data, struct mm_struct *mm,
 	char *svm_oom_msg = NULL;
 	unsigned int uid = (unsigned int)(current_uid().val);
 
-	if (!((va_feature & RESERVE_LOGGING) &&
+	if (!((READ_ONCE(va_feature) & RESERVE_LOGGING) &&
 				(current->pid == current->tgid) &&
 				is_compat_task() &&
 				check_parent_is_zygote(current) &&
@@ -230,9 +230,9 @@ void trigger_svm_oom_event(struct va_metadata *data, struct mm_struct *mm,
 		up_read(&mm->mmap_lock);
 	}
 
-	if ((svm_oom_pid == current->pid) &&
-			time_after_eq((svm_oom_jiffies + 15*HZ), jiffies)) {
-		svm_oom_pid = -1;
+	if ((READ_ONCE(svm_oom_pid) == current->pid) &&
+			time_after_eq((READ_ONCE(svm_oom_jiffies) + 15 * HZ), jiffies)) {
+		WRITE_ONCE(svm_oom_pid, -1);
 		oom = 1;
 	}
 	rlim = current->signal->rlim + RLIMIT_STACK;
@@ -416,7 +416,7 @@ static void dump_mm_info(unsigned long len, unsigned long flags, int dump_vma)
 			shmem << (PAGE_SHIFT-10),
 			chunk, chunk_start,
 			used_size >> 10, mm->map_count, len, dump_num,
-			va_feature, flags);
+			READ_ONCE(va_feature), flags);
 }
 
 void update_oom_pid_and_time(unsigned long len, unsigned long val,
@@ -430,7 +430,7 @@ void update_oom_pid_and_time(unsigned long len, unsigned long val,
 	if (!IS_ERR_VALUE(val))
 		return;
 
-	if (svm_oom_pid == current->tgid) {
+	if (READ_ONCE(svm_oom_pid) == current->tgid) {
 		if (dump_times >= 5)
 			dump = 0;
 		else if (time_before(jiffies, last_dump_jiffies + (12 * HZ)))
@@ -443,8 +443,8 @@ void update_oom_pid_and_time(unsigned long len, unsigned long val,
 	}
 
 	if (__ratelimit(&svm_log_limit)) {
-		svm_oom_pid = current->tgid;
-		svm_oom_jiffies = jiffies;
+		WRITE_ONCE(svm_oom_pid, current->tgid);
+		WRITE_ONCE(svm_oom_jiffies, jiffies);
 	}
 
 	if (dump) {
