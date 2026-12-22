@@ -784,6 +784,8 @@ static void vh_tune_swappiness(void *unused, int *swappiness)
 		atomic64_inc(&zram_swap_zeroed);
 		return;
 	}
+	if (*swappiness == 0)
+		return;
 	if (current_is_kswapd()) {
 		int base = READ_ONCE(sysctl_marble_kswapd_swappiness);
 
@@ -797,7 +799,8 @@ static void vh_tune_swappiness(void *unused, int *swappiness)
 					global_node_page_state(NR_INACTIVE_FILE);
 
 		/* Match OPlus upstream zram_opt.c: preserve swappiness when file cache <= 512 MiB. */
-		if (direct > 0 && nr_file > (SZ_512M >> PAGE_SHIFT))
+		if (direct > 0 && !(current->flags & PF_MEMALLOC) &&
+		    nr_file > (SZ_512M >> PAGE_SHIFT))
 			*swappiness = direct;
 	}
 }
@@ -865,7 +868,15 @@ static void vh_init_adjust_zone_wmark(void *unused, struct zone *zone,
 		return;
 	delta = efk >> (PAGE_SHIFT - 10);
 	delta = div64_ul(delta * zone_managed_pages(zone), lowmem_pages);
-	delta = min(delta, zone_managed_pages(zone) / 4);
+	{
+		unsigned long cap = zone_managed_pages(zone) / 2;
+
+		delta = min(delta, zone_managed_pages(zone) / 4);
+		if (zone->_watermark[WMARK_PROMO] < cap)
+			delta = min(delta, cap - zone->_watermark[WMARK_PROMO]);
+		else
+			delta = 0;
+	}
 	zone->_watermark[WMARK_LOW] += delta;
 	zone->_watermark[WMARK_HIGH] += delta;
 	zone->_watermark[WMARK_PROMO] += delta;

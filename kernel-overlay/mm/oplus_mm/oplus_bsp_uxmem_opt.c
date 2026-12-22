@@ -334,6 +334,8 @@ static void vh_alloc_pages_reclaim_bypass(void *unused, gfp_t gfp_mask, int orde
 	if (*p_page || (gfp_mask & (__GFP_DMA | __GFP_DMA32)) ||
 	    order < 0 || order > (int)UXMEM_POOL_MAX_ORDER)
 		return;
+	if (unlikely(in_interrupt() && order > 0 && (gfp_mask & __GFP_ZERO)))
+		return;
 	if (!current_is_key_task())
 		return;
 
@@ -349,7 +351,7 @@ static void vh_alloc_pages_reclaim_bypass(void *unused, gfp_t gfp_mask, int orde
 			for (i = 0; i < nr; i++)
 				clear_highpage(page + i);
 		}
-		if (order && (gfp_mask & __GFP_COMP))
+		if (order && (gfp_mask & __GFP_COMP) && !PageCompound(page))
 			prep_compound_page(page, order);
 	}
 	*p_page = page;
@@ -365,7 +367,8 @@ static void vh_free_unref_page_bypass(void *unused, struct page *page, int order
 	if (*bypass || !READ_ONCE(ux_pool_enabled) || fill_in_backoff() ||
 	    migratetype < 0 || migratetype >= POOL_MT_SIZE)
 		return;
-	if (unlikely(PageHWPoison(page) || PageReserved(page)))
+	if (unlikely(PageHWPoison(page) || PageReserved(page) ||
+		     page_count(page) != 1 || PageCompound(page)))
 		return;
 	idx = order_to_idx(order);
 	if (idx < 0)
