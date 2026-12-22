@@ -109,7 +109,7 @@ static int kstrtoint(const char *s, unsigned int base, int *res)
     *res = (int)v;
     return 0;
 }
-static int kstrtou32(const char *s, unsigned int base, u32 *res)
+static int __attribute__((unused)) kstrtou32(const char *s, unsigned int base, u32 *res)
 {
     char *end = NULL;
     unsigned long v;
@@ -315,8 +315,21 @@ int main(void)
     /* The flag means backend registered, independent of screen on/off. */
     a.power_mode=5;
     expected(&esd_status_attr,"1\n");
+
+    /* Verify Oplus AOD light mode ABI (-1=auto, 0=HBM, 1=LBM) <-> Xiaomi (0/1/2). */
+    assert(aod_light_mode_set_show(NULL,NULL,text)==(ssize_t)strlen("-1\n") && !strcmp(text,"-1\n"));
+    assert(aod_light_mode_set_store(NULL,NULL,"0\n",2)==2 && a.mi.doze_request==1);
+    assert(aod_light_mode_set_show(NULL,NULL,text)==(ssize_t)strlen("0\n") && !strcmp(text,"0\n"));
+    assert(aod_light_mode_set_store(NULL,NULL,"1\n",2)==2 && a.mi.doze_request==2);
+    assert(aod_light_mode_set_show(NULL,NULL,text)==(ssize_t)strlen("1\n") && !strcmp(text,"1\n"));
+    assert(aod_light_mode_set_store(NULL,NULL,"-1\n",3)==3 && a.mi.doze_request==0);
+    assert(aod_light_mode_set_show(NULL,NULL,text)==(ssize_t)strlen("-1\n") && !strcmp(text,"-1\n"));
+    assert(aod_light_mode_set_store(NULL,NULL,"2\n",2)==-EINVAL && a.mi.doze_request==0);
+    assert(aod_light_mode_set_store(NULL,NULL,"-2\n",3)==-EINVAL && a.mi.doze_request==0);
+
     marble_oplus_display_unbind(&primary);
     assert(esd_status_show(NULL,NULL,text)==-ENODEV);
+    assert(aod_light_mode_set_show(NULL,NULL,text)==-ENODEV);
     assert(!child_obj.live && !panel_obj.live && !devinfo_live && created==put && removed==1 && !oplus_primary);
     assert(dump_info_show(NULL,NULL,text)==-ENODEV);
     marble_oplus_display_bind(&primary);
@@ -324,9 +337,32 @@ int main(void)
     assert(dump_info_show(NULL,NULL,text)==-ENODATA);
     marble_oplus_display_unbind(&primary);
     assert(!child_obj.live && !panel_obj.live && !devinfo_live && created==put && removed==2);
-    puts("PASS: original strings, six DPMS codes, secondary selection, unavailable modes, registration failure, real ESD capability, panel subgroup, devinfo and rebind");
+    puts("PASS: original strings, six DPMS codes, secondary selection, unavailable modes, registration failure, real ESD capability, panel subgroup, devinfo, AOD light mode ABI and rebind");
 }
 """
+dsi_dir = modules / "qcom/opensource/display-drivers/msm/dsi"
+mi_h = (dsi_dir / "dsi_panel_mi.h").read_text()
+mi_c = (dsi_dir / "dsi_panel_mi.c").read_text()
+panel_c = (dsi_dir / "dsi_panel.c").read_text()
+disp_c = (dsi_dir / "dsi_display.c").read_text()
+for needle, label in [
+    ("u32 last_normal_bl_lvl;", "dsi_panel_mi.h last_normal_bl_lvl"),
+    ("bool doze_continuous_bl;", "dsi_panel_mi.h doze_continuous_bl"),
+    ("bool doze_hw_active;", "dsi_panel_mi.h doze_hw_active"),
+]:
+    assert needle in mi_h, f"missing {label}"
+for needle, label in [
+    ("static int dsi_panel_mi_exit_hw_doze(struct dsi_panel *panel)", "exit_hw_doze helper"),
+    ("mi->doze_continuous_bl = true;", "continuous panoramic doze mode"),
+    ("!panel->mi.doze_continuous_bl", "sync_doze_dbv continuous guard"),
+    ("mi->doze_hw_active = true;", "hw doze tracking"),
+    ("if (!mi->doze && *bl_lvl)", "last_normal_bl_lvl tracking"),
+    ("dsi_panel_set_backlight(panel, cap);", "continuous aod_als_limit clamp"),
+]:
+    assert needle in mi_c, f"missing {label}"
+assert "panel->mi.last_normal_bl_lvl ?" in panel_c, "missing dsi_panel_set_nolp normal BL restore"
+assert "dsi_display_mi_notify(display, DSI_DISPLAY_MI_DBV," in disp_c, "missing NOLP DBV ALS notify"
+print("PASS: panoramic AOD continuous DBV, 0x6d exit, and NOLP BL/ALS restore guards")
 with TemporaryDirectory(prefix="marble-oplus-display-host-") as work:
     p = Path(work) / "display-check.c"
     exe = Path(work) / "display-check"

@@ -1,0 +1,375 @@
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h
+@@ -29,9 +29,12 @@
+  *                which is selected through register 0x53.
+  * @hbm_active:   Panel is currently in HBM mode.
+  * @last_bl_lvl:  Last backlight level requested by the display driver.
++ * @last_normal_bl_lvl: Last non-zero backlight level requested outside doze.
+  * @doze_nolp:    Leave doze through the doze HBM/LBM specific NOLP commands.
+  * @doze_hbm_threshold: Doze backlight levels above this select doze HBM.
+  * @doze_fallback_active: Last successful DBV used the fallback.
++ * @doze_continuous_bl: Panoramic AOD is driving continuous normal HS DBV.
++ * @doze_hw_active: Panel DDIC is currently in native hardware doze (0x6d).
+  * @doze:         Panel is in a low power mode.
+  * @doze_active:  Doze brightness mode currently set on the panel.
+  * @doze_hbm_dbv: DBV set by the doze HBM commands.
+@@ -83,11 +86,14 @@
+ 	bool hbm_active;
+ 	u16 aod_als_dbv; /* Last raw DBV + 1, zero means native command. */
+ 	u32 last_bl_lvl;
++	u32 last_normal_bl_lvl;
+ 
+ 	bool doze_nolp;
+ 	u32 doze_hbm_threshold;
+ 	bool doze;
+ 	bool doze_fallback_active;
++	bool doze_continuous_bl;
++	bool doze_hw_active;
+ 	bool aod_als_lp2;
+ 	enum dsi_panel_mi_doze doze_active;
+ 	u32 doze_hbm_dbv;
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+@@ -154,6 +154,8 @@
+ }
+ 
+ static void dsi_panel_mi_update_gamma(struct dsi_panel *panel);
++static bool dsi_panel_mi_track_doze_dbv(struct dsi_panel *panel);
++static int dsi_panel_mi_exit_hw_doze(struct dsi_panel *panel);
+ 
+ static void dsi_panel_mi_dimming_work(struct work_struct *work)
+ {
+@@ -363,16 +365,45 @@
+ 	u32 dbv = hbm ? *bl_lvl - normal_max - 1 : *bl_lvl;
+ 
+ 	mi->last_bl_lvl = *bl_lvl;
++	if (!mi->doze && *bl_lvl)
++		mi->last_normal_bl_lvl = *bl_lvl;
+ 
+ 	/* Applied when local HBM is turned off */
+ 	if (mi->lhbm_nits)
+ 		return true;
+ 
+-	/* Doze brightness is part of the doze commands */
++	/*
++	 * Classic AOD uses sentinel min DBV or an explicit doze_request and
++	 * maps onto hardware doze commands. Panoramic AOD sends continuous
++	 * levels above bl_min_level; keep DDIC out of binary 0x6d mode.
++	 */
+ 	if (mi->doze && dsi_panel_mi_has_doze(panel)) {
+-		if (*bl_lvl)
++		if (!*bl_lvl)
++			return true;
++		if (dsi_panel_mi_track_doze_dbv(panel) && !mi->doze_request &&
++		    *bl_lvl > panel->bl_config.bl_min_level) {
++			if (mi->doze_hw_active && dsi_panel_mi_exit_hw_doze(panel))
++				return true;
++			mi->doze_continuous_bl = true;
++			mi->doze_active = DSI_PANEL_MI_DOZE_OFF;
++			mi->doze_fallback_active = false;
++			mi->aod_als_dbv = 0;
++			if (*bl_lvl > normal_max)
++				*bl_lvl = normal_max;
++			if (mi->aod_als_ceiling) {
++				u32 cap = max_t(u32, panel->bl_config.bl_min_level,
++						mi->aod_als_ceiling - 1);
++
++				if (*bl_lvl > cap)
++					*bl_lvl = cap;
++			}
++			hbm = false;
++			dbv = *bl_lvl;
++		} else {
++			mi->doze_continuous_bl = false;
+ 			dsi_panel_mi_set_doze(panel, true);
+-		return true;
++			return true;
++		}
+ 	}
+ 
+ 	if (mi->gamma_pending)
+@@ -434,9 +465,12 @@
+ void dsi_panel_mi_reset_state(struct dsi_panel *panel)
+ {
+ 	panel->mi.hbm_active = false;
++	panel->mi.last_normal_bl_lvl = 0;
+ 	panel->mi.doze = false;
+ 	panel->mi.doze_request = 0;
+ 	panel->mi.doze_fallback_active = false;
++	panel->mi.doze_continuous_bl = false;
++	panel->mi.doze_hw_active = false;
+ 	panel->mi.aod_als_dbv = 0;
+ 	dsi_panel_mi_aod_als_mode(panel, false);
+ 	panel->mi.doze_active = DSI_PANEL_MI_DOZE_OFF;
+@@ -486,11 +520,42 @@
+ 	return rc < 0 ? rc : 0;
+ }
+ 
+-static enum dsi_panel_mi_doze dsi_panel_mi_doze_target(struct dsi_panel_mi *mi)
+-{
++static int dsi_panel_mi_exit_hw_doze(struct dsi_panel *panel)
++{
++	struct dsi_panel_mi *mi = &panel->mi;
++	enum dsi_cmd_set_type type;
++	int rc;
++
++	if (!mi->doze_hw_active)
++		return 0;
++
++	type = DSI_CMD_SET_NOLP;
++	if (mi->doze_nolp)
++		type = mi->doze_active == DSI_PANEL_MI_DOZE_HBM ?
++				DSI_CMD_SET_MI_DOZE_HBM_NOLP :
++				DSI_CMD_SET_MI_DOZE_LBM_NOLP;
++
++	rc = dsi_panel_tx_cmd_set(panel, type);
++	if (!rc) {
++		mi->doze_hw_active = false;
++		mi->doze_active = DSI_PANEL_MI_DOZE_OFF;
++		mi->doze_fallback_active = false;
++		mi->aod_als_dbv = 0;
++	}
++	return rc;
++}
++
++static enum dsi_panel_mi_doze dsi_panel_mi_doze_target(struct dsi_panel *panel)
++{
++	struct dsi_panel_mi *mi = &panel->mi;
++	u32 ref_bl;
++
+ 	if (mi->doze_request)
+ 		return mi->doze_request == 1 ? DSI_PANEL_MI_DOZE_HBM : DSI_PANEL_MI_DOZE_LBM;
+-	return mi->last_bl_lvl > mi->doze_hbm_threshold ?
++	ref_bl = mi->last_bl_lvl;
++	if (ref_bl <= panel->bl_config.bl_min_level && mi->last_normal_bl_lvl)
++		ref_bl = mi->last_normal_bl_lvl;
++	return ref_bl > mi->doze_hbm_threshold ?
+ 			DSI_PANEL_MI_DOZE_HBM : DSI_PANEL_MI_DOZE_LBM;
+ }
+ 
+@@ -532,6 +597,21 @@
+ 	    (!track_dbv || (!leave_doze && !mi->aod_als_dbv &&
+ 			   fallback == mi->doze_fallback_active)))
+ 		return 0;
++
++	if (target == DSI_PANEL_MI_DOZE_OFF && track_dbv && !mi->doze_hw_active) {
++		mi->doze_fallback_active = false;
++		mi->aod_als_dbv = 0;
++		mi->doze_active = DSI_PANEL_MI_DOZE_OFF;
++		dsi_panel_mi_queue_dimming(panel);
++		return 0;
++	}
++
++	if (target != DSI_PANEL_MI_DOZE_OFF && (fallback || use_capped_dbv) &&
++	    track_dbv && mi->doze_hw_active) {
++		rc = dsi_panel_mi_exit_hw_doze(panel);
++		if (rc)
++			return rc;
++	}
+ 
+ 	switch (target) {
+ 	case DSI_PANEL_MI_DOZE_HBM:
+@@ -575,6 +655,10 @@
+ 			 mi->doze_lbm_dbv) : 0);
+ 		if (!rc) {
+ 			mi->doze_fallback_active = fallback;
++			if (target == DSI_PANEL_MI_DOZE_OFF)
++				mi->doze_hw_active = false;
++			else if (!fallback && !use_capped_dbv)
++				mi->doze_hw_active = true;
+ 			if (!use_capped_dbv)
+ 				mi->aod_als_dbv = 0;
+ 			if (target != DSI_PANEL_MI_DOZE_OFF)
+@@ -602,14 +686,29 @@
+ 	bool leave_doze = mi->doze && !doze;
+ 
+ 	mi->doze = doze;
+-	if (!doze)
++	if (!doze) {
+ 		mi->doze_request = 0;
++		mi->doze_continuous_bl = false;
++	}
+ 	/* Applied when local HBM is turned off */
+ 	if (mi->lhbm_nits)
+ 		return 0;
+ 
++	if (doze && dsi_panel_mi_track_doze_dbv(panel) && !mi->doze_request &&
++	    mi->last_bl_lvl > panel->bl_config.bl_min_level) {
++		if (mi->doze_hw_active) {
++			int rc = dsi_panel_mi_exit_hw_doze(panel);
++
++			if (rc)
++				return rc;
++		}
++		mi->doze_continuous_bl = true;
++		return 0;
++	}
++
++	mi->doze_continuous_bl = false;
+ 	return dsi_panel_mi_apply_doze(panel,
+-			doze ? dsi_panel_mi_doze_target(mi) : DSI_PANEL_MI_DOZE_OFF,
++			doze ? dsi_panel_mi_doze_target(panel) : DSI_PANEL_MI_DOZE_OFF,
+ 			doze && dsi_panel_mi_needs_doze_fallback(panel), leave_doze);
+ }
+ 
+@@ -657,6 +756,17 @@
+ 
+ 	/* Native panel DBV is 16-bit. The full range needs no clamp. */
+ 	mi->aod_als_ceiling = dbv_ceiling >= U16_MAX ? 0 : dbv_ceiling + 1;
++	if (apply && mi->doze && mi->doze_continuous_bl &&
++	    dsi_panel_mi_aod_als_active(panel)) {
++		if (mi->aod_als_ceiling) {
++			u32 cap = max_t(u32, panel->bl_config.bl_min_level,
++					mi->aod_als_ceiling - 1);
++
++			if (mi->last_bl_lvl > cap)
++				return dsi_panel_set_backlight(panel, cap);
++		}
++		return 0;
++	}
+ 	if (!apply || !dsi_panel_mi_aod_als_active(panel) ||
+ 	    mi->doze_active == DSI_PANEL_MI_DOZE_OFF)
+ 		return 0;
+@@ -677,6 +787,8 @@
+ 	    panel->power_mode != SDE_MODE_DPMS_LP2)
+ 		return -EAGAIN;
+ 	mi->doze_request = value;
++	if (value)
++		mi->doze_continuous_bl = false;
+ 	if (!value || !dsi_panel_mi_aod_als_active(panel))
+ 		return 0;
+ 	return dsi_panel_mi_set_doze(panel, true);
+@@ -689,7 +801,8 @@
+ 		return;
+ 
+ 	mutex_lock(&panel->panel_lock);
+-	if (panel->mi.doze && panel->panel_initialized && panel->cur_mode &&
++	if (panel->mi.doze && !panel->mi.doze_continuous_bl &&
++	    panel->panel_initialized && panel->cur_mode &&
+ 	    !panel->mi.lhbm_nits && !atomic_read(&panel->esd_recovery_pending) &&
+ 	    (panel->power_mode == SDE_MODE_DPMS_LP1 ||
+ 	     panel->power_mode == SDE_MODE_DPMS_LP2))
+@@ -780,6 +893,7 @@
+ 
+ 	/* Local HBM commands rewrite 0x53 and leave doze */
+ 	mi->hbm_active = false;
++	mi->doze_hw_active = false;
+ 	mi->doze_active = DSI_PANEL_MI_DOZE_OFF;
+ 
+ 	return 0;
+@@ -792,15 +906,17 @@
+ 	enum dsi_panel_mi_doze doze = DSI_PANEL_MI_DOZE_OFF;
+ 	int rc;
+ 
+-	if (mi->doze)
+-		doze = dsi_panel_mi_doze_target(mi);
++	if (mi->doze && !mi->doze_continuous_bl)
++		doze = dsi_panel_mi_doze_target(panel);
+ 
+ 	if (doze != DSI_PANEL_MI_DOZE_OFF) {
+ 		rc = dsi_panel_tx_cmd_set(panel, doze == DSI_PANEL_MI_DOZE_HBM ?
+ 				DSI_CMD_SET_MI_LHBM_OFF_TO_HLPM :
+ 				DSI_CMD_SET_MI_LHBM_OFF_TO_LLPM);
+-		if (!rc)
++		if (!rc) {
+ 			mi->doze_active = doze;
++			mi->doze_hw_active = true;
++		}
+ 		return rc;
+ 	}
+ 
+@@ -859,7 +975,8 @@
+ 	if (mi->doze && dsi_panel_mi_aod_als_supported(panel)) {
+ 		/* Local HBM rewrites the doze DBV independently of the ALS. */
+ 		mi->aod_als_dbv = 0;
+-		if (!nits && (mi->aod_als_ceiling || mi->doze_request))
++		if (!nits && !mi->doze_continuous_bl &&
++		    (mi->aod_als_ceiling || mi->doze_request))
+ 			return dsi_panel_mi_set_doze(panel, true);
+ 	}
+ 
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c b/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c
+@@ -4625,8 +4625,13 @@
+ 		DSI_ERR("[%s] failed to send DSI_CMD_SET_NOLP cmd, rc=%d\n",
+ 		       panel->name, rc);
+ 
+-	if (panel->mi.hbm_reg53 || dsi_panel_mi_has_doze(panel))
+-		dsi_panel_update_backlight(panel, panel->mi.last_bl_lvl);
++	if (panel->mi.hbm_reg53 || dsi_panel_mi_has_doze(panel)) {
++		u32 restore_bl = panel->mi.last_normal_bl_lvl ?
++				panel->mi.last_normal_bl_lvl : panel->mi.last_bl_lvl;
++
++		if (restore_bl)
++			dsi_panel_update_backlight(panel, restore_bl);
++	}
+ exit:
+ 	mutex_unlock(&panel->panel_lock);
+ 	return rc;
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+@@ -1371,8 +1371,16 @@
+ 		break;
+ 	case SDE_MODE_DPMS_ON:
+ 		if ((display->panel->power_mode == SDE_MODE_DPMS_LP1) ||
+-			(display->panel->power_mode == SDE_MODE_DPMS_LP2))
++			(display->panel->power_mode == SDE_MODE_DPMS_LP2)) {
+ 			rc = dsi_panel_set_nolp(display->panel);
++			if (!rc) {
++				u32 restored_bl = READ_ONCE(display->panel->mi.last_bl_lvl);
++
++				if (restored_bl)
++					dsi_display_mi_notify(display, DSI_DISPLAY_MI_DBV,
++							      restored_bl);
++			}
++		}
+ 		break;
+ 	case SDE_MODE_DPMS_OFF:
+ 		mutex_lock(&display->panel->panel_lock);
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+@@ -278,20 +278,34 @@
+ 	spin_lock_irqsave(&oplus_display_state_lock, flags);
+ 	if (oplus_primary) {
+ 		panel = READ_ONCE(oplus_primary->panel);
+-		val = panel ? (int)READ_ONCE(panel->mi.doze_request) : -ENODEV;
+-	}
+-	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
+-	return val < 0 ? val : sysfs_emit(buf, "%d\n", val);
++		if (panel) {
++			u32 req = READ_ONCE(panel->mi.doze_request);
++
++			val = req == 1 ? 0 : (req == 2 ? 1 : -1);
++		}
++	}
++	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	return val == -ENODEV ? val : sysfs_emit(buf, "%d\n", val);
+ }
+ 
+ static ssize_t aod_light_mode_set_store(struct kobject *kobj,
+ 					struct kobj_attribute *attr,
+ 					const char *buf, size_t count)
+ {
++	int raw;
+ 	u32 val;
+ 	int rc;
+ 
+-	if (kstrtou32(buf, 0, &val) || val > 2)
++	/* Map Oplus ABI (-1=auto, 0=HBM, 1=LBM) to Xiaomi doze_request (0/1/2). */
++	if (kstrtoint(buf, 0, &raw))
++		return -EINVAL;
++	if (raw == -1)
++		val = 0;
++	else if (raw == 0)
++		val = 1;
++	else if (raw == 1)
++		val = 2;
++	else
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&oplus_display_lifecycle);
