@@ -792,7 +792,7 @@ static struct ti_snapshot *ti_energy_snapshot(void)
 
 	if (!ti_samples)
 		return ERR_PTR(-EPERM);
-	snap = kvmalloc(struct_size(snap, samples, num_possible_cpus() * TI_WINDOW), GFP_KERNEL);
+	snap = kvmalloc(struct_size(snap, samples, nr_cpu_ids * TI_WINDOW), GFP_KERNEL);
 	if (!snap)
 		return ERR_PTR(-ENOMEM);
 	now = jiffies;
