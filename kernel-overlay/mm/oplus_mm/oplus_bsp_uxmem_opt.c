@@ -368,7 +368,7 @@ static void vh_free_unref_page_bypass(void *unused, struct page *page, int order
 	    migratetype < 0 || migratetype >= POOL_MT_SIZE)
 		return;
 	if (unlikely(PageHWPoison(page) || PageReserved(page) ||
-		     page_count(page) != 1 || PageCompound(page)))
+		     page_count(page) != 0 || PageCompound(page)))
 		return;
 	idx = order_to_idx(order);
 	if (idx < 0)

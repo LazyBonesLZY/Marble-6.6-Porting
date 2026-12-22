@@ -50,8 +50,8 @@ extern struct aizerofs_stat aizerofs_perf_stat;
 extern char *aizerofs_kill_stat_text[NR_AIZEROFS_KILL_STAT_ITEMS];
 
 extern int dmabuf_cache_init(void);
-extern inline struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_path(char *path, bool allocate);
-extern inline struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_dmabuf(struct dma_buf *dbuf);
+extern struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_path(char *path, bool allocate);
+extern struct aizerofs_dma_buf_cache *find_dmabuf_cache_by_dmabuf(struct dma_buf *dbuf);
 
 extern int dbuf_cache_drop_by_path(char *path);
 extern int dbuf_cache_drop_all(void);

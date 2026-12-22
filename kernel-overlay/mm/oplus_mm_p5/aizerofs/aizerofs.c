@@ -69,15 +69,18 @@ char *aizerofs_kill_stat_text[NR_AIZEROFS_KILL_STAT_ITEMS] = {
 
 static int aizerofs_do_batch_io(struct aizerofs_io *io)
 {
-	for (unsigned long len = 0; len < io->len; len += BATCH_SIZE) {
+	unsigned long len;
+
+	for (len = 0; len < io->len; len += BATCH_SIZE) {
 		struct bio_vec *bvec = io->bvec;
 		struct iov_iter iter;
 		struct kiocb kiocb;
 		int retries = 0;
 		int ret;
+		int i;
 
 retry:
-		for (int i = 0; i < BATCH_IO; i++) {
+		for (i = 0; i < BATCH_IO; i++) {
 			unsigned long abs_pgoff = (io->pos + len) >> PAGE_SHIFT;
 			unsigned long idx;
 
@@ -390,9 +393,10 @@ static long aizerofs_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			struct iov_iter iter;
 			struct kiocb kiocb;
 			int retries = 0;
+			int k;
 
 io_retry:
-			for (int k = 0; k < npages; k++) {
+			for (k = 0; k < npages; k++) {
 				unsigned long idx = (pos >> PAGE_SHIFT) - io_base_pgoff + k;
 
 				if ((pos >> PAGE_SHIFT) < io_base_pgoff || idx >= io_total_pages) {
