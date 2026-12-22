@@ -50,10 +50,22 @@ struct proc_dir_entry { const char *name; struct proc_dir_entry *parent; };
 #define REQ_SYNC (1U << 12)
 #define REQ_META (1U << 13)
 #define NCPU 8
+#define __percpu
+static inline void *host_alloc_percpu(size_t sz, size_t align)
+{
+    size_t a = align < sizeof(void *) ? sizeof(void *) : align;
+    size_t total = ((sz * NCPU + a - 1) / a) * a;
+    void *p = aligned_alloc(a, total);
+    if (p)
+        memset(p, 0, total);
+    return p;
+}
+#define alloc_percpu(type) ((type *)host_alloc_percpu(sizeof(type), _Alignof(type)))
+#define free_percpu(p) free(p)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define DEFINE_PER_CPU(type, var) type var[NCPU]
 #define for_each_possible_cpu(cpu) for (cpu = 0; cpu < NCPU; cpu++)
-#define per_cpu_ptr(var, cpu) (&(*(var))[cpu])
+#define per_cpu_ptr(var, cpu) (&(_Generic((var), struct oplus_block_cpu (*)[NCPU]: *(var), default: (var)))[cpu])
 #define get_cpu_ptr(var) per_cpu_ptr(var, current_cpu)
 #define put_cpu_ptr(var) ((void)0)
 #define ____cacheline_aligned

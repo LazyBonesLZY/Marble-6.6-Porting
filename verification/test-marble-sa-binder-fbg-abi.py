@@ -260,7 +260,10 @@ def check_static_invariants() -> None:
     erofs_p = (REPO / "patches/kernel/marble-erofs-zstd-read.patch").read_text()
     assert "pending_wksp" in erofs_p
     p2_p = (REPO / "patches/kernel/marble-p2-mm-storage.patch").read_text()
-    assert "DEFINE_PER_CPU(struct io_mon_cpu, io_mon_pcpu);" in p2_p
+    assert "alloc_percpu(struct io_mon_cpu)" in p2_p
+    assert "DEFINE_PER_CPU(struct io_mon_cpu, io_mon_pcpu)" not in p2_p
+    assert "alloc_percpu(struct msa_refresh_cpu)" in p1
+    assert "DEFINE_PER_CPU(struct msa_refresh_cpu, msa_refresh_q)" not in p1
     assert "EXPORT_SYMBOL_GPL(marble_osvelte_notify_scene);" in p2_p
     assert 'strncmp(trimmed, "high_frame_rate", 15)' in sec_p and "goodix_apply_report_rate(cd, high)" in sec_p
     intree_p = (REPO / "patches/kernel/marble-intree-driver-hardening.patch").read_text()

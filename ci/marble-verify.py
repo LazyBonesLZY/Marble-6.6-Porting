@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 import shutil
+import struct
 import subprocess
 
 import sys
@@ -340,6 +341,45 @@ meta_dir.mkdir(parents=True, exist_ok=True)
 (meta_dir / "modules.softdep").write_text(full_meta["modules.softdep"], encoding="utf-8", newline="\n")
 (meta_dir / "modules.load").write_text("\n".join(full_load) + "\n", encoding="utf-8", newline="\n")
 print(f"Verified full depmod across {len(full_load)} signed modules (0 unresolved symbols)")
+
+def _elf_percpu_info(path: Path) -> tuple[int, int]:
+    data = path.read_bytes()
+    if len(data) < 64 or data[:5] != b"\x7fELF\x02":
+        return 0, 1
+    e_shoff, _, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<QIHHHHHH", data, 40)
+    if not e_shoff or e_shentsize < 64 or e_shstrndx >= e_shnum:
+        return 0, 1
+    str_off, str_sz = struct.unpack_from("<QQ", data, e_shoff + e_shstrndx * e_shentsize + 24)
+    shstr = data[str_off:str_off + str_sz]
+    for idx in range(e_shnum):
+        off = e_shoff + idx * e_shentsize
+        sh_name, _, _, _, _, sh_size, _, _, sh_align, _ = struct.unpack_from("<IIQQQQIIQQ", data, off)
+        end = shstr.find(b"\x00", sh_name)
+        if shstr[sh_name:end] == b".data..percpu":
+            return int(sh_size), max(1, int(sh_align))
+    return 0, 1
+
+PERCPU_MODULE_RESERVE = 8192
+PERCPU_SAFE_LIMIT = 7168
+pcpu_mods = []
+for ko in sorted((dest / "modules").rglob("*.ko")):
+    sz, align = _elf_percpu_info(ko)
+    if sz:
+        pcpu_mods.append((sz, align, ko.name))
+pcpu_raw = sum(sz for sz, _, _ in pcpu_mods)
+# Worst-case alignment waste occurs when small-aligned modules precede large-aligned ones.
+cur_off = 0
+for sz, align, _ in sorted(pcpu_mods, key=lambda x: (x[1], x[0])):
+    cur_off = (cur_off + align - 1) & ~(align - 1)
+    cur_off += sz
+top_pcpu = ", ".join(f"{n}={sz}B" for sz, _, n in sorted(pcpu_mods, reverse=True)[:5])
+print(f"Verified static module percpu reserve: {pcpu_raw} B raw, <= {cur_off}/{PERCPU_MODULE_RESERVE} B aligned across {len(pcpu_mods)} modules (top: {top_pcpu})")
+if cur_off > PERCPU_SAFE_LIMIT:
+    raise RuntimeError(
+        f"Static module .data..percpu ({cur_off} B aligned / {pcpu_raw} B raw) exceeds safe limit "
+        f"{PERCPU_SAFE_LIMIT} B (PERCPU_MODULE_RESERVE={PERCPU_MODULE_RESERVE} B; top: {top_pcpu})"
+    )
+
 early_count = create_early_archive(root, dest / "early.tar.zst", early, verified,
                                    release, out / "System.map")
 print(f"Verified early archive: {early_count} modules + depmod/load tables")
