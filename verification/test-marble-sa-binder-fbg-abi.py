@@ -123,6 +123,15 @@ def check_static_invariants() -> None:
     assert 'sscanf(buf + AWRW_HDR_LEN + 1 + i * 5, "0x%02x", &temp_data) != 1' in sec_p
     assert "gpio_is_valid(aw882xx->irq_gpio)" in sec_p
 
+    aod_p = (REPO / "patches/drivers/marble-oplus-touch-aod-gestures.patch").read_text()
+    assert "marble-oplus-touch-aod-gestures.patch" in SOURCES_SH.read_text()
+    assert "input_report_key(cd->input_dev, KEY_GOTO, 1);" in aod_p
+    assert "res = hw_ops->gesture(core_data, 0);" in aod_p
+    assert "-\tres = hw_ops->gesture(core_data, target_gesture_type);" in aod_p
+    assert '"double_tap_enable_indep", 0660, &goodix_double_tap_indep_ops, true' in aod_p
+    assert '"coordinate", 0444, &goodix_coordinate_ops, true' in aod_p
+    assert "if (cd->gesture_type == 0 || cd->nonui_enabled)" in aod_p
+
     # Vetted & fixed Opt18 invariants
     p7 = (REPO / "patches/kernel/marble-p7-oplus-upstream-opt.patch").read_text()
     assert "static bool marble_mglru_cool_unmap __read_mostly = true;" in p7

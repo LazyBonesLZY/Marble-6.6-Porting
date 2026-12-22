@@ -112,6 +112,7 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/marble-kgsl-a725-ahb-nowarn.patch"
     git -C modules apply "$repo/patches/drivers/marble-sde-cwb-safety.patch"
     git -C modules apply "$repo/patches/drivers/marble-driver-security-pm-fixes.patch"
+    git -C modules apply "$repo/patches/drivers/marble-oplus-touch-aod-gestures.patch"
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"
