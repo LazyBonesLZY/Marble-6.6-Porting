@@ -100,19 +100,50 @@ static unsigned long ra_high_wm;
 static atomic64_t ra_tuned_readaround = ATOMIC64_INIT(0);
 static atomic64_t ra_tuned_readahead = ATOMIC64_INIT(0);
 
+static unsigned long ra_live_high_wm(void)
+{
+	pg_data_t *pgdat = NODE_DATA(0);
+	unsigned long wm = 0;
+	int zid;
+
+	if (!pgdat)
+		return READ_ONCE(ra_high_wm);
+	for (zid = 0; zid < MAX_NR_ZONES; zid++) {
+		struct zone *z = &pgdat->node_zones[zid];
+
+		if (populated_zone(z))
+			wm += high_wmark_pages(z);
+	}
+	return wm ?: READ_ONCE(ra_high_wm);
+}
+
 static int ra_pressure_level(void)
 {
-	unsigned long wm = READ_ONCE(ra_high_wm);
-	unsigned long free_pg;
+	unsigned long wm = ra_live_high_wm();
+	unsigned long free_pg, total_pg, low_thresh, crit_thresh;
+	long avail_pg;
 
 	if (!wm)
 		return 0;
 	free_pg = global_zone_page_state(NR_FREE_PAGES);
-	if (free_pg < (wm >> 1))
+	if (free_pg >= wm)
+		return 0;
+
+	/*
+	 * Gate readahead throttling on real si_mem_available(): NR_FREE_PAGES
+	 * normally hovers near WMARK_HIGH while GiB of clean page cache remain
+	 * available. Never crush cold-launch I/O when memory is plentiful.
+	 */
+	total_pg = totalram_pages();
+	avail_pg = si_mem_available();
+	low_thresh = min_t(unsigned long, total_pg / 8, SZ_1G >> PAGE_SHIFT);
+	crit_thresh = min_t(unsigned long, total_pg / 16, SZ_512M >> PAGE_SHIFT);
+
+	if (avail_pg >= (long)low_thresh)
+		return 0;
+	if (avail_pg < (long)crit_thresh && free_pg < (wm >> 1))
 		return 2;
-	if (free_pg < wm)
-		return 1;
-	return 0;
+	return 1;
 }
 
 static bool is_lowmem(void)
@@ -156,13 +187,16 @@ static void vh_tune_mmap_readaround(void *unused, unsigned int ra_pages,
 	{
 		int plevel = ra_pressure_level();
 
+		if (plevel == 1 && !oplus_background_task(current, 250))
+			plevel = 0;
+
 		if (bg_pages || plevel > 0) {
 			unsigned int win = bg_pages ? bg_pages : ra_pages;
 
 			if (plevel >= 2)
-				win = clamp(win / 4, 1U, 4U);
+				win = min_t(unsigned int, win, max(8U, win / 4));
 			else if (plevel == 1)
-				win = max(1U, win / 2);
+				win = min_t(unsigned int, win, max(8U, win / 2));
 			*start = offset - min_t(pgoff_t, offset, win / 2);
 			*size = win;
 			*async_size = win / 4;
@@ -190,13 +224,16 @@ static void vh_ra_tuning_max_page(void *unused,
 	{
 		int plevel = ra_pressure_level();
 
+		if (plevel == 1 && !oplus_background_task(current, 250))
+			plevel = 0;
+
 		if (plevel >= 2) {
-			unsigned long cap = clamp(ractl->file->f_ra.ra_pages / 4, 1UL, 4UL);
+			unsigned long cap = max(8UL, ractl->file->f_ra.ra_pages / 4);
 
 			*max_pages = min(*max_pages, cap);
 			atomic64_inc(&ra_tuned_readahead);
 		} else if (plevel == 1) {
-			unsigned long half = max(1UL, ractl->file->f_ra.ra_pages / 2);
+			unsigned long half = max(8UL, ractl->file->f_ra.ra_pages / 2);
 
 			*max_pages = min(*max_pages, half);
 			atomic64_inc(&ra_tuned_readahead);

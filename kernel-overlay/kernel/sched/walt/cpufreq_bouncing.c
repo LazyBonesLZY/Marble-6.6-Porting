@@ -15,6 +15,8 @@
 #define CB_DEFAULT_DOWN_NS	(50ULL * NSEC_PER_MSEC)
 #define CB_DEFAULT_UP_NS	(50ULL * NSEC_PER_MSEC)
 #define CB_DEFAULT_THRES_NS	(30ULL * NSEC_PER_MSEC)
+#define CB_BYPASS_SCENES \
+	(MSA_LAUNCH | MSA_SLIDE | MSA_ANIM_START | MSA_ANIM | MSA_INPUT | MSA_LAUNCHER_SI)
 
 struct cb_cluster {
 	raw_spinlock_t lock;
@@ -107,6 +109,18 @@ static void marble_cb_stuff_init(struct cpufreq_policy *policy)
 	raw_spin_unlock_irqrestore(&c->lock, flags);
 }
 
+static inline bool cb_should_bypass(const struct cb_cluster *c,
+				    const struct cpufreq_policy *policy)
+{
+	if (atomic_read(&cb_free_ceiling) > 0 ||
+	    (READ_ONCE(marble_sa.scene) & CB_BYPASS_SCENES))
+		return true;
+	if (c->min_limit_idx > 0 && c->min_limit_idx < c->nr_freqs &&
+	    policy->min >= c->freqs[c->min_limit_idx])
+		return true;
+	return false;
+}
+
 static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
 {
 	struct cb_cluster *c;
@@ -138,10 +152,7 @@ static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
 	c->resident_ns[idx] += delta;
 	top_idx = c->nr_freqs - 1;
 
-	if (atomic_read(&cb_free_ceiling) > 0 ||
-	    (READ_ONCE(marble_sa.scene) & (MSA_LAUNCH | MSA_ANIM_START)) ||
-	    (c->min_limit_idx > 0 && c->min_limit_idx < c->nr_freqs &&
-	     policy->min >= c->freqs[c->min_limit_idx])) {
+	if (cb_should_bypass(c, policy)) {
 		c->acc_ns = 0;
 		c->limit_idx = top_idx;
 		c->limit_since = now;
@@ -150,11 +161,18 @@ static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
 	if (!c->limit_since)
 		c->limit_since = now;
 
-	/* Match OPlus upstream cb_update(): accumulate above limit_freq, else 80% decay. */
-	if (idx >= c->min_limit_idx)
-		c->acc_ns = min_t(u64, c->acc_ns + delta, 60ULL * NSEC_PER_SEC);
-	else
+	/*
+	 * Accumulate strictly above min_limit_idx so clamping at min_limit_idx
+	 * cannot self-lock; bound acc_ns so burst decay finishes within ~100ms.
+	 */
+	if (idx > c->min_limit_idx) {
+		u64 max_acc = max_t(u64, c->limit_thres_ns * 2ULL,
+				    200ULL * NSEC_PER_MSEC);
+
+		c->acc_ns = min_t(u64, c->acc_ns + delta, max_acc);
+	} else {
 		c->acc_ns = div_u64(c->acc_ns * 80ULL, 100ULL);
+	}
 
 	if (c->acc_ns >= c->limit_thres_ns) {
 		if (now >= c->limit_since + c->down_limit_ns) {
@@ -191,7 +209,7 @@ static unsigned int marble_cb_cap(struct cpufreq_policy *policy, unsigned int fr
 	int cid;
 
 	if (!READ_ONCE(cb_global_enable) || atomic_read(&cb_free_ceiling) > 0 ||
-	    (READ_ONCE(marble_sa.scene) & (MSA_LAUNCH | MSA_ANIM_START)) || !policy)
+	    (READ_ONCE(marble_sa.scene) & CB_BYPASS_SCENES) || !policy)
 		return freq;
 	cid = cb_cluster_id(policy->cpu);
 	if (cid <= 0)
@@ -201,8 +219,9 @@ static unsigned int marble_cb_cap(struct cpufreq_policy *policy, unsigned int fr
 		return freq;
 
 	raw_spin_lock_irqsave(&c->lock, flags);
-	if (c->bound && c->limit_idx < c->nr_freqs && freq > c->freqs[c->limit_idx])
-		cap = c->freqs[c->limit_idx];
+	if (c->bound && c->limit_idx < c->nr_freqs &&
+	    !cb_should_bypass(c, policy) && freq > c->freqs[c->limit_idx])
+		cap = max(c->freqs[c->limit_idx], policy->min);
 	raw_spin_unlock_irqrestore(&c->lock, flags);
 	return cap;
 }

@@ -158,6 +158,12 @@ def check_static_invariants() -> None:
     assert "static bool g_kcomp_enable = true;" in kcomp_c
     assert "static unsigned int nr_kcompressd = 2;" in kcomp_c
     assert "bio_iter_iovec(bio, bio->bi_iter)" in kcomp_c
+    # Typed kfifo prevents 8-byte partial-write corruption on 24B struct kcomp_work -> CFI panic.
+    assert "DECLARE_KFIFO_PTR(fifo, struct kcomp_work);" in kcomp_c
+    assert "kfifo_alloc(&kcomp_workers[i].fifo, qsize, GFP_KERNEL)" in kcomp_c
+    assert "kfifo_put(&w->fifo, item)" in kcomp_c
+    assert "kfifo_get(&w->fifo, &item)" in kcomp_c
+    assert "kfifo_in(" not in kcomp_c and "kfifo_out(" not in kcomp_c
 
     gf_c = (REPO / "kernel-overlay/net/oplus_net/oplus_game_first.c").read_text()
     assert "register_trace_net_dev_queue(" in gf_c
@@ -289,6 +295,17 @@ def check_static_invariants() -> None:
     assert "c->acc_ns >= c->limit_thres_ns" in cb_c and "c->down_limit_ns" in cb_c
     assert "c->min_limit_idx > 0 && c->min_limit_idx < c->nr_freqs" in cb_c
     assert "if (limit_lvl >= 1000)" in cb_c
+    # Prevent self-locking at min_limit_idx, honor interactive scenes & policy->min in cb_cap.
+    assert "if (idx > c->min_limit_idx)" in cb_c
+    assert "if (idx >= c->min_limit_idx)" not in cb_c
+    assert "MSA_SLIDE | MSA_ANIM_START | MSA_ANIM | MSA_INPUT | MSA_LAUNCHER_SI" in cb_c
+    assert "cap = max(c->freqs[c->limit_idx], policy->min);" in cb_c
+    # Prevent cold-launch 16 KiB readahead crushing when GiB of MemAvailable remain.
+    assert "si_mem_available()" in reclaim_c
+    assert "ra_live_high_wm()" in reclaim_c
+    assert "clamp(win / 4, 1U, 4U)" not in reclaim_c
+    assert "clamp(ractl->file->f_ra.ra_pages / 4, 1UL, 4UL)" not in reclaim_c
+    assert "if (plevel == 1 && !oplus_background_task(current, 250))" in reclaim_c
     assert "heavy_target = boosted_nr + (rem + 1U) / 2U;" in grt_c
     assert "DEFINE_MUTEX(game_rt_boost_lock);" in grt_c
     assert "for (i = BP_NUM_ORDERS - 1; i >= 0 && to_scan > 0; i--)" in bp_c
@@ -319,6 +336,13 @@ def run_host_c_tests() -> None:
     sal_add_fn = extract_func(sal_c, "static inline void sa_inh_add_waiter(")
     sal_rem_fn = extract_func(sal_c, "static inline bool sa_inh_remove_waiter(")
     sal_oth_fn = extract_func(sal_c, "static inline bool sa_inh_has_other_waiter(")
+    cb_c = (REPO / "kernel-overlay/kernel/sched/walt/cpufreq_bouncing.c").read_text()
+    cb_struct = re.search(r"struct cb_cluster \{.*?\};", cb_c, re.S).group(0)
+    cb_cid_fn = extract_func(cb_c, "static int cb_cluster_id(")
+    cb_find_fn = extract_func(cb_c, "static unsigned int cb_find_idx(")
+    cb_bypass_fn = extract_func(cb_c, "static inline bool cb_should_bypass(")
+    cb_upd_fn = extract_func(cb_c, "static void marble_cb_update(")
+    cb_cap_fn = extract_func(cb_c, "static unsigned int marble_cb_cap(")
     fgio_lines = [
         ln[1:] for ln in (REPO / "patches/kernel/marble-oplus-fgio-01-bio-bfq.patch").read_text().splitlines()
         if ln.startswith("+") and not ln.startswith("+++")
@@ -440,7 +464,7 @@ struct sa_inh_slot {{ const struct task_struct *waiters[SA_INH_WAITERS]; }};
 
 #define CONFIG_MARBLE_SA_CORE 1
 struct cgroup {{ int level; const char *nm; }};
-static struct {{ int enabled; }} marble_sa = {{ .enabled = 1 }};
+static struct {{ int enabled; u32 scene; }} marble_sa = {{ .enabled = 1, .scene = 0 }};
 static struct task_struct *current_mock;
 #define current current_mock
 static inline bool marble_sa_task_ux(struct task_struct *p) {{ return p->is_ux; }}
@@ -452,6 +476,35 @@ static int cgroup_name(struct cgroup *g, char *buf, size_t sz) {{
     return (int)l;
 }}
 {fg_grp_fn}
+
+#define NSEC_PER_MSEC 1000000ULL
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+#define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
+#define MSA_LAUNCH BIT(0)
+#define MSA_SLIDE BIT(1)
+#define MSA_ANIM_START BIT(3)
+#define MSA_ANIM BIT(4)
+#define MSA_INPUT BIT(5)
+#define MSA_LAUNCHER_SI BIT(6)
+#define CB_MAX_CLUSTERS 3
+#define CB_MAX_FREQS 48
+#define CB_BYPASS_SCENES (MSA_LAUNCH | MSA_SLIDE | MSA_ANIM_START | MSA_ANIM | MSA_INPUT | MSA_LAUNCHER_SI)
+typedef int raw_spinlock_t;
+typedef struct {{ int counter; }} atomic_t;
+static inline int atomic_read(const atomic_t *v) {{ return v->counter; }}
+#define pr_info_ratelimited(...) do {{}} while (0)
+struct cpufreq_policy {{ unsigned int cpu; unsigned int cur; unsigned int min; }};
+{cb_struct}
+static struct cb_cluster cb_clusters[CB_MAX_CLUSTERS];
+static bool cb_global_enable = true;
+static bool cb_debug = false;
+static atomic_t cb_free_ceiling = {{ 0 }};
+{cb_cid_fn}
+{cb_find_fn}
+{cb_bypass_fn}
+{cb_upd_fn}
+{cb_cap_fn}
 
 int main(void) {{
     unsigned int cmd = _IOC(_IOC_WRITE, 'i', 0, 'z');
@@ -680,7 +733,59 @@ int main(void) {{
         assert((b1 + ((3U - b1) + 1U) / 2U) == 2U); /* slot2=heavy, slot3=wake */
         assert((b1 + ((4U - b1) + 1U) / 2U) == 3U); /* slot2..3=heavy, slot4=wake */
     }}
-    puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost 2-tier ED, stune sentinels, KGSL, vetted Opt18, OptFix19 & FullReviewFix22");
+    /* Crash/Launch Fix Test 9: cpufreq_bouncing no self-lock + interactive bypass + policy->min floor */
+    {{
+        struct cb_cluster *c = &cb_clusters[1];
+        memset(c, 0, sizeof(*c));
+        c->enable = true;
+        c->bound = true;
+        c->nr_freqs = 4;
+        c->freqs[0] = 1000000;
+        c->freqs[1] = 1766400; /* min_limit_idx = 1 */
+        c->freqs[2] = 2100000;
+        c->freqs[3] = 2496000;
+        c->min_limit_idx = 1;
+        c->limit_idx = 3;
+        c->limit_thres_ns = 50ULL * NSEC_PER_MSEC;
+        c->down_limit_ns = 50ULL * NSEC_PER_MSEC;
+        c->up_limit_ns = 50ULL * NSEC_PER_MSEC;
+        c->down_speed = 1;
+        c->up_speed = 1;
+
+        struct cpufreq_policy pol = {{ .cpu = 4, .cur = 2496000, .min = 633600 }};
+        u64 t = 1000ULL * NSEC_PER_MSEC;
+        marble_cb_update(&pol, t);
+        /* Sustained max-freq burst steps ceiling down to min_limit_idx = 1 */
+        for (int s = 0; s < 12; s++) {{
+            t += 20ULL * NSEC_PER_MSEC;
+            marble_cb_update(&pol, t);
+        }}
+        assert(c->limit_idx == 1);
+        assert(marble_cb_cap(&pol, 2496000) == 1766400);
+
+        /* Interactive gesture/launch scenes & policy->min boost bypass immediately in cb_cap! */
+        marble_sa.scene = MSA_LAUNCHER_SI;
+        assert(marble_cb_cap(&pol, 2496000) == 2496000);
+        marble_sa.scene = MSA_SLIDE;
+        assert(marble_cb_cap(&pol, 2496000) == 2496000);
+        marble_sa.scene = 0;
+        pol.min = 1766400;
+        assert(marble_cb_cap(&pol, 2496000) == 2496000);
+        pol.min = 1900000;
+        c->limit_idx = 1;
+        assert(marble_cb_cap(&pol, 2496000) == 2496000);
+        pol.min = 633600;
+
+        /* Running clamped AT min_limit_idx (1766400) MUST decay acc_ns and recover, NOT self-lock! */
+        pol.cur = 1766400;
+        for (int s = 0; s < 20; s++) {{
+            t += 20ULL * NSEC_PER_MSEC;
+            marble_cb_update(&pol, t);
+        }}
+        assert(c->limit_idx == 3);
+        assert(marble_cb_cap(&pol, 2496000) == 2496000);
+    }}
+    puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost 2-tier ED, stune sentinels, KGSL, vetted Opt18, OptFix19, FullReviewFix22 & kcomp/cb/ra fixes");
     return 0;
 }}
 """

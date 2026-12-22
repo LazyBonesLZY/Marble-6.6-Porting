@@ -27,7 +27,7 @@
 
 #include "kcompressd.h"
 
-#define KCOMP_DEFAULT_QUEUE_SIZE	4096U
+#define KCOMP_DEFAULT_QUEUE_SIZE	1024U
 #define KCOMP_MAX_WORKERS		4U
 
 struct kcomp_work {
@@ -38,7 +38,7 @@ struct kcomp_work {
 
 struct kcomp_worker {
 	struct task_struct *tsk;
-	struct kfifo fifo;
+	DECLARE_KFIFO_PTR(fifo, struct kcomp_work);
 	spinlock_t lock;
 	wait_queue_head_t wq;
 	atomic_t active;
@@ -90,7 +90,7 @@ static void kcomp_drain_fifo(struct kcomp_worker *w)
 
 	for (;;) {
 		spin_lock_irqsave(&w->lock, flags);
-		if (kfifo_out(&w->fifo, &item, sizeof(item)) != sizeof(item)) {
+		if (!kfifo_get(&w->fifo, &item)) {
 			spin_unlock_irqrestore(&w->lock, flags);
 			break;
 		}
@@ -175,7 +175,7 @@ static int kcompressd_fn(void *data)
 
 		for (;;) {
 			spin_lock_irqsave(&w->lock, flags);
-			if (kfifo_out(&w->fifo, &item, sizeof(item)) != sizeof(item)) {
+			if (!kfifo_get(&w->fifo, &item)) {
 				atomic_set(&w->active, 0);
 				spin_unlock_irqrestore(&w->lock, flags);
 				break;
@@ -237,7 +237,7 @@ int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb)
 
 	spin_lock_irqsave(&w->lock, flags);
 	if (!atomic_read(&kcomp_ready) || atomic_read(&kcomp_pause_cnt) ||
-	    kfifo_in(&w->fifo, &item, sizeof(item)) != sizeof(item)) {
+	    !kfifo_put(&w->fifo, item)) {
 		spin_unlock_irqrestore(&w->lock, flags);
 		bio_put(bio);
 		atomic64_inc(&kcomp_dropped);
@@ -332,8 +332,7 @@ int kcompressd_init(void)
 		spin_lock_init(&kcomp_workers[i].lock);
 		init_waitqueue_head(&kcomp_workers[i].wq);
 		atomic_set(&kcomp_workers[i].active, 0);
-		ret = kfifo_alloc(&kcomp_workers[i].fifo,
-				  qsize * sizeof(struct kcomp_work), GFP_KERNEL);
+		ret = kfifo_alloc(&kcomp_workers[i].fifo, qsize, GFP_KERNEL);
 		if (ret)
 			goto err_alloc;
 		kcomp_workers[i].tsk = kthread_run(kcompressd_fn,
