@@ -74,12 +74,12 @@ static inline bool aizerofs_enabled(void)
 #endif
 
 /* used by xxx_heap */
-extern inline bool handle_dbuf_cache_release(struct dma_buf *dmabuf);
+extern bool handle_dbuf_cache_release(struct dma_buf *dmabuf);
 extern struct aizerofs_dma_buf_cache *find_or_create_dbuf_cache(unsigned long *len);
-extern inline struct page *get_page_from_dbuf_cache(struct aizerofs_dma_buf_cache *dbuf_cache, unsigned long idx);
-extern inline void dbuf_cache_add_pages(struct aizerofs_dma_buf_cache *dbuf_cache,
-					struct page *page, unsigned long idx);
-extern inline void dbuf_cache_init_dbuf(struct aizerofs_dma_buf_cache *dbuf_cache, struct dma_buf *dbuf);
+extern struct page *get_page_from_dbuf_cache(struct aizerofs_dma_buf_cache *dbuf_cache, unsigned long idx);
+extern void dbuf_cache_add_pages(struct aizerofs_dma_buf_cache *dbuf_cache,
+				 struct page *page, unsigned long idx);
+extern void dbuf_cache_init_dbuf(struct aizerofs_dma_buf_cache *dbuf_cache, struct dma_buf *dbuf);
 
 extern void dbuf_cache_terminate_io_worker(struct aizerofs_dma_buf_cache *dbuf_cache);
 extern void dmabuf_caches_destroy_all(void);

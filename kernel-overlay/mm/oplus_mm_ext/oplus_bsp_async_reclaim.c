@@ -352,6 +352,12 @@ static void putback_lruvecd_folios(struct list_head *list)
 		list_del(&folio->lru);
 		ar_clear_nolockdelay(folio);
 		ar_clear_skipped_lock(folio);
+		if (unlikely(folio_test_lru(folio))) {
+			folio_put(folio);
+			continue;
+		}
+		if (unlikely(folio_test_unevictable(folio)))
+			folio_clear_active(folio);
 		folio_add_lru(folio);
 		folio_put(folio);
 	}
@@ -806,7 +812,7 @@ static void __exit oplus_async_reclaim_exit(void)
 	}
 	WRITE_ONCE(lruvecd_pid, 0);
 
-	drain_lruvecd_queue();
+	putback_lruvecd_queue();
 	pr_info("exited cleanly\n");
 }
 

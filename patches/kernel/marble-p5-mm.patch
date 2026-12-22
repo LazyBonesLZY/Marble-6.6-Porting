@@ -69,7 +69,7 @@ index e623dc4..ddd6e3a 100644
 +		struct page *head;
 +
 +		atomic64_inc(&zs_thp_alloc_attempts);
-+		head = alloc_pages((gfp & ~__GFP_DIRECT_RECLAIM) |
++		head = alloc_pages((gfp & ~(__GFP_DIRECT_RECLAIM | __GFP_COMP)) |
 +				   __GFP_NOWARN | __GFP_NORETRY, order);
 +		if (head) {
 +			split_page(head, order);
