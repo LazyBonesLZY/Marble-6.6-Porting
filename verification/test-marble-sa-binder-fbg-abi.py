@@ -130,7 +130,10 @@ def check_static_invariants() -> None:
     assert "-\tres = hw_ops->gesture(core_data, target_gesture_type);" in aod_p
     assert '"double_tap_enable_indep", 0660, &goodix_double_tap_indep_ops, true' in aod_p
     assert '"coordinate", 0444, &goodix_coordinate_ops, true' in aod_p
-    assert "if (cd->gesture_type == 0 || cd->nonui_enabled)" in aod_p
+    assert "goodix_effective_gesture_type(cd)" in aod_p
+    assert "KEY_F4" not in aod_p
+    assert '"0,0:0,0:0,0:0,0:0,0:0,0:0,0"' in aod_p
+    assert "cd->game.indep_configured = true;" in aod_p
 
     # Vetted & fixed Opt18 invariants
     p7 = (REPO / "patches/kernel/marble-p7-oplus-upstream-opt.patch").read_text()
@@ -267,6 +270,26 @@ def check_static_invariants() -> None:
     p1_patch = (REPO / "patches/kernel/marble-p1-walt-hooks.patch").read_text()
     assert "cpufreq_cpu_get_raw(" in p1_patch and "!policy_is_inactive(pol)" in p1_patch
     assert "cpufreq_cpu_get(" not in p1_patch
+
+    # FullReviewFix22 post-0e3e3b6 adversarial review invariants
+    assert "void marble_sa_upgrade_inherit_ux(" in sa_h
+    assert "#define MSA_AFS_SCENE_BITS\t7U" in sa_h
+    assert "EXPORT_SYMBOL_GPL(marble_sa_upgrade_inherit_ux);" in p1
+    assert "msa_refresh_cpu_online" in p1 and "irq_work_queue_on(&tq->work, dst_cpu);" in p1
+    assert "marble_sa_upgrade_inherit_ux(owner, type," in sal_c
+    assert "sa_rwsem_write_finished" in sal_c and "MARBLE_RWSEM_FLAG_WAITERS" in sal_c
+    assert "while (cnt-- > 0)\n\t\t\tmarble_sa_unset_inherit_ux(task, MSA_INH_BINDER);" in sab
+    afs_c = (REPO / "kernel-overlay/kernel/sched/walt/afs_config.c").read_text()
+    assert "(s8)tbl->scenes[scene_type].animation_type" in afs_c
+    assert "(s8)tbl->scenes[scene_type].enhance_level" in afs_c
+    assert "for (bit = 0; bit < MSA_AFS_SCENE_BITS; bit++)" in fbg_c
+    assert "c->acc_ns >= c->limit_thres_ns" in cb_c and "c->down_limit_ns" in cb_c
+    assert "c->min_limit_idx > 0 && c->min_limit_idx < c->nr_freqs" in cb_c
+    assert "if (limit_lvl >= 1000)" in cb_c
+    assert "heavy_target = boosted_nr + (rem + 1U) / 2U;" in grt_c
+    assert "DEFINE_MUTEX(game_rt_boost_lock);" in grt_c
+    assert "for (i = BP_NUM_ORDERS - 1; i >= 0 && to_scan > 0; i--)" in bp_c
+    assert "Release camera prefill ceiling once camera/preopen exits." in bp_c
 
 
 def run_host_c_tests() -> None:
@@ -637,7 +660,24 @@ int main(void) {{
     assert(bumps == 3 && !oplus_mglru_inc_refs_lockless(&mf));
     assert((mf.flags & LRU_REFS_MASK) == LRU_REFS_MASK);
 
-    puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost 2-tier ED, stune sentinels, KGSL, vetted Opt18 & OptFix19");
+    /* FullReviewFix22 Test 7: ARM64 unsigned-char AFS -1 sentinel + multi-bit scene max */
+    {{
+        unsigned char raw_neg1 = (unsigned char)0xff;
+        unsigned char raw_lvl3 = (unsigned char)3;
+        int enh_neg1 = (int)(int8_t)raw_neg1;
+        int enh_lvl3 = (int)(int8_t)raw_lvl3;
+        assert(enh_neg1 == -1 && !(enh_neg1 > 0));
+        assert(enh_lvl3 == 3 && clamp(enh_lvl3 * 5, 0, 25) == 15);
+    }}
+    /* FullReviewFix22 Test 8: game_rt_task remaining-slot heavy quota at k=1..4 */
+    {{
+        /* With RenderThread taking slot 1 (boosted_nr=1): k=2 -> heavy_target=2 (1 RHI worker!) */
+        unsigned int b1 = 1;
+        assert((b1 + ((2U - b1) + 1U) / 2U) == 2U);
+        assert((b1 + ((3U - b1) + 1U) / 2U) == 2U); /* slot2=heavy, slot3=wake */
+        assert((b1 + ((4U - b1) + 1U) / 2U) == 3U); /* slot2..3=heavy, slot4=wake */
+    }}
+    puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost 2-tier ED, stune sentinels, KGSL, vetted Opt18, OptFix19 & FullReviewFix22");
     return 0;
 }}
 """

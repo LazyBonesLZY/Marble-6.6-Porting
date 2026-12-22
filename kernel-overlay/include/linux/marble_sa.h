@@ -50,6 +50,7 @@ struct sock;
 #define MSA_ANIM	BIT(4)
 #define MSA_INPUT	BIT(5)
 #define MSA_LAUNCHER_SI BIT(6)
+#define MSA_AFS_SCENE_BITS	7U
 
 /*
  * Lockless 64-bit dynamic state packed inside walt_task_struct::sa_inherit_ux:
@@ -314,6 +315,8 @@ void marble_walt_sa_refresh(struct task_struct *p);
 void marble_walt_sa_refresh_deferred(struct task_struct *p);
 void marble_sa_set_inherit_ux(struct task_struct *owner, enum msa_inherit_type type,
 			      u8 ux_prio, u8 depth);
+void marble_sa_upgrade_inherit_ux(struct task_struct *owner, enum msa_inherit_type type,
+				  u8 ux_prio, u8 depth);
 void marble_sa_unset_inherit_ux(struct task_struct *owner, enum msa_inherit_type type);
 void marble_sa_clear_all_inherit(void);
 void marble_sa_set_pref_cluster(struct task_struct *p, int cluster);

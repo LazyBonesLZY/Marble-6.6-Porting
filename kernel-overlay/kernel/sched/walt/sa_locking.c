@@ -34,6 +34,7 @@ struct rwsem_waiter {
 };
 
 #define MARBLE_RWSEM_READER_OWNED	(1UL << 0)
+#define MARBLE_RWSEM_FLAG_WAITERS	(1UL << 1)
 #define MARBLE_OWNER_FLAG_MASK		(0x7UL)
 
 /* Bounded lock->owner table so fastpath unlocks cannot leak UX inherit counts. */
@@ -148,18 +149,30 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 
 	{
 		struct pid *evict_pid = NULL;
+		struct sa_inh_slot *orphan_slot = NULL;
 		u64 evict_start = 0;
+		bool same_lock = false;
 
 		raw_spin_lock_irqsave(&sa_inh_lock, flags);
 		for (i = 0; i < SA_INH_WAYS; i++) {
 			if (bucket[i].used && bucket[i].lock == lock && bucket[i].type == type) {
 				if (bucket[i].owner_pid == owner_pid &&
 				    bucket[i].owner_start == owner->start_time) {
+					bool upgraded = false;
+
 					sa_inh_add_waiter(&bucket[i], current);
-					if (prio > bucket[i].max_prio)
+					if (prio > bucket[i].max_prio) {
 						bucket[i].max_prio = prio;
-					if (depth < bucket[i].min_depth)
+						upgraded = true;
+					}
+					if (depth < bucket[i].min_depth) {
 						bucket[i].min_depth = depth;
+						upgraded = true;
+					}
+					if (upgraded)
+						marble_sa_upgrade_inherit_ux(owner, type,
+									     bucket[i].max_prio,
+									     bucket[i].min_depth);
 					raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
 					put_pid(owner_pid);
 					return false;
@@ -167,11 +180,16 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 				evict_pid = bucket[i].owner_pid;
 				evict_start = bucket[i].owner_start;
 				free_slot = &bucket[i];
+				same_lock = true;
 				break;
 			}
 			if (!free_slot && !bucket[i].used)
 				free_slot = &bucket[i];
+			else if (!orphan_slot && bucket[i].used && !bucket[i].owner_pid)
+				orphan_slot = &bucket[i];
 		}
+		if (!free_slot)
+			free_slot = orphan_slot;
 		if (!free_slot) {
 			raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
 			put_pid(owner_pid);
@@ -181,11 +199,21 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 		free_slot->lock = lock;
 		free_slot->owner_pid = owner_pid;
 		free_slot->owner_start = owner->start_time;
-		/* Reset stale waiter & prio/depth state whenever owner changes or slot is fresh. */
-		memset(free_slot->waiters, 0, sizeof(free_slot->waiters));
-		free_slot->waiters[0] = current;
-		free_slot->max_prio = prio;
-		free_slot->min_depth = depth;
+		if (same_lock) {
+			bool dummy;
+
+			sa_inh_remove_waiter(free_slot, owner, &dummy);
+			sa_inh_add_waiter(free_slot, current);
+			if (prio > free_slot->max_prio)
+				free_slot->max_prio = prio;
+			if (depth < free_slot->min_depth)
+				free_slot->min_depth = depth;
+		} else {
+			memset(free_slot->waiters, 0, sizeof(free_slot->waiters));
+			free_slot->waiters[0] = current;
+			free_slot->max_prio = prio;
+			free_slot->min_depth = depth;
+		}
 		free_slot->type = (u8)type;
 		if (evict_pid) {
 			struct task_struct *old_owner = pid_task(evict_pid, PIDTYPE_PID);
@@ -229,13 +257,13 @@ static void sa_inh_release(const void *lock, enum msa_inherit_type type,
 			struct task_struct *new_owner;
 			struct pid *new_pid = NULL;
 
-			if (hint_owner &&
+			if (hint_owner && bucket[i].owner_pid &&
 			    (bucket[i].owner_pid != hint_pid ||
 			     bucket[i].owner_start != hint_owner->start_time))
 				continue;
 			owner_pid = bucket[i].owner_pid;
 			start = bucket[i].owner_start;
-			found = true;
+			found = owner_pid != NULL;
 
 			new_owner = READ_ONCE(marble_sa.enabled) ?
 				    sa_inh_current_owner(lock, type) : NULL;
@@ -244,6 +272,9 @@ static void sa_inh_release(const void *lock, enum msa_inherit_type type,
 			    sa_inh_has_other_waiter(&bucket[i], new_owner))
 				new_pid = get_task_pid(new_owner, PIDTYPE_PID);
 			if (new_pid) {
+				bool dummy;
+
+				sa_inh_remove_waiter(&bucket[i], new_owner, &dummy);
 				bucket[i].owner_pid = new_pid;
 				bucket[i].owner_start = new_owner->start_time;
 				rehome_owner = new_owner;
@@ -401,6 +432,57 @@ static void sa_rwsem_wait_finish(void *unused, struct rw_semaphore *sem)
 		sa_inh_release(sem, MSA_INH_RWSEM, NULL, false);
 }
 
+/*
+ * android_vh_rwsem_write_finished fires BEFORE __up_write() / __downgrade_write()
+ * clears sem->owner. Drop current's UX boost immediately, but keep waiter
+ * metadata staged (owner_pid == NULL) when RWSEM_FLAG_WAITERS is set so
+ * rwsem_wake_finish can still rehome UX onto an optimistic writer spinner.
+ */
+static void sa_rwsem_write_finished(void *unused, struct rw_semaphore *sem)
+{
+	struct sa_inh_slot *bucket;
+	struct pid *owner_pid = NULL, *cur_pid;
+	unsigned long flags;
+	int i;
+
+	if (!sem)
+		return;
+	if (!(atomic_long_read(&sem->count) & MARBLE_RWSEM_FLAG_WAITERS)) {
+		sa_inh_release(sem, MSA_INH_RWSEM, current, true);
+		return;
+	}
+	bucket = sa_inh_tbl[hash_ptr(sem, SA_INH_BITS)];
+	rcu_read_lock();
+	cur_pid = rcu_dereference(current->thread_pid);
+	raw_spin_lock_irqsave(&sa_inh_lock, flags);
+	for (i = 0; i < SA_INH_WAYS; i++) {
+		if (!bucket[i].used || bucket[i].lock != sem ||
+		    bucket[i].type != MSA_INH_RWSEM)
+			continue;
+		if (bucket[i].owner_pid != cur_pid ||
+		    bucket[i].owner_start != current->start_time)
+			continue;
+		owner_pid = bucket[i].owner_pid;
+		bucket[i].owner_pid = NULL;
+		bucket[i].owner_start = 0;
+		if (!READ_ONCE(marble_sa.enabled) ||
+		    !sa_inh_has_other_waiter(&bucket[i], NULL)) {
+			bucket[i].used = false;
+			bucket[i].lock = NULL;
+			bucket[i].max_prio = 0;
+			bucket[i].min_depth = 0;
+			memset(bucket[i].waiters, 0, sizeof(bucket[i].waiters));
+		}
+		break;
+	}
+	if (owner_pid)
+		marble_sa_unset_inherit_ux(current, MSA_INH_RWSEM);
+	raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
+	rcu_read_unlock();
+	if (owner_pid)
+		put_pid(owner_pid);
+}
+
 static void sa_rwsem_release_inherit(void *unused, struct rw_semaphore *sem)
 {
 	if (sem)
@@ -461,7 +543,7 @@ int sa_locking_init(void)
 	ret = register_trace_android_vh_rwsem_write_wait_finish(sa_rwsem_wait_finish, NULL);
 	if (ret)
 		goto err_rw_wfin;
-	ret = register_trace_android_vh_rwsem_write_finished(sa_rwsem_release_inherit, NULL);
+	ret = register_trace_android_vh_rwsem_write_finished(sa_rwsem_write_finished, NULL);
 	if (ret)
 		goto err_rw_wf;
 	ret = register_trace_android_vh_rwsem_downgrade_wake_finish(sa_rwsem_release_inherit, NULL);
@@ -480,7 +562,7 @@ err_f_plist:
 err_rw_wk:
 	unregister_trace_android_vh_rwsem_downgrade_wake_finish(sa_rwsem_release_inherit, NULL);
 err_rw_dg:
-	unregister_trace_android_vh_rwsem_write_finished(sa_rwsem_release_inherit, NULL);
+	unregister_trace_android_vh_rwsem_write_finished(sa_rwsem_write_finished, NULL);
 err_rw_wf:
 	unregister_trace_android_vh_rwsem_write_wait_finish(sa_rwsem_wait_finish, NULL);
 err_rw_wfin:
@@ -510,7 +592,7 @@ void sa_locking_exit(void)
 	unregister_trace_android_vh_alter_futex_plist_add(sa_alter_futex_plist_add, NULL);
 	unregister_trace_android_vh_rwsem_wake_finish(sa_rwsem_release_inherit, NULL);
 	unregister_trace_android_vh_rwsem_downgrade_wake_finish(sa_rwsem_release_inherit, NULL);
-	unregister_trace_android_vh_rwsem_write_finished(sa_rwsem_release_inherit, NULL);
+	unregister_trace_android_vh_rwsem_write_finished(sa_rwsem_write_finished, NULL);
 	unregister_trace_android_vh_rwsem_write_wait_finish(sa_rwsem_wait_finish, NULL);
 	unregister_trace_android_vh_rwsem_write_wait_start(sa_rwsem_write_wait_start, NULL);
 	unregister_trace_android_vh_rwsem_read_wait_finish(sa_rwsem_wait_finish, NULL);

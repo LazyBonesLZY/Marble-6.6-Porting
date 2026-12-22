@@ -168,10 +168,19 @@ static bool fbg_freq_policy_util(unsigned int policy_flags,
 	input = fbg_sysctl_input() != 0;
 	scene = READ_ONCE(marble_sa.scene);
 	if (scene) {
-		int enh = 0;
+		unsigned int bit;
+		int max_enh = 0;
 
-		if (afs_config_get_scene(__ffs(scene) + 1, NULL, &enh) && enh > 0)
-			afs_enh = clamp(enh * 5, 0, 25);
+		for (bit = 0; bit < MSA_AFS_SCENE_BITS; bit++) {
+			int enh = 0;
+
+			if ((scene & BIT(bit)) &&
+			    afs_config_get_scene((int)bit + 1, NULL, &enh) &&
+			    enh > max_enh)
+				max_enh = enh;
+		}
+		if (max_enh > 0)
+			afs_enh = clamp(max_enh * 5, 0, 25);
 	}
 
 	raw_spin_lock_irqsave(&fbg_rt_lock, flags);

@@ -113,10 +113,11 @@ bool afs_config_get_scene(int scene_type, int *anim_type, int *enhance_level)
 	rcu_read_lock();
 	tbl = rcu_dereference(afs_current);
 	if (tbl && scene_type < tbl->count && tbl->scenes[scene_type].enable) {
+		/* Plain char is unsigned on arm64; sign-extend -1 (0xff) sentinels. */
 		if (anim_type)
-			*anim_type = tbl->scenes[scene_type].animation_type;
+			*anim_type = (s8)tbl->scenes[scene_type].animation_type;
 		if (enhance_level)
-			*enhance_level = tbl->scenes[scene_type].enhance_level;
+			*enhance_level = (s8)tbl->scenes[scene_type].enhance_level;
 		ok = true;
 	}
 	rcu_read_unlock();

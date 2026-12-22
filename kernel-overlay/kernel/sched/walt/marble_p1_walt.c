@@ -269,6 +269,7 @@ struct msa_refresh_cpu {
 	struct irq_work work;
 	struct task_struct *ring[MSA_REFRESH_RING];
 	unsigned int head, tail;
+	bool online;
 };
 static DEFINE_PER_CPU(struct msa_refresh_cpu, msa_refresh_q);
 
@@ -353,30 +354,42 @@ static void msa_refresh_irq_fn(struct irq_work *work)
 	msa_drain_refresh_cpu(q);
 }
 
+static int msa_refresh_cpu_online(unsigned int cpu)
+{
+	struct msa_refresh_cpu *q = &per_cpu(msa_refresh_q, cpu);
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&q->lock, flags);
+	WRITE_ONCE(q->online, true);
+	raw_spin_unlock_irqrestore(&q->lock, flags);
+	return 0;
+}
+
 static int msa_refresh_cpu_offline(unsigned int cpu)
 {
 	struct msa_refresh_cpu *q = &per_cpu(msa_refresh_q, cpu);
+	unsigned long flags;
 
+	/*
+	 * CPUHP_AP_ONLINE_DYN teardown runs before CPUHP_TEARDOWN_CPU clears
+	 * cpu_online(cpu). Gate q->online under q->lock first so no late
+	 * enqueue can strand a task_struct reference after msa_drain_refresh_cpu().
+	 */
+	raw_spin_lock_irqsave(&q->lock, flags);
+	WRITE_ONCE(q->online, false);
+	raw_spin_unlock_irqrestore(&q->lock, flags);
 	irq_work_sync(&q->work);
 	msa_drain_refresh_cpu(q);
 	return 0;
 }
 
-void marble_walt_sa_refresh_deferred(struct task_struct *p)
+static bool msa_try_enqueue_refresh(struct msa_refresh_cpu *q,
+				    unsigned int cpu, struct task_struct *p)
 {
-	struct msa_refresh_cpu *q;
-	unsigned long flags;
 	bool queued = false;
 
-	if (!p || !marble_walt_sa_ready() || !marble_sa_normal(p))
-		return;
-	if (unlikely(atomic_fetch_add_unless(&msa_put_reserved, 1, MSA_PUT_RING) >=
-		     MSA_PUT_RING))
-		return;
-	local_irq_save(flags);
-	q = this_cpu_ptr(&msa_refresh_q);
 	raw_spin_lock(&q->lock);
-	if (cpu_online(smp_processor_id()) &&
+	if (q->online && cpu_online(cpu) &&
 	    q->head - q->tail < MSA_REFRESH_RING) {
 		if (refcount_inc_not_zero(&p->usage)) {
 			q->ring[q->head % MSA_REFRESH_RING] = p;
@@ -385,9 +398,44 @@ void marble_walt_sa_refresh_deferred(struct task_struct *p)
 		}
 	}
 	raw_spin_unlock(&q->lock);
-	if (queued)
+	return queued;
+}
+
+void marble_walt_sa_refresh_deferred(struct task_struct *p)
+{
+	struct msa_refresh_cpu *q;
+	unsigned long flags;
+	unsigned int this_cpu, dst_cpu;
+	bool queued = false;
+
+	if (!p || !marble_walt_sa_ready() || !marble_sa_normal(p))
+		return;
+	if (unlikely(atomic_fetch_add_unless(&msa_put_reserved, 1, MSA_PUT_RING) >=
+		     MSA_PUT_RING))
+		return;
+	local_irq_save(flags);
+	this_cpu = smp_processor_id();
+	q = this_cpu_ptr(&msa_refresh_q);
+	if (msa_try_enqueue_refresh(q, this_cpu, p)) {
 		irq_work_queue(&q->work);
-	else
+		queued = true;
+	} else if (!READ_ONCE(q->online)) {
+		for_each_online_cpu(dst_cpu) {
+			struct msa_refresh_cpu *tq;
+
+			if (dst_cpu == this_cpu)
+				continue;
+			tq = &per_cpu(msa_refresh_q, dst_cpu);
+			if (!READ_ONCE(tq->online))
+				continue;
+			if (msa_try_enqueue_refresh(tq, dst_cpu, p)) {
+				irq_work_queue_on(&tq->work, dst_cpu);
+				queued = true;
+				break;
+			}
+		}
+	}
+	if (!queued)
 		atomic_dec(&msa_put_reserved);
 	local_irq_restore(flags);
 }
@@ -427,6 +475,42 @@ void marble_sa_set_inherit_ux(struct task_struct *owner, enum msa_inherit_type t
 		marble_walt_sa_refresh_deferred(owner);
 }
 EXPORT_SYMBOL_GPL(marble_sa_set_inherit_ux);
+
+void marble_sa_upgrade_inherit_ux(struct task_struct *owner, enum msa_inherit_type type,
+				  u8 ux_prio, u8 depth)
+{
+	struct walt_task_struct *wts;
+	u64 old, next, prio, cur_prio, cur_depth, new_depth, mask;
+	bool changed = false;
+
+	if (!owner || (unsigned int)type >= MSA_INH_MAX || depth >= MSA_INH_DEPTH_MAX ||
+	    !READ_ONCE(marble_sa.enabled) || !marble_sa_normal(owner))
+		return;
+	wts = marble_sa_wts(owner);
+	mask = MSA_INH_MASK(type);
+	prio = min_t(u64, ux_prio, MSA_PRIO_MAX);
+	new_depth = min_t(u64, depth + 1U, MSA_INH_DEPTH_MAX);
+
+	old = (u64)atomic64_read(&wts->sa_inherit_ux);
+	do {
+		if (!(old & mask))
+			return;
+		next = old;
+		cur_prio = (old & MSA_INH_PRIO_MASK) >> MSA_INH_PRIO_SHIFT;
+		if (prio > cur_prio)
+			next = (next & ~MSA_INH_PRIO_MASK) | (prio << MSA_INH_PRIO_SHIFT);
+		cur_depth = (old & MSA_INH_DEPTH_MASK) >> MSA_INH_DEPTH_SHIFT;
+		if (new_depth < cur_depth)
+			next = (next & ~MSA_INH_DEPTH_MASK) | (new_depth << MSA_INH_DEPTH_SHIFT);
+		if (next == old)
+			return;
+		changed = true;
+	} while (!atomic64_try_cmpxchg(&wts->sa_inherit_ux, (s64 *)&old, (s64)next));
+
+	if (changed && owner != current && task_on_rq_queued(owner))
+		marble_walt_sa_refresh_deferred(owner);
+}
+EXPORT_SYMBOL_GPL(marble_sa_upgrade_inherit_ux);
 
 void marble_sa_unset_inherit_ux(struct task_struct *owner, enum msa_inherit_type type)
 {
@@ -783,7 +867,7 @@ void marble_p1_walt_init(void)
 		INIT_LIST_HEAD(&per_cpu(msa_ddl_rq, cpu));
 		memset(&per_cpu(msa_ux_tl, cpu), 0, sizeof(struct msa_ux_tl_cpu));
 	}
-	cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
-				  "sched/marble_p1_walt:online",
-				  NULL, msa_refresh_cpu_offline);
+	cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
+			  "sched/marble_p1_walt:online",
+			  msa_refresh_cpu_online, msa_refresh_cpu_offline);
 }

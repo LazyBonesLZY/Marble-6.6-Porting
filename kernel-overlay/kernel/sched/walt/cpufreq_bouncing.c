@@ -24,6 +24,7 @@ struct cb_cluster {
 	unsigned int nr_freqs;
 	unsigned int freqs[CB_MAX_FREQS];
 	u64 resident_ns[CB_MAX_FREQS];
+	u64 acc_ns;
 	u64 last_ts;
 	u64 limit_since;
 	u64 down_limit_ns;
@@ -35,6 +36,7 @@ struct cb_cluster {
 	unsigned int limit_idx;
 	unsigned int min_limit_idx;
 	unsigned int req_min_limit_idx;
+	unsigned int req_limit_freq;
 };
 
 static struct cb_cluster cb_clusters[CB_MAX_CLUSTERS];
@@ -91,10 +93,13 @@ static void marble_cb_stuff_init(struct cpufreq_policy *policy)
 		c->freqs[c->nr_freqs++] = pos->frequency;
 	}
 	c->cur_idx = cb_find_idx(c, policy->cur);
+	if (c->req_limit_freq >= 1000U)
+		c->req_min_limit_idx = cb_find_idx(c, c->req_limit_freq);
 	c->min_limit_idx = c->nr_freqs ?
 			   min_t(unsigned int, c->req_min_limit_idx, c->nr_freqs - 1) : 0U;
 	c->limit_idx = c->nr_freqs ? max(c->min_limit_idx, c->nr_freqs - 1) : 0U;
 	/* Sync first update timestamp in walt_sched_clock() domain. */
+	c->acc_ns = 0;
 	c->last_ts = 0;
 	c->limit_since = 0;
 	c->bound = c->nr_freqs > 1;
@@ -134,28 +139,45 @@ static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
 	top_idx = c->nr_freqs - 1;
 
 	if (atomic_read(&cb_free_ceiling) > 0 ||
-	    (READ_ONCE(marble_sa.scene) & (MSA_LAUNCH | MSA_ANIM_START))) {
+	    (READ_ONCE(marble_sa.scene) & (MSA_LAUNCH | MSA_ANIM_START)) ||
+	    (c->min_limit_idx > 0 && c->min_limit_idx < c->nr_freqs &&
+	     policy->min >= c->freqs[c->min_limit_idx])) {
+		c->acc_ns = 0;
 		c->limit_idx = top_idx;
-		c->limit_since = 0;
+		c->limit_since = now;
 		goto out;
 	}
-	if (c->limit_idx < top_idx) {
+	if (!c->limit_since)
+		c->limit_since = now;
+
+	/* Match OPlus upstream cb_update(): accumulate above limit_freq, else 80% decay. */
+	if (idx >= c->min_limit_idx)
+		c->acc_ns = min_t(u64, c->acc_ns + delta, 60ULL * NSEC_PER_SEC);
+	else
+		c->acc_ns = div_u64(c->acc_ns * 80ULL, 100ULL);
+
+	if (c->acc_ns >= c->limit_thres_ns) {
+		if (now >= c->limit_since + c->down_limit_ns) {
+			unsigned int step = c->down_speed ?: 1;
+			unsigned int next_idx =
+				c->limit_idx > c->min_limit_idx + step ?
+				c->limit_idx - step : c->min_limit_idx;
+
+			c->limit_since = now;
+			if (next_idx != c->limit_idx) {
+				c->limit_idx = next_idx;
+				if (READ_ONCE(cb_debug))
+					pr_info_ratelimited("cpufreq_bouncing: c%d cap idx=%u (%u kHz)\n",
+							    cid, c->limit_idx, c->freqs[c->limit_idx]);
+			}
+		}
+	} else if (c->limit_idx < top_idx) {
 		if (now >= c->limit_since + c->up_limit_ns) {
 			unsigned int step = c->up_speed ?: 1;
 
 			c->limit_idx = min(c->limit_idx + step, top_idx);
 			c->limit_since = now;
-			c->resident_ns[top_idx] = 0;
 		}
-	} else if (idx == top_idx && c->resident_ns[top_idx] >= c->limit_thres_ns) {
-		unsigned int step = c->down_speed ?: 1;
-
-		c->limit_idx = max(c->min_limit_idx, top_idx > step ? top_idx - step : 0U);
-		c->limit_since = now;
-		c->resident_ns[top_idx] = 0;
-		if (READ_ONCE(cb_debug))
-			pr_info_ratelimited("cpufreq_bouncing: c%d cap idx=%u (%u kHz)\n",
-					    cid, c->limit_idx, c->freqs[c->limit_idx]);
 	}
 out:
 	raw_spin_unlock_irqrestore(&c->lock, flags);
@@ -216,6 +238,7 @@ static int param_enable_set(const char *val, const struct kernel_param *kp)
 		raw_spin_lock_irqsave(&c->lock, flags);
 		WRITE_ONCE(c->enable, on);
 		memset(c->resident_ns, 0, sizeof(c->resident_ns));
+		c->acc_ns = 0;
 		c->last_ts = 0;
 		c->limit_since = 0;
 		c->limit_idx = c->nr_freqs ? max(c->min_limit_idx, c->nr_freqs - 1) : 0U;
@@ -262,9 +285,18 @@ static int param_config_set(const char *val, const struct kernel_param *kp)
 		raw_spin_lock_irqsave(&c->lock, flags);
 		WRITE_ONCE(c->enable, false);
 		memset(c->resident_ns, 0, sizeof(c->resident_ns));
+		c->acc_ns = 0;
 		c->last_ts = 0;
 		c->limit_since = 0;
-		c->req_min_limit_idx = (unsigned int)limit_lvl;
+		/* Match OPlus upstream is_freq(limit_level): >= 1000 is kHz, else OPP index. */
+		if (limit_lvl >= 1000) {
+			c->req_limit_freq = (unsigned int)limit_lvl;
+			c->req_min_limit_idx = c->nr_freqs ?
+					       cb_find_idx(c, c->req_limit_freq) : 0U;
+		} else {
+			c->req_limit_freq = 0U;
+			c->req_min_limit_idx = (unsigned int)limit_lvl;
+		}
 		c->min_limit_idx = c->nr_freqs ?
 				   min_t(unsigned int, c->req_min_limit_idx, c->nr_freqs - 1) : 0U;
 		c->limit_idx = c->nr_freqs ? max(c->min_limit_idx, c->nr_freqs - 1) : 0U;
@@ -288,6 +320,7 @@ static int param_config_set(const char *val, const struct kernel_param *kp)
 	raw_spin_lock_irqsave(&c->lock, flags);
 	WRITE_ONCE(c->enable, false);
 	memset(c->resident_ns, 0, sizeof(c->resident_ns));
+	c->acc_ns = 0;
 	c->last_ts = 0;
 	c->limit_since = 0;
 	c->limit_idx = c->nr_freqs ? max(c->min_limit_idx, c->nr_freqs - 1) : 0U;

@@ -345,10 +345,15 @@ static void sb_binder_restore_priority(void *unused, struct binder_transaction *
 			marble_sa_unset_inherit_ux(task, MSA_INH_BINDER);
 		return;
 	}
-	/* Idle return (binder.c:5058): clear only our leftover binder UX inheritance. */
+	/* Idle return (binder.c:5058): drain any leftover sync binder UX grants. */
 	inh = marble_sa_inherit_word(task);
-	if (inh & MSA_INH_MASK(MSA_INH_BINDER))
-		marble_sa_unset_inherit_ux(task, MSA_INH_BINDER);
+	if (inh & MSA_INH_MASK(MSA_INH_BINDER)) {
+		u32 cnt = (u32)((inh & MSA_INH_MASK(MSA_INH_BINDER)) >>
+				MSA_INH_SHIFT(MSA_INH_BINDER));
+
+		while (cnt-- > 0)
+			marble_sa_unset_inherit_ux(task, MSA_INH_BINDER);
+	}
 	sb_async_release(task, true);
 }
 

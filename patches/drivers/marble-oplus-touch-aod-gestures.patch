@@ -1,20 +1,31 @@
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
-index ccbc8ba..a6e2a6b 100644
+index ccbc8baa..f2d4edb8 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
-@@ -517,6 +517,8 @@ struct goodix_game_state {
+@@ -517,6 +517,9 @@ struct goodix_game_state {
  	int level;
  	int direction;
  	int double_tap_enable;
 +	u32 gesture_bitmap;
-+	char coordinate[80];
++	bool indep_configured;
++	char coordinate[96];
  	int fp_enable;
  	int edge_limit;
  	int limit_enable;
-@@ -625,6 +627,9 @@ static inline void goodix_ts_set_irq_wake(struct goodix_ts_core *cd,
+@@ -625,6 +628,19 @@ static inline void goodix_ts_set_irq_wake(struct goodix_ts_core *cd,
  		cd->irq_wake_enabled = enable;
  }
  
++static inline unsigned int goodix_effective_gesture_type(
++	const struct goodix_ts_core *cd)
++{
++	unsigned int type = READ_ONCE(cd->gesture_type);
++
++	if (READ_ONCE(cd->nonui_enabled))
++		type &= ~(GESTURE_SINGLE_TAP | GESTURE_DOUBLE_TAP);
++	return type;
++}
++
 +void goodix_record_oplus_gesture(struct goodix_ts_core *cd, int oplus_type,
 +				 const u8 *gesture_data);
 +
@@ -22,10 +33,10 @@ index ccbc8ba..a6e2a6b 100644
  enum goodix_ext_priority {
  	EXTMOD_PRIO_RESERVED = 0,
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
-index c7812af5..2b7321d9 100644
+index c7812af5..f58bd2b8 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
-@@ -676,6 +676,48 @@ static ssize_t goodix_double_tap_read(struct file *file, char __user *buf,
+@@ -676,6 +676,60 @@ static ssize_t goodix_double_tap_read(struct file *file, char __user *buf,
  	return simple_read_from_buffer(buf, count, pos, line, len);
  }
  
@@ -50,19 +61,31 @@ index c7812af5..2b7321d9 100644
 +void goodix_record_oplus_gesture(struct goodix_ts_core *cd, int oplus_type,
 +				 const u8 *gesture_data)
 +{
-+	u32 max_x, max_y, x, y;
++	u32 max_x, max_y, disp_x, disp_y, ic_x, ic_y, x, y;
 +
 +	if (!cd || !gesture_data)
 +		return;
 +
 +	max_x = cd->board_data.panel_max_x ?: 1080;
 +	max_y = cd->board_data.panel_max_y ?: 2400;
++	disp_x = (max_x >= 10800 && (max_x % 10) == 0) ? max_x / 10 : max_x;
++	disp_y = (max_y >= 24000 && (max_y % 10) == 0) ? max_y / 10 : max_y;
++	ic_x = cd->ic_info.other.screen_max_x;
++	ic_y = cd->ic_info.other.screen_max_y;
 +	x = get_unaligned_le16(&gesture_data[0]);
 +	y = get_unaligned_le16(&gesture_data[2]);
-+	if (!x || x > max_x)
-+		x = max_x / 2;
-+	if (!y || y > max_y)
-+		y = max_y / 2;
++	if (ic_x >= disp_x * 2)
++		x = (x * disp_x) / ic_x;
++	else if (max_x > disp_x && x > disp_x)
++		x = (x * disp_x) / max_x;
++	if (ic_y >= disp_y * 2)
++		y = (y * disp_y) / ic_y;
++	else if (max_y > disp_y && y > disp_y)
++		y = (y * disp_y) / max_y;
++	if (!x || x > disp_x)
++		x = disp_x / 2;
++	if (!y || y > disp_y)
++		y = disp_y / 2;
 +
 +	mutex_lock(&cd->game.lock);
 +	scnprintf(cd->game.coordinate, sizeof(cd->game.coordinate),
@@ -74,7 +97,7 @@ index c7812af5..2b7321d9 100644
  static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf,
  				       size_t count, loff_t *pos)
  {
-@@ -696,26 +738,31 @@ static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf
+@@ -696,26 +750,43 @@ static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf
  		return -EINVAL;
  
  	mutex_lock(&cd->game.lock);
@@ -84,21 +107,34 @@ index c7812af5..2b7321d9 100644
 +		return -EBUSY;
 +	}
  	cd->game.double_tap_enable = val;
- 	/* ColorOS semantics: 0=off, 1=DT, 2=nonui/pocket suppress, 3=DT+ST */
+-	/* ColorOS semantics: 0=off, 1=DT, 2=nonui/pocket suppress, 3=DT+ST */
++	/*
++	 * ColorOS semantics (touchpanel_proc.c):
++	 *   0=disable, 1=enable (PS far), 2=pocket suppress (PS near), 3=DT+ST.
++	 * Preserve double_tap_enable_indep (e.g. BIT(16) single-tap AOD) across 2->1.
++	 */
  	switch (val) {
  	case 0:
 -		goodix_set_cur_value(cd, TOUCH_MODE_NONUI_MODE, 0);
 -		goodix_set_cur_value(cd, TOUCH_MODE_DOUBLETAP_GESTURE, 0);
 -		goodix_set_cur_value(cd, TOUCH_MODE_SINGLETAP_GESTURE, 0);
-+		cd->game.gesture_bitmap = 0;
++		if (!cd->game.indep_configured)
++			cd->game.gesture_bitmap = 0;
 +		goodix_apply_oplus_gestures_locked(cd, false, false, false);
  		break;
  	case 1:
 -		goodix_set_cur_value(cd, TOUCH_MODE_NONUI_MODE, 0);
 -		goodix_set_cur_value(cd, TOUCH_MODE_DOUBLETAP_GESTURE, 1);
 -		goodix_set_cur_value(cd, TOUCH_MODE_SINGLETAP_GESTURE, 0);
-+		cd->game.gesture_bitmap = BIT(1);
-+		goodix_apply_oplus_gestures_locked(cd, false, true, false);
++		if (cd->game.indep_configured) {
++			goodix_apply_oplus_gestures_locked(
++				cd, false,
++				(cd->game.gesture_bitmap & BIT(1)) != 0,
++				(cd->game.gesture_bitmap & BIT(16)) != 0);
++		} else {
++			cd->game.gesture_bitmap = BIT(1);
++			goodix_apply_oplus_gestures_locked(cd, false, true, false);
++		}
  		break;
  	case 2:
 -		goodix_set_cur_value(cd, TOUCH_MODE_NONUI_MODE, 1);
@@ -116,7 +152,7 @@ index c7812af5..2b7321d9 100644
  		break;
  	}
  	mutex_unlock(&cd->game.lock);
-@@ -728,6 +775,83 @@ static const struct proc_ops goodix_double_tap_ops = {
+@@ -728,6 +799,83 @@ static const struct proc_ops goodix_double_tap_ops = {
  	.proc_lseek = default_llseek,
  };
  
@@ -152,9 +188,8 @@ index c7812af5..2b7321d9 100644
 +	text[count] = '\0';
 +	if (kstrtou32(strim(text), 0, &bitmap))
 +		return -EINVAL;
-+	if (bitmap & ~(BIT(1) | BIT(16)))
-+		return -EOPNOTSUPP;
 +
++	/* Accept full OPlus gesture bitmasks; hardware supports DT BIT(1) & ST BIT(16). */
 +	dt = (bitmap & BIT(1)) != 0;
 +	st = (bitmap & BIT(16)) != 0;
 +
@@ -164,8 +199,9 @@ index c7812af5..2b7321d9 100644
 +		mutex_unlock(&cd->game.lock);
 +		return -EBUSY;
 +	}
++	cd->game.indep_configured = true;
 +	cd->game.gesture_bitmap = bitmap;
-+	cd->game.double_tap_enable = dt ? (st ? 3 : 1) : 0;
++	cd->game.double_tap_enable = (!dt && !st) ? 0 : 1;
 +	goodix_apply_oplus_gestures_locked(cd, false, dt, st);
 +	mutex_unlock(&cd->game.lock);
 +	return count;
@@ -181,7 +217,7 @@ index c7812af5..2b7321d9 100644
 +				      size_t count, loff_t *pos)
 +{
 +	struct goodix_ts_core *cd = pde_data(file_inode(file));
-+	char line[84];
++	char line[100];
 +	int len;
 +
 +	mutex_lock(&cd->game.lock);
@@ -200,7 +236,7 @@ index c7812af5..2b7321d9 100644
  static ssize_t goodix_fp_read(struct file *file, char __user *buf,
  			      size_t count, loff_t *pos)
  {
-@@ -1210,6 +1334,8 @@ static void goodix_game_init(struct goodix_ts_core *cd)
+@@ -1210,6 +1358,8 @@ static void goodix_game_init(struct goodix_ts_core *cd)
  			{ "game_mode", 0660, &goodix_game_ops, true },
  			{ "oplus_tp_direction", 0660, &goodix_direction_ops, true },
  			{ "double_tap_enable", 0660, &goodix_double_tap_ops, true },
@@ -209,7 +245,14 @@ index c7812af5..2b7321d9 100644
  			{ "fp_enable", 0660, &goodix_fp_ops, true },
  			{ "edge_limit", 0660, &goodix_edge_limit_ops, true },
  			{ "oplus_tp_limit_enable", 0660, &goodix_limit_en_ops, true },
-@@ -2982,7 +3108,14 @@ static void goodix_set_gesture_work(struct work_struct *work)
+@@ -2976,13 +3126,19 @@ static void goodix_set_gesture_work(struct work_struct *work)
+ 
+ 	pm_stay_awake(core_data->bus->dev);
+ 
+-	target_gesture_type =
+-		core_data->nonui_enabled ? 0 : core_data->gesture_type;
++	target_gesture_type = goodix_effective_gesture_type(core_data);
+ 
  	if (target_gesture_type == 0) {
  		goodix_ts_set_irq_wake(core_data, false);
  		hw_ops->irq_enable(core_data, false);
@@ -225,7 +268,7 @@ index c7812af5..2b7321d9 100644
  		goto exit;
  	}
  
-@@ -2992,7 +3125,8 @@ static void goodix_set_gesture_work(struct work_struct *work)
+@@ -2992,7 +3148,8 @@ static void goodix_set_gesture_work(struct work_struct *work)
  		goto exit;
  	}
  
@@ -236,20 +279,34 @@ index c7812af5..2b7321d9 100644
  		ts_err("failed enter gesture mode");
  		goto exit;
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c
-index 201608e..a7a4ff5 100644
+index 201608ee..a3069434 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c
-@@ -261,8 +261,18 @@ static int gsx_gesture_ist(struct goodix_ts_core *cd,
+@@ -242,8 +242,8 @@ static int gsx_gesture_ist(struct goodix_ts_core *cd,
+ 		"gsx_gesture_ist called, gesture type is %d, nonui enabled is %d",
+ 		cd->gesture_type, cd->nonui_enabled);
+ 
+-	if (atomic_read(&cd->suspended) == 0 || cd->gesture_type == 0 ||
+-	    cd->nonui_enabled)
++	if (atomic_read(&cd->suspended) == 0 ||
++	    goodix_effective_gesture_type(cd) == 0)
+ 		return EVT_CONTINUE;
+ 
+ 	ret = hw_ops->event_handler(cd, &gs_event);
+@@ -260,20 +260,36 @@ static int gsx_gesture_ist(struct goodix_ts_core *cd,
+ 
  	switch (gs_event.gesture_type) {
  	case GOODIX_GESTURE_SINGLE_TAP:
- 		if (cd->gesture_type & GESTURE_SINGLE_TAP) {
+-		if (cd->gesture_type & GESTURE_SINGLE_TAP) {
++		if (goodix_effective_gesture_type(cd) & GESTURE_SINGLE_TAP) {
 +			int oplus_dt = READ_ONCE(cd->game.double_tap_enable);
 +
  			ts_info("get SINGLE-TAP gesture");
 +			goodix_record_oplus_gesture(cd, 16, gs_event.gesture_data);
  			notify_oneshot_sensor(ONESHOT_SENSOR_SINGLE_TAP, 1);
-+			if ((READ_ONCE(cd->game.gesture_bitmap) & BIT(16)) ||
-+			    oplus_dt == 3) {
++			if (oplus_dt != 0 &&
++			    ((READ_ONCE(cd->game.gesture_bitmap) & BIT(16)) ||
++			     oplus_dt == 3)) {
 +				input_report_key(cd->input_dev, KEY_GOTO, 1);
 +				input_sync(cd->input_dev);
 +				input_report_key(cd->input_dev, KEY_GOTO, 0);
@@ -258,25 +315,31 @@ index 201608e..a7a4ff5 100644
  		} else {
  			ts_debug("not enable SINGLE-TAP");
  		}
-@@ -272,8 +282,11 @@ static int gsx_gesture_ist(struct goodix_ts_core *cd,
+ 		break;
+ 	case GOODIX_GESTURE_DOUBLE_TAP:
+-		if (cd->gesture_type & GESTURE_DOUBLE_TAP) {
++		if (goodix_effective_gesture_type(cd) & GESTURE_DOUBLE_TAP) {
  			int oplus_dt = READ_ONCE(cd->game.double_tap_enable);
++			bool oplus_en = oplus_dt != 0 &&
++					((READ_ONCE(cd->game.gesture_bitmap) & BIT(1)) ||
++					 (!READ_ONCE(cd->game.indep_configured) &&
++					  (oplus_dt == 1 || oplus_dt == 3)));
  
  			ts_info("get DOUBLE-TAP gesture");
-+			goodix_record_oplus_gesture(cd, 1, gs_event.gesture_data);
- 			/* Report KEY_WAKEUP for Xiaomi oneshot OR ColorOS /proc/touchpanel/double_tap_enable. */
+-			/* Report KEY_WAKEUP for Xiaomi oneshot OR ColorOS /proc/touchpanel/double_tap_enable. */
 -			if (xiaomi_touch_notify_double_tap() || oplus_dt == 1 || oplus_dt == 3) {
-+			if (xiaomi_touch_notify_double_tap() ||
-+			    (READ_ONCE(cd->game.gesture_bitmap) & BIT(1)) ||
-+			    oplus_dt == 1 || oplus_dt == 3) {
++			goodix_record_oplus_gesture(cd, 1, gs_event.gesture_data);
++			/* Report KEY_WAKEUP for Xiaomi oneshot OR ColorOS double-tap wake. */
++			if (xiaomi_touch_notify_double_tap() || oplus_en) {
  				input_report_key(cd->input_dev, KEY_WAKEUP, 1);
  				input_sync(cd->input_dev);
  				input_report_key(cd->input_dev, KEY_WAKEUP, 0);
-@@ -324,7 +337,7 @@ static int gsx_gesture_before_suspend(struct goodix_ts_core *cd,
+@@ -324,7 +340,7 @@ static int gsx_gesture_before_suspend(struct goodix_ts_core *cd,
  	int ret;
  	const struct goodix_ts_hw_ops *hw_ops = cd->hw_ops;
  
 -	if (cd->gesture_type == 0)
-+	if (cd->gesture_type == 0 || cd->nonui_enabled)
++	if (goodix_effective_gesture_type(cd) == 0)
  		return EVT_CONTINUE;
  
  	ret = hw_ops->gesture(cd, 0);

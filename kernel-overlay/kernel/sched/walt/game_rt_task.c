@@ -6,6 +6,7 @@
 #include <linux/compat.h>
 #include <linux/cpufreq.h>
 #include <linux/marble_sa.h>
+#include <linux/mutex.h>
 #include <linux/math64.h>
 #include <linux/pid.h>
 #include <linux/proc_fs.h>
@@ -190,7 +191,9 @@ static int cmp_by_wake(const void *a, const void *b)
 	return x->wake_count < y->wake_count ? 1 : -1;
 }
 
-void game_rt_task_clear_hints(void)
+static DEFINE_MUTEX(game_rt_boost_lock);
+
+static void game_rt_task_clear_hints_locked(void)
 {
 	unsigned int i;
 
@@ -208,17 +211,26 @@ void game_rt_task_clear_hints(void)
 	boosted_nr = 0;
 }
 
+void game_rt_task_clear_hints(void)
+{
+	mutex_lock(&game_rt_boost_lock);
+	game_rt_task_clear_hints_locked();
+	mutex_unlock(&game_rt_boost_lock);
+}
+
 void game_rt_task_on_bind(pid_t game_tgid, pid_t render_tid)
 {
 	unsigned long flags;
 
-	game_rt_task_clear_hints();
+	mutex_lock(&game_rt_boost_lock);
+	game_rt_task_clear_hints_locked();
 	raw_spin_lock_irqsave(&rt_stat_lock, flags);
 	WRITE_ONCE(primary_tgid, game_tgid);
 	WRITE_ONCE(primary_render_tid, render_tid);
 	if (!game_tgid)
 		memset(stats, 0, sizeof(stats));
 	raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
+	mutex_unlock(&game_rt_boost_lock);
 }
 
 static void game_rt_try_promote_tid(pid_t tgid, pid_t tid, u64 until_ns,
@@ -251,7 +263,7 @@ void game_rt_task_on_frame(u64 until_ns, bool rescue, bool boost)
 {
 	struct game_thread_stat *snap;
 	unsigned long flags;
-	unsigned int k, heavy_quota, i, n = 0;
+	unsigned int k, rem, heavy_target, i, n = 0;
 	pid_t tgid = READ_ONCE(primary_tgid);
 	pid_t rtid = READ_ONCE(primary_render_tid);
 
@@ -262,6 +274,16 @@ void game_rt_task_on_frame(u64 until_ns, bool rescue, bool boost)
 	snap = kmalloc_array(MAX_TRACK_TIDS, sizeof(*snap), GFP_KERNEL);
 	if (!snap)
 		return;
+
+	mutex_lock(&game_rt_boost_lock);
+	tgid = READ_ONCE(primary_tgid);
+	rtid = READ_ONCE(primary_render_tid);
+	if (!tgid) {
+		game_rt_task_clear_hints_locked();
+		mutex_unlock(&game_rt_boost_lock);
+		kfree(snap);
+		return;
+	}
 	k = clamp_t(unsigned int, READ_ONCE(rt_num_cfg), 1U, (unsigned int)ARRAY_SIZE(boosted_tids));
 
 	raw_spin_lock_irqsave(&rt_stat_lock, flags);
@@ -272,27 +294,30 @@ void game_rt_task_on_frame(u64 until_ns, bool rescue, bool boost)
 	}
 	raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
 
-	if (!n) {
-		kfree(snap);
-		return;
-	}
-	game_rt_task_clear_hints();
-	/* 1. Anchor primary RenderThread on Prime/Gold first when late/rescue. */
-	if (rtid > 0)
+	game_rt_task_clear_hints_locked();
+	/* 1. Anchor primary RenderThread on Prime/Gold first even on initial frames (n == 0). */
+	if (rtid > 0 && boosted_nr < k)
 		game_rt_try_promote_tid(tgid, rtid, until_ns, rescue, rescue ? 2 : 1);
 
-	/* 2. Top exec_scale heavy render/RHI workers -> Gold cluster (1). */
-	sort(snap, n, sizeof(snap[0]), cmp_by_exec, NULL);
-	heavy_quota = max(1U, (k + 1U) / 2U);
-	for (i = 0; i < n && boosted_nr < heavy_quota; i++)
-		game_rt_try_promote_tid(tgid, snap[i].tid, until_ns, rescue, 1);
-
-	/* 3. Top intra-process wake_count critical pipeline threads -> Gold cluster (1). */
-	if (boosted_nr < k) {
-		sort(snap, n, sizeof(snap[0]), cmp_by_wake, NULL);
-		for (i = 0; i < n && boosted_nr < k; i++)
+	if (n && boosted_nr < k) {
+		/*
+		 * 2. Split remaining slots after RenderThread so default rt_num=2
+		 * always promotes the heaviest exec_scale RHI/render worker into slot 2.
+		 */
+		sort(snap, n, sizeof(snap[0]), cmp_by_exec, NULL);
+		rem = k - boosted_nr;
+		heavy_target = boosted_nr + (rem + 1U) / 2U;
+		for (i = 0; i < n && boosted_nr < heavy_target; i++)
 			game_rt_try_promote_tid(tgid, snap[i].tid, until_ns, rescue, 1);
+
+		/* 3. Top intra-process wake_count critical pipeline threads -> Gold cluster (1). */
+		if (boosted_nr < k) {
+			sort(snap, n, sizeof(snap[0]), cmp_by_wake, NULL);
+			for (i = 0; i < n && boosted_nr < k; i++)
+				game_rt_try_promote_tid(tgid, snap[i].tid, until_ns, rescue, 1);
+		}
 	}
+	mutex_unlock(&game_rt_boost_lock);
 	kfree(snap);
 }
 

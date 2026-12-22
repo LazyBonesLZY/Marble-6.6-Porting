@@ -333,12 +333,20 @@ static void bp_on_scene_change(enum oplus_mm_scene_bit scene, bool on)
 {
 	struct bp_state *bp = READ_ONCE(g_bp);
 
-	if (!bp || !atomic_read(&bp_active) || !on)
+	if (!bp || !atomic_read(&bp_active))
 		return;
-	if (scene == MM_SCENE_CAMERA_PREOPEN)
-		bp_wakeup_prefill(bp);
-	else if (scene == MM_SCENE_CAMERA)
-		bp_wakeup_fill(bp);
+	if (on) {
+		if (scene == MM_SCENE_CAMERA_PREOPEN)
+			bp_wakeup_prefill(bp);
+		else if (scene == MM_SCENE_CAMERA)
+			bp_wakeup_fill(bp);
+	} else if ((scene == MM_SCENE_CAMERA ||
+		    scene == MM_SCENE_CAMERA_PREOPEN) &&
+		   !marble_osvelte_test_scene(MM_SCENE_CAMERA) &&
+		   !marble_osvelte_test_scene(MM_SCENE_CAMERA_PREOPEN)) {
+		/* Release camera prefill ceiling once camera/preopen exits. */
+		WRITE_ONCE(bp->high, max(READ_ONCE(bp->low), bp_effective_wm(bp)));
+	}
 }
 
 static bool bp_pin_little_cores(void)
@@ -458,8 +466,13 @@ static int bp_prefill_fn(void *data)
 				cond_resched();
 			}
 		}
-		WRITE_ONCE(bp->high, max_t(int, (int)bp_total_pages(bp),
-					   READ_ONCE(bp->low)));
+		if (marble_osvelte_test_scene(MM_SCENE_CAMERA) ||
+		    marble_osvelte_test_scene(MM_SCENE_CAMERA_PREOPEN))
+			WRITE_ONCE(bp->high, max_t(int, (int)bp_total_pages(bp),
+						   READ_ONCE(bp->low)));
+		else
+			WRITE_ONCE(bp->high, max(READ_ONCE(bp->low),
+						 bp_effective_wm(bp)));
 		WRITE_ONCE(bp->prefill, false);
 		mutex_unlock(&bp->prefill_mutex);
 	}
@@ -524,7 +537,8 @@ static unsigned long bp_shrink_scan(struct shrinker *s,
 		return freed;
 
 	to_scan = min_t(unsigned long, to_scan - freed, (unsigned long)surplus);
-	for (i = 0; i < BP_NUM_ORDERS && to_scan > 0; i++) {
+	/* Shrink order-0/4 surplus before shattering recycled order-9 (2 MiB) blocks. */
+	for (i = BP_NUM_ORDERS - 1; i >= 0 && to_scan > 0; i--) {
 		unsigned long got = bp_shrink_one_pool(bp->pools[i], to_scan);
 
 		freed += got;

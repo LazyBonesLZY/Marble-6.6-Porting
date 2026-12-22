@@ -349,6 +349,7 @@ for needle, label in [
     ("u32 last_normal_bl_lvl;", "dsi_panel_mi.h last_normal_bl_lvl"),
     ("bool doze_continuous_bl;", "dsi_panel_mi.h doze_continuous_bl"),
     ("bool doze_hw_active;", "dsi_panel_mi.h doze_hw_active"),
+    ("bool aod_als_applying;", "dsi_panel_mi.h aod_als_applying"),
 ]:
     assert needle in mi_h, f"missing {label}"
 for needle, label in [
@@ -358,6 +359,11 @@ for needle, label in [
     ("mi->doze_hw_active = true;", "hw doze tracking"),
     ("if (!mi->doze && *bl_lvl)", "last_normal_bl_lvl tracking"),
     ("dsi_panel_set_backlight(panel, cap);", "continuous aod_als_limit clamp"),
+    ("static u32 dsi_panel_mi_continuous_doze_dbv(struct dsi_panel *panel)", "continuous doze dbv helper"),
+    ("if (!mi->aod_als_applying)", "preserve unclamped last_bl_lvl across ALS limit"),
+    ("if (!dsi_panel_mi_aod_als_active(panel))", "request_doze(0) re-applies auto/continuous doze"),
+    ("if (!mi->doze && mi->hbm_reg53 && mi->last_bl_lvl > normal_max)", "guard LHBM_OFF_TO_HBM during panoramic doze"),
+    ("(mi->aod_als_applying || *bl_lvl > panel->bl_config.bl_min_level)", "allow ALS floor cap at bl_min_level in continuous doze"),
 ]:
     assert needle in mi_c, f"missing {label}"
 assert "panel->mi.last_normal_bl_lvl ?" in panel_c, "missing dsi_panel_set_nolp normal BL restore"
