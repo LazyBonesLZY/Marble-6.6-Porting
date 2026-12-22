@@ -72,13 +72,10 @@ new file mode 100644
 index 0000000..ea9df15
 --- /dev/null
 +++ b/net/wireless/oplus_wificapcenter.c
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,138 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Read-only subset of OPlus WCC v1, backed by cfg80211 on Marble. */
-+#include <linux/capability.h>
-+#include <linux/cred.h>
 +#include <linux/module.h>
-+#include <linux/uidgid.h>
 +#include "core.h"
 +
 +#define OPLUS_WCC_SYNC_FAMILY "oplus_wcc_sync"
@@ -164,12 +161,6 @@ index 0000000..ea9df15
 +	const struct nlattr *query = info->attrs[OPLUS_SYNC_SUPPORTED_CHANNELS_GET];
 +	const struct nlattr *attr = notify ?: query;
 +
-+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
-+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
-+	    !uid_eq(current_uid(), KUIDT_INIT(1010)) &&
-+	    !capable(CAP_NET_ADMIN))
-+		return -EPERM;
-+
 +	/* WCC uses exactly one attribute as its message selector. */
 +	if (!attr || !info->snd_portid || (notify && query) ||
 +	    genlmsg_len(info->genlhdr) != nla_total_size(nla_len(attr)))
@@ -191,7 +182,7 @@ index 0000000..ea9df15
 +static const struct genl_ops wcc_ops[] = {
 +	{
 +		.cmd = OPLUS_WIFI_CAP_CENTER_SYNC_CMD,
-+		.flags = 0,
++		.flags = GENL_ADMIN_PERM,
 +		.doit = wcc_sync,
 +	},
 +};
@@ -203,7 +194,6 @@ index 0000000..ea9df15
 +	.ops = wcc_ops,
 +	.n_ops = ARRAY_SIZE(wcc_ops),
 +	.maxattr = OPLUS_SYNC_SUPPORTED_CHANNELS_GET,
-+	.resv_start_op = OPLUS_WIFI_CAP_CENTER_SYNC_CMD + 1,
 +};
 +
 +void __init oplus_wcc_init(void)
