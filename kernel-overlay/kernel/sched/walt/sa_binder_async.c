@@ -216,7 +216,7 @@ static void sb_alloc_oem_binder_struct(void *unused, struct binder_transaction_d
 				       struct binder_transaction *t, struct binder_proc *proc)
 {
 	int prio;
-	u8 depth;
+	u8 depth, bflag;
 	u64 tag;
 
 	if (!tr || !t || !READ_ONCE(marble_sa.enabled) || !READ_ONCE(async_ux_enable))
@@ -224,15 +224,21 @@ static void sb_alloc_oem_binder_struct(void *unused, struct binder_transaction_d
 	if (!(tr->flags & TF_ONE_WAY))
 		return;
 	prio = marble_sa_ux_prio(current);
-	if (prio < 0)
+	bflag = marble_sa_binder_ux_flag(current);
+	if (prio < 0 && !bflag)
 		return;
 	depth = marble_sa_inherit_depth(current);
 	if (depth >= MSA_INH_DEPTH_MAX)
 		return;
 
-	tag = MBUX_ASYNC_ENABLE | MBUX_INSERT_HEAD |
-	      (((u64)min_t(unsigned int, prio, MSA_PRIO_MAX)) << MBUX_PRIO_SHIFT) |
-	      (((u64)depth) << MBUX_DEPTH_SHIFT);
+	/* ColorOS ASYNC_UX_ENABLE_ENQUEUE=1 vs INSERT_QUEUE=2. */
+	tag = MBUX_ASYNC_ENABLE;
+	if (prio >= 0 || bflag >= 2U)
+		tag |= MBUX_INSERT_HEAD;
+	if (prio < 0)
+		prio = 2; /* Match donor SA_TYPE_HEAVY default. */
+	tag |= (((u64)min_t(unsigned int, prio, MSA_PRIO_MAX)) << MBUX_PRIO_SHIFT) |
+	       (((u64)depth) << MBUX_DEPTH_SHIFT);
 	{
 		u64 old = READ_ONCE(t->android_oem_data1);
 

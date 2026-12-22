@@ -491,6 +491,30 @@ void marble_sa_clear_all_abnormal(void)
 }
 EXPORT_SYMBOL_GPL(marble_sa_clear_all_abnormal);
 
+void marble_sa_set_binder_ux_flag(struct task_struct *p, u8 flag)
+{
+	struct walt_task_struct *wts;
+	u64 old, next;
+
+	if (!p)
+		return;
+	if (flag > 2U)
+		flag = 2U;
+	wts = marble_sa_wts(p);
+	old = (u64)atomic64_read(&wts->sa_inherit_ux);
+	do {
+		next = (old & ~MSA_BINDER_UX_MASK) |
+		       (((u64)(flag & 0x3U)) << MSA_BINDER_UX_SHIFT);
+	} while (!atomic64_try_cmpxchg(&wts->sa_inherit_ux, (s64 *)&old, (s64)next));
+}
+EXPORT_SYMBOL_GPL(marble_sa_set_binder_ux_flag);
+
+void marble_sa_clear_all_binder_ux_flag(void)
+{
+	marble_sa_clear_mask_all(MSA_BINDER_UX_MASK);
+}
+EXPORT_SYMBOL_GPL(marble_sa_clear_all_binder_ux_flag);
+
 /*
  * Per-CPU deadline queue (sa_ddl), strictly synchronized by rq->__lock.
  * Storing deadline ordering inside WALT guarantees zero dangling list pointers

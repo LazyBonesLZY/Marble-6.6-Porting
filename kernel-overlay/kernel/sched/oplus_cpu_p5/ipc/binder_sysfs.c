@@ -7,7 +7,9 @@
  * oplus_bsp_sched_assist.ko (sa_binder_async.c) and are NOT duplicated here.
  */
 
+#include <linux/compat.h>
 #include <linux/errno.h>
+#include <linux/ioctl.h>
 #include <linux/proc_fs.h>
 #include <linux/sched/signal.h>
 #include <linux/seq_file.h>
@@ -15,6 +17,13 @@
 #include <linux/uaccess.h>
 
 #include "obs_internal.h"
+
+/*
+ * ColorOS libSchedAssistExtImpl.so passes an 8-byte int[2]{tid, flag} buffer,
+ * while its header macro encodes 'z' (0x7a) in the ioctl size field.
+ * Always copy sizeof(args), never _IOC_SIZE(cmd).
+ */
+#define OBS_IOCTL_SET_UX_FLAG	_IOC(_IOC_WRITE, 'i', 0, 'z') /* 0x407a6900 */
 
 enum obs_proc_node {
 	OBS_NODE_SET_LAST_ASYNC_UX = 0,
@@ -143,6 +152,13 @@ static int obs_proc_open(struct inode *inode, struct file *file)
 	return single_open(file, obs_proc_show, pde_data(inode));
 }
 
+static pid_t obs_resolve_ux_pid(int raw_pid, bool allow_zero)
+{
+	if (raw_pid == -1 || (allow_zero && raw_pid == 0))
+		return task_pid_vnr(current);
+	return (pid_t)raw_pid;
+}
+
 static int obs_ux_flag_check_perm(pid_t pid)
 {
 	struct task_struct *task;
@@ -186,6 +202,7 @@ static int obs_handle_ux_flag_write(char *str)
 		ret = kstrtoint(opt[1], 10, &pid);
 		if (ret)
 			return ret;
+		pid = obs_resolve_ux_pid(pid, false);
 		ret = obs_ux_flag_check_perm(pid);
 		if (ret)
 			return ret;
@@ -199,6 +216,7 @@ static int obs_handle_ux_flag_write(char *str)
 		ret = kstrtoint(opt[2], 10, &val);
 		if (ret)
 			return ret;
+		pid = obs_resolve_ux_pid(pid, false);
 		ret = obs_ux_flag_check_perm(pid);
 		if (ret)
 			return ret;
@@ -285,6 +303,44 @@ static ssize_t obs_proc_write(struct file *file, const char __user *buf,
 	return (ssize_t)count;
 }
 
+static long obs_ux_flag_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	int args[2];
+	pid_t pid;
+	int ret;
+
+	if (cmd != OBS_IOCTL_SET_UX_FLAG)
+		return -ENOTTY;
+	if (copy_from_user(args, (void __user *)arg, sizeof(args)))
+		return -EFAULT;
+	if (args[1] < 0 || args[1] >= OBS_ASYNC_UX_MAX)
+		return -EINVAL;
+	pid = obs_resolve_ux_pid(args[0], true);
+	ret = obs_ux_flag_check_perm(pid);
+	if (ret)
+		return ret;
+	return obs_ux_flag_set(pid, args[1]);
+}
+
+#ifdef CONFIG_COMPAT
+static long obs_ux_flag_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	return obs_ux_flag_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
+}
+#endif
+
+static const struct proc_ops obs_ux_flag_ops = {
+	.proc_open	= obs_proc_open,
+	.proc_read	= seq_read,
+	.proc_write	= obs_proc_write,
+	.proc_ioctl	= obs_ux_flag_ioctl,
+#ifdef CONFIG_COMPAT
+	.proc_compat_ioctl = obs_ux_flag_compat_ioctl,
+#endif
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
 static const struct proc_ops obs_rw_ops = {
 	.proc_open	= obs_proc_open,
 	.proc_read	= seq_read,
@@ -310,7 +366,8 @@ int oplus_binder_sysfs_init(struct proc_dir_entry *parent)
 
 	for (i = 0; i < OBS_NODE_MAX; i++) {
 		const struct obs_proc_spec *s = &obs_specs[i];
-		const struct proc_ops *ops = (s->mode & 0222) ? &obs_rw_ops : &obs_ro_ops;
+		const struct proc_ops *ops = (s->id == OBS_NODE_UX_FLAG) ? &obs_ux_flag_ops :
+					     ((s->mode & 0222) ? &obs_rw_ops : &obs_ro_ops);
 		struct proc_dir_entry *e;
 
 		e = proc_create_data(s->name, s->mode, parent, ops,

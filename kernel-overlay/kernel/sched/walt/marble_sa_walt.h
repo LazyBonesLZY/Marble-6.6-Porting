@@ -41,6 +41,8 @@ static bool msa_wake_idle(struct task_struct *p)
 		marble_sa_im_hit(MSA_IM_HIT_APP_UX);
 		return true;
 	}
+	if (im & MSA_IM_SS_LOCK_OWNER)
+		return true;
 	if ((scene & MSA_CAMERA) && ((ux & MSA_LISTPICK) || (im & MSA_IM_CAMERA_HAL))) {
 		/* Honor donor IM_FLAG_AUDIO_CAMERA_HAL suppression when audio is active. */
 		if ((im & MSA_IM_AUDIO_CAMERA_HAL) && READ_ONCE(marble_sa.audio_status)) {

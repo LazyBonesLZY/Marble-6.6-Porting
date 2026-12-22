@@ -1,0 +1,42 @@
+diff --git a/qcom/opensource/graphics-kernel/adreno_gen7.c b/qcom/opensource/graphics-kernel/adreno_gen7.c
+--- a/qcom/opensource/graphics-kernel/adreno_gen7.c
++++ b/qcom/opensource/graphics-kernel/adreno_gen7.c
+@@ -1439,9 +1439,14 @@
+ 
+ 		kgsl_regread(device, GEN7_CP_RL_ERROR_DETAILS_0, &err_details_0);
+ 		kgsl_regread(device, GEN7_CP_RL_ERROR_DETAILS_1, &err_details_1);
+-		dev_crit_ratelimited(dev,
+-			"CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
+-			err_details_0, err_details_1);
++		if (adreno_is_gen7_4_0(adreno_dev) && err_details_0 == 0x10008e07)
++			dev_warn_once(dev,
++				"CP: AHB bus error (benign gen7_4_0 0x8e07 suppressed), CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
++				err_details_0, err_details_1);
++		else
++			dev_crit_ratelimited(dev,
++				"CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
++				err_details_0, err_details_1);
+ 		break;
+ 		}
+ 	case GEN7_INT_ATBASYNCFIFOOVERFLOW:
+diff --git a/qcom/opensource/graphics-kernel/adreno_hwsched.c b/qcom/opensource/graphics-kernel/adreno_hwsched.c
+--- a/qcom/opensource/graphics-kernel/adreno_hwsched.c
++++ b/qcom/opensource/graphics-kernel/adreno_hwsched.c
+@@ -2489,9 +2489,14 @@
+ 
+ 		adreno_hwsched_lookup_key_value(adreno_dev, PAYLOAD_FAULT_REGS,
+ 						KEY_CP_AHB_ERROR, err_details, 2);
+-		dev_crit_ratelimited(dev,
+-			"CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
+-			err_details[0], err_details[1]);
++		if (adreno_is_gen7_4_0(adreno_dev) && err_details[0] == 0x10008e07)
++			dev_warn_once(dev,
++				"CP: AHB bus error (benign gen7_4_0 0x8e07 suppressed), CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
++				err_details[0], err_details[1]);
++		else
++			dev_crit_ratelimited(dev,
++				"CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
++				err_details[0], err_details[1]);
+ 		break;
+ 	}
+ 	case GMU_ATB_ASYNC_FIFO_OVERFLOW:

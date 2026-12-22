@@ -32,10 +32,14 @@ struct rq;
 #define MSA_IM_AUDIO		BIT(6)
 #define MSA_IM_HWBINDER		BIT(7)
 #define MSA_IM_LAUNCHER		BIT(8)
+#define MSA_IM_SS_LOCK_OWNER		BIT(10)
+#define MSA_IM_FORBID_SET_CPU_AFFINITY	BIT(11)
 #define MSA_IM_SYSTEMSERVER	BIT(12)
 #define MSA_IM_MIDASD		BIT(13)
 #define MSA_IM_AUDIO_CAMERA_HAL	BIT(14)
 #define MSA_IM_AFFINITY_THREAD	BIT(15)
+#define MSA_IM_TPD_SET_CPU_AFFINITY	BIT(16)
+#define MSA_IM_COMPRESS_THREAD		BIT(17)
 #define MSA_IM_RENDER_THREAD	BIT(18)
 
 #define MSA_LAUNCH	BIT(0)
@@ -57,6 +61,7 @@ struct rq;
  *   bits 44..47 : inherited ux_prio (0..10)
  *   bits 48..50 : preferred cluster + 1 (0=none, 1=Silver, 2=Gold, 3=Prime)
  *   bits 52..55 : task_overload abnormal flags
+ *   bits 56..57 : explicit async binder ux_flag (0=off, 1=enqueue, 2=insert_queue)
  */
 enum msa_inherit_type {
 	MSA_INH_MUTEX = 0,
@@ -79,6 +84,8 @@ enum msa_inherit_type {
 #define MSA_PREF_CLUS_MASK	GENMASK_ULL(50, 48)
 #define MSA_ABNORMAL_SHIFT	52U
 #define MSA_ABNORMAL_MASK	GENMASK_ULL(55, 52)
+#define MSA_BINDER_UX_SHIFT	56U
+#define MSA_BINDER_UX_MASK	GENMASK_ULL(57, 56)
 
 #define MSA_ABNORMAL_OVERLOAD	BIT(0)
 #define MSA_DDL_QUEUED		BIT(0)
@@ -160,6 +167,8 @@ static inline u32 marble_sa_system_ux(struct walt_task_struct *wts)
 		ux = pipe & (MSA_PRIO | MSA_TYPES);
 	if ((READ_ONCE(wts->sa_im) & MSA_AUDIO) && READ_ONCE(marble_sa.audio_enable))
 		ux |= MSA_SWIFT;
+	if (READ_ONCE(wts->sa_im) & MSA_IM_SS_LOCK_OWNER)
+		ux |= MSA_LIGHT;
 	return ((ux | timed) & ~MSA_PRIO) | max(ux & MSA_PRIO, timed & MSA_PRIO);
 }
 
@@ -246,6 +255,13 @@ static inline u8 marble_sa_abnormal_flags(struct task_struct *p)
 	return (u8)((w & MSA_ABNORMAL_MASK) >> MSA_ABNORMAL_SHIFT);
 }
 
+static inline u8 marble_sa_binder_ux_flag(struct task_struct *p)
+{
+	u64 w = marble_sa_inherit_word(p);
+
+	return (u8)((w & MSA_BINDER_UX_MASK) >> MSA_BINDER_UX_SHIFT);
+}
+
 /* Unload-safe RCU hook tables registered into sched-walt.ko */
 struct marble_fbg_ops {
 	bool (*freq_policy_util)(unsigned int policy_flags,
@@ -298,6 +314,8 @@ void marble_sa_set_pref_cluster(struct task_struct *p, int cluster);
 void marble_sa_clear_all_pref_cluster(void);
 void marble_sa_set_abnormal_flag(struct task_struct *p, u8 flags);
 void marble_sa_clear_all_abnormal(void);
+void marble_sa_set_binder_ux_flag(struct task_struct *p, u8 flag);
+void marble_sa_clear_all_binder_ux_flag(void);
 void marble_sa_frame_hint(struct task_struct *p, u64 deadline_ns, bool rescue);
 void marble_sa_game_hint(struct task_struct *p, u64 deadline_ns, bool rescue);
 enum msa_ux_tl_cls {

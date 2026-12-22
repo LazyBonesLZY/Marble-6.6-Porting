@@ -431,15 +431,13 @@ static int fb_members(int id, const int *tids, int count, bool add, struct pid *
 {
 	struct fb_task **batch, *t;
 	int limit = id >= CFBT_BASE ? CFBT_MAX_THREAD_NUM : MAX_KEY_THREAD_NUM;
-	int i, j, nr = 0, ret = 0;
+	int i, j, nr = 0, to_add = 0, ret = 0;
 
 	if (count < 1 || count > limit)
 		return -EINVAL;
 	list_for_each_entry(t, &fb_tasks, node)
 		if (t->groups & BIT(id))
 			nr++;
-	if (add && nr + count > limit)
-		return -ENOSPC;
 	batch = kcalloc(count, sizeof(*batch), GFP_KERNEL);
 	if (!batch)
 		return -ENOMEM;
@@ -449,7 +447,7 @@ static int fb_members(int id, const int *tids, int count, bool add, struct pid *
 			ret = PTR_ERR(t);
 			goto out;
 		}
-		if (add && (t->groups & (id < CFBT_BASE ? OFB_MASK : BIT(id)))) {
+		if (add && id < CFBT_BASE && (t->groups & (OFB_MASK & ~BIT(id)))) {
 			ret = -EEXIST;
 			goto out;
 		}
@@ -457,7 +455,7 @@ static int fb_members(int id, const int *tids, int count, bool add, struct pid *
 			ret = -ENOENT;
 			goto out;
 		}
-		if (id < CFBT_BASE && (groups[id].ui == t || groups[id].render == t)) {
+		if (!add && id < CFBT_BASE && (groups[id].ui == t || groups[id].render == t)) {
 			ret = -EBUSY;
 			goto out;
 		}
@@ -467,10 +465,18 @@ static int fb_members(int id, const int *tids, int count, bool add, struct pid *
 				goto out;
 			}
 		}
+		if (add && !(t->groups & BIT(id)))
+			to_add++;
 		batch[i] = t;
+	}
+	if (add && nr + to_add > limit) {
+		ret = -ENOSPC;
+		goto out;
 	}
 	for (i = 0; i < count; i++) {
 		t = batch[i];
+		if (add && (t->groups & BIT(id)))
+			continue;
 		if (id < CFBT_BASE && groups[id].start)
 			ofb_sample(&groups[id], t, add);
 		if (add)
@@ -1302,8 +1308,18 @@ static long ofb_ioctl(enum fb_node node, unsigned int cmd, void __user *arg, boo
 		}
 	} else if (!fb_system() &&
 		   !((cmd == CMD_ID_SET_SF_MSG_TRANS || cmd == CMD_ID_SF_FRAME_MISSED ||
-		      cmd == CMD_ID_SF_COMPOSE_HINT) &&
-		     uid_eq(current_uid(), KUIDT_INIT(1003)))) {
+		      cmd == CMD_ID_SF_COMPOSE_HINT || cmd == CMD_ID_BOOST_STUNE_GPU) &&
+		     uid_eq(current_uid(), KUIDT_INIT(1003))) &&
+		   !(cmd == CMD_ID_BOOST_STUNE &&
+		     (uid_eq(current_uid(), KUIDT_INIT(1003)) ||
+		      (__kuid_val(current_uid()) % 100000 >= 10000 &&
+		       __kuid_val(current_uid()) % 100000 <= 19999)))) {
+		/*
+		 * SELinux allowx on proc_frame_boost_sys_ctrl restricts 0xde0a
+		 * to system_server_32_0 and platform_app_32_0 (SystemUI/Launcher);
+		 * untrusted_app/isolated_app are denied open/write/ioctl by policy,
+		 * and fbg_freq_apply_stune() does not access tasks or PIDs.
+		 */
 		return -EPERM;
 	}
 	switch (cmd) {

@@ -110,6 +110,7 @@ jobs:
           python3 verification/test-marble-ufs-devinfo.py
           python3 verification/test-marble-ci-artifact-manifest.py
           python3 verification/test-rootless-kheaders-tools.py
+          python3 verification/test-marble-sa-binder-fbg-abi.py
           python3 verification/test-coloros-oplus-cpu-load.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-coloros-oplus-jank-freq-duration.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-coloros-oplus-shmem-swapped.py "$RUNNER_TEMP/marble/src"

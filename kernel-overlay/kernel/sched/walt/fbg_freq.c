@@ -343,23 +343,51 @@ int fbg_freq_apply_stune(const struct ofb_stune_data *d)
 	if (id < SF_FRAME_GROUP_ID || id >= MAX_NUM_FBG_ID)
 		return -EINVAL;
 
+	/*
+	 * OplusUIFirstManager.setTaskAnimation() passes -1 for untouched fields,
+	 * 0xff for untouched vutil_margin, and STUNE_DEF (0x444546) to clear boosts.
+	 */
 	raw_spin_lock_irqsave(&fbg_rt_lock, flags);
-	fbg_rt[id].stune[BOOST_DEF_FREQ] = clamp(d->boost_freq, -100, 100);
-	fbg_rt[id].stune[BOOST_DEF_MIGR] = clamp(d->boost_migr, -100, 100);
-	fbg_rt[id].vutil_margin = clamp(d->vutil_margin, -100, 100);
-	fbg_rt[id].stune[BOOST_UTIL_FRAME_RATE] = clamp(d->util_frame_rate, 0, 240);
-	fbg_rt[id].stune[BOOST_UTIL_MIN_THRESHOLD] = clamp(d->util_min_threshold, 0, 1024);
-	fbg_rt[id].stune[BOOST_UTIL_MIN_OBTAIN_VIEW] = clamp(d->util_min_obtain_view, 0, 1024);
-	fbg_rt[id].stune[BOOST_UTIL_MIN_TIMEOUT] = clamp(d->util_min_timeout, 0, 1024);
-	fbg_rt[id].stune[BOOST_ED_TASK_MID_DURATION] = max(0, d->ed_task_boost_mid_duration);
-	fbg_rt[id].stune[BOOST_ED_TASK_MID_UTIL] = clamp(d->ed_task_boost_mid_util, 0, 1024);
-	fbg_rt[id].stune[BOOST_ED_TASK_MAX_DURATION] = max(0, d->ed_task_boost_max_duration);
-	fbg_rt[id].stune[BOOST_ED_TASK_MAX_UTIL] = clamp(d->ed_task_boost_max_util, 0, 1024);
-	fbg_rt[id].stune[BOOST_ED_TASK_TIME_OUT_DURATION] = max(0, d->ed_task_boost_timeout_duration);
-	fbg_rt[id].stune[BOOST_SF_FREQ_NONGPU] = clamp(d->boost_sf_freq_nongpu, -100, 100);
-	fbg_rt[id].stune[BOOST_SF_MIGR_NONGPU] = clamp(d->boost_sf_migr_nongpu, -100, 100);
-	fbg_rt[id].stune[BOOST_SF_FREQ_GPU] = clamp(d->boost_sf_freq_gpu, -100, 100);
-	fbg_rt[id].stune[BOOST_SF_MIGR_GPU] = clamp(d->boost_sf_migr_gpu, -100, 100);
+	if (d->boost_freq == STUNE_DEF) {
+		fbg_rt[id].stune[BOOST_DEF_FREQ] = 0;
+		fbg_rt[id].stune[BOOST_DEF_MIGR] = 0;
+	} else if (d->boost_freq >= 0) {
+		fbg_rt[id].stune[BOOST_DEF_FREQ] = clamp(d->boost_freq, 0, 100);
+	}
+	if (d->boost_migr == STUNE_DEF)
+		fbg_rt[id].stune[BOOST_DEF_MIGR] = 0;
+	else if (d->boost_migr >= 0)
+		fbg_rt[id].stune[BOOST_DEF_MIGR] = clamp(d->boost_migr, 0, 100);
+	if (d->vutil_margin == STUNE_DEF)
+		fbg_rt[id].vutil_margin = 0;
+	else if (d->vutil_margin != 0xff)
+		fbg_rt[id].vutil_margin = clamp(d->vutil_margin, -100, 100);
+	if (d->util_frame_rate >= 0 && d->util_frame_rate != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_UTIL_FRAME_RATE] = clamp(d->util_frame_rate, 0, 240);
+	if (d->util_min_threshold >= 0 && d->util_min_threshold != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_UTIL_MIN_THRESHOLD] = clamp(d->util_min_threshold, 0, 1024);
+	if (d->util_min_obtain_view >= 0 && d->util_min_obtain_view != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_UTIL_MIN_OBTAIN_VIEW] = clamp(d->util_min_obtain_view, 0, 1024);
+	if (d->util_min_timeout >= 0 && d->util_min_timeout != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_UTIL_MIN_TIMEOUT] = clamp(d->util_min_timeout, 0, 1024);
+	if (d->ed_task_boost_mid_duration >= 0 && d->ed_task_boost_mid_duration != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_ED_TASK_MID_DURATION] = d->ed_task_boost_mid_duration;
+	if (d->ed_task_boost_mid_util >= 0 && d->ed_task_boost_mid_util != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_ED_TASK_MID_UTIL] = clamp(d->ed_task_boost_mid_util, 0, 1024);
+	if (d->ed_task_boost_max_duration >= 0 && d->ed_task_boost_max_duration != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_ED_TASK_MAX_DURATION] = d->ed_task_boost_max_duration;
+	if (d->ed_task_boost_max_util >= 0 && d->ed_task_boost_max_util != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_ED_TASK_MAX_UTIL] = clamp(d->ed_task_boost_max_util, 0, 1024);
+	if (d->ed_task_boost_timeout_duration >= 0 && d->ed_task_boost_timeout_duration != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_ED_TASK_TIME_OUT_DURATION] = d->ed_task_boost_timeout_duration;
+	if (d->boost_sf_freq_nongpu >= 0 && d->boost_sf_freq_nongpu != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_SF_FREQ_NONGPU] = clamp(d->boost_sf_freq_nongpu, 0, 100);
+	if (d->boost_sf_migr_nongpu >= 0 && d->boost_sf_migr_nongpu != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_SF_MIGR_NONGPU] = clamp(d->boost_sf_migr_nongpu, 0, 100);
+	if (d->boost_sf_freq_gpu >= 0 && d->boost_sf_freq_gpu != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_SF_FREQ_GPU] = clamp(d->boost_sf_freq_gpu, 0, 100);
+	if (d->boost_sf_migr_gpu >= 0 && d->boost_sf_migr_gpu != STUNE_DEF)
+		fbg_rt[id].stune[BOOST_SF_MIGR_GPU] = clamp(d->boost_sf_migr_gpu, 0, 100);
 	raw_spin_unlock_irqrestore(&fbg_rt_lock, flags);
 	return 0;
 }

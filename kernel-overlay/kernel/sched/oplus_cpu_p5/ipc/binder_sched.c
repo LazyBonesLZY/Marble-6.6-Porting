@@ -9,8 +9,8 @@
  *
  * Features backed by real 6.6 multi-probe hooks:
  *   - ux_flag / all_tasks_ux_sts: private per-task async UX enable table
- *     keyed by (pid, start_time). Note: sa_binder_async.c drives global async
- *     UX from marble_sa_ux_prio(current) and does not read this table.
+ *     keyed by (pid, start_time), mirrored into walt_task_struct::sa_inherit_ux
+ *     bits 56..57 so sa_binder_async.c tags and queues async UX transactions.
  *   - set_last_async_ux: tracks last binder thread per binder_node across
  *     proc_transaction_finish, set_priority, transaction_received, and
  *     buffer_release; boosts that thread when a pending async UX txn arrives.
@@ -268,8 +268,8 @@ int obs_ux_flag_set(pid_t pid, int enable)
 {
 	struct task_struct *task;
 	struct obs_ux_entry *e;
-	pid_t tgid, gpid;
-	u64 start_time;
+	pid_t tgid, gpid, evict_pid = 0;
+	u64 start_time, evict_start = 0;
 	char comm[TASK_COMM_LEN];
 	unsigned long flags;
 	unsigned int i;
@@ -298,6 +298,11 @@ int obs_ux_flag_set(pid_t pid, int enable)
 	if (enable == OBS_ASYNC_UX_DISABLE) {
 		if (e)
 			obs_ux_remove_slot_locked(e);
+		rcu_read_lock();
+		task = pid_task(find_pid_ns(gpid, &init_pid_ns), PIDTYPE_PID);
+		if (task && task->start_time == start_time)
+			marble_sa_set_binder_ux_flag(task, 0);
+		rcu_read_unlock();
 		spin_unlock_irqrestore(&obs_ux_lock, flags);
 		return 0;
 	}
@@ -316,6 +321,8 @@ int obs_ux_flag_set(pid_t pid, int enable)
 			/* Bounded table: reclaim oldest ring slot. */
 			e = &obs_ux_pool[obs_ux_next];
 			obs_ux_next = (obs_ux_next + 1) % OBS_UX_MAX;
+			evict_pid = e->pid;
+			evict_start = e->start_time;
 			obs_ux_remove_slot_locked(e);
 		}
 		e->used = true;
@@ -326,6 +333,18 @@ int obs_ux_flag_set(pid_t pid, int enable)
 	e->start_time = start_time;
 	e->enable = enable;
 	strscpy(e->comm, comm, sizeof(e->comm));
+	rcu_read_lock();
+	if (evict_pid) {
+		struct task_struct *evict_t =
+			pid_task(find_pid_ns(evict_pid, &init_pid_ns), PIDTYPE_PID);
+
+		if (evict_t && evict_t->start_time == evict_start)
+			marble_sa_set_binder_ux_flag(evict_t, 0);
+	}
+	task = pid_task(find_pid_ns(gpid, &init_pid_ns), PIDTYPE_PID);
+	if (task && task->start_time == start_time)
+		marble_sa_set_binder_ux_flag(task, (u8)enable);
+	rcu_read_unlock();
 	spin_unlock_irqrestore(&obs_ux_lock, flags);
 
 	if (READ_ONCE(obs_sched_debug) & OBS_LOG_SET_ASYNC_UX)
@@ -339,6 +358,7 @@ int obs_ux_flag_clear(pid_t pid)
 	struct obs_ux_entry *e;
 	struct task_struct *task;
 	pid_t gpid = pid;
+	u64 start_time = 0;
 	unsigned long flags;
 
 	if (pid <= 0 || pid > PID_MAX_LIMIT)
@@ -348,14 +368,23 @@ int obs_ux_flag_clear(pid_t pid)
 
 	rcu_read_lock();
 	task = find_task_by_vpid(pid);
-	if (task)
+	if (task) {
 		gpid = task_pid_nr(task);
+		start_time = task->start_time;
+	}
 	rcu_read_unlock();
 
 	spin_lock_irqsave(&obs_ux_lock, flags);
 	e = obs_ux_find_locked(gpid, 0);
 	if (e)
 		obs_ux_remove_slot_locked(e);
+	if (start_time) {
+		rcu_read_lock();
+		task = pid_task(find_pid_ns(gpid, &init_pid_ns), PIDTYPE_PID);
+		if (task && task->start_time == start_time)
+			marble_sa_set_binder_ux_flag(task, 0);
+		rcu_read_unlock();
+	}
 	spin_unlock_irqrestore(&obs_ux_lock, flags);
 	return 0;
 }
@@ -1283,6 +1312,7 @@ void oplus_binder_sched_cleanup(void)
 		obs_inh_count = 0;
 	}
 
+	marble_sa_clear_all_binder_ux_flag();
 	kfree(obs_inh_pool);
 	obs_inh_pool = NULL;
 	kfree(obs_sync_pool);
