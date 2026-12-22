@@ -10,7 +10,10 @@
 #include <linux/cred.h>
 #include <linux/energy_model.h>
 #include <linux/export.h>
+#include <linux/irq_work.h>
 #include <linux/math64.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <linux/module.h>
 #include <linux/percpu.h>
 #include <linux/proc_fs.h>
@@ -125,6 +128,70 @@ unsigned int oplus_cpufreq_effiency_adjust(struct cpufreq_policy *policy,
 }
 EXPORT_SYMBOL_GPL(oplus_cpufreq_effiency_adjust);
 
+#define EFF_DBG_RING_SIZE	16U
+
+struct eff_dbg_msg {
+	unsigned int cpu;
+	unsigned int old_freq;
+	unsigned int new_freq;
+};
+
+static DEFINE_RAW_SPINLOCK(eff_dbg_lock);
+static struct eff_dbg_msg eff_dbg_ring[EFF_DBG_RING_SIZE];
+static unsigned int eff_dbg_head;
+static unsigned int eff_dbg_tail;
+
+static void eff_dbg_work_fn(struct work_struct *work)
+{
+	struct eff_dbg_msg msg;
+	unsigned long flags;
+
+	for (;;) {
+		raw_spin_lock_irqsave(&eff_dbg_lock, flags);
+		if (eff_dbg_tail == eff_dbg_head) {
+			raw_spin_unlock_irqrestore(&eff_dbg_lock, flags);
+			break;
+		}
+		msg = eff_dbg_ring[eff_dbg_tail % EFF_DBG_RING_SIZE];
+		eff_dbg_tail++;
+		raw_spin_unlock_irqrestore(&eff_dbg_lock, flags);
+
+		pr_info_ratelimited("cpufreq_effiency: cpu%u %u->%u kHz\n",
+				    msg.cpu, msg.old_freq, msg.new_freq);
+	}
+}
+
+static DECLARE_WORK(eff_dbg_work, eff_dbg_work_fn);
+
+static void eff_dbg_irq_fn(struct irq_work *work)
+{
+	schedule_work(&eff_dbg_work);
+}
+
+static DEFINE_IRQ_WORK(eff_dbg_irq_work, eff_dbg_irq_fn);
+
+static void eff_defer_debug_log(unsigned int cpu, unsigned int old_freq,
+				unsigned int new_freq)
+{
+	unsigned long flags;
+	bool kick = false;
+
+	raw_spin_lock_irqsave(&eff_dbg_lock, flags);
+	if (eff_dbg_head - eff_dbg_tail < EFF_DBG_RING_SIZE) {
+		eff_dbg_ring[eff_dbg_head % EFF_DBG_RING_SIZE] = (struct eff_dbg_msg){
+			.cpu = cpu,
+			.old_freq = old_freq,
+			.new_freq = new_freq,
+		};
+		eff_dbg_head++;
+		kick = true;
+	}
+	raw_spin_unlock_irqrestore(&eff_dbg_lock, flags);
+
+	if (kick)
+		irq_work_queue(&eff_dbg_irq_work);
+}
+
 static void eff_on_resolve_freq(void *unused, struct cpufreq_policy *policy,
 				unsigned int *target_freq,
 				unsigned int old_target_freq)
@@ -142,8 +209,7 @@ static void eff_on_resolve_freq(void *unused, struct cpufreq_policy *policy,
 		*target_freq = adj;
 		atomic64_inc(raw_cpu_ptr(&eff_adjust_cnt));
 		if (READ_ONCE(debug_mode))
-			pr_info_ratelimited("cpufreq_effiency: cpu%u %u->%u kHz\n",
-					    policy->cpu, old_target_freq, adj);
+			eff_defer_debug_log(policy->cpu, old_target_freq, adj);
 	}
 }
 
@@ -214,6 +280,8 @@ static void eff_cleanup(void)
 		tracepoint_synchronize_unregister();
 		eff_hooked = false;
 	}
+	irq_work_sync(&eff_dbg_irq_work);
+	cancel_work_sync(&eff_dbg_work);
 }
 
 static void __exit eff_exit(void)

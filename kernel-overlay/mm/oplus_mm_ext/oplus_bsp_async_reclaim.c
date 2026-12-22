@@ -337,6 +337,40 @@ static void vh_handle_trylock_failed_folio(void *unused, struct list_head *folio
 		wake_up_interruptible(&lruvecd_wait);
 }
 
+/*
+ * Return isolated folios to the LRU without triggering swapout or writeback I/O.
+ * Matches mm/vmscan.c:reclaim_folio_list() -> folio_putback_lru(folio) using
+ * exported folio_add_lru() + folio_put() (NR_ISOLATED_* was already settled by
+ * shrink_inactive_list() / evict_folios() before queuing onto lru_inactive_list).
+ */
+static void putback_lruvecd_folios(struct list_head *list)
+{
+	struct folio *folio;
+
+	while (!list_empty(list)) {
+		folio = lru_to_folio(list);
+		list_del(&folio->lru);
+		ar_clear_nolockdelay(folio);
+		ar_clear_skipped_lock(folio);
+		folio_add_lru(folio);
+		folio_put(folio);
+	}
+}
+
+static void putback_lruvecd_queue(void)
+{
+	LIST_HEAD(local);
+	unsigned long flags;
+
+	spin_lock_irqsave(&lru_inactive_lock, flags);
+	list_splice_init(&lru_inactive_list, &local);
+	lruvecd_queued_pages = 0;
+	atomic_set(&lruvecd_runnable, 0);
+	spin_unlock_irqrestore(&lru_inactive_lock, flags);
+
+	putback_lruvecd_folios(&local);
+}
+
 static void drain_lruvecd_queue(void)
 {
 	LIST_HEAD(local);
@@ -346,6 +380,11 @@ static void drain_lruvecd_queue(void)
 
 	for (;;) {
 		unsigned long batch_pages = 0;
+
+		if (unlikely(ar_suspend_or_freezing())) {
+			putback_lruvecd_queue();
+			break;
+		}
 
 		spin_lock_irqsave(&lru_inactive_lock, flags);
 		if (list_empty(&lru_inactive_list)) {
@@ -365,6 +404,12 @@ static void drain_lruvecd_queue(void)
 		}
 		lruvecd_handled_pages += batch_pages;
 		spin_unlock_irqrestore(&lru_inactive_lock, flags);
+
+		if (unlikely(ar_suspend_or_freezing())) {
+			putback_lruvecd_folios(&local);
+			putback_lruvecd_queue();
+			break;
+		}
 
 		/*
 		 * reclaim_pages() handles both reclaimed folios and calling
@@ -388,8 +433,8 @@ static int kshrink_lruvecd_fn(void *unused)
 	set_freezable();
 
 	while (!kthread_should_stop()) {
-		if (unlikely(freezing(current) || atomic_read(&ar_pm_suspending)))
-			drain_lruvecd_queue();
+		if (unlikely(ar_suspend_or_freezing()))
+			putback_lruvecd_queue();
 		wait_event_freezable(lruvecd_wait,
 				     kthread_should_stop() ||
 				     atomic_read(&lruvecd_runnable) != 0);
@@ -397,11 +442,14 @@ static int kshrink_lruvecd_fn(void *unused)
 			break;
 		if (!pinned)
 			pinned = pin_kthread_little_cores();
-		drain_lruvecd_queue();
+		if (unlikely(ar_suspend_or_freezing()))
+			putback_lruvecd_queue();
+		else
+			drain_lruvecd_queue();
 	}
 
-	/* Ensure no isolated folio remains stranded when stopping. */
-	drain_lruvecd_queue();
+	/* Return any remaining isolated folios cleanly without blocking stop on I/O. */
+	putback_lruvecd_queue();
 	current->flags &= ~PF_MEMALLOC;
 	return 0;
 }
@@ -475,7 +523,7 @@ static int ar_pm_notify(struct notifier_block *nb, unsigned long mode, void *unu
 	case PM_SUSPEND_PREPARE:
 	case PM_RESTORE_PREPARE:
 		atomic_set(&ar_pm_suspending, 1);
-		drain_lruvecd_queue();
+		putback_lruvecd_queue();
 		break;
 	case PM_POST_HIBERNATION:
 	case PM_POST_SUSPEND:

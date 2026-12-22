@@ -6,7 +6,10 @@
  */
 #define pr_fmt(fmt) "standby_netlink: " fmt
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/kernel.h>
+#include <linux/uidgid.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/skbuff.h>
@@ -83,6 +86,13 @@ static int standby_append_info(struct sk_buff *reply_skb, u32 types)
 	return 0;
 }
 
+static bool standby_genl_privileged(void)
+{
+	return uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
+	       uid_eq(current_uid(), KUIDT_INIT(1000)) ||
+	       capable(CAP_NET_ADMIN);
+}
+
 static int standby_cmd_request(struct sk_buff *skb, struct genl_info *info)
 {
 	struct nlattr *attr;
@@ -91,6 +101,10 @@ static int standby_cmd_request(struct sk_buff *skb, struct genl_info *info)
 	u32 types;
 	int ret;
 
+	if (!standby_genl_privileged())
+		return -EPERM;
+	if (!info)
+		return -EINVAL;
 	attr = info->attrs[STANDBY_GENL_ATTR_INFO_TYPE];
 	if (!attr || nla_len(attr) < sizeof(u32))
 		return -EINVAL;
@@ -124,10 +138,15 @@ static int standby_cmd_request(struct sk_buff *skb, struct genl_info *info)
 
 static int standby_cmd_change_switch(struct sk_buff *skb, struct genl_info *info)
 {
-	struct nlattr *opt_attr = info->attrs[STANDBY_GENL_ATTR_OPTION_TYPE];
-	struct nlattr *type_attr = info->attrs[STANDBY_GENL_ATTR_INFO_TYPE];
+	struct nlattr *opt_attr, *type_attr;
 	u32 option, types;
 
+	if (!standby_genl_privileged())
+		return -EPERM;
+	if (!info)
+		return -EINVAL;
+	opt_attr = info->attrs[STANDBY_GENL_ATTR_OPTION_TYPE];
+	type_attr = info->attrs[STANDBY_GENL_ATTR_INFO_TYPE];
 	if (!opt_attr || !type_attr)
 		return -EINVAL;
 	if (nla_len(opt_attr) < sizeof(u32) || nla_len(type_attr) < sizeof(u32))
@@ -154,7 +173,7 @@ static int standby_cmd_change_switch(struct sk_buff *skb, struct genl_info *info
 static const struct genl_ops standby_genl_ops[] = {
 	{
 		.cmd = STANDBY_GENL_CMD_CHANGE_SWITCH,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = standby_cmd_change_switch,
 	},
 	{

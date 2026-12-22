@@ -5,7 +5,10 @@
  * and unload ordering; uses sock_i_uid() and strnstr() on bounded copies.
  */
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/in6.h>
+#include <linux/uidgid.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/kernel.h>
@@ -312,6 +315,10 @@ static int qr_genl_handle(struct sk_buff *skb, struct genl_info *info)
 	unsigned long flags;
 	int rem;
 
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 	if (!info || !info->genlhdr || !info->snd_portid)
 		return -EINVAL;
 	if (READ_ONCE(qr_unloading))
@@ -347,7 +354,7 @@ static int qr_genl_handle(struct sk_buff *skb, struct genl_info *info)
 static const struct genl_ops qr_genl_ops[] = {
 	{
 		.cmd = NETLINK_OPLUS_QR_HOOKS,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = qr_genl_handle,
 	},
 };

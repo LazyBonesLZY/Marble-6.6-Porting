@@ -4,8 +4,10 @@
  * Hooks exported tracepoint sched_waking to record top waker->wakee pairs
  * and RT wake statistics in a bounded spinlock-protected table.
  */
+#include <linux/irq_work.h>
 #include <linux/mutex.h>
 #include <linux/proc_fs.h>
+#include <linux/workqueue.h>
 #include <linux/sched/rt.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -39,6 +41,77 @@ static u64 wi_total_wakes;
 static u64 wi_rt_wakes;
 static struct proc_dir_entry *wi_dir;
 static struct proc_dir_entry *wi_entries[4];
+
+#define WI_DBG_RING_SIZE	32U
+
+struct wi_dbg_msg {
+	pid_t waker_pid;
+	pid_t wakee_pid;
+	char waker_comm[TASK_COMM_LEN];
+	char wakee_comm[TASK_COMM_LEN];
+	bool is_rt;
+};
+
+static DEFINE_RAW_SPINLOCK(wi_dbg_lock);
+static struct wi_dbg_msg wi_dbg_ring[WI_DBG_RING_SIZE];
+static unsigned int wi_dbg_head;
+static unsigned int wi_dbg_tail;
+
+static void wi_dbg_work_fn(struct work_struct *work)
+{
+	struct wi_dbg_msg msg;
+	unsigned long flags;
+
+	for (;;) {
+		raw_spin_lock_irqsave(&wi_dbg_lock, flags);
+		if (wi_dbg_tail == wi_dbg_head) {
+			raw_spin_unlock_irqrestore(&wi_dbg_lock, flags);
+			break;
+		}
+		msg = wi_dbg_ring[wi_dbg_tail % WI_DBG_RING_SIZE];
+		wi_dbg_tail++;
+		raw_spin_unlock_irqrestore(&wi_dbg_lock, flags);
+
+		pr_info_ratelimited("waker_identify: %d(%s) -> %d(%s) rt=%u\n",
+				    msg.waker_pid, msg.waker_comm,
+				    msg.wakee_pid, msg.wakee_comm, msg.is_rt);
+	}
+}
+
+static DECLARE_WORK(wi_dbg_work, wi_dbg_work_fn);
+
+static void wi_dbg_irq_fn(struct irq_work *work)
+{
+	schedule_work(&wi_dbg_work);
+}
+
+static DEFINE_IRQ_WORK(wi_dbg_irq_work, wi_dbg_irq_fn);
+
+static void wi_defer_debug_log(pid_t waker_pid, const char *waker_comm,
+			       pid_t wakee_pid, const char *wakee_comm, bool is_rt)
+{
+	unsigned long flags;
+	bool kick = false;
+
+	raw_spin_lock_irqsave(&wi_dbg_lock, flags);
+	if (wi_dbg_head - wi_dbg_tail < WI_DBG_RING_SIZE) {
+		struct wi_dbg_msg *m = &wi_dbg_ring[wi_dbg_head % WI_DBG_RING_SIZE];
+
+		m->waker_pid = waker_pid;
+		m->wakee_pid = wakee_pid;
+		memcpy(m->waker_comm, waker_comm, TASK_COMM_LEN);
+		m->waker_comm[TASK_COMM_LEN - 1] = '\0';
+		memcpy(m->wakee_comm, wakee_comm, TASK_COMM_LEN);
+		m->wakee_comm[TASK_COMM_LEN - 1] = '\0';
+		m->is_rt = is_rt;
+		wi_dbg_head++;
+		kick = true;
+	}
+	raw_spin_unlock_irqrestore(&wi_dbg_lock, flags);
+
+	if (kick)
+		irq_work_queue(&wi_dbg_irq_work);
+}
 
 enum wi_node {
 	WI_INFO = 0,
@@ -103,8 +176,7 @@ static void wi_on_waking(void *unused, struct task_struct *p)
 out:
 	raw_spin_unlock_irqrestore(&wi_lock, flags);
 	if (READ_ONCE(wi_debug))
-		pr_info_ratelimited("waker_identify: %d(%s) -> %d(%s) rt=%u\n",
-				    waker_pid, waker->comm, wakee_pid, p->comm, is_rt);
+		wi_defer_debug_log(waker_pid, waker->comm, wakee_pid, p->comm, is_rt);
 }
 
 static int wi_show(struct seq_file *m, void *unused)
@@ -268,4 +340,6 @@ void si_waker_identify_exit(void)
 		wi_hooked = false;
 	}
 	mutex_unlock(&wi_ctrl_lock);
+	irq_work_sync(&wi_dbg_irq_work);
+	cancel_work_sync(&wi_dbg_work);
 }

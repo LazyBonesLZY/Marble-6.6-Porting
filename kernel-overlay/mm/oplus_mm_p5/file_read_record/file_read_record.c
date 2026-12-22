@@ -295,17 +295,9 @@ static bool io_info_buffer_record(io_info_buffer *buffer,
 {
 	io_info *info = NULL;
 
-	if (!io_info_buffer_check(buffer)) {
-#ifdef CONFIG_OPLUS_MM_FRR_DEBUG
-		pr_err("io_info_buffer is full\n");
-#endif
+	if (unlikely(!file) || !io_info_buffer_check(buffer))
 		return false;
-	}
 
-#ifdef CONFIG_OPLUS_MM_FRR_DEBUG
-	if (file == NULL)
-		pr_err("io_info_buffer_record, file is null\n");
-#endif
 #ifndef CONFIG_OPLUS_MM_FRR_KUNIT
 	get_file(file);
 #endif
@@ -647,11 +639,9 @@ static void io_monitor_record(struct file *file, pgoff_t offset,
 		offset + req_size < offset)
 		goto FAIL;
 
-	/* repeat check */
-	if (!io_monitor_record_check(monitor, target_tgid)) {
-		pr_err("io_monitor_record_check fail\n");
+	/* repeat check: status/tgid can race STOP legitimately without flooding printk under m_lock */
+	if (!io_monitor_record_check(monitor, target_tgid))
 		goto FAIL;
-	}
 
 	if (!io_info_buffer_record(monitor->buf, file, offset, req_size)) {
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG

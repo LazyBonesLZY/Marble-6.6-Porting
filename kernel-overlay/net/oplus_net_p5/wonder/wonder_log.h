@@ -25,8 +25,14 @@
 #define wonder_warn(fmt, ...) \
 	pr_warn("[wonder] " fmt, ##__VA_ARGS__)
 
+#define wonder_warn_rl(fmt, ...) \
+	pr_warn_ratelimited("[wonder] " fmt, ##__VA_ARGS__)
+
 #define wonder_error(fmt, ...) \
 	pr_err("[wonder] " fmt, ##__VA_ARGS__)
+
+#define wonder_err_rl(fmt, ...) \
+	pr_err_ratelimited("[wonder] " fmt, ##__VA_ARGS__)
 #else
 #define wonder_debug(fmt, ...) \
 	pr_debug("[wonder][" LOG_MODULE_NAME "] : " fmt, ##__VA_ARGS__)
@@ -37,8 +43,14 @@
 #define wonder_warn(fmt, ...) \
 	pr_warn("[wonder][" LOG_MODULE_NAME "] " fmt, ##__VA_ARGS__)
 
+#define wonder_warn_rl(fmt, ...) \
+	pr_warn_ratelimited("[wonder][" LOG_MODULE_NAME "] " fmt, ##__VA_ARGS__)
+
 #define wonder_error(fmt, ...) \
 	pr_err("[wonder][" LOG_MODULE_NAME "] " fmt, ##__VA_ARGS__)
+
+#define wonder_err_rl(fmt, ...) \
+	pr_err_ratelimited("[wonder][" LOG_MODULE_NAME "] " fmt, ##__VA_ARGS__)
 #endif /* LOG_MODULE_NAME */
 
 #endif /* __WONDER_LOG_H__ */

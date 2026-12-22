@@ -10,7 +10,13 @@
 #define pr_fmt(fmt) "oplus_stability_helper: " fmt
 
 #include <linux/atomic.h>
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/debug_locks.h>
+#include <linux/irq_work.h>
+#include <linux/preempt.h>
+#include <linux/spinlock.h>
+#include <linux/uidgid.h>
 #include <linux/dma-buf.h>
 #include <linux/fdtable.h>
 #include <linux/jiffies.h>
@@ -111,7 +117,9 @@ static int frk_cmd_recv(struct sk_buff *skb, struct genl_info *info)
 {
 	if (!skb || !info || !info->snd_portid)
 		return -EINVAL;
-	if (!netlink_capable(skb, CAP_NET_ADMIN))
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !capable(CAP_NET_ADMIN))
 		return -EPERM;
 
 	mutex_lock(&frk_nl_lock);
@@ -123,7 +131,7 @@ static int frk_cmd_recv(struct sk_buff *skb, struct genl_info *info)
 static const struct genl_ops frk_genl_ops[] = {
 	{
 		.cmd = OPLUS_FRK_CMD_RECV,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = frk_cmd_recv,
 	},
 };
@@ -285,6 +293,59 @@ static void do_check_ss_hang(struct work_struct *work)
 	rcu_read_unlock();
 }
 
+#define SIG_LOG_RING_SIZE	32U
+
+struct frk_sig_log {
+	int sig;
+	pid_t src_tgid;
+	uid_t src_uid;
+	pid_t dst_tgid;
+	char src_comm[TASK_COMM_LEN];
+	char dst_comm[TASK_COMM_LEN];
+	bool kick_hang;
+};
+
+static DEFINE_RAW_SPINLOCK(sig_log_lock);
+static struct frk_sig_log sig_log_ring[SIG_LOG_RING_SIZE];
+static unsigned int sig_log_head;
+static unsigned int sig_log_tail;
+
+static void sig_log_work_fn(struct work_struct *work)
+{
+	struct frk_sig_log item;
+	unsigned long flags;
+
+	for (;;) {
+		raw_spin_lock_irqsave(&sig_log_lock, flags);
+		if (sig_log_tail == sig_log_head) {
+			raw_spin_unlock_irqrestore(&sig_log_lock, flags);
+			break;
+		}
+		item = sig_log_ring[sig_log_tail % SIG_LOG_RING_SIZE];
+		sig_log_tail++;
+		raw_spin_unlock_irqrestore(&sig_log_lock, flags);
+
+		pr_info("sig=%d from %d:%s(uid=%u) to %d:%s\n",
+			item.sig, item.src_tgid, item.src_comm, item.src_uid,
+			item.dst_tgid, item.dst_comm);
+		if (item.kick_hang)
+			schedule_delayed_work(&check_hang_work,
+					      msecs_to_jiffies(CHECK_HANG_DELAY_MS));
+	}
+}
+
+static DECLARE_WORK(sig_log_work, sig_log_work_fn);
+
+static void sig_log_irq_fn(struct irq_work *work)
+{
+	if (frk_wq)
+		queue_work(frk_wq, &sig_log_work);
+	else
+		schedule_work(&sig_log_work);
+}
+
+static DEFINE_IRQ_WORK(sig_log_irq_work, sig_log_irq_fn);
+
 static void send_signal_catcher_cb(void *ignore, int sig,
 				   struct task_struct *src,
 				   struct task_struct *dst)
@@ -300,14 +361,53 @@ static void send_signal_catcher_cb(void *ignore, int sig,
 
 	rcu_read_lock();
 	if (is_key_target(dst)) {
-		pr_info("sig=%d from %d:%s(uid=%u) to %d:%s\n",
-			sig, src->tgid, src->comm, task_uid(src).val,
-			dst->tgid, dst->comm);
-		if (sig == SIGKILL && !strcmp(src->comm, "watchdog") &&
-		    !strcmp(dst->comm, "system_server")) {
+		bool kick_hang = (sig == SIGKILL &&
+				  !strcmp(src->comm, "watchdog") &&
+				  !strcmp(dst->comm, "system_server"));
+
+		if (kick_hang)
 			WRITE_ONCE(g_hang_ss_pid, dst->tgid);
-			schedule_delayed_work(&check_hang_work,
-					      msecs_to_jiffies(CHECK_HANG_DELAY_MS));
+
+		if (!in_atomic() && !irqs_disabled()) {
+			pid_t s_tgid = src->tgid, d_tgid = dst->tgid;
+			uid_t s_uid = task_uid(src).val;
+			char s_comm[TASK_COMM_LEN], d_comm[TASK_COMM_LEN];
+
+			memcpy(s_comm, src->comm, TASK_COMM_LEN);
+			s_comm[TASK_COMM_LEN - 1] = '\0';
+			memcpy(d_comm, dst->comm, TASK_COMM_LEN);
+			d_comm[TASK_COMM_LEN - 1] = '\0';
+			rcu_read_unlock();
+			pr_info("sig=%d from %d:%s(uid=%u) to %d:%s\n",
+				sig, s_tgid, s_comm, s_uid, d_tgid, d_comm);
+			if (kick_hang)
+				schedule_delayed_work(&check_hang_work,
+						      msecs_to_jiffies(CHECK_HANG_DELAY_MS));
+			return;
+		} else {
+			unsigned long flags;
+			bool queued = false;
+
+			raw_spin_lock_irqsave(&sig_log_lock, flags);
+			if (sig_log_head - sig_log_tail < SIG_LOG_RING_SIZE) {
+				struct frk_sig_log *e =
+					&sig_log_ring[sig_log_head % SIG_LOG_RING_SIZE];
+
+				e->sig = sig;
+				e->src_tgid = src->tgid;
+				e->src_uid = task_uid(src).val;
+				e->dst_tgid = dst->tgid;
+				memcpy(e->src_comm, src->comm, TASK_COMM_LEN);
+				e->src_comm[TASK_COMM_LEN - 1] = '\0';
+				memcpy(e->dst_comm, dst->comm, TASK_COMM_LEN);
+				e->dst_comm[TASK_COMM_LEN - 1] = '\0';
+				e->kick_hang = kick_hang;
+				sig_log_head++;
+				queued = true;
+			}
+			raw_spin_unlock_irqrestore(&sig_log_lock, flags);
+			if (queued)
+				irq_work_queue(&sig_log_irq_work);
 		}
 	}
 	rcu_read_unlock();
@@ -679,6 +779,8 @@ void dfr_stability_helper_exit(void)
 		sig_vh_registered = false;
 	}
 	tracepoint_synchronize_unregister();
+	irq_work_sync(&sig_log_irq_work);
+	cancel_work_sync(&sig_log_work);
 
 	cancel_delayed_work_sync(&check_hang_work);
 	cancel_work_sync(&lowmem_report_work);

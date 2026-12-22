@@ -6,7 +6,10 @@
 
 #define pr_fmt(fmt) "oplus_mm_kevent: " fmt
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/errno.h>
+#include <linux/uidgid.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -117,6 +120,13 @@ static int mm_fb_kevent_send_module(struct sk_buff *skb,
 	char module[MM_KEVENT_MODULE_LEN_MAX];
 	int len;
 
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1013)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1041)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1046)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 	if (!READ_ONCE(mm_kevent_init_flag))
 		return -ENODEV;
 	if (!info || !info->attrs[MM_FB_CMD_ATTR_MSG])
@@ -153,6 +163,13 @@ static int mm_fb_kevent_test_upload(struct sk_buff *skb,
 	char *msg;
 	int len;
 
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1013)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1041)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1046)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 	if (!READ_ONCE(mm_kevent_init_flag))
 		return -ENODEV;
 	if (!info || !info->attrs[MM_FB_CMD_ATTR_MSG])
@@ -185,17 +202,17 @@ static int mm_fb_kevent_test_upload(struct sk_buff *skb,
 static const struct genl_ops mm_fb_genl_ops[] = {
 	{
 		.cmd = MM_FB_CMD_GENL_SEND_MODULE,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = mm_fb_kevent_send_module,
 	},
 	{
 		.cmd = MM_FB_CMD_GENL_TEST_UPLOAD,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = mm_fb_kevent_test_upload,
 	},
 };
 
-static struct genl_family mm_fb_genl_family __ro_after_init = {
+static struct genl_family mm_fb_genl_family = {
 	.id = 0,
 	.hdrsize = 0,
 	.name = OPLUS_MM_PROTOCOL_NAME,

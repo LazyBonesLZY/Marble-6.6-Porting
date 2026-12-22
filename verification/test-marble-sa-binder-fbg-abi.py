@@ -315,6 +315,42 @@ def check_static_invariants() -> None:
     assert "for (i = BP_NUM_ORDERS - 1; i >= 0 && to_scan > 0; i--)" in bp_c
     assert "Release camera prefill ceiling once camera/preopen exits." in bp_c
 
+    # WholeKernelAuditFix23 post-0bf03d9 deadlock, suspend, CMA & netlink invariants
+    assert "lk_defer_debug_log(" in lks_c and "irq_work_sync(&lk_dbg_irq_work);" in lks_c
+    assert "sa_put_pid_safe(" in sal_c and sal_c.count("sa_put_pid_safe(") == 6
+    assert "refcount_dec_not_one(&pid->count)" in sal_c
+    si_m = (REPO / "kernel-overlay/kernel/sched/oplus_cpu/oplus_bsp_schedinfo_main.c").read_text()
+    assert "\tspinlock_t lock;" not in si_m and si_m.count("\traw_spinlock_t lock;") == 2
+    wi_c = (REPO / "kernel-overlay/kernel/sched/oplus_cpu/si_waker_identify.c").read_text()
+    assert "wi_defer_debug_log(" in wi_c and "irq_work_sync(&wi_dbg_irq_work);" in wi_c
+    assert "cb_defer_debug_log(" in cb_c and "irq_work_sync(&cb_dbg_irq_work);" in cb_c
+    eff_c = (REPO / "kernel-overlay/kernel/sched/oplus_cpu_p5/cpufreq/oplus_bsp_cpufreq_effiency.c").read_text()
+    assert "eff_defer_debug_log(" in eff_c and "irq_work_sync(&eff_dbg_irq_work);" in eff_c
+    fqm_c = (REPO / "kernel-overlay/kernel/sched/oplus_cpu/oplus_bsp_freqqos_main.c").read_text()
+    assert "struct mfqm_stale_warn" in fqm_c and "u32 thresh[NR_CPUS];" in fqm_c
+    assert "putback_lruvecd_queue();" in ar_c and "folio_add_lru(folio);" in ar_c
+    assert "bp_page_poolable(page)" in bp_c and "!is_migrate_cma_page(page)" in bp_c
+    wdog_c = (REPO / "kernel-overlay/kernel/oplus_dfr_p5/dfr_qcom/oplus_enhance_watchdog.c").read_text()
+    assert "snapshot_top10_irqs_locked(" in wdog_c
+    phn_c = (REPO / "kernel-overlay/kernel/oplus_dfr_power/power_hook_netlink.c").read_text()
+    assert "nl_dump_work_fn" in phn_c and "stack_trace_print(" in phn_c
+    sth_c = (REPO / "kernel-overlay/kernel/oplus_dfr_power/oplus_stability_helper.c").read_text()
+    assert "sig_log_work_fn" in sth_c and "KUIDT_INIT(1000)" in sth_c
+    frr_c = (REPO / "kernel-overlay/mm/oplus_mm_p5/file_read_record/file_read_record.c").read_text()
+    assert 'pr_err("io_info_buffer is full\\n")' not in frr_c
+    assert 'pr_err("io_monitor_record_check fail\\n")' not in frr_c
+    dns_c = (REPO / "kernel-overlay/net/oplus_net_ext/oplus_dns_hook.c").read_text()
+    assert "get_unaligned_be16(qdata + pos) == 1" in dns_c
+    assert "ip_route_me_harder(state->net, NULL, rsp, RTN_UNSPEC)" in dns_c
+    assert "ip6_route_me_harder(state->net, NULL, rsp)" in dns_c
+    olc_c = (REPO / "kernel-overlay/drivers/oplus_p5_misc/dft/olc_main.c").read_text()
+    assert "olc_genl_privileged()" in olc_c and "GENL_ADMIN_PERM" not in olc_c
+    assert "__ro_after_init" not in olc_c
+    assert "GENL_ADMIN_PERM" not in hans_c
+    wlog_h = (REPO / "kernel-overlay/net/oplus_net_p5/wonder/wonder_log.h").read_text()
+    wmac_c = (REPO / "kernel-overlay/net/oplus_net_p5/wonder/mac80211.c").read_text()
+    assert "wonder_err_rl(" in wlog_h and "wonder_err_rl(" in wmac_c
+
 
 def run_host_c_tests() -> None:
     sa_h = SA_H.read_text()
@@ -504,6 +540,12 @@ static struct cb_cluster cb_clusters[CB_MAX_CLUSTERS];
 static bool cb_global_enable = true;
 static bool cb_debug = false;
 static atomic_t cb_free_ceiling = {{ 0 }};
+static void cb_defer_debug_log(int cid, unsigned int idx, unsigned int freq)
+{{
+    (void)cid;
+    (void)idx;
+    (void)freq;
+}}
 {cb_cid_fn}
 {cb_find_fn}
 {cb_bypass_fn}

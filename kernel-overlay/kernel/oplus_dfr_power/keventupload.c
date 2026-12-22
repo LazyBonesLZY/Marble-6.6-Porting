@@ -5,7 +5,10 @@
  */
 #define pr_fmt(fmt) "oplus_kevent: " fmt
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/module.h>
+#include <linux/uidgid.h>
 #include <linux/mutex.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
@@ -82,6 +85,11 @@ static int kevent_cmd_register(struct sk_buff *skb, struct genl_info *info)
 
 	if (!skb || !info)
 		return -EINVAL;
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1007)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 
 	pid_attr = info->attrs[OPLUS_KEVENT_ATTR_PID];
 	if (pid_attr) {
@@ -103,7 +111,7 @@ static int kevent_cmd_register(struct sk_buff *skb, struct genl_info *info)
 static const struct genl_ops kevent_genl_ops[] = {
 	{
 		.cmd = OPLUS_KEVENT_CMD_REGISTER,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = kevent_cmd_register,
 	},
 };

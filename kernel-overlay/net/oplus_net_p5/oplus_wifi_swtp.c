@@ -5,7 +5,10 @@
  * /proc/swtp_status_value) and generic netlink family "oplus_swtp".
  */
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/interrupt.h>
+#include <linux/uidgid.h>
 #include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/kobject.h>
@@ -153,6 +156,12 @@ static int swtp_genl_get_status(struct sk_buff *skb, struct genl_info *info)
 	struct sk_buff *reply;
 	void *head;
 
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1001)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1010)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 	if (!info || !info->snd_portid)
 		return -EINVAL;
 	if (READ_ONCE(g_swtp.unloading))
@@ -181,7 +190,7 @@ static const struct nla_policy swtp_policy[SWTP_ATTR_MAX + 1] = {
 static const struct genl_ops swtp_genl_ops[] = {
 	{
 		.cmd = SWTP_CMD_GET_STATUS,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = swtp_genl_get_status,
 	},
 };

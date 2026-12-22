@@ -8,7 +8,10 @@
  * over the "oplus_es_report" generic netlink family.
  */
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/in6.h>
+#include <linux/uidgid.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -247,6 +250,11 @@ static int es_genl_doit(struct sk_buff *skb, struct genl_info *info)
 	unsigned long flags;
 	int ret = 0;
 
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1001)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 	if (!info || !info->snd_portid)
 		return -EINVAL;
 	if (READ_ONCE(es_unloading))
@@ -291,7 +299,7 @@ static const struct nla_policy es_policy[ES_ATTR_MAX + 1] = {
 static const struct genl_ops es_genl_ops[] = {
 	{
 		.cmd = ES_CMD_DOWN,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = es_genl_doit,
 	},
 };

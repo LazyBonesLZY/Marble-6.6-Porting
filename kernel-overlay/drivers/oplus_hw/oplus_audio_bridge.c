@@ -3,6 +3,7 @@
  * OPlus speaker manager and aud_knl_nt generic netlink bridge backed by
  * Marble's real aw882xx SmartPA driver via SRCU ops.
  */
+#include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/device.h>
 #include <linux/errno.h>
@@ -139,7 +140,7 @@ static void aud_nt_clear_portid(const char *name, u32 portid)
 	spin_unlock_irqrestore(&aud_nt_lock, flags);
 }
 
-static struct genl_family aud_nt_genl_family __ro_after_init;
+static struct genl_family aud_nt_genl_family;
 
 static int aud_nt_send_to_user(const char *mod_name, const char *data,
 			       size_t len)
@@ -188,6 +189,11 @@ static int aud_nt_cmd_send_module(struct sk_buff *skb, struct genl_info *info)
 	char name[AUDIO_MODULE_NAME_LEN];
 	int rem, len;
 
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1041)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 	if (!info || !info->attrs || !info->nlhdr ||
 	    info->nlhdr->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN)
 		return -EINVAL;
@@ -225,11 +231,11 @@ static const struct genl_ops aud_nt_ops[] = {
 	{
 		.cmd = KNL_NT_GENL_SEND_MODULE,
 		.doit = aud_nt_cmd_send_module,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 	},
 };
 
-static struct genl_family aud_nt_genl_family __ro_after_init = {
+static struct genl_family aud_nt_genl_family = {
 	.name = KNL_NT_FAMILY,
 	.version = KNL_NT_FAMILY_VERSION,
 	.maxattr = KNL_NT_CMD_ATTR_MAX,

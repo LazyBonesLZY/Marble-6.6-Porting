@@ -87,11 +87,11 @@ static rx_handler_result_t wonder_rx_80211_frame(struct wonder_data *wonder,
 	u16 rtap_len;
 
 	if (!wonder || !vdev) {
-		wonder_error("RX received but interface not active. Dropping.\n");
+		wonder_err_rl("RX received but interface not active. Dropping.\n");
 		goto drop;
 	}
 	if (!pskb_may_pull(skb, sizeof(*radhdr))) {
-		wonder_error("Dropping short RX frame.\n");
+		wonder_err_rl("Dropping short RX frame.\n");
 		vdev->stats.rx_length_errors++;
 		goto drop;
 	}
@@ -100,8 +100,8 @@ static rx_handler_result_t wonder_rx_80211_frame(struct wonder_data *wonder,
 	rtap_len = le16_to_cpu(radhdr->it_len);
 	if (rtap_len < sizeof(*radhdr) ||
 	    !pskb_may_pull(skb, rtap_len + sizeof(struct ieee80211_hdr_3addr))) {
-		wonder_error("Dropping malformed RX frame (rtap_len=%u, len=%u).\n",
-			     rtap_len, skb->len);
+		wonder_err_rl("Dropping malformed RX frame (rtap_len=%u, len=%u).\n",
+			      rtap_len, skb->len);
 		vdev->stats.rx_length_errors++;
 		goto drop;
 	}
@@ -139,8 +139,8 @@ static rx_handler_result_t wonder_rx_80211_frame(struct wonder_data *wonder,
 		break;
 	default:
 		vdev->stats.rx_dropped++;
-		wonder_error("Dropping Not supported data_version %d.\n",
-			     wonder->data_version);
+		wonder_err_rl("Dropping Not supported data_version %d.\n",
+			      wonder->data_version);
 		goto drop;
 	}
 	return RX_HANDLER_CONSUMED;
@@ -226,7 +226,7 @@ static int wonder_fill_rx_status(struct ieee80211_radiotap_header *rth,
 	/* Initialize the radiotap iterator */
 	ret = ieee80211_radiotap_iterator_init(&iterator, rth, rtap_len, NULL);
 	if (ret) {
-		wonder_warn("%s(): Invalid radiotap header (ret %d)\n", __func__, ret);
+		wonder_warn_rl("%s(): Invalid radiotap header (ret %d)\n", __func__, ret);
 		return ret;
 	}
 
@@ -362,11 +362,11 @@ static rx_handler_result_t wonder_rx_adhoc_handler(struct wonder_data *wonder,
 	u16 rtap_len;
 
 	if (!wonder || !vdev) {
-		wonder_error("RX received but interface not active. Dropping.\n");
+		wonder_err_rl("RX received but interface not active. Dropping.\n");
 		goto drop;
 	}
 	if (!pskb_may_pull(skb, sizeof(*radhdr))) {
-		wonder_error("Dropping short RX frame.\n");
+		wonder_err_rl("Dropping short RX frame.\n");
 		goto drop;
 	}
 
@@ -374,8 +374,8 @@ static rx_handler_result_t wonder_rx_adhoc_handler(struct wonder_data *wonder,
 	rtap_len = le16_to_cpu(radhdr->it_len);
 	if (rtap_len < sizeof(*radhdr) ||
 	    !pskb_may_pull(skb, rtap_len + sizeof(*hdr))) {
-		wonder_error("Dropping malformed RX frame (rtap_len=%u, len=%u).\n",
-			     rtap_len, skb->len);
+		wonder_err_rl("Dropping malformed RX frame (rtap_len=%u, len=%u).\n",
+			      rtap_len, skb->len);
 		goto drop;
 	}
 
@@ -521,13 +521,13 @@ static void wonder_tx(struct ieee80211_hw *hw,
 	struct wonder_txd *txd;
 
 	if (unlikely(!pdev) || unlikely(!vdev)) {
-		wonder_error("Physical device does not exist, dropping packet.\n");
+		wonder_err_rl("Physical device does not exist, dropping packet.\n");
 		goto drop;
 	}
 
 	if (!pskb_may_pull(skb, sizeof(struct ieee80211_hdr_3addr))) {
 		vdev->stats.tx_errors++;
-		wonder_error("Invalid 802.11 header, dropping packet.\n");
+		wonder_err_rl("Invalid 802.11 header, dropping packet.\n");
 		goto drop;
 	}
 	hdr = (struct ieee80211_hdr *)skb->data;
@@ -538,7 +538,7 @@ static void wonder_tx(struct ieee80211_hw *hw,
 	}
 	if (skb_cow_head(skb, WONDER_TX_ROOM)) {
 		vdev->stats.tx_errors++;
-		wonder_error("Insufficient headroom, dropping packet.\n");
+		wonder_err_rl("Insufficient headroom, dropping packet.\n");
 		goto drop;
 	}
 

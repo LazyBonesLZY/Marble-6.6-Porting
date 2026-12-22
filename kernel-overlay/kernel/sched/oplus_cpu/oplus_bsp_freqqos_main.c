@@ -6,6 +6,8 @@
  */
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
+#include <linux/irq_work.h>
+#include <linux/preempt.h>
 #include <linux/cred.h>
 #include <linux/kallsyms.h>
 #include <linux/ktime.h>
@@ -205,7 +207,7 @@ static void mfqm_record(struct freq_qos_request *req, int value, enum mfqm_op op
 #endif
 	}
 	raw_spin_unlock_irqrestore(&mfqm_lock, flags);
-	if (debug)
+	if (debug && !in_atomic() && !irqs_disabled())
 		pr_info_ratelimited("fqm: %s cpu%u %s=%d pid=%d\n", mfqm_op_names[op],
 				    cpu, minimum ? "min" : "max", value, current->pid);
 	return;
@@ -235,28 +237,49 @@ static void mfqm_remove(void *unused, struct freq_qos_request *req)
 static void mfqm_check(struct work_struct *work);
 static DECLARE_DEFERRABLE_WORK(mfqm_watchdog, mfqm_check);
 
+struct mfqm_stale_warn {
+	unsigned int cpu;
+	u32 value;
+	pid_t pid;
+};
+
 static void mfqm_check(struct work_struct *work)
 {
+	struct mfqm_stale_warn stale[16];
 	struct mfqm_request *r;
 	unsigned long flags;
+	unsigned int n, j;
+	bool rearm = false;
 	u64 now;
-	int i;
+	int i = 0;
 
-	raw_spin_lock_irqsave(&mfqm_lock, flags);
-	now = ktime_get_boottime_ns();
-	for (i = 0; mfqm_enabled && i < ARRAY_SIZE(mfqm_live); i++) {
-		r = &mfqm_live[i];
-		if (!r->key || !r->minimum || r->warned || now < r->since ||
-		    now - r->since < 180ULL * NSEC_PER_SEC ||
-		    r->value <= mfqm_domains[r->cpu].threshold)
-			continue;
-		r->warned = true;
-		pr_warn_ratelimited("fqm: stale cpu%u min=%u pid=%d\n",
-				    r->cpu, r->value, r->pid);
-	}
-	if (mfqm_enabled)
+	do {
+		n = 0;
+		raw_spin_lock_irqsave(&mfqm_lock, flags);
+		now = ktime_get_boottime_ns();
+		for (; mfqm_enabled && i < ARRAY_SIZE(mfqm_live) && n < ARRAY_SIZE(stale); i++) {
+			r = &mfqm_live[i];
+			if (!r->key || !r->minimum || r->warned || now < r->since ||
+			    now - r->since < 180ULL * NSEC_PER_SEC ||
+			    r->value <= mfqm_domains[r->cpu].threshold)
+				continue;
+			r->warned = true;
+			stale[n++] = (struct mfqm_stale_warn){
+				.cpu = r->cpu,
+				.value = r->value,
+				.pid = r->pid,
+			};
+		}
+		rearm = mfqm_enabled;
+		raw_spin_unlock_irqrestore(&mfqm_lock, flags);
+
+		for (j = 0; j < n; j++)
+			pr_warn_ratelimited("fqm: stale cpu%u min=%u pid=%d\n",
+					    stale[j].cpu, stale[j].value, stale[j].pid);
+	} while (n == ARRAY_SIZE(stale));
+
+	if (rearm)
 		queue_delayed_work(system_power_efficient_wq, &mfqm_watchdog, 30 * HZ);
-	raw_spin_unlock_irqrestore(&mfqm_lock, flags);
 }
 
 static int mfqm_dump(struct seq_file *m)
@@ -378,14 +401,20 @@ static int mfqm_show(struct seq_file *m, void *unused)
 	case MFQM_DUMP_ENABLE:
 		seq_printf(m, "%d\n", mfqm_dump_enabled);
 		break;
-	case MFQM_THRESHOLD:
+	case MFQM_THRESHOLD: {
+		u32 thresh[NR_CPUS];
+		unsigned int nr_t = 0, idx;
+
 		raw_spin_lock_irqsave(&mfqm_lock, flags);
 		for_each_possible_cpu(cpu)
-			if (mfqm_domains[cpu].key)
-				seq_printf(m, "%u ", mfqm_domains[cpu].threshold);
+			if (mfqm_domains[cpu].key && nr_t < ARRAY_SIZE(thresh))
+				thresh[nr_t++] = mfqm_domains[cpu].threshold;
 		raw_spin_unlock_irqrestore(&mfqm_lock, flags);
+		for (idx = 0; idx < nr_t; idx++)
+			seq_printf(m, "%u ", thresh[idx]);
 		seq_putc(m, '\n');
 		break;
+	}
 	default:
 		break;
 	}

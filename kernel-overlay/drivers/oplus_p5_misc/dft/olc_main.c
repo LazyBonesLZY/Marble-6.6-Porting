@@ -7,7 +7,10 @@
 #define pr_fmt(fmt) "oplus_olc: " fmt
 
 #include <linux/atomic.h>
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/errno.h>
+#include <linux/uidgid.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
@@ -26,7 +29,7 @@
 #define OLC_DEFAULT_INTERVAL_SECONDS	60U
 #define OLC_MAX_EXCEPTION_NODES		128U
 #define OLC_MAX_STAT_REPLY_BYTES	4096U
-#define OLC_NOTIFY_INFO_MAX_LEN		63U
+#define OLC_NOTIFY_INFO_MAX_LEN		255U
 
 enum olc_attr_type {
 	OLC_ATTR_UNSPEC,
@@ -84,11 +87,30 @@ static const struct nla_policy olc_genl_policy[OLC_ATTR_MAX + 1] = {
 		NLA_POLICY_EXACT_LEN(sizeof(struct exception_info)),
 	[OLC_ATTR_NOTIFY_USER_INFO] = {
 		.type = NLA_NUL_STRING,
-		.len = OLC_NOTIFY_INFO_MAX_LEN,
 	},
 };
 
 static struct genl_family olc_genl_family;
+
+static bool olc_genl_privileged(void)
+{
+	kuid_t uid = current_uid();
+
+	return uid_eq(uid, GLOBAL_ROOT_UID) ||
+	       uid_eq(uid, KUIDT_INIT(1000)) ||
+	       uid_eq(uid, KUIDT_INIT(1007)) ||
+	       capable(CAP_NET_ADMIN);
+}
+
+static u32 olc_sender_portid(const struct sk_buff *skb,
+			     const struct genl_info *info)
+{
+	if (info && info->snd_portid)
+		return info->snd_portid;
+	if (skb)
+		return nlmsg_hdr(skb)->nlmsg_pid;
+	return 0;
+}
 
 static bool olc_attr_valid(const struct genl_info *info, const struct nlattr *na)
 {
@@ -118,6 +140,10 @@ static int olc_netlink_enable(struct sk_buff *skb, struct genl_info *info)
 	unsigned long flags;
 	u32 val;
 
+	u32 portid;
+
+	if (!olc_genl_privileged())
+		return -EPERM;
 	if (!info || !info->attrs[OLC_ATTR_ENABLE_REPORT])
 		return -EINVAL;
 
@@ -126,10 +152,11 @@ static int olc_netlink_enable(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 
 	val = nla_get_u32(na);
+	portid = olc_sender_portid(skb, info);
 
 	spin_lock_irqsave(&olc_lock, flags);
-	if (olc_user_pid == 0 && info->snd_portid != 0)
-		olc_user_pid = info->snd_portid;
+	if (portid != 0 && (val != 0 || olc_user_pid == 0))
+		olc_user_pid = portid;
 	olc_enabled = val ? 1 : 0;
 	spin_unlock_irqrestore(&olc_lock, flags);
 
@@ -142,16 +169,22 @@ static int olc_netlink_notify_user_info(struct sk_buff *skb,
 	const struct nlattr *na;
 	unsigned long flags;
 
+	u32 portid;
+
+	if (!olc_genl_privileged())
+		return -EPERM;
 	if (!info || !info->attrs[OLC_ATTR_NOTIFY_USER_INFO])
 		return -EINVAL;
 
 	na = info->attrs[OLC_ATTR_NOTIFY_USER_INFO];
-	if (!olc_attr_valid(info, na) || nla_len(na) <= 0 ||
-	    nla_len(na) > OLC_NOTIFY_INFO_MAX_LEN + 1)
+	if (!olc_attr_valid(info, na) || nla_len(na) <= 0)
+		return -EINVAL;
+	portid = olc_sender_portid(skb, info);
+	if (!portid)
 		return -EINVAL;
 
 	spin_lock_irqsave(&olc_lock, flags);
-	olc_user_pid = info->snd_portid;
+	olc_user_pid = portid;
 	spin_unlock_irqrestore(&olc_lock, flags);
 
 	return 0;
@@ -171,6 +204,8 @@ static int olc_netlink_get_record(struct sk_buff *skb, struct genl_info *info)
 	u32 i;
 	int ret;
 
+	if (!olc_genl_privileged())
+		return -EPERM;
 	if (!info)
 		return -EINVAL;
 
@@ -180,6 +215,8 @@ static int olc_netlink_get_record(struct sk_buff *skb, struct genl_info *info)
 		return -ENOMEM;
 
 	spin_lock_irqsave(&olc_lock, flags);
+	if (olc_user_pid == 0)
+		olc_user_pid = olc_sender_portid(skb, info);
 	list_for_each_entry(node, &olc_exception_list, list) {
 		if (count >= OLC_MAX_EXCEPTION_NODES)
 			break;
@@ -233,22 +270,22 @@ out_free:
 static const struct genl_ops olc_genl_ops[] = {
 	{
 		.cmd = OLC_CMD_ENABLE_REPORT,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = olc_netlink_enable,
 	},
 	{
 		.cmd = OLC_CMD_GET_RECORD,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = olc_netlink_get_record,
 	},
 	{
 		.cmd = OLC_CMD_NOTIFY_USER_INFO,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = olc_netlink_notify_user_info,
 	},
 };
 
-static struct genl_family olc_genl_family __ro_after_init = {
+static struct genl_family olc_genl_family = {
 	.id = 0,
 	.hdrsize = 0,
 	.name = OLC_GENL_FAMILY_NAME,
@@ -276,7 +313,8 @@ static int olc_flow_control_check(u32 exp_id, u32 *pid_out)
 	}
 
 	olc_raised_count++;
-	*pid_out = olc_user_pid;
+	if (pid_out)
+		*pid_out = olc_user_pid;
 
 	if (!olc_enabled) {
 		olc_dropped_count++;

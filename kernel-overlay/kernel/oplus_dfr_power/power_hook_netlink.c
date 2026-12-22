@@ -9,6 +9,10 @@
 #include <linux/cred.h>
 #include <linux/atomic.h>
 #include <linux/hardirq.h>
+#include <linux/irq_work.h>
+#include <linux/preempt.h>
+#include <linux/sched.h>
+#include <linux/workqueue.h>
 #include <linux/ktime.h>
 #include <linux/mutex.h>
 #include <linux/proc_fs.h>
@@ -24,9 +28,53 @@ static DEFINE_MUTEX(nl_hook_lock);
 static struct tracepoint *tp_ws_activate;
 static bool nl_tp_registered;
 static bool nl_hook_on;
+#define NL_HOOK_STACK_DEPTH	16U
+
 static atomic64_t last_dump_ns = ATOMIC64_INIT(0);
+static atomic_t nl_dump_pending = ATOMIC_INIT(0);
+static unsigned long nl_dump_addrs[NL_HOOK_STACK_DEPTH];
+static unsigned int nl_dump_naddrs;
+static pid_t nl_dump_pid;
+static char nl_dump_comm[TASK_COMM_LEN];
 static struct proc_dir_entry *nl_hook_proc;
 
+static void nl_dump_work_fn(struct work_struct *work)
+{
+	unsigned long addrs[NL_HOOK_STACK_DEPTH];
+	char comm[TASK_COMM_LEN];
+	unsigned int naddrs;
+	pid_t pid;
+
+	if (!atomic_read(&nl_dump_pending))
+		return;
+	smp_rmb();
+	naddrs = min_t(unsigned int, READ_ONCE(nl_dump_naddrs), NL_HOOK_STACK_DEPTH);
+	memcpy(addrs, nl_dump_addrs, naddrs * sizeof(addrs[0]));
+	pid = READ_ONCE(nl_dump_pid);
+	memcpy(comm, nl_dump_comm, sizeof(comm));
+	comm[TASK_COMM_LEN - 1] = '\0';
+	atomic_set_release(&nl_dump_pending, 0);
+
+	pr_info("[oplus_lpm_hook_netlink_start] pid=%d comm=%s\n", pid, comm);
+	if (naddrs)
+		stack_trace_print(addrs, naddrs, 2);
+	pr_info("[oplus_lpm_hook_netlink_end]\n");
+}
+
+static DECLARE_WORK(nl_dump_work, nl_dump_work_fn);
+
+static void nl_dump_irq_fn(struct irq_work *work)
+{
+	schedule_work(&nl_dump_work);
+}
+
+static DEFINE_IRQ_WORK(nl_dump_irq_work, nl_dump_irq_fn);
+
+/*
+ * trace_wakeup_source_activate runs under spin_lock_irqsave(&ws->lock), so
+ * IRQs are disabled even in process context. Capture stack trace locklessly
+ * and emit printk from process-context workqueue.
+ */
 static void ws_activate_probe(void *unused, const char *name, unsigned int state)
 {
 	s64 now_ns, prev_ns;
@@ -36,15 +84,20 @@ static void ws_activate_probe(void *unused, const char *name, unsigned int state
 	if (strcmp(name, "NETLINK"))
 		return;
 
-	now_ns = ktime_get_ns();
+	now_ns = ktime_get_mono_fast_ns();
 	prev_ns = atomic64_read(&last_dump_ns);
 	if (prev_ns && now_ns - prev_ns <= 5LL * NSEC_PER_SEC)
 		return;
 
-	if (atomic64_cmpxchg(&last_dump_ns, prev_ns, now_ns) == prev_ns) {
-		pr_info("[oplus_lpm_hook_netlink_start]\n");
-		dump_stack();
-		pr_info("[oplus_lpm_hook_netlink_end]\n");
+	if (atomic64_cmpxchg(&last_dump_ns, prev_ns, now_ns) == prev_ns &&
+	    atomic_cmpxchg(&nl_dump_pending, 0, 1) == 0) {
+		nl_dump_pid = current->pid;
+		memcpy(nl_dump_comm, current->comm, TASK_COMM_LEN);
+		nl_dump_comm[TASK_COMM_LEN - 1] = '\0';
+		nl_dump_naddrs = stack_trace_save(nl_dump_addrs,
+						  ARRAY_SIZE(nl_dump_addrs), 1);
+		smp_wmb();
+		irq_work_queue(&nl_dump_irq_work);
 	}
 }
 
@@ -73,6 +126,8 @@ static void nl_tp_disable(void)
 
 	tracepoint_probe_unregister(tp_ws_activate, ws_activate_probe, NULL);
 	tracepoint_synchronize_unregister();
+	irq_work_sync(&nl_dump_irq_work);
+	cancel_work_sync(&nl_dump_work);
 	nl_tp_registered = false;
 }
 

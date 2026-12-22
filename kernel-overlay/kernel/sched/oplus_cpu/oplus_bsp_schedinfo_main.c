@@ -49,7 +49,7 @@ struct si_wake_slot {
 };
 
 struct si_wake_bucket {
-	spinlock_t lock;
+	raw_spinlock_t lock;
 	struct si_wake_slot ways[SI_LAT_WAYS];
 };
 
@@ -61,7 +61,7 @@ struct si_hot_entry {
 };
 
 struct si_hot_bucket {
-	spinlock_t lock;
+	raw_spinlock_t lock;
 	struct si_hot_entry ways[SI_HOT_WAYS];
 };
 
@@ -107,7 +107,7 @@ static void si_on_sched_waking(void *unused, struct task_struct *p)
 		return;
 	now = ktime_get_mono_fast_ns();
 	bkt = &si_wake_buckets[hash_32((u32)p->pid, 6)];
-	if (!spin_trylock_irqsave(&bkt->lock, flags))
+	if (!raw_spin_trylock_irqsave(&bkt->lock, flags))
 		return;
 	for (i = 0; i < SI_LAT_WAYS; i++) {
 		struct si_wake_slot *s = &bkt->ways[i];
@@ -125,7 +125,7 @@ static void si_on_sched_waking(void *unused, struct task_struct *p)
 		slot = oldest;
 	slot->pid = p->pid;
 	slot->wake_ns = now;
-	spin_unlock_irqrestore(&bkt->lock, flags);
+	raw_spin_unlock_irqrestore(&bkt->lock, flags);
 }
 
 static void si_lat_record_switch(struct task_struct *next)
@@ -140,7 +140,7 @@ static void si_lat_record_switch(struct task_struct *next)
 	if (!next || !next->pid)
 		return;
 	bkt = &si_wake_buckets[hash_32((u32)next->pid, 6)];
-	if (!spin_trylock_irqsave(&bkt->lock, flags))
+	if (!raw_spin_trylock_irqsave(&bkt->lock, flags))
 		return;
 	for (i = 0; i < SI_LAT_WAYS; i++) {
 		if (bkt->ways[i].pid == next->pid) {
@@ -150,7 +150,7 @@ static void si_lat_record_switch(struct task_struct *next)
 			break;
 		}
 	}
-	spin_unlock_irqrestore(&bkt->lock, flags);
+	raw_spin_unlock_irqrestore(&bkt->lock, flags);
 	if (!wake_ns)
 		return;
 	now = ktime_get_mono_fast_ns();
@@ -191,9 +191,9 @@ static void si_lat_reset(void)
 	int i, cpu;
 
 	for (i = 0; i < SI_LAT_BUCKETS; i++) {
-		spin_lock_irqsave(&si_wake_buckets[i].lock, flags);
+		raw_spin_lock_irqsave(&si_wake_buckets[i].lock, flags);
 		memset(si_wake_buckets[i].ways, 0, sizeof(si_wake_buckets[i].ways));
-		spin_unlock_irqrestore(&si_wake_buckets[i].lock, flags);
+		raw_spin_unlock_irqrestore(&si_wake_buckets[i].lock, flags);
 	}
 	for_each_possible_cpu(cpu)
 		memset(&per_cpu(si_lat_stats, cpu), 0, sizeof(struct si_lat_cpu_stat));
@@ -276,7 +276,7 @@ static void si_on_stat_runtime(void *unused, struct task_struct *tsk,
 
 	/* Bounded hashed hot-thread tracking using per-bucket trylock. */
 	bkt = &si_hot_buckets[hash_32((u32)tsk->pid, 3)];
-	if (spin_trylock_irqsave(&bkt->lock, flags)) {
+	if (raw_spin_trylock_irqsave(&bkt->lock, flags)) {
 		for (i = 0; i < SI_HOT_WAYS; i++) {
 			struct si_hot_entry *e = &bkt->ways[i];
 
@@ -299,7 +299,7 @@ static void si_on_stat_runtime(void *unused, struct task_struct *tsk,
 			slot->runtime_ns = 0;
 		}
 		slot->runtime_ns += runtime;
-		spin_unlock_irqrestore(&bkt->lock, flags);
+		raw_spin_unlock_irqrestore(&bkt->lock, flags);
 	}
 }
 
@@ -345,9 +345,9 @@ static int si_show(struct seq_file *m, void *unused)
 		for (i = 0; i < SI_HOT_BUCKETS; i++) {
 			struct si_hot_bucket *bkt = &si_hot_buckets[i];
 
-			spin_lock_irqsave(&bkt->lock, flags);
+			raw_spin_lock_irqsave(&bkt->lock, flags);
 			memcpy(&snap[i * SI_HOT_WAYS], bkt->ways, sizeof(bkt->ways));
-			spin_unlock_irqrestore(&bkt->lock, flags);
+			raw_spin_unlock_irqrestore(&bkt->lock, flags);
 		}
 		for (i = 0; i < SI_HOT_SLOTS; i++) {
 			if (!snap[i].used)
@@ -486,9 +486,9 @@ static int __init schedinfo_init(void)
 	int ret;
 
 	for (i = 0; i < SI_HOT_BUCKETS; i++)
-		spin_lock_init(&si_hot_buckets[i].lock);
+		raw_spin_lock_init(&si_hot_buckets[i].lock);
 	for (i = 0; i < SI_LAT_BUCKETS; i++)
-		spin_lock_init(&si_wake_buckets[i].lock);
+		raw_spin_lock_init(&si_wake_buckets[i].lock);
 
 	si_dir = proc_mkdir("oplus_sched_info", NULL);
 	if (!si_dir)

@@ -6,6 +6,9 @@
  */
 #include <linux/futex.h>
 #include <linux/hash.h>
+#include <linux/irq_work.h>
+#include <linux/preempt.h>
+#include <linux/workqueue.h>
 #include <linux/marble_sa.h>
 #include <linux/mutex.h>
 #include <linux/pid_namespace.h>
@@ -56,6 +59,79 @@ struct sa_inh_slot {
 
 static DEFINE_RAW_SPINLOCK(sa_inh_lock);
 static struct sa_inh_slot sa_inh_tbl[1U << SA_INH_BITS][SA_INH_WAYS];
+
+#define SA_PUT_PID_RING_SIZE	2048U
+
+static DEFINE_RAW_SPINLOCK(sa_put_pid_lock);
+static struct pid *sa_put_pid_ring[SA_PUT_PID_RING_SIZE];
+static unsigned int sa_put_pid_head;
+static unsigned int sa_put_pid_tail;
+
+static void sa_put_pid_drain(void)
+{
+	struct pid *batch[32];
+	unsigned long flags;
+	unsigned int n, i;
+
+	for (;;) {
+		n = 0;
+		raw_spin_lock_irqsave(&sa_put_pid_lock, flags);
+		while (sa_put_pid_tail != sa_put_pid_head && n < ARRAY_SIZE(batch)) {
+			batch[n++] = sa_put_pid_ring[sa_put_pid_tail % SA_PUT_PID_RING_SIZE];
+			sa_put_pid_ring[sa_put_pid_tail % SA_PUT_PID_RING_SIZE] = NULL;
+			sa_put_pid_tail++;
+		}
+		raw_spin_unlock_irqrestore(&sa_put_pid_lock, flags);
+		if (!n)
+			break;
+		for (i = 0; i < n; i++)
+			put_pid(batch[i]);
+	}
+}
+
+static void sa_put_pid_work_fn(struct work_struct *work)
+{
+	sa_put_pid_drain();
+}
+
+static DECLARE_WORK(sa_put_pid_work, sa_put_pid_work_fn);
+
+static void sa_put_pid_irq_fn(struct irq_work *work)
+{
+	queue_work(system_highpri_wq, &sa_put_pid_work);
+}
+
+static DEFINE_IRQ_WORK(sa_put_pid_irq_work, sa_put_pid_irq_fn);
+
+/*
+ * Never run final put_pid() -> free_pid() -> kmem_cache_free() (SLUB non-raw
+ * spinlock_t / page-pool spinlock_t) while holding mutex/rwsem raw wait_lock.
+ */
+static void sa_put_pid_safe(struct pid *pid)
+{
+	unsigned long flags;
+	bool queued = false;
+
+	if (!pid)
+		return;
+	if (refcount_dec_not_one(&pid->count))
+		return;
+	if (!in_atomic() && !irqs_disabled()) {
+		put_pid(pid);
+		return;
+	}
+
+	raw_spin_lock_irqsave(&sa_put_pid_lock, flags);
+	if (sa_put_pid_head - sa_put_pid_tail < SA_PUT_PID_RING_SIZE) {
+		sa_put_pid_ring[sa_put_pid_head % SA_PUT_PID_RING_SIZE] = pid;
+		sa_put_pid_head++;
+		queued = true;
+	}
+	raw_spin_unlock_irqrestore(&sa_put_pid_lock, flags);
+
+	if (likely(queued))
+		irq_work_queue(&sa_put_pid_irq_work);
+}
 
 static inline void sa_inh_add_waiter(struct sa_inh_slot *slot,
 				     const struct task_struct *waiter)
@@ -174,7 +250,7 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 									     bucket[i].max_prio,
 									     bucket[i].min_depth);
 					raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
-					put_pid(owner_pid);
+					sa_put_pid_safe(owner_pid);
 					return false;
 				}
 				evict_pid = bucket[i].owner_pid;
@@ -192,7 +268,7 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 			free_slot = orphan_slot;
 		if (!free_slot) {
 			raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
-			put_pid(owner_pid);
+			sa_put_pid_safe(owner_pid);
 			return false;
 		}
 		free_slot->used = true;
@@ -226,7 +302,7 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 		raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
 
 		if (evict_pid)
-			put_pid(evict_pid);
+			sa_put_pid_safe(evict_pid);
 	}
 
 	return true;
@@ -317,7 +393,7 @@ static void sa_inh_release(const void *lock, enum msa_inherit_type type,
 	rcu_read_unlock();
 
 	if (found && owner_pid)
-		put_pid(owner_pid);
+		sa_put_pid_safe(owner_pid);
 }
 
 static void sa_mutex_wait_start(void *unused, struct mutex *lock)
@@ -480,7 +556,7 @@ static void sa_rwsem_write_finished(void *unused, struct rw_semaphore *sem)
 	raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
 	rcu_read_unlock();
 	if (owner_pid)
-		put_pid(owner_pid);
+		sa_put_pid_safe(owner_pid);
 }
 
 static void sa_rwsem_release_inherit(void *unused, struct rw_semaphore *sem)
@@ -580,6 +656,9 @@ err_m_unlock:
 err_m_wf:
 	unregister_trace_android_vh_mutex_wait_start(sa_mutex_wait_start, NULL);
 	tracepoint_synchronize_unregister();
+	irq_work_sync(&sa_put_pid_irq_work);
+	cancel_work_sync(&sa_put_pid_work);
+	sa_put_pid_drain();
 	return ret;
 }
 
@@ -602,6 +681,9 @@ void sa_locking_exit(void)
 	unregister_trace_android_vh_mutex_wait_finish(sa_mutex_wait_finish, NULL);
 	unregister_trace_android_vh_mutex_wait_start(sa_mutex_wait_start, NULL);
 	tracepoint_synchronize_unregister();
+	irq_work_sync(&sa_put_pid_irq_work);
+	cancel_work_sync(&sa_put_pid_work);
+	sa_put_pid_drain();
 
 	for (b = 0; b < (1U << SA_INH_BITS); ) {
 		n_put = 0;

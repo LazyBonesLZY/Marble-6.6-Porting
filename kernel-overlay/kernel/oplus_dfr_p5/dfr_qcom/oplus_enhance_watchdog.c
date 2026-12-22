@@ -122,16 +122,18 @@ static unsigned int delta_at(int idx)
 	return o_irq_counter.irqs_delta[irq];
 }
 
-static void print_top10_irqs_locked(void)
+static void snapshot_top10_irqs_locked(int out_irq[IRQ_MAX_RECORD_NUM],
+				       unsigned int out_delta[IRQ_MAX_RECORD_NUM],
+				       unsigned int *out_total)
 {
+	int i;
+
 	sort_irqs_delta_locked();
-	pr_info("Top10 irqs since last: %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; Total: %u\n",
-		irqno_sort[0], delta_at(0), irqno_sort[1], delta_at(1),
-		irqno_sort[2], delta_at(2), irqno_sort[3], delta_at(3),
-		irqno_sort[4], delta_at(4), irqno_sort[5], delta_at(5),
-		irqno_sort[6], delta_at(6), irqno_sort[7], delta_at(7),
-		irqno_sort[8], delta_at(8), irqno_sort[9], delta_at(9),
-		o_irq_counter.all_irqs_delta);
+	for (i = 0; i < IRQ_MAX_RECORD_NUM; i++) {
+		out_irq[i] = irqno_sort[i];
+		out_delta[i] = delta_at(i);
+	}
+	*out_total = o_irq_counter.all_irqs_delta;
 }
 
 void oplus_dump_cpu_online_smp_call(void)
@@ -174,14 +176,25 @@ EXPORT_SYMBOL(oplus_get_cpu_ping_mask);
 
 void oplus_dump_wdog_cpu(struct task_struct *w_task)
 {
+	int top_irq[IRQ_MAX_RECORD_NUM];
+	unsigned int top_delta[IRQ_MAX_RECORD_NUM];
+	unsigned int total_delta = 0;
 	unsigned long flags;
 	bool wdog_busy;
 	int work_cpu;
 
 	raw_spin_lock_irqsave(&wd_irq_lock, flags);
 	update_irq_counter_locked();
-	print_top10_irqs_locked();
+	snapshot_top10_irqs_locked(top_irq, top_delta, &total_delta);
 	raw_spin_unlock_irqrestore(&wd_irq_lock, flags);
+
+	pr_info("Top10 irqs since last: %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; %d:%u; Total: %u\n",
+		top_irq[0], top_delta[0], top_irq[1], top_delta[1],
+		top_irq[2], top_delta[2], top_irq[3], top_delta[3],
+		top_irq[4], top_delta[4], top_irq[5], top_delta[5],
+		top_irq[6], top_delta[6], top_irq[7], top_delta[7],
+		top_irq[8], top_delta[8], top_irq[9], top_delta[9],
+		total_delta);
 
 	if (!w_task)
 		return;

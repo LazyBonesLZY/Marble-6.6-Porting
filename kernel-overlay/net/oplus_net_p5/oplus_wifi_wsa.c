@@ -5,7 +5,10 @@
  * "oplus,wlan-wsa" DT node is absent on Marble.
  */
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/delay.h>
+#include <linux/uidgid.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -65,6 +68,12 @@ static int wsa_doit(struct sk_buff *skb, struct genl_info *info)
 	u32 cmd;
 	int ret;
 
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1001)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1010)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 	if (!info || !info->attrs[WSA_ATTR_ANT_IDX])
 		return -EINVAL;
 	cmd = nla_get_u32(info->attrs[WSA_ATTR_ANT_IDX]);
@@ -92,7 +101,7 @@ static const struct nla_policy wsa_cmd_policy[WSA_ATTR_MAX + 1] = {
 static const struct genl_ops wsa_ops[] = {
 	{
 		.cmd = WSA_CMD_SWITCH_ANT,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = wsa_doit,
 	},
 };

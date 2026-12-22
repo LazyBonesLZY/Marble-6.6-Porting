@@ -6,9 +6,11 @@
  * preserving Xiaomi thermal, LMH DCVSH, and MI DCVS protections unconditionally.
  */
 #include <linux/cpufreq.h>
+#include <linux/irq_work.h>
 #include <linux/marble_sa.h>
 #include <linux/module.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 #define CB_MAX_CLUSTERS		3
 #define CB_MAX_FREQS		48
@@ -121,13 +123,77 @@ static inline bool cb_should_bypass(const struct cb_cluster *c,
 	return false;
 }
 
+#define CB_DBG_RING_SIZE	16U
+
+struct cb_dbg_msg {
+	int cid;
+	unsigned int idx;
+	unsigned int freq;
+};
+
+static DEFINE_RAW_SPINLOCK(cb_dbg_lock);
+static struct cb_dbg_msg cb_dbg_ring[CB_DBG_RING_SIZE];
+static unsigned int cb_dbg_head;
+static unsigned int cb_dbg_tail;
+
+static void cb_dbg_work_fn(struct work_struct *work)
+{
+	struct cb_dbg_msg msg;
+	unsigned long flags;
+
+	for (;;) {
+		raw_spin_lock_irqsave(&cb_dbg_lock, flags);
+		if (cb_dbg_tail == cb_dbg_head) {
+			raw_spin_unlock_irqrestore(&cb_dbg_lock, flags);
+			break;
+		}
+		msg = cb_dbg_ring[cb_dbg_tail % CB_DBG_RING_SIZE];
+		cb_dbg_tail++;
+		raw_spin_unlock_irqrestore(&cb_dbg_lock, flags);
+
+		pr_info_ratelimited("cpufreq_bouncing: c%d cap idx=%u (%u kHz)\n",
+				    msg.cid, msg.idx, msg.freq);
+	}
+}
+
+static DECLARE_WORK(cb_dbg_work, cb_dbg_work_fn);
+
+static void cb_dbg_irq_fn(struct irq_work *work)
+{
+	schedule_work(&cb_dbg_work);
+}
+
+static DEFINE_IRQ_WORK(cb_dbg_irq_work, cb_dbg_irq_fn);
+
+static void cb_defer_debug_log(int cid, unsigned int idx, unsigned int freq)
+{
+	unsigned long flags;
+	bool kick = false;
+
+	raw_spin_lock_irqsave(&cb_dbg_lock, flags);
+	if (cb_dbg_head - cb_dbg_tail < CB_DBG_RING_SIZE) {
+		cb_dbg_ring[cb_dbg_head % CB_DBG_RING_SIZE] = (struct cb_dbg_msg){
+			.cid = cid,
+			.idx = idx,
+			.freq = freq,
+		};
+		cb_dbg_head++;
+		kick = true;
+	}
+	raw_spin_unlock_irqrestore(&cb_dbg_lock, flags);
+
+	if (kick)
+		irq_work_queue(&cb_dbg_irq_work);
+}
+
 static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
 {
 	struct cb_cluster *c;
 	unsigned long flags;
 	u64 delta;
 	int cid;
-	unsigned int idx, top_idx;
+	unsigned int idx, top_idx, log_idx = 0, log_freq = 0;
+	bool log_cap = false;
 
 	if (!READ_ONCE(cb_global_enable) || !policy)
 		return;
@@ -184,9 +250,11 @@ static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
 			c->limit_since = now;
 			if (next_idx != c->limit_idx) {
 				c->limit_idx = next_idx;
-				if (READ_ONCE(cb_debug))
-					pr_info_ratelimited("cpufreq_bouncing: c%d cap idx=%u (%u kHz)\n",
-							    cid, c->limit_idx, c->freqs[c->limit_idx]);
+				if (READ_ONCE(cb_debug)) {
+					log_cap = true;
+					log_idx = c->limit_idx;
+					log_freq = c->freqs[c->limit_idx];
+				}
 			}
 		}
 	} else if (c->limit_idx < top_idx) {
@@ -199,6 +267,8 @@ static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
 	}
 out:
 	raw_spin_unlock_irqrestore(&c->lock, flags);
+	if (unlikely(log_cap))
+		cb_defer_debug_log(cid, log_idx, log_freq);
 }
 
 static unsigned int marble_cb_cap(struct cpufreq_policy *policy, unsigned int freq)
@@ -407,6 +477,8 @@ static int __init marble_cb_init(void)
 static void __exit marble_cb_exit(void)
 {
 	walt_unregister_cb_ops(&marble_cb_walt_ops);
+	irq_work_sync(&cb_dbg_irq_work);
+	cancel_work_sync(&cb_dbg_work);
 }
 
 module_init(marble_cb_init);

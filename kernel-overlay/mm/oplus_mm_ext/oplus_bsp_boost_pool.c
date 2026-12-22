@@ -227,6 +227,14 @@ static struct page *bp_pool_pop_page(struct bp_page_pool *pool)
 	return page;
 }
 
+static inline bool bp_page_poolable(struct page *page)
+{
+	return page && !PageHighMem(page) &&
+	       !unlikely(PageHWPoison(page) || PageReserved(page)) &&
+	       zone_idx(page_zone(page)) == ZONE_NORMAL &&
+	       !is_migrate_cma_page(page);
+}
+
 static int bp_refill_one(struct bp_page_pool *pool)
 {
 	struct page *page;
@@ -234,6 +242,10 @@ static int bp_refill_one(struct bp_page_pool *pool)
 	page = alloc_pages(pool->gfp_mask, pool->order);
 	if (!page)
 		return -ENOMEM;
+	if (!bp_page_poolable(page)) {
+		__free_pages(page, pool->order);
+		return -ENOMEM;
+	}
 	bp_pool_add_page(pool, page);
 	return 0;
 }
@@ -579,8 +591,7 @@ static bool bp_qcom_free_page(struct page *page, unsigned int order)
 
 	if (!bp || !atomic_read(&bp_active) || !page)
 		return false;
-	if (PageHighMem(page) || page_count(page) != 1 ||
-	    zone_idx(page_zone(page)) != ZONE_NORMAL) {
+	if (!bp_page_poolable(page) || page_count(page) != 1) {
 		atomic64_inc(&dmabuf_recycle_skip);
 		return false;
 	}
@@ -616,8 +627,7 @@ static void vh_dmabuf_page_pool_free_bypass(void *unused, struct page *page,
 
 	if (*bypass || !bp || !atomic_read(&bp_active) || !page)
 		return;
-	if (PageHighMem(page) || page_count(page) != 1 ||
-	    zone_idx(page_zone(page)) != ZONE_NORMAL) {
+	if (!bp_page_poolable(page) || page_count(page) != 1) {
 		atomic64_inc(&dmabuf_recycle_skip);
 		return;
 	}

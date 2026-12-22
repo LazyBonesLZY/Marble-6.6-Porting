@@ -7,6 +7,9 @@
 #define pr_fmt(fmt) "theia_kevent: " fmt
 
 #include <linux/atomic.h>
+#include <linux/capability.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/skbuff.h>
@@ -50,6 +53,10 @@ static int theia_kevent_downlink(struct sk_buff *skb, struct genl_info *info)
 
 	if (!skb || !info)
 		return -EINVAL;
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 
 	for (i = THEIA_ATTR_TYPE_COMMON_STRING; i <= THEIA_ATTR_TYPE_MAX; i++) {
 		if (info->attrs[i]) {
@@ -93,7 +100,7 @@ static int theia_kevent_downlink(struct sk_buff *skb, struct genl_info *info)
 static const struct genl_ops theia_genl_ops[] = {
 	{
 		.cmd = THEIA_CMD_DOWNLINK,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = theia_kevent_downlink,
 	},
 };

@@ -7,8 +7,10 @@
  * HANS userspace owns policy. Never alter a binder result, a signal, a
  * packet verdict or a task's freezer state here.
  */
+#include <linux/capability.h>
 #include <linux/cgroup.h>
 #include <linux/cred.h>
+#include <linux/uidgid.h>
 #include <linux/freezer.h>
 #include <linux/hashtable.h>
 #include <linux/kfifo.h>
@@ -728,6 +730,10 @@ static int hans_receive(struct sk_buff *skb, struct genl_info *info)
 
 	if (!sk || !info->snd_portid || genl_info_net(info) != &init_net)
 		return -EPERM;
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 	if (!attr || (nla_len(attr) != offsetof(struct hans_message, persistent) &&
 		      nla_len(attr) != sizeof(req)))
 		return -EINVAL;
@@ -759,7 +765,7 @@ static const struct nla_policy hans_policy[] = {
 static const struct genl_ops hans_ops[] = {
 	{
 		.cmd = HANS_CMD_GENL,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = hans_receive,
 	},
 };

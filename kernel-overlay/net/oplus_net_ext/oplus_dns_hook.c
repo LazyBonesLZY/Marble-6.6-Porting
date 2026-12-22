@@ -4,6 +4,7 @@
  * resolution with strict bounds checking and safe skb checksum handling.
  */
 
+#include <asm/unaligned.h>
 #include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/ip.h>
@@ -183,27 +184,30 @@ static int parse_dns_queries(const u8 *qdata, u32 qbytes, u16 query_count,
 			first = false;
 		}
 		tmpurl[out] = '\0';
-		/* Skip QTYPE (2) and QCLASS (2). */
+		/* Validate QTYPE (2) and QCLASS (2): only synthesize A (1) / IN (1) answers. */
 		if (pos + 4 > qbytes) {
 			spin_unlock_bh(&s_dns_hook_lock);
 			return -EINVAL;
 		}
 
-		for (j = 0; j < MAX_DNS_HOOK_SIZE; j++) {
-			if (!s_hook_addrs[j].inuse)
-				continue;
-			if (!strcmp(tmpurl, s_hook_addrs[j].url)) {
-				matches[matched].offset =
-					(u16)(offset + sizeof(struct dnshdr_wire));
-				matches[matched].addr = s_hook_addrs[j].addr;
-				matched++;
-				if (!s_first_notify) {
-					s_first_notify = 1;
-					*should_notify = true;
-					strscpy(notify_url, tmpurl,
-						MAX_URL_LEN + 1);
+		if (get_unaligned_be16(qdata + pos) == 1 &&
+		    get_unaligned_be16(qdata + pos + 2) == 1) {
+			for (j = 0; j < MAX_DNS_HOOK_SIZE; j++) {
+				if (!s_hook_addrs[j].inuse)
+					continue;
+				if (!strcmp(tmpurl, s_hook_addrs[j].url)) {
+					matches[matched].offset =
+						(u16)(offset + sizeof(struct dnshdr_wire));
+					matches[matched].addr = s_hook_addrs[j].addr;
+					matched++;
+					if (!s_first_notify) {
+						s_first_notify = 1;
+						*should_notify = true;
+						strscpy(notify_url, tmpurl,
+							MAX_URL_LEN + 1);
+					}
+					break;
 				}
-				break;
 			}
 		}
 		offset = pos + 4;
@@ -472,18 +476,22 @@ static int dns_hook_process_output(struct sk_buff *skb,
 
 	nf_reset_ct(rsp);
 	nf_ct_attach(rsp, skb);
+	/*
+	 * Pass sk = NULL so SO_BINDTODEVICE / sk_bound_dev_if on netd's outbound
+	 * query socket never forces the spoofed local DNS reply out wlan0/rmnet.
+	 */
 	if (skb->protocol == htons(ETH_P_IP)) {
-		if (ip_route_me_harder(state->net, state->sk, rsp, RTN_UNSPEC)) {
+		if (ip_route_me_harder(state->net, NULL, rsp, RTN_UNSPEC)) {
 			kfree_skb(rsp);
 			return -1;
 		}
-		ip_local_out(state->net, state->sk, rsp);
+		ip_local_out(state->net, NULL, rsp);
 	} else {
-		if (ip6_route_me_harder(state->net, state->sk, rsp)) {
+		if (ip6_route_me_harder(state->net, NULL, rsp)) {
 			kfree_skb(rsp);
 			return -1;
 		}
-		ip6_local_out(state->net, state->sk, rsp);
+		ip6_local_out(state->net, NULL, rsp);
 	}
 	return 0;
 }

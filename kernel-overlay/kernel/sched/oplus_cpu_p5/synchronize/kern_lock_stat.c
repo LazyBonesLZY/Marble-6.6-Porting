@@ -27,6 +27,8 @@
 
 #include <linux/atomic.h>
 #include <linux/hash.h>
+#include <linux/irq_work.h>
+#include <linux/workqueue.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/marble_sa.h>
@@ -311,6 +313,71 @@ static int lk_exceed_level(int grp_idx, int type, u64 time_ns)
 	return -1;
 }
 
+#define LK_DBG_RING_SIZE	64U
+
+struct lk_dbg_msg {
+	u8 grp_idx;
+	u8 type;
+	u64 time_ns;
+};
+
+static DEFINE_RAW_SPINLOCK(lk_dbg_lock);
+static struct lk_dbg_msg lk_dbg_ring[LK_DBG_RING_SIZE];
+static unsigned int lk_dbg_head;
+static unsigned int lk_dbg_tail;
+
+static void lk_dbg_work_fn(struct work_struct *work)
+{
+	struct lk_dbg_msg msg;
+	unsigned long flags;
+
+	for (;;) {
+		raw_spin_lock_irqsave(&lk_dbg_lock, flags);
+		if (lk_dbg_tail == lk_dbg_head) {
+			raw_spin_unlock_irqrestore(&lk_dbg_lock, flags);
+			break;
+		}
+		msg = lk_dbg_ring[lk_dbg_tail % LK_DBG_RING_SIZE];
+		lk_dbg_tail++;
+		raw_spin_unlock_irqrestore(&lk_dbg_lock, flags);
+
+		if (msg.grp_idx < LK_GRP_TYPES && msg.type < LK_STAT_LOCK_TYPES)
+			pr_info_ratelimited("[oplus_locking] grp=%s lock=%s wait=%lluns\n",
+					    group_str[msg.grp_idx], lock_str[msg.type],
+					    msg.time_ns);
+	}
+}
+
+static DECLARE_WORK(lk_dbg_work, lk_dbg_work_fn);
+
+static void lk_dbg_irq_fn(struct irq_work *work)
+{
+	schedule_work(&lk_dbg_work);
+}
+
+static DEFINE_IRQ_WORK(lk_dbg_irq_work, lk_dbg_irq_fn);
+
+static void lk_defer_debug_log(int grp_idx, int type, u64 time_ns)
+{
+	unsigned long flags;
+	bool kick = false;
+
+	raw_spin_lock_irqsave(&lk_dbg_lock, flags);
+	if (lk_dbg_head - lk_dbg_tail < LK_DBG_RING_SIZE) {
+		lk_dbg_ring[lk_dbg_head % LK_DBG_RING_SIZE] = (struct lk_dbg_msg){
+			.grp_idx = (u8)grp_idx,
+			.type = (u8)type,
+			.time_ns = time_ns,
+		};
+		lk_dbg_head++;
+		kick = true;
+	}
+	raw_spin_unlock_irqrestore(&lk_dbg_lock, flags);
+
+	if (kick)
+		irq_work_queue(&lk_dbg_irq_work);
+}
+
 void handle_wait_stats(int type, u64 time_ns)
 {
 	struct lk_track_stat *ts;
@@ -333,9 +400,7 @@ void handle_wait_stats(int type, u64 time_ns)
 	atomic64_add((s64)time_ns, &ts->exp_total_time);
 
 	if (locking_opt_debug(LK_DEBUG_PRINTK) && lvl >= LK_HIGH_THRES)
-		pr_info_ratelimited("[oplus_locking] grp=%s lock=%s wait=%lluns\n",
-				    group_str[grp_idx], lock_str[type],
-				    time_ns);
+		lk_defer_debug_log(grp_idx, type, time_ns);
 
 	naddrs = stack_trace_save(addr, ARRAY_SIZE(addr), 2);
 	if (naddrs > 0) {
@@ -909,6 +974,9 @@ void kern_lstat_free(void)
 	struct lk_top_node *pool;
 	unsigned long flags;
 	unsigned int i;
+
+	irq_work_sync(&lk_dbg_irq_work);
+	cancel_work_sync(&lk_dbg_work);
 
 	raw_spin_lock_irqsave(&top_lock, flags);
 	pool = top_pool;

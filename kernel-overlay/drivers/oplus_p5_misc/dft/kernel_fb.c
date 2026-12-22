@@ -8,6 +8,8 @@
 
 #define pr_fmt(fmt) "oplus_kernel_fb: " fmt
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/errno.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
@@ -116,6 +118,11 @@ static int fb_keventupload_sendpid_cmd(struct sk_buff *skb,
 	unsigned long flags;
 	u32 pid;
 
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1007)) &&
+	    !capable(CAP_NET_ADMIN))
+		return -EPERM;
 	if (!info)
 		return -EINVAL;
 
@@ -147,12 +154,12 @@ static int fb_keventupload_sendpid_cmd(struct sk_buff *skb,
 static const struct genl_ops oplus_fb_kevent_upload_ops[] = {
 	{
 		.cmd = FB_GUARD_CMD_GENL_SENDPID,
-		.flags = GENL_ADMIN_PERM,
+		.flags = 0,
 		.doit = fb_keventupload_sendpid_cmd,
 	},
 };
 
-static struct genl_family oplus_fb_kevent_family __ro_after_init = {
+static struct genl_family oplus_fb_kevent_family = {
 	.id = 0,
 	.hdrsize = 0,
 	.name = OPLUS_FB_GUARD_PROTOCOL_NAME,
