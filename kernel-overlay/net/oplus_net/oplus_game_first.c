@@ -405,5 +405,6 @@ static void __exit oplus_game_first_exit(void)
 
 module_init(oplus_game_first_init);
 module_exit(oplus_game_first_exit);
+MODULE_SOFTDEP("pre: oplus_network_data_module");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("OPlus game_first game packet prioritization and thread tracker");

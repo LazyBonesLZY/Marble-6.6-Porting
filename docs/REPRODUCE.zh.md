@@ -68,7 +68,7 @@ modinfo -F depends "$SSG/smcinvoke_dlkm.ko"
 
 ## Marble M16T 面板物理 DPI
 
-OriginOS 7 Stage 89 沿用的 Qualcomm SDM 以 0.1 mm 为单位读取 `36_0d_0b` 面板的物理宽高。6.6 配套设备树的 `70 × 154` 使 SDM 报告 `3918.86 × 3958.44` DPI。把 Marble 板级节点改为原厂值 `695 × 1545` 后，Stage 89 实机的 DisplayManager 回到 `394.705 × 394.563` DPI。
+OriginOS 7 Stage 89 沿用的 Qualcomm SDM 以 0.1 mm 为单位读取 `36_02_0a` 与 `36_0d_0b` 面板的物理宽高。6.6 配套设备树的 `70 × 154` 使 SDM 报告 `3918.86 × 3958.44` DPI。把 Marble 板级节点改为原厂值 `695 × 1545` 后，Stage 89 实机的 DisplayManager 回到 `394.705 × 394.563` DPI。
 
 如果目标 ROM 使用同样的 SDM 尺寸约定，在 [锁定的设备树源码树](../config/upstream-lock.json)应用 [板级补丁](../patches/device-trees/marble-m16t-stock-sdm-physical-size.patch)。裸 GKI 和 Nova 各使用与目标底包配对的修正版 DTBO。使用标准毫米语义的 HAL 保留原设备树值。其他面板按实测核对尺寸。
 

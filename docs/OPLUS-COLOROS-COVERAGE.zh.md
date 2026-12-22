@@ -74,7 +74,7 @@
 把同一队列的冷却计时从线程预算记账中分开：普通 fair tick、唤醒和
 fair 选取也能发现冷却结束。冷却仍在进行时由普通 CFS 决定，无须
 WALT 否决；进入、结束都保留原 500/100 ms 时限和条件，不增加 RT/
-DL、cgroup、CPU 归属或频率控制。只接入当前 Rootless，Nova 不变。
+DL、cgroup、CPU 归属或频率控制。共享接入 Rootless 与归档 Nova 变体。
 [节流与原预算验证](../verification/marble-walt-mvp-cooldown.json)。
 
 #### sched_assist / Binder：同步调用借来的 UX 提示按事务归还
@@ -350,7 +350,7 @@ Rootless 使用 Binder 已有事务锁钉住原发送任务，只在已有可用
 开启 EROFS Zstd。此前 Marble 6.6 的 EROFS 不识别该原厂格式。
 Rootless 接入[原厂流式读取解码器](https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850/blob/4f5102fdbc811bcc0fd952daaa584db66d40c725/fs/erofs/decompressor_zstd.c)
 及其输入/输出页切换，通过原生 6.6 解压分派和生命周期读取算法 3。
-已有 LZ4 和其他分支保留，Nova 未改；不写入、转换或制作分区镜像。
+已有 LZ4 和其他分支保留（Rootless 与归档 Nova 共用该补丁）；不写入、转换或制作分区镜像。
 本项是格式支持，不代表目标 ColorOS 镜像已证实使用 Zstd 或有实测提速。
 见[主机读回与 ARM64 开关验证](../verification/marble-erofs-zstd.json)；
 未做整核构建、挂载或实机测试。

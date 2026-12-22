@@ -133,6 +133,7 @@ jobs:
           python3 verification/test-oplus-walt-pipeline-candidates.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-oplus-walt-rt-class-order.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-oplus-walt-sync-binder-ux.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-marble-btf-artifacts.py "$(dirname "$(command -v clang)")" "$(command -v pahole)"
 
       - name: Build Image and in-tree modules
         run: |

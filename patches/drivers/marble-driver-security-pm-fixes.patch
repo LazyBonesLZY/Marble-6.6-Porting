@@ -1,3 +1,25 @@
+diff --git a/nxp/opensource/driver/nfc/common.c b/nxp/opensource/driver/nfc/common.c
+index 6b351d3..0184c1e 100644
+--- a/nxp/opensource/driver/nfc/common.c
++++ b/nxp/opensource/driver/nfc/common.c
+@@ -323,7 +323,6 @@ static int nfc_gpio_info(struct nfc_dev *nfc_dev, unsigned long arg)
+ 	int value = 0;
+ 	int gpio_no = 0;
+ 	int i;
+-	int ret = 0;
+ 	struct platform_gpio *nfc_gpio = &nfc_dev->configs.gpio;
+ 
+ 	for (i = 0; i < sizeof(struct platform_gpio) / sizeof(unsigned int);
+@@ -334,8 +333,7 @@ static int nfc_gpio_info(struct nfc_dev *nfc_dev, unsigned long arg)
+ 			value = -2;
+ 		gpios_status |= (value & GPIO_STATUS_MASK_BITS)<<(GPIO_POS_SHIFT_VAL*i);
+ 	}
+-	ret = copy_to_user((uint32_t *) arg, &gpios_status, sizeof(value));
+-	if (ret < 0) {
++	if (copy_to_user((uint32_t __user *)arg, &gpios_status, sizeof(value))) {
+ 		pr_err("NxpDrv: %s : Unable to copy data from kernel space to user space", __func__);
+ 		return -EFAULT;
+ 	}
 diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
 index 2cbecba..c097af3 100755
 --- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
@@ -377,6 +399,81 @@ index e1abd54..ad25d4b 100644
  		pr_err("copy_from_user() from cmac_buf_ptr failed.\n");
  		return -EFAULT;
  	}
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c
+index 04933f8..7486789 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c
+@@ -1052,22 +1052,33 @@ static ssize_t goodix_sysfs_fwimage_store(struct file *file,
+ {
+ 	struct firmware **fw = &goodix_fw_update_ctrl.fw_data.fw_sysfs;
+ 
++	if (pos < 0 || pos > GOODIX_FW_MAX_SIEZE ||
++	    count > GOODIX_FW_MAX_SIEZE - pos)
++		return -EINVAL;
++
++	mutex_lock(&goodix_fw_update_ctrl.mutex);
++	if (!goodix_fw_update_ctrl.initialized) {
++		mutex_unlock(&goodix_fw_update_ctrl.mutex);
++		return -ENODEV;
++	}
+ 	if (*fw == NULL) {
+ 		*fw = kzalloc(sizeof(**fw), GFP_KERNEL);
+-		if (*fw == NULL)
++		if (*fw == NULL) {
++			mutex_unlock(&goodix_fw_update_ctrl.mutex);
+ 			return -ENOMEM;
++		}
+ 		(*fw)->data = vmalloc(GOODIX_FW_MAX_SIEZE);
+ 		if ((*fw)->data == NULL) {
+ 			kfree(*fw);
+ 			*fw = NULL;
++			mutex_unlock(&goodix_fw_update_ctrl.mutex);
+ 			return -ENOMEM;
+ 		}
+ 	}
+ 
+-	if (pos + count > GOODIX_FW_MAX_SIEZE)
+-		return -EFAULT;
+ 	memcpy((u8 *)&(*fw)->data[pos], buf, count);
+ 	(*fw)->size = pos + count;
++	mutex_unlock(&goodix_fw_update_ctrl.mutex);
+ 
+ 	return count;
+ }
+@@ -1112,7 +1123,7 @@ static ssize_t goodix_sysfs_result_show(
+ static struct kobj_attribute goodix_sysfs_update =
+ 	__ATTR(update_en, 0220, NULL, goodix_sysfs_update_en_store);
+ static struct kobj_attribute goodix_sysfs_result =
+-	__ATTR(result, 0664, goodix_sysfs_result_show, NULL);
++	__ATTR(result, 0444, goodix_sysfs_result_show, NULL);
+ 
+ static struct attribute *goodix_fwu_attrs[] = {
+ 	&goodix_sysfs_update.attr,
+@@ -1144,7 +1155,7 @@ static int goodix_fw_sysfs_init(struct goodix_ts_core *core_data,
+ 	}
+ 
+ 	fw_ctrl->attr_fwimage.attr.name = "fwimage";
+-	fw_ctrl->attr_fwimage.attr.mode = 0664;
++	fw_ctrl->attr_fwimage.attr.mode = 0200;
+ 	fw_ctrl->attr_fwimage.size = 0;
+ 	fw_ctrl->attr_fwimage.write = goodix_sysfs_fwimage_store;
+ 	ret = sysfs_create_bin_file(fw_ctrl->kobj, &fw_ctrl->attr_fwimage);
+@@ -1360,9 +1371,14 @@ void goodix_fw_update_uninit(void)
+ 	if (!goodix_fw_update_ctrl.initialized)
+ 		return;
+ 
+-	mutex_lock(&goodix_fw_update_ctrl.mutex);
+ 	goodix_fw_sysfs_remove();
++	mutex_lock(&goodix_fw_update_ctrl.mutex);
+ 	goodix_fw_update_ctrl.initialized = 0;
++	if (goodix_fw_update_ctrl.fw_data.fw_sysfs) {
++		vfree(goodix_fw_update_ctrl.fw_data.fw_sysfs->data);
++		kfree(goodix_fw_update_ctrl.fw_data.fw_sysfs);
++		goodix_fw_update_ctrl.fw_data.fw_sysfs = NULL;
++	}
+ 	mutex_unlock(&goodix_fw_update_ctrl.mutex);
+ 	mutex_destroy(&goodix_fw_update_ctrl.mutex);
+ }
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
 index c275075..f2b3b54 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
@@ -400,10 +497,177 @@ index c275075..f2b3b54 100644
  	}
  
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
-index 86eefba..0b343cf 100644
+index 86eefba..d6ed0ff 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
-@@ -1777,7 +1777,7 @@ static void goodix_ts_procfs_init(struct goodix_ts_core *core_data)
+@@ -1388,6 +1388,7 @@ exit:
+ }
+ 
+ /* reg read/write */
++static DEFINE_MUTEX(goodix_reg_rw_lock);
+ static u32 rw_addr;
+ static u32 rw_len;
+ static u8 rw_flag;
+@@ -1398,29 +1399,37 @@ static ssize_t goodix_ts_reg_rw_show(struct device *dev,
+ {
+ 	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
+ 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
++	ssize_t len;
+ 	int ret;
+ 
+-	if (!rw_addr || !rw_len) {
+-		ts_err("address(0x%x) and length(%d) can't be null",
++	mutex_lock(&goodix_reg_rw_lock);
++	if (!rw_addr || !rw_len || rw_len > PAGE_SIZE) {
++		ts_err("address(0x%x) and length(%d) invalid",
+ 			rw_addr, rw_len);
++		mutex_unlock(&goodix_reg_rw_lock);
+ 		return -EINVAL;
+ 	}
+ 
+ 	if (rw_flag != 1) {
+ 		ts_err("invalid rw flag %d, only support [1/2]", rw_flag);
++		mutex_unlock(&goodix_reg_rw_lock);
+ 		return -EINVAL;
+ 	}
+ 
+ 	ret = hw_ops->read(core_data, rw_addr, show_buf, rw_len);
+ 	if (ret < 0) {
+ 		ts_err("failed read addr(%x) length(%d)", rw_addr, rw_len);
+-		return snprintf(buf, PAGE_SIZE,
++		len = scnprintf(buf, PAGE_SIZE,
+ 			"failed read addr(%x), len(%d)\n",
+ 			rw_addr, rw_len);
++		mutex_unlock(&goodix_reg_rw_lock);
++		return len;
+ 	}
+ 
+-	return snprintf(buf, PAGE_SIZE, "0x%x,%d {%*ph}\n",
++	len = scnprintf(buf, PAGE_SIZE, "0x%x,%d {%*ph}\n",
+ 		rw_addr, rw_len, rw_len, show_buf);
++	mutex_unlock(&goodix_reg_rw_lock);
++	return len;
+ }
+ 
+ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
+@@ -1429,20 +1438,31 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
+ {
+ 	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
+ 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
++	char kbuf[256];
++	size_t copy_len;
+ 	char *pos = NULL;
+ 	char *token = NULL;
+ 	long result = 0;
+ 	int ret;
+ 	int i;
+ 
+-	if (!buf || !count) {
++	mutex_lock(&goodix_reg_rw_lock);
++	if (!buf || count < 3) {
+ 		ts_err("invalid parame");
+ 		goto err_out;
+ 	}
+ 
+-	if (buf[0] == 'r')
++	copy_len = min(count, sizeof(kbuf) - 1);
++	memcpy(kbuf, buf, copy_len);
++	kbuf[copy_len] = '\0';
++	if (kbuf[1] != ':') {
++		ts_err("missing ':' separator");
++		goto err_out;
++	}
++
++	if (kbuf[0] == 'r')
+ 		rw_flag = 1;
+-	else if (buf[0] == 'w')
++	else if (kbuf[0] == 'w')
+ 		rw_flag = 2;
+ 	else {
+ 		ts_err("string must start with 'r/w'");
+@@ -1450,14 +1470,13 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
+ 	}
+ 
+ 	/* get addr */
+-	pos = (char *)buf;
+-	pos += 2;
++	pos = kbuf + 2;
+ 	token = strsep(&pos, ":");
+ 	if (!token) {
+ 		ts_err("invalid address info");
+ 		goto err_out;
+ 	} else {
+-		if (kstrtol(token, 16, &result)) {
++		if (kstrtol(token, 16, &result) || result < 0) {
+ 			ts_err("failed get addr info");
+ 			goto err_out;
+ 		}
+@@ -1471,20 +1490,23 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
+ 		ts_err("invalid length info");
+ 		goto err_out;
+ 	} else {
+-		if (kstrtol(token, 0, &result)) {
++		if (kstrtol(token, 0, &result) || result <= 0) {
+ 			ts_err("failed get length info");
+ 			goto err_out;
+ 		}
+ 		rw_len = (u32)result;
+ 		ts_info("rw length info is %d", rw_len);
+-		if (rw_len > sizeof(store_buf)) {
+-			ts_err("data len > %lu", sizeof(store_buf));
++		if ((rw_flag == 2 && rw_len > sizeof(store_buf)) ||
++		    rw_len > PAGE_SIZE) {
++			ts_err("data len %u out of bounds", rw_len);
+ 			goto err_out;
+ 		}
+ 	}
+ 
+-	if (rw_flag == 1)
++	if (rw_flag == 1) {
++		mutex_unlock(&goodix_reg_rw_lock);
+ 		return count;
++	}
+ 
+ 	for (i = 0; i < rw_len; i++) {
+ 		token = strsep(&pos, ":");
+@@ -1509,13 +1531,15 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
+ 
+ 	ts_info("%s write to addr (%x) with data %*ph",
+ 		"success", rw_addr, rw_len, store_buf);
+-
++	mutex_unlock(&goodix_reg_rw_lock);
+ 	return count;
+ err_out:
+-	snprintf(show_buf, PAGE_SIZE, "%s\n",
++	rw_flag = 0;
++	rw_len = 0;
++	scnprintf(show_buf, PAGE_SIZE, "%s\n",
+ 		"invalid params, format{r/w:4100:length:[41:21:31]}");
++	mutex_unlock(&goodix_reg_rw_lock);
+ 	return -EINVAL;
+-
+ }
+ 
+ /* show irq infomation */
+@@ -1652,13 +1676,13 @@ static DEVICE_ATTR(send_cfg, 0220,
+ 		NULL, goodix_ts_send_cfg_store);
+ static DEVICE_ATTR(read_cfg, 0440,
+ 		read_cfg_show, NULL);
+-static DEVICE_ATTR(reg_rw, 0664,
++static DEVICE_ATTR(reg_rw, 0600,
+ 		goodix_ts_reg_rw_show, goodix_ts_reg_rw_store);
+-static DEVICE_ATTR(irq_info, 0664,
++static DEVICE_ATTR(irq_info, 0640,
+ 		goodix_ts_irq_info_show, goodix_ts_irq_info_store);
+-static DEVICE_ATTR(esd_info, 0664,
++static DEVICE_ATTR(esd_info, 0640,
+ 		goodix_ts_esd_info_show, goodix_ts_esd_info_store);
+-static DEVICE_ATTR(debug_log, 0664,
++static DEVICE_ATTR(debug_log, 0640,
+ 		goodix_ts_debug_log_show, goodix_ts_debug_log_store);
+ 
+ static struct attribute *sysfs_attrs[] = {
+@@ -1777,7 +1801,7 @@ static void goodix_ts_procfs_init(struct goodix_ts_core *core_data)
  	if (!proc_mkdir("goodix_ts", NULL))
  		return;
  	proc_entry = proc_create_data("goodix_ts/tp_capacitance_data",
@@ -412,7 +676,7 @@ index 86eefba..0b343cf 100644
  	if (!proc_entry)
  		ts_err("failed to create proc entry");
  }
-@@ -2596,7 +2596,7 @@ static void goodix_ts_esd_work(struct work_struct *work)
+@@ -2596,7 +2620,7 @@ static void goodix_ts_esd_work(struct work_struct *work)
  		usleep_range(5000, 5100);
  		ret = goodix_ts_power_on(cd);
  		mutex_lock(&cd->game.lock);
@@ -421,7 +685,7 @@ index 86eefba..0b343cf 100644
  			cd->game.paused = false;
  			if (!ret)
  				goodix_game_restore(cd);
-@@ -2741,6 +2741,7 @@ static int goodix_ts_suspend(struct goodix_ts_core *core_data)
+@@ -2741,6 +2765,7 @@ static int goodix_ts_suspend(struct goodix_ts_core *core_data)
  
  	ts_info("Suspend start");
  	mutex_lock(&core_data->game.lock);
@@ -429,7 +693,7 @@ index 86eefba..0b343cf 100644
  	core_data->game.paused = true;
  	mutex_unlock(&core_data->game.lock);
  	cancel_delayed_work_sync(&core_data->gesture_work);
-@@ -2887,6 +2888,7 @@ out:
+@@ -2887,6 +2912,7 @@ out:
  	}
  	/* Also reached from a gesture module's EVT_CANCEL_RESUME reset. */
  	mutex_lock(&core_data->game.lock);
@@ -517,3 +781,16 @@ index 0246add..67d7a79 100644
  		return -EINVAL;
  
  	scn = HIF_GET_SOFTC(hif_hdl);
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_sysfs_dcm.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_sysfs_dcm.c
+index 53fd611..994e5ff 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_sysfs_dcm.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_sysfs_dcm.c
+@@ -139,7 +139,7 @@ static ssize_t wlan_hdd_sysfs_dcm_show(struct device *dev,
+ 	return err_size;
+ }
+ 
+-static DEVICE_ATTR(dcm, 0664, wlan_hdd_sysfs_dcm_show,
++static DEVICE_ATTR(dcm, 0644, wlan_hdd_sysfs_dcm_show,
+ 		   wlan_hdd_sysfs_dcm_store);
+ 
+ int hdd_sysfs_dcm_create(struct hdd_adapter *adapter)

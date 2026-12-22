@@ -1608,9 +1608,9 @@ static int proc_dma_buf_cache_stat_show(struct seq_file *s, void *v)
 		tot_size = dbuf_cache->total_pages << PAGE_SHIFT;
 		valid_size = dbuf_cache->remained_pages << PAGE_SHIFT;
 		read_size = dbuf_cache->read_pages << PAGE_SHIFT;
-		seq_printf(s, "dbuf_cache:%ld bin_path:%s pos:%lld(byte)-%lld(page) dma_buf:%lx\n",
+		seq_printf(s, "dbuf_cache:%ld bin_path:%s pos:%lld(byte)-%lld(page) dma_buf:%pK\n",
 				i++, dbuf_cache->bin_path, dbuf_cache->pos, dbuf_cache->pos >> PAGE_SHIFT,
-				(unsigned long)dbuf_cache->dbuf);
+				dbuf_cache->dbuf);
 		seq_printf(s, "  STATE -> disable_shrink:%d reclaimed:%ld\n",
 				dbuf_cache->flags & DBUF_CACHE_DISABLE_SHRINK ? 1 : 0, dbuf_cache->nr_reclaimed);
 		seq_printf(s, "  SIZE -> tot:[%ld page (%ld M) (%ld G)] valid:[%ld page (%ld M) (%ld G)] read:[%ld page (%ld M) (%ld G)]\n\n",

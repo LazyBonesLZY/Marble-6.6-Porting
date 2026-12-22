@@ -184,9 +184,19 @@ def create_early_archive(workspace, output, paths, verified, release, system_map
         [source_files[f"early/lib/modules/{n}"] for n in ordered_names],
         prefix="/lib/modules/",
     )
-    load_order = topological_load_order(ordered_names, meta["deps_map"], meta["soft_pre"])
+    early_soft_pre = {k: list(v) for k, v in meta["soft_pre"].items()}
+    for before, after in (
+        ("oplus-bsp-storage-io-metrics", "oplus-bsp-fmonitor"),
+        ("oplus-network-data-module", "oplus-game-first"),
+    ):
+        lst = early_soft_pre.setdefault(after, [])
+        if before not in lst:
+            lst.append(before)
+    load_order = topological_load_order(ordered_names, meta["deps_map"], early_soft_pre)
     idx = {name: i for i, name in enumerate(load_order)}
     for before, after in (
+        ("oplus_bsp_storage_io_metrics.ko", "oplus_bsp_fmonitor.ko"),
+        ("oplus_network_data_module.ko", "oplus_game_first.ko"),
         ("sched-walt.ko", "oplus_bsp_sched_assist.ko"),
         ("sched-walt.ko", "cpufreq_bouncing.ko"),
         ("oplus_bsp_sched_assist.ko", "oplus_bsp_frame_boost.ko"),

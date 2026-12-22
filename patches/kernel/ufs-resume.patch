@@ -1,5 +1,5 @@
 diff --git a/drivers/soc/qcom/ice.c b/drivers/soc/qcom/ice.c
-index f89124b0c..16bd70f60 100644
+index f89124b..16bd70f 100644
 --- a/drivers/soc/qcom/ice.c
 +++ b/drivers/soc/qcom/ice.c
 @@ -332,7 +332,13 @@ int qcom_ice_resume(struct qcom_ice *ice)
@@ -18,7 +18,7 @@ index f89124b0c..16bd70f60 100644
  EXPORT_SYMBOL_GPL(qcom_ice_resume);
  
 diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
-index b5dd41586..446271f86 100644
+index b5dd415..41116a6 100644
 --- a/drivers/ufs/host/ufs-qcom.c
 +++ b/drivers/ufs/host/ufs-qcom.c
 @@ -637,13 +637,8 @@ static inline int ufs_qcom_ice_resume(struct ufs_qcom_host *host)
@@ -241,12 +241,13 @@ index b5dd41586..446271f86 100644
  }
  
  static void ufs_qcom_override_pa_tx_hsg1_sync_len(struct ufs_hba *hba)
-@@ -2771,24 +2852,35 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
+@@ -2771,33 +2852,55 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
  	switch (status) {
  	case PRE_CHANGE:
  		if (on) {
 +			bool lanes_were_enabled = host->is_lane_clks_enabled;
 +			bool switched_h8_mux = false;
++			bool ref_clk_enabled = false;
 +
  			ufs_qcom_icc_update_bw(host);
 -			if (ufs_qcom_is_link_hibern8(hba)) {
@@ -279,10 +280,31 @@ index b5dd41586..446271f86 100644
 +					return err;
 +				}
 +				host->ref_clki->enabled = true;
++				ref_clk_enabled = true;
  			}
  
  			if (!host->core_unipro_clki->enabled) {
-@@ -2821,7 +2913,8 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
+ 				err = clk_prepare_enable(host->core_unipro_clki->clk);
+-				if (!err)
++				if (!err) {
+ 					host->core_unipro_clki->enabled = on;
+-				else
++				} else {
+ 					dev_err(hba->dev, "%s: Fail core-unipro-clk enabled, ret=%d\n",
+ 						__func__, err);
++					if (ref_clk_enabled) {
++						clk_disable_unprepare(host->ref_clki->clk);
++						host->ref_clki->enabled = false;
++					}
++					if (switched_h8_mux)
++						ufs_qcom_phy_set_src_clk_h8_enter(phy);
++					if (!lanes_were_enabled)
++						ufs_qcom_disable_lane_clks(host);
++				}
+ 			}
+ 		} else {
+ 			if (!ufs_qcom_is_link_active(hba)) {
+@@ -2821,7 +2924,8 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
  	case POST_CHANGE:
  		if (!on) {
  			if ((ufs_qcom_is_link_hibern8(hba)) || (ufs_qcom_is_link_off(hba))) {

@@ -108,7 +108,7 @@ index 6f65882..0df8d7f 100644
  	device_unregister(touch_dev);
  	class_destroy(touch_class);
 diff --git a/drivers/thermal/mi_thermal_interface.c b/drivers/thermal/mi_thermal_interface.c
-index 6a43ca8..dcbdd85 100644
+index 6a43ca8..ca00bad 100644
 --- a/drivers/thermal/mi_thermal_interface.c
 +++ b/drivers/thermal/mi_thermal_interface.c
 @@ -93,6 +93,7 @@ static char board_sensor_charge_temp[128];
@@ -366,6 +366,15 @@ index 6a43ca8..dcbdd85 100644
  
  static int usb_online_callback(struct notifier_block *nb, unsigned long val,
  			       void *data)
+@@ -909,7 +969,7 @@ find_sec_panel:
+ 	}
+ 	for (i = 0; i < count; i++) {
+ 		node = of_parse_phandle(np, "panel1", i);
+-		printk(KERN_ERR "%s: try to add of node panel1: %s\n", __func__,
++		printk(KERN_ERR "%s: try to add of node panel1: %pOF\n", __func__,
+ 		       node);
+ 		panel = of_drm_find_panel(node);
+ 		of_node_put(node);
 @@ -965,13 +1025,19 @@ static void create_thermal_message_node(void)
  			}
  		}
