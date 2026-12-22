@@ -18,6 +18,7 @@
 #include <linux/fs.h>
 #include <linux/mm.h>
 #include <linux/overflow.h>
+#include <asm/unaligned.h>
 #include <linux/sort.h>
 #include <linux/types.h>
 #include <linux/device.h>
@@ -181,15 +182,22 @@ static void io_info_buffer_compact(io_info_buffer *buf)
 	pre = &buf->r_buf[0];
 	for (i = 1; i < buf->cur; i++) {
 		if (buf->r_buf[i].inode == pre->inode) {
-			if ((pre->offset + pre->size) < buf->r_buf[i].offset) {
+			u64 pre_end, cur_end;
+
+			if (check_add_overflow(pre->offset, pre->size, &pre_end) ||
+			    check_add_overflow(buf->r_buf[i].offset, buf->r_buf[i].size, &cur_end)) {
 				pre = &buf->r_buf[i];
-			} else if ((pre->offset + pre->size) > buf->r_buf[i].offset) {
-				if ((pre->offset + pre->size) < (buf->r_buf[i].offset + buf->r_buf[i].size)) {
+				continue;
+			}
+			if (pre_end < buf->r_buf[i].offset) {
+				pre = &buf->r_buf[i];
+			} else if (pre_end > buf->r_buf[i].offset) {
+				if (pre_end < cur_end) {
 #ifdef CONFIG_OPLUS_MM_FRR_DEBUG
 					if (pre->orgin_size == 0)
 						pre->orgin_size = pre->size;
 #endif
-					pre->size = buf->r_buf[i].offset + buf->r_buf[i].size - pre->offset;
+					pre->size = cur_end - pre->offset;
 				}
 				buf->r_buf[i].valid = false;
 			} else {
@@ -197,7 +205,7 @@ static void io_info_buffer_compact(io_info_buffer *buf)
 				if (pre->orgin_size == 0)
 					pre->orgin_size = pre->size;
 #endif
-				pre->size += buf->r_buf[i].size;
+				pre->size = cur_end - pre->offset;
 				buf->r_buf[i].valid = false;
 			}
 		} else {
@@ -412,12 +420,9 @@ RETRY:
 
 static bool __write_to_format_buf(io_monitor *monitor, char *str, unsigned int len, u64 value)
 {
-	u64 *tmp;
-
 	if (str == NULL) {
 		if (sizeof(u64) + sizeof(u64) < monitor->format_buf_size - monitor->format_buf_cur) {
-			tmp = (u64 *)(monitor->format_buf + monitor->format_buf_cur);
-			*tmp = value;
+			put_unaligned(value, (u64 *)(monitor->format_buf + monitor->format_buf_cur));
 			monitor->format_buf_cur += sizeof(u64);
 			return true;
 		}
@@ -433,11 +438,9 @@ static bool __write_to_format_buf(io_monitor *monitor, char *str, unsigned int l
 
 static bool __write_magicnum_to_format_buf(io_monitor *monitor)
 {
-	u64 *tmp;
-
 	if (sizeof(u64) < monitor->format_buf_size - monitor->format_buf_cur) {
-		tmp = (u64 *)(monitor->format_buf + monitor->format_buf_cur);
-		*tmp = IO_INFO_FORMAT_MAGIC;
+		put_unaligned((u64)IO_INFO_FORMAT_MAGIC,
+			      (u64 *)(monitor->format_buf + monitor->format_buf_cur));
 		monitor->format_buf_cur += sizeof(u64);
 		return true;
 	}
@@ -446,13 +449,9 @@ static bool __write_magicnum_to_format_buf(io_monitor *monitor)
 
 static bool __write_range_to_format_buf(io_monitor *monitor, u64 offset, u64 size)
 {
-	u64 *tmp;
-
-	if (sizeof(u64) * 2 + sizeof(u64) < monitor->format_buf_size  - monitor->format_buf_cur) {
-		tmp = (u64 *)(monitor->format_buf + monitor->format_buf_cur);
-		*tmp = offset;
-		tmp++;
-		*tmp = size;
+	if (sizeof(u64) * 2 + sizeof(u64) < monitor->format_buf_size - monitor->format_buf_cur) {
+		put_unaligned(offset, (u64 *)(monitor->format_buf + monitor->format_buf_cur));
+		put_unaligned(size, (u64 *)(monitor->format_buf + monitor->format_buf_cur + sizeof(u64)));
 		monitor->format_buf_cur += sizeof(u64) * 2;
 		return true;
 	}

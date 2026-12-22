@@ -60,12 +60,13 @@ struct sa_inh_slot {
 static DEFINE_RAW_SPINLOCK(sa_inh_lock);
 static struct sa_inh_slot sa_inh_tbl[1U << SA_INH_BITS][SA_INH_WAYS];
 
-#define SA_PUT_PID_RING_SIZE	2048U
+#define SA_PUT_PID_RING_SIZE	4096U
 
 static DEFINE_RAW_SPINLOCK(sa_put_pid_lock);
 static struct pid *sa_put_pid_ring[SA_PUT_PID_RING_SIZE];
 static unsigned int sa_put_pid_head;
 static unsigned int sa_put_pid_tail;
+static atomic64_t sa_put_pid_drops = ATOMIC64_INIT(0);
 
 static void sa_put_pid_drain(void)
 {
@@ -131,6 +132,8 @@ static void sa_put_pid_safe(struct pid *pid)
 
 	if (likely(queued))
 		irq_work_queue(&sa_put_pid_irq_work);
+	else
+		atomic64_inc(&sa_put_pid_drops);
 }
 
 static inline void sa_inh_add_waiter(struct sa_inh_slot *slot,
