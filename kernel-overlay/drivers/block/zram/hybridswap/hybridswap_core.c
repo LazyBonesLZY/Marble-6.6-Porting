@@ -486,8 +486,12 @@ void hybridswap_untrack(struct zram *zram, u32 index)
 
 void hybridswap_unbind(struct zram *zram)
 {
+	struct zram *bound = rcu_access_pointer(g_hybs_zram);
 	unsigned long idx;
 	struct memcg_hybs *h;
+
+	if (zram && bound && bound != zram)
+		return;
 
 	rcu_read_lock();
 	xa_for_each(&hybs_xa, idx, h) {

@@ -255,7 +255,7 @@ new file mode 100644
 index 0000000..d3351a1
 --- /dev/null
 +++ b/fs/erofs/decompressor_zstd.c
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,240 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include <linux/zstd.h>
 +#include "compress.h"
@@ -424,7 +424,8 @@ index 0000000..d3351a1
 +	zstd_out_buffer out_buf = { NULL, 0, 0 };
 +	struct z_erofs_zstd *strm;
 +	zstd_dstream *stream;
-+	int zerr, err;
++	size_t zerr;
++	int err;
 +
 +	/* 1. get the exact compressed size */
 +	dctx.kin = kmap_local_page(*rq->in);
