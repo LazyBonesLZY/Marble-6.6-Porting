@@ -45,9 +45,8 @@ static void nl_dump_work_fn(struct work_struct *work)
 	unsigned int naddrs;
 	pid_t pid;
 
-	if (!atomic_read(&nl_dump_pending))
+	if (atomic_read_acquire(&nl_dump_pending) != 2)
 		return;
-	smp_rmb();
 	naddrs = min_t(unsigned int, READ_ONCE(nl_dump_naddrs), NL_HOOK_STACK_DEPTH);
 	memcpy(addrs, nl_dump_addrs, naddrs * sizeof(addrs[0]));
 	pid = READ_ONCE(nl_dump_pid);
@@ -96,7 +95,7 @@ static void ws_activate_probe(void *unused, const char *name, unsigned int state
 		nl_dump_comm[TASK_COMM_LEN - 1] = '\0';
 		nl_dump_naddrs = stack_trace_save(nl_dump_addrs,
 						  ARRAY_SIZE(nl_dump_addrs), 1);
-		smp_wmb();
+		atomic_set_release(&nl_dump_pending, 2);
 		irq_work_queue(&nl_dump_irq_work);
 	}
 }

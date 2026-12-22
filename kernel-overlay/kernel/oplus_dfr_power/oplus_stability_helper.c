@@ -152,13 +152,14 @@ static int send_to_frk(int event_type, size_t len, const int *data)
 	struct sk_buff *skb;
 	void *head;
 	int *msg;
-	size_t total_elems = len + MSG_START_IDX;
+	size_t total_elems;
 	size_t bytes;
 	u32 portid;
 	int ret;
 
-	if (!data || total_elems > FRK_MAX_DATA_SIZE)
+	if (!data || len > FRK_MAX_DATA_SIZE - MSG_START_IDX)
 		return -EINVAL;
+	total_elems = len + MSG_START_IDX;
 
 	mutex_lock(&frk_nl_lock);
 	portid = frk_client_portid;

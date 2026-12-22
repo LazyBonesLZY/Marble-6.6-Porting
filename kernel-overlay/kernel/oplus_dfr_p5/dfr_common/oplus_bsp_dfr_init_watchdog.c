@@ -100,6 +100,11 @@ static void wdg_work_fn(struct work_struct *work)
 		bool do_dump = (debug || st == TASK_UNINTERRUPTIBLE);
 
 		mutex_lock(&wdg_lock);
+		if (wdg_unloading || (!debug && (wdg_kicked || wdg_state != STATE_CHECKED))) {
+			mutex_unlock(&wdg_lock);
+			put_task_struct(init_t);
+			return;
+		}
 		cnt = ++wdg_block_count;
 		wdg_state = STATE_DISABLE;
 		mutex_unlock(&wdg_lock);
