@@ -125,7 +125,11 @@ def check_static_invariants() -> None:
 
     aod_p = (REPO / "patches/drivers/marble-oplus-touch-aod-gestures.patch").read_text()
     assert "marble-oplus-touch-aod-gestures.patch" in SOURCES_SH.read_text()
-    assert "input_report_key(cd->input_dev, KEY_GOTO, 1);" in aod_p
+    assert aod_p.count("input_report_key(cd->input_dev, KEY_GOTO, 1);") >= 2
+    assert "((eff & GESTURE_SINGLE_TAP) && oplus_st_en)" in aod_p
+    assert "pm_wakeup_event(cd->bus->dev, 500);" in aod_p
+    assert "goodix_record_oplus_gesture(cd, 1, gs_event.gesture_data);" in aod_p
+    assert "else if (xiaomi_touch_notify_double_tap())" in aod_p
     assert "res = hw_ops->gesture(core_data, 0);" in aod_p
     assert "-\tres = hw_ops->gesture(core_data, target_gesture_type);" in aod_p
     assert '"double_tap_enable_indep", 0660, &goodix_double_tap_indep_ops, true' in aod_p
