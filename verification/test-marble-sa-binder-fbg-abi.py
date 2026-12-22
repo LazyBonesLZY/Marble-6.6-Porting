@@ -303,7 +303,8 @@ def check_static_invariants() -> None:
     assert "if (idx > c->min_limit_idx)" in cb_c
     assert "if (idx >= c->min_limit_idx)" not in cb_c
     assert "MSA_SLIDE | MSA_ANIM_START | MSA_ANIM | MSA_INPUT | MSA_LAUNCHER_SI" in cb_c
-    assert "cap = max(c->freqs[c->limit_idx], policy->min);" in cb_c
+    assert "unsigned int min_khz = READ_ONCE(policy->min);" in cb_c
+    assert "cap = max(c->freqs[c->limit_idx], min_khz);" in cb_c
     # Prevent cold-launch 16 KiB readahead crushing when GiB of MemAvailable remain.
     assert "si_mem_available()" in reclaim_c
     assert "ra_live_high_wm()" in reclaim_c

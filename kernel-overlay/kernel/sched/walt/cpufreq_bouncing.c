@@ -112,13 +112,13 @@ static void marble_cb_stuff_init(struct cpufreq_policy *policy)
 }
 
 static inline bool cb_should_bypass(const struct cb_cluster *c,
-				    const struct cpufreq_policy *policy)
+				    unsigned int min_khz)
 {
 	if (atomic_read(&cb_free_ceiling) > 0 ||
 	    (READ_ONCE(marble_sa.scene) & CB_BYPASS_SCENES))
 		return true;
 	if (c->min_limit_idx > 0 && c->min_limit_idx < c->nr_freqs &&
-	    policy->min >= c->freqs[c->min_limit_idx])
+	    min_khz >= c->freqs[c->min_limit_idx])
 		return true;
 	return false;
 }
@@ -213,12 +213,12 @@ static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
 	}
 	delta = min_t(u64, now - c->last_ts, 200ULL * NSEC_PER_MSEC);
 	c->last_ts = now;
-	idx = cb_find_idx(c, policy->cur);
+	idx = cb_find_idx(c, READ_ONCE(policy->cur));
 	c->cur_idx = idx;
 	c->resident_ns[idx] += delta;
 	top_idx = c->nr_freqs - 1;
 
-	if (cb_should_bypass(c, policy)) {
+	if (cb_should_bypass(c, READ_ONCE(policy->min))) {
 		c->acc_ns = 0;
 		c->limit_idx = top_idx;
 		c->limit_since = now;
@@ -288,11 +288,15 @@ static unsigned int marble_cb_cap(struct cpufreq_policy *policy, unsigned int fr
 	if (!READ_ONCE(c->enable))
 		return freq;
 
-	raw_spin_lock_irqsave(&c->lock, flags);
-	if (c->bound && c->limit_idx < c->nr_freqs &&
-	    !cb_should_bypass(c, policy) && freq > c->freqs[c->limit_idx])
-		cap = max(c->freqs[c->limit_idx], policy->min);
-	raw_spin_unlock_irqrestore(&c->lock, flags);
+	{
+		unsigned int min_khz = READ_ONCE(policy->min);
+
+		raw_spin_lock_irqsave(&c->lock, flags);
+		if (c->bound && c->limit_idx < c->nr_freqs &&
+		    !cb_should_bypass(c, min_khz) && freq > c->freqs[c->limit_idx])
+			cap = max(c->freqs[c->limit_idx], min_khz);
+		raw_spin_unlock_irqrestore(&c->lock, flags);
+	}
 	return cap;
 }
 
