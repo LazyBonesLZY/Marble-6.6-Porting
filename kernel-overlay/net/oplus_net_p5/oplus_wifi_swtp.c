@@ -114,7 +114,7 @@ static irqreturn_t swtp_irq_handler(int irq, void *data)
 
 	spin_lock_irqsave(&swtp->lock, flags);
 	for (i = 0; i < SWTP_MAX_PINS; i++) {
-		if (swtp->irq[i] == irq)
+		if (READ_ONCE(swtp->irq[i]) == irq)
 			break;
 	}
 	if (i == SWTP_MAX_PINS) {

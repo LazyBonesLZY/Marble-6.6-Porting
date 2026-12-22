@@ -553,11 +553,14 @@ static void wonder_tx(struct ieee80211_hw *hw,
 	hdr = (struct ieee80211_hdr *)skb->data;
 	/* mac80211 probe request may use Broadcast BSSID; correct it here. */
 	if (wonder->iftype == NL80211_IFTYPE_ADHOC &&
-	    wonder->vif &&
 	    ieee80211_is_probe_req(hdr->frame_control)) {
-		struct ieee80211_bss_conf *bss_conf = &wonder->vif->bss_conf;
+		struct ieee80211_vif *vif = READ_ONCE(wonder->vif);
 
-		memcpy(hdr->addr3, bss_conf->bssid, ETH_ALEN);
+		if (vif) {
+			struct ieee80211_bss_conf *bss_conf = &vif->bss_conf;
+
+			memcpy(hdr->addr3, bss_conf->bssid, ETH_ALEN);
+		}
 	}
 
 	/* Require headroom for radiotap and wonder_txd */
@@ -823,12 +826,11 @@ static void wonder_remove_interface(struct ieee80211_hw *hw,
 	if (wonder->vif == vif) {
 		struct net_device *old = xchg(&wonder->vdev, NULL);
 
-		if (old) {
-			synchronize_rcu();
-			dev_put(old);
-		}
-		wonder->vif = NULL;
+		WRITE_ONCE(wonder->vif, NULL);
 		wonder->iftype = NL80211_IFTYPE_MONITOR;
+		synchronize_rcu();
+		if (old)
+			dev_put(old);
 	}
 	wonder_info("Removed virtual interface.\n");
 }
