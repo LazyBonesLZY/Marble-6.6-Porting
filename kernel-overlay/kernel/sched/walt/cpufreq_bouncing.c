@@ -94,7 +94,9 @@ static void marble_cb_stuff_init(struct cpufreq_policy *policy)
 	c->min_limit_idx = c->nr_freqs ?
 			   min_t(unsigned int, c->req_min_limit_idx, c->nr_freqs - 1) : 0U;
 	c->limit_idx = c->nr_freqs ? max(c->min_limit_idx, c->nr_freqs - 1) : 0U;
-	c->last_ts = ktime_get_ns();
+	/* Sync first update timestamp in walt_sched_clock() domain. */
+	c->last_ts = 0;
+	c->limit_since = 0;
 	c->bound = c->nr_freqs > 1;
 	memset(c->resident_ns, 0, sizeof(c->resident_ns));
 	raw_spin_unlock_irqrestore(&c->lock, flags);
@@ -185,10 +187,11 @@ static unsigned int marble_cb_cap(struct cpufreq_policy *policy, unsigned int fr
 
 static void marble_cb_ceiling_free(bool free)
 {
-	if (free)
-		atomic_inc(&cb_free_ceiling);
-	else
-		atomic_add_unless(&cb_free_ceiling, -1, 0);
+	/*
+	 * Idempotent state flag: do_input_boost() cancels pending
+	 * input_boost_rem before re-arming, so refcounting would latch > 0.
+	 */
+	atomic_set(&cb_free_ceiling, free ? 1 : 0);
 }
 
 static const struct marble_cb_ops marble_cb_walt_ops = {

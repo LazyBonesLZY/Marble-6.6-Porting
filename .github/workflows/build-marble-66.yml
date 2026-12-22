@@ -134,6 +134,15 @@ jobs:
           python3 verification/test-oplus-walt-pipeline-candidates.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-oplus-walt-rt-class-order.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-oplus-walt-sync-binder-ux.py "$RUNNER_TEMP/marble/src"
+          python3 verification/test-marble-oplus-madvise-pte-latency.py "$RUNNER_TEMP/marble/src/mm/madvise.c"
+          PRE_WT="$RUNNER_TEMP/marble/pre_base_wt"
+          git -C "$RUNNER_TEMP/marble/src" worktree add --quiet --detach "$PRE_WT" HEAD
+          python3 verification/test-marble-compaction-fast-min-pfn.py "$PRE_WT/mm/compaction.c" patches/kernel/marble-mm-validate-compaction-fast-min-target.patch
+          python3 verification/test-marble-f2fs-last-read-bio.py "$PRE_WT/fs/f2fs/data.c" "$RUNNER_TEMP/marble/src/fs/f2fs/data.c"
+          python3 verification/test-marble-fgio.py "$PRE_WT" "$RUNNER_TEMP/marble/src"
+          python3 verification/test-marble-oplus-psi-state-mask.py "$PRE_WT/kernel/sched/psi.c" "$RUNNER_TEMP/marble/src/kernel/sched/psi.c" "$RUNNER_TEMP/marble/src/include/linux/psi_types.h"
+          python3 verification/test-marble-vmstat-cas.py "$PRE_WT/mm/vmstat.c" "$RUNNER_TEMP/marble/src/mm/vmstat.c" "$RUNNER_TEMP/marble/src/include/asm-generic/percpu.h"
+          git -C "$RUNNER_TEMP/marble/src" worktree remove --force "$PRE_WT"
           python3 verification/test-marble-btf-artifacts.py "$(dirname "$(command -v clang)")" "$(command -v pahole)"
 
       - name: Build Image and in-tree modules

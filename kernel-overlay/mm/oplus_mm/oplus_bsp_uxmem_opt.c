@@ -26,7 +26,9 @@
 #include <linux/proc_fs.h>
 #include <linux/sched/rt.h>
 #include <linux/seq_file.h>
+#include <linux/shrinker.h>
 #include <linux/sizes.h>
+#include <linux/swap.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
@@ -75,8 +77,10 @@ static atomic_long_t ux_alloc_hits = ATOMIC_LONG_INIT(0);
 static atomic_long_t ux_alloc_fails = ATOMIC_LONG_INIT(0);
 static bool ux_pool_enabled;
 static bool ux_inited;
+static bool ux_shrinker_registered;
 static bool fillthread_enabled = true;
 static struct proc_dir_entry *ux_proc_entry;
+static atomic_long_t ux_shrink_freed = ATOMIC_LONG_INIT(0);
 
 static bool enable = true;
 module_param(enable, bool, 0644);
@@ -358,8 +362,10 @@ static void vh_free_unref_page_bypass(void *unused, struct page *page, int order
 	int idx;
 	long free_pages;
 
-	if (*bypass || !READ_ONCE(ux_pool_enabled) ||
+	if (*bypass || !READ_ONCE(ux_pool_enabled) || fill_in_backoff() ||
 	    migratetype < 0 || migratetype >= POOL_MT_SIZE)
+		return;
+	if (unlikely(PageHWPoison(page) || PageReserved(page)))
 		return;
 	idx = order_to_idx(order);
 	if (idx < 0)
@@ -438,6 +444,95 @@ static unsigned long ux_total_pool_pages(void)
 	return total;
 }
 
+static bool ux_mem_pressure_critical(void)
+{
+	return si_mem_available() <= (long)(SZ_256M >> PAGE_SHIFT);
+}
+
+static unsigned long ux_shrink_count(struct shrinker *s,
+				     struct shrink_control *sc)
+{
+	bool critical;
+	unsigned long reclaimable = 0;
+	int i, j;
+
+	if (!READ_ONCE(ux_pool_enabled))
+		return 0;
+	critical = ux_mem_pressure_critical();
+	for (i = 0; i < NUM_ORDERS; i++) {
+		if (!pools[i])
+			continue;
+		for (j = 0; j < POOL_MT_SIZE; j++) {
+			int cnt = READ_ONCE(pools[i]->count[j]);
+			int floor = critical ? 0 : READ_ONCE(pools[i]->low[j]);
+
+			if (cnt > floor)
+				reclaimable += (unsigned long)(cnt - floor) << pool_orders[i];
+		}
+	}
+	return reclaimable;
+}
+
+static unsigned long ux_shrink_scan(struct shrinker *s,
+				    struct shrink_control *sc)
+{
+	unsigned long to_scan = sc->nr_to_scan;
+	unsigned long freed = 0;
+	bool critical;
+	int i, j;
+
+	if (!READ_ONCE(ux_pool_enabled) || !to_scan)
+		return 0;
+	if (fill_tsk && current == fill_tsk)
+		return 0;
+
+	/* Pause background refill for 500ms so fillthread never fights direct/kswapd reclaim. */
+	WRITE_ONCE(fill_backoff_until, jiffies + msecs_to_jiffies(500));
+	critical = ux_mem_pressure_critical();
+
+	for (i = NUM_ORDERS - 1; i >= 0 && freed < to_scan; i--) {
+		struct ux_page_pool *pool = pools[i];
+		unsigned int step;
+
+		if (!pool)
+			continue;
+		step = 1U << pool->order;
+		for (j = 0; j < POOL_MT_SIZE && freed < to_scan; j++) {
+			int floor = critical ? 0 : READ_ONCE(pool->low[j]);
+
+			while (freed < to_scan && READ_ONCE(pool->count[j]) > floor) {
+				struct page *page = NULL;
+				unsigned long flags;
+
+				spin_lock_irqsave(&pool->lock, flags);
+				if (pool->count[j] > floor) {
+					page = list_first_entry_or_null(&pool->items[j],
+									struct page, lru);
+					if (page) {
+						pool->count[j]--;
+						list_del_init(&page->lru);
+					}
+				}
+				spin_unlock_irqrestore(&pool->lock, flags);
+
+				if (!page)
+					break;
+				__free_pages(page, pool->order);
+				freed += step;
+			}
+		}
+	}
+	if (freed)
+		atomic_long_add(freed, &ux_shrink_freed);
+	return freed;
+}
+
+static struct shrinker ux_pool_shrinker = {
+	.count_objects = ux_shrink_count,
+	.scan_objects = ux_shrink_scan,
+	.seeks = DEFAULT_SEEKS,
+};
+
 static void vh_si_meminfo_adjust(void *unused, unsigned long *totalram, unsigned long *freeram)
 {
 	if (freeram && totalram)
@@ -461,9 +556,10 @@ static int ux_proc_show(struct seq_file *m, void *unused)
 				   READ_ONCE(pools[i]->low[j]),
 				   READ_ONCE(pools[i]->high[j]),
 				   READ_ONCE(pools[i]->count[j]));
-	seq_printf(m, "hits:%ld fails:%ld fillthread:%s\n",
+	seq_printf(m, "hits:%ld fails:%ld shrunk:%ld fillthread:%s\n",
 		   atomic_long_read(&ux_alloc_hits),
 		   atomic_long_read(&ux_alloc_fails),
+		   atomic_long_read(&ux_shrink_freed),
 		   READ_ONCE(fillthread_enabled) ? "running" : "paused");
 	return 0;
 }
@@ -600,6 +696,10 @@ static int __init marble_uxmem_init(void)
 	ret = register_trace_android_vh_si_mem_available_adjust(vh_si_mem_available_adjust, NULL);
 	if (ret)
 		goto err_h7;
+	ret = register_shrinker(&ux_pool_shrinker, "oplus_uxmem_pool_shrinker");
+	if (ret)
+		goto err_h8;
+	ux_shrinker_registered = true;
 
 	if (oplus_mem_proc_dir) {
 		ux_proc_entry = proc_create("ux_page_pool", 0660, oplus_mem_proc_dir, &ux_proc_ops);
@@ -610,6 +710,8 @@ static int __init marble_uxmem_init(void)
 	wakeup_fillthread();
 	return 0;
 
+err_h8:
+	unregister_trace_android_vh_si_mem_available_adjust(vh_si_mem_available_adjust, NULL);
 err_h7:
 	unregister_trace_android_vh_si_meminfo_adjust(vh_si_meminfo_adjust, NULL);
 err_h6:
@@ -645,6 +747,10 @@ static void __exit marble_uxmem_exit(void)
 	proc_remove(ux_proc_entry);
 	ux_proc_entry = NULL;
 	WRITE_ONCE(ux_pool_enabled, false);
+	if (ux_shrinker_registered) {
+		unregister_shrinker(&ux_pool_shrinker);
+		ux_shrinker_registered = false;
+	}
 	unregister_trace_android_vh_si_mem_available_adjust(vh_si_mem_available_adjust, NULL);
 	unregister_trace_android_vh_si_meminfo_adjust(vh_si_meminfo_adjust, NULL);
 	unregister_trace_android_vh_unreserve_highatomic_bypass(vh_unreserve_highatomic_bypass, NULL);

@@ -396,6 +396,7 @@ void walt_unregister_stune_ops(const struct marble_stune_ops *ops);
 struct proc_dir_entry *marble_sa_binder_proc_dir(void);
 struct proc_dir_entry *oplus_uad_proc_dir(void);
 bool marble_sa_task_in_cpugrp(struct task_struct *p);
+bool afs_config_get_scene(int scene_type, int *anim_type, int *enhance_level);
 #else
 static inline bool marble_sa_task_ux(struct task_struct *p) { return false; }
 static inline int marble_sa_ux_prio(struct task_struct *p) { return -1; }

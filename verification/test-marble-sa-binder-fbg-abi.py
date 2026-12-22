@@ -230,6 +230,44 @@ def check_static_invariants() -> None:
     assert "pskb_may_pull(skb, nh_off + sizeof(struct iphdr))" in rb_c
     assert "pskb_may_pull(skb, nh_off + sizeof(struct iphdr))" in gf_c
 
+    # OptFix21 post-b1b5b73 selective stability & OPlus feature invariants
+    assert "bool afs_config_get_scene(int scene_type, int *anim_type, int *enhance_level);" in sa_h
+    assert "msa_put_reserved" in p1 and "msa_refresh_cpu_offline" in p1
+    assert "#define SA_INH_BITS\t8" in sal_c
+    saddl_c = (REPO / "kernel-overlay/kernel/sched/walt/sa_ddl.c").read_text()
+    assert "marble_walt_sa_refresh_deferred(p);" in saddl_c
+    hans_c = (REPO / "kernel-overlay/kernel/sched/walt/oplus_hans.c").read_text()
+    assert "IPPROTO_UDP" in hans_c and "ipv6_find_hdr(" in hans_c
+    assert "BOOST_CLIENT_COMPOSITION" in fbm and "CMD_ID_SF_COMPOSE_HINT" in fbm
+    assert "afs_config_get_scene(" in fbg_c
+    grt_c = (REPO / "kernel-overlay/kernel/sched/walt/game_rt_task.c").read_text()
+    assert "game_rt_try_promote_tid(" in grt_c and "marble_sa_set_pref_cluster(p, pref_cluster);" in grt_c
+
+    osv_h = (REPO / "kernel-overlay/include/linux/marble_mm_osvelte.h").read_text()
+    assert "marble_osvelte_register_scene_cb(" in osv_h
+    osv_c = (REPO / "kernel-overlay/mm/oplus_mm/oplus_bsp_mm_osvelte.c").read_text()
+    assert "marble_osvelte_notify_scene(" in osv_c
+    assert "if (hdr.private_data == MM_SCENE_CAMERA_PREOPEN)\n\t\t\treturn 0;" not in osv_c
+    bp_c = (REPO / "kernel-overlay/mm/oplus_mm_ext/oplus_bsp_boost_pool.c").read_text()
+    assert "bp_on_scene_change" in bp_c and "bp_mem_emergency()" in bp_c
+    uxm_c = (REPO / "kernel-overlay/mm/oplus_mm/oplus_bsp_uxmem_opt.c").read_text()
+    assert "oplus_uxmem_pool_shrinker" in uxm_c and "PageHWPoison(page)" in uxm_c
+    ar_c = (REPO / "kernel-overlay/mm/oplus_mm_ext/oplus_bsp_async_reclaim.c").read_text()
+    assert "ar_suspend_or_freezing()" in ar_c and "!(gfp_mask & __GFP_FS)" in ar_c
+    erofs_p = (REPO / "patches/kernel/marble-erofs-zstd-read.patch").read_text()
+    assert "pending_wksp" in erofs_p
+    p2_p = (REPO / "patches/kernel/marble-p2-mm-storage.patch").read_text()
+    assert "DEFINE_PER_CPU(struct io_mon_cpu, io_mon_pcpu);" in p2_p
+    assert "EXPORT_SYMBOL_GPL(marble_osvelte_notify_scene);" in p2_p
+    assert 'strncmp(trimmed, "high_frame_rate", 15)' in sec_p and "goodix_apply_report_rate(cd, high)" in sec_p
+    intree_p = (REPO / "patches/kernel/marble-intree-driver-hardening.patch").read_text()
+    assert "oplus_wired_lock" in intree_p and "glink state went down while waiting for rw_lock" in intree_p
+    gro_p = (REPO / "patches/kernel/marble-oplus-net-gro-linear-head.patch").read_text()
+    assert "NAPI_GRO_CB(skb)->frag0_len >= hlen" in gro_p
+    p1_patch = (REPO / "patches/kernel/marble-p1-walt-hooks.patch").read_text()
+    assert "cpufreq_cpu_get_raw(" in p1_patch and "!policy_is_inactive(pol)" in p1_patch
+    assert "cpufreq_cpu_get(" not in p1_patch
+
 
 def run_host_c_tests() -> None:
     sa_h = SA_H.read_text()

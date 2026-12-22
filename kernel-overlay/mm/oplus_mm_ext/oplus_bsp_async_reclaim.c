@@ -16,6 +16,8 @@
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/freezer.h>
+#include <linux/notifier.h>
+#include <linux/suspend.h>
 #include <linux/gfp.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
@@ -247,6 +249,13 @@ static void vh_adjust_nr_reclaimed(void *unused, struct folio *folio,
 	ar_clear_nolockdelay(folio);
 }
 
+static atomic_t ar_pm_suspending = ATOMIC_INIT(0);
+
+static inline bool ar_suspend_or_freezing(void)
+{
+	return unlikely(atomic_read(&ar_pm_suspending) != 0 || freezing(current));
+}
+
 static void vh_evict_folios_bypass(void *unused, struct folio *folio,
 				   bool *bypass)
 {
@@ -257,6 +266,7 @@ static void vh_evict_folios_bypass(void *unused, struct folio *folio,
 	if (!unlikely(ar_test_clear_skipped_lock(folio)))
 		return;
 	if (!atomic_read(&lruvecd_ready) || !READ_ONCE(enable_lruvecd) ||
+	    ar_suspend_or_freezing() ||
 	    READ_ONCE(lruvecd_queued_pages) >= SHRINK_LRUVECD_HIGH_PAGES)
 		return;
 
@@ -294,6 +304,7 @@ static void vh_handle_trylock_failed_folio(void *unused, struct list_head *folio
 		ar_clear_nolockdelay(folio);
 		if (unlikely(ar_test_clear_skipped_lock(folio))) {
 			if (READ_ONCE(enable_lruvecd) &&
+			    !ar_suspend_or_freezing() &&
 			    queued < SHRINK_LRUVECD_HIGH_PAGES) {
 				folio_clear_active(folio);
 				list_move(&folio->lru, &tmp_list);
@@ -377,6 +388,8 @@ static int kshrink_lruvecd_fn(void *unused)
 	set_freezable();
 
 	while (!kthread_should_stop()) {
+		if (unlikely(freezing(current) || atomic_read(&ar_pm_suspending)))
+			drain_lruvecd_queue();
 		wait_event_freezable(lruvecd_wait,
 				     kthread_should_stop() ||
 				     atomic_read(&lruvecd_runnable) != 0);
@@ -419,8 +432,9 @@ static void vh_shrink_slab_bypass(void *unused, gfp_t gfp_mask, int nid,
 		return;
 	if (is_slabd_task(current) || file_cache_is_low())
 		return;
-	/* Never defer urgent/OOM-adjacent passes or NULL memcg with MEMCG active. */
-	if (!memcg || priority <= 2 || !gfpflags_allow_blocking(gfp_mask))
+	/* Never defer urgent/OOM-adjacent passes, NOFS callers, suspend, or NULL memcg. */
+	if (!memcg || priority <= 2 || !(gfp_mask & __GFP_FS) ||
+	    !gfpflags_allow_blocking(gfp_mask) || ar_suspend_or_freezing())
 		return;
 	/* If slabd is busy or contended, fall back to synchronous slab reclaim. */
 	if (!mutex_trylock(&slabd_mutex))
@@ -451,6 +465,32 @@ static void vh_shrink_slab_bypass(void *unused, gfp_t gfp_mask, int nid,
 	wake_up_interruptible(&slabd_wait);
 	*bypass = true;
 }
+
+static bool ar_pm_nb_registered;
+
+static int ar_pm_notify(struct notifier_block *nb, unsigned long mode, void *unused)
+{
+	switch (mode) {
+	case PM_HIBERNATION_PREPARE:
+	case PM_SUSPEND_PREPARE:
+	case PM_RESTORE_PREPARE:
+		atomic_set(&ar_pm_suspending, 1);
+		drain_lruvecd_queue();
+		break;
+	case PM_POST_HIBERNATION:
+	case PM_POST_SUSPEND:
+	case PM_POST_RESTORE:
+		atomic_set(&ar_pm_suspending, 0);
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ar_pm_nb = {
+	.notifier_call = ar_pm_notify,
+};
 
 static void release_slabd_req(struct mem_cgroup *memcg, bool has_css_ref)
 {
@@ -639,6 +679,8 @@ static int __init oplus_async_reclaim_init(void)
 
 	atomic_set(&lruvecd_ready, 1);
 	atomic_set(&slabd_ready, 1);
+	if (!register_pm_notifier(&ar_pm_nb))
+		ar_pm_nb_registered = true;
 
 	status_entry = proc_create_single("kshrink_lruvecd_status", 0444, NULL,
 					  async_status_show);
@@ -687,6 +729,10 @@ static void __exit oplus_async_reclaim_exit(void)
 	status_entry = NULL;
 
 	atomic_set(&slabd_ready, 0);
+	if (ar_pm_nb_registered) {
+		unregister_pm_notifier(&ar_pm_nb);
+		ar_pm_nb_registered = false;
+	}
 	atomic_set(&lruvecd_ready, 0);
 
 	unregister_trace_android_vh_drain_all_pages_bypass(vh_drain_all_pages_bypass, NULL);

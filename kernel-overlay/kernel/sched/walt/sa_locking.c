@@ -37,7 +37,7 @@ struct rwsem_waiter {
 #define MARBLE_OWNER_FLAG_MASK		(0x7UL)
 
 /* Bounded lock->owner table so fastpath unlocks cannot leak UX inherit counts. */
-#define SA_INH_BITS	4
+#define SA_INH_BITS	8
 #define SA_INH_WAYS	4
 #define SA_INH_WAITERS	8
 
@@ -181,18 +181,11 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 		free_slot->lock = lock;
 		free_slot->owner_pid = owner_pid;
 		free_slot->owner_start = owner->start_time;
-		if (evict_pid) {
-			sa_inh_add_waiter(free_slot, current);
-			if (prio > free_slot->max_prio)
-				free_slot->max_prio = prio;
-			if (depth < free_slot->min_depth)
-				free_slot->min_depth = depth;
-		} else {
-			memset(free_slot->waiters, 0, sizeof(free_slot->waiters));
-			free_slot->waiters[0] = current;
-			free_slot->max_prio = prio;
-			free_slot->min_depth = depth;
-		}
+		/* Reset stale waiter & prio/depth state whenever owner changes or slot is fresh. */
+		memset(free_slot->waiters, 0, sizeof(free_slot->waiters));
+		free_slot->waiters[0] = current;
+		free_slot->max_prio = prio;
+		free_slot->min_depth = depth;
 		free_slot->type = (u8)type;
 		if (evict_pid) {
 			struct task_struct *old_owner = pid_task(evict_pid, PIDTYPE_PID);
@@ -510,8 +503,8 @@ err_m_wf:
 
 void sa_locking_exit(void)
 {
-	struct pid *to_put[(1U << SA_INH_BITS) * SA_INH_WAYS];
-	unsigned int n_put = 0, b, w;
+	struct pid *batch[32];
+	unsigned int n_put, b, w;
 	unsigned long flags;
 
 	unregister_trace_android_vh_alter_futex_plist_add(sa_alter_futex_plist_add, NULL);
@@ -528,16 +521,18 @@ void sa_locking_exit(void)
 	unregister_trace_android_vh_mutex_wait_start(sa_mutex_wait_start, NULL);
 	tracepoint_synchronize_unregister();
 
-	raw_spin_lock_irqsave(&sa_inh_lock, flags);
-	for (b = 0; b < (1U << SA_INH_BITS); b++) {
-		for (w = 0; w < SA_INH_WAYS; w++) {
-			if (sa_inh_tbl[b][w].used && sa_inh_tbl[b][w].owner_pid)
-				to_put[n_put++] = sa_inh_tbl[b][w].owner_pid;
+	for (b = 0; b < (1U << SA_INH_BITS); ) {
+		n_put = 0;
+		raw_spin_lock_irqsave(&sa_inh_lock, flags);
+		for (; b < (1U << SA_INH_BITS) && n_put <= ARRAY_SIZE(batch) - SA_INH_WAYS; b++) {
+			for (w = 0; w < SA_INH_WAYS; w++) {
+				if (sa_inh_tbl[b][w].used && sa_inh_tbl[b][w].owner_pid)
+					batch[n_put++] = sa_inh_tbl[b][w].owner_pid;
+				memset(&sa_inh_tbl[b][w], 0, sizeof(sa_inh_tbl[b][w]));
+			}
 		}
+		raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
+		while (n_put-- > 0)
+			put_pid(batch[n_put]);
 	}
-	memset(sa_inh_tbl, 0, sizeof(sa_inh_tbl));
-	raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
-
-	while (n_put-- > 0)
-		put_pid(to_put[n_put]);
 }

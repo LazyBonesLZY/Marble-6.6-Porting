@@ -288,7 +288,14 @@ void sa_ddl_exit(void)
 	walt_unregister_ddl_ops(&sa_ddl_ops);
 
 	rcu_read_lock();
-	for_each_process_thread(g, p)
-		WRITE_ONCE(marble_p1_ext(p)->ddl_ms, 0);
+	for_each_process_thread(g, p) {
+		struct marble_p1_task_ext *ext = marble_p1_ext(p);
+
+		if (READ_ONCE(ext->ddl_ms) ||
+		    (READ_ONCE(ext->ddl_active) & (MSA_DDL_QUEUED | MSA_DDL_EXPIRED))) {
+			WRITE_ONCE(ext->ddl_ms, 0);
+			marble_walt_sa_refresh_deferred(p);
+		}
+	}
 	rcu_read_unlock();
 }

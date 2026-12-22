@@ -125,7 +125,7 @@ index 98c847c..30c4f28 100644
  #define OPLUS_BLOCK_BINS		5
  
  struct oplus_block_bin {
-@@ -279,13 +293,114 @@ struct oplus_block_bin {
+@@ -279,13 +293,121 @@ struct oplus_block_bin {
  	u64 bytes;
  };
  
@@ -147,8 +147,9 @@ index 98c847c..30c4f28 100644
  
  static DEFINE_PER_CPU(struct oplus_block_cpu, block_samples);
  
-+/* ---------------- Opt-in /proc/oplus_io_monitor/ ---------------- */
-+#define IO_MON_SLOTS		64
++/* ---------------- Opt-in /proc/oplus_io_monitor/ (Per-CPU Lockless-Across-CPUs) ---------------- */
++#define IO_MON_CPU_SLOTS	32
++#define IO_MON_MERGE_SLOTS	256
 +
 +struct io_mon_entry {
 +	pid_t pid;
@@ -160,46 +161,51 @@ index 98c847c..30c4f28 100644
 +	u64 max_lat_ns;
 +};
 +
++struct io_mon_cpu {
++	raw_spinlock_t lock;
++	unsigned int count;
++	struct io_mon_entry table[IO_MON_CPU_SLOTS];
++} ____cacheline_aligned;
++
 +static atomic_t io_mon_enabled = ATOMIC_INIT(0);
 +static unsigned int io_mon_output_rows = 32;
-+static DEFINE_SPINLOCK(io_mon_lock);
-+static struct io_mon_entry io_mon_table[IO_MON_SLOTS];
-+static unsigned int io_mon_count;
++static DEFINE_PER_CPU(struct io_mon_cpu, io_mon_pcpu);
 +
 +static void io_mon_record_issue(enum oplus_block_dir dir, u32 bytes)
 +{
-+	pid_t pid;
++	struct io_mon_cpu *pcpu;
++	struct io_mon_entry *e = NULL;
 +	unsigned long flags;
 +	unsigned int i;
-+	struct io_mon_entry *e = NULL;
++	pid_t pid;
 +
 +	if (!in_task())
 +		return;
 +	pid = task_tgid_nr(current);
-+	spin_lock_irqsave(&io_mon_lock, flags);
-+	for (i = 0; i < io_mon_count; i++) {
-+		if (io_mon_table[i].pid == pid) {
-+			e = &io_mon_table[i];
++	pcpu = get_cpu_ptr(&io_mon_pcpu);
++	raw_spin_lock_irqsave(&pcpu->lock, flags);
++	for (i = 0; i < pcpu->count; i++) {
++		if (pcpu->table[i].pid == pid) {
++			e = &pcpu->table[i];
 +			break;
 +		}
 +	}
 +	if (!e) {
-+		if (io_mon_count < IO_MON_SLOTS) {
-+			e = &io_mon_table[io_mon_count++];
++		if (pcpu->count < IO_MON_CPU_SLOTS) {
++			e = &pcpu->table[pcpu->count++];
 +		} else {
-+			/* Evict lowest total bytes entry */
 +			unsigned int min_idx = 0;
-+			u64 min_bytes = io_mon_table[0].r_bytes + io_mon_table[0].w_bytes;
++			u64 min_bytes = pcpu->table[0].r_bytes + pcpu->table[0].w_bytes;
 +
-+			for (i = 1; i < IO_MON_SLOTS; i++) {
-+				u64 b = io_mon_table[i].r_bytes + io_mon_table[i].w_bytes;
++			for (i = 1; i < IO_MON_CPU_SLOTS; i++) {
++				u64 b = pcpu->table[i].r_bytes + pcpu->table[i].w_bytes;
 +
 +				if (b < min_bytes) {
 +					min_bytes = b;
 +					min_idx = i;
 +				}
 +			}
-+			e = &io_mon_table[min_idx];
++			e = &pcpu->table[min_idx];
 +		}
 +		memset(e, 0, sizeof(*e));
 +		e->pid = pid;
@@ -212,7 +218,8 @@ index 98c847c..30c4f28 100644
 +		e->w_cnt++;
 +		e->w_bytes += bytes;
 +	}
-+	spin_unlock_irqrestore(&io_mon_lock, flags);
++	raw_spin_unlock_irqrestore(&pcpu->lock, flags);
++	put_cpu_ptr(&io_mon_pcpu);
 +}
 +
 +static void oplus_block_issue(void *unused, struct request *rq)
@@ -240,7 +247,7 @@ index 98c847c..30c4f28 100644
  static unsigned int oplus_block_bin_index(u32 bytes)
  {
  	if (bytes >= SZ_512K)
-@@ -299,6 +414,15 @@ static unsigned int oplus_block_bin_index(u32 bytes)
+@@ -299,6 +421,15 @@ static unsigned int oplus_block_bin_index(u32 bytes)
  	return 0;
  }
  
@@ -256,7 +263,7 @@ index 98c847c..30c4f28 100644
  static void oplus_block_complete(void *unused, struct request *rq,
  				 blk_status_t status, unsigned int nr_bytes)
  {
-@@ -306,7 +430,9 @@ static void oplus_block_complete(void *unused, struct request *rq,
+@@ -306,7 +437,9 @@ static void oplus_block_complete(void *unused, struct request *rq,
  	struct oplus_block_bin *bin;
  	enum oplus_block_dir dir;
  	unsigned long flags;
@@ -266,7 +273,7 @@ index 98c847c..30c4f28 100644
  
  	if (status != BLK_STS_OK || !nr_bytes)
  		return;
-@@ -323,11 +449,32 @@ static void oplus_block_complete(void *unused, struct request *rq,
+@@ -323,11 +456,32 @@ static void oplus_block_complete(void *unused, struct request *rq,
  	}
  
  	size = blk_rq_bytes(rq);
@@ -299,7 +306,7 @@ index 98c847c..30c4f28 100644
  	raw_spin_unlock_irqrestore(&sample->lock, flags);
  	put_cpu_ptr(&block_samples);
  }
-@@ -336,64 +483,140 @@ enum oplus_block_report {
+@@ -336,64 +490,140 @@ enum oplus_block_report {
  	OPLUS_BLOCK_COUNT,
  	OPLUS_BLOCK_AVG_SIZE,
  	OPLUS_BLOCK_SIZE_DIST,
@@ -466,7 +473,7 @@ index 98c847c..30c4f28 100644
  	return 0;
  }
  
-@@ -408,6 +631,496 @@ static int oplus_block_add_files(struct proc_dir_entry *dir)
+@@ -408,6 +638,568 @@ static int oplus_block_add_files(struct proc_dir_entry *dir)
  	return 0;
  }
  
@@ -481,6 +488,7 @@ index 98c847c..30c4f28 100644
 +	u64 gc_start_ns;
 +	bool cp_active;
 +	u64 cp_start_ns;
++	u64 last_used_ns;
 +	u32 last_ipu;
 +};
 +
@@ -503,16 +511,28 @@ index 98c847c..30c4f28 100644
 +
 +static struct f2fs_sb_state *f2fs_slot_locked(dev_t dev)
 +{
-+	unsigned int i, free_idx = F2FS_SB_SLOTS;
++	unsigned int i, free_idx = F2FS_SB_SLOTS, lru_idx = F2FS_SB_SLOTS;
++	u64 now = ktime_get_ns(), oldest_ns = U64_MAX;
 +
 +	for (i = 0; i < F2FS_SB_SLOTS; i++) {
-+		if (f2fs_sb_states[i].dev == dev)
++		if (f2fs_sb_states[i].dev == dev) {
++			f2fs_sb_states[i].last_used_ns = now;
 +			return &f2fs_sb_states[i];
++		}
 +		if (!f2fs_sb_states[i].dev && free_idx == F2FS_SB_SLOTS)
 +			free_idx = i;
++		if (!f2fs_sb_states[i].gc_active && !f2fs_sb_states[i].cp_active &&
++		    f2fs_sb_states[i].last_used_ns < oldest_ns) {
++			oldest_ns = f2fs_sb_states[i].last_used_ns;
++			lru_idx = i;
++		}
 +	}
++	if (free_idx == F2FS_SB_SLOTS)
++		free_idx = lru_idx;
 +	if (free_idx < F2FS_SB_SLOTS) {
++		memset(&f2fs_sb_states[free_idx], 0, sizeof(f2fs_sb_states[free_idx]));
 +		f2fs_sb_states[free_idx].dev = dev;
++		f2fs_sb_states[free_idx].last_used_ns = now;
 +		return &f2fs_sb_states[free_idx];
 +	}
 +	return NULL;
@@ -843,9 +863,15 @@ index 98c847c..30c4f28 100644
 +		return -EINVAL;
 +	atomic_set(&io_mon_enabled, en ? 1 : 0);
 +	if (!en) {
-+		spin_lock_irqsave(&io_mon_lock, flags);
-+		io_mon_count = 0;
-+		spin_unlock_irqrestore(&io_mon_lock, flags);
++		int cpu;
++
++		for_each_possible_cpu(cpu) {
++			struct io_mon_cpu *pcpu = per_cpu_ptr(&io_mon_pcpu, cpu);
++
++			raw_spin_lock_irqsave(&pcpu->lock, flags);
++			pcpu->count = 0;
++			raw_spin_unlock_irqrestore(&pcpu->lock, flags);
++		}
 +	}
 +	return count;
 +}
@@ -911,18 +937,71 @@ index 98c847c..30c4f28 100644
 +
 +static int io_mon_stat_show(struct seq_file *m, void *unused)
 +{
-+	struct io_mon_entry *snap;
++	struct io_mon_entry *snap, *cpu_buf;
 +	unsigned long flags;
-+	unsigned int n, i, limit;
++	unsigned int n = 0, i, j, limit;
++	int cpu;
 +
-+	snap = kcalloc(IO_MON_SLOTS, sizeof(*snap), GFP_KERNEL);
++	snap = kcalloc(IO_MON_MERGE_SLOTS, sizeof(*snap), GFP_KERNEL);
 +	if (!snap)
 +		return -ENOMEM;
++	cpu_buf = kcalloc(IO_MON_CPU_SLOTS, sizeof(*cpu_buf), GFP_KERNEL);
++	if (!cpu_buf) {
++		kfree(snap);
++		return -ENOMEM;
++	}
 +
-+	spin_lock_irqsave(&io_mon_lock, flags);
-+	n = io_mon_count;
-+	memcpy(snap, io_mon_table, n * sizeof(*snap));
-+	spin_unlock_irqrestore(&io_mon_lock, flags);
++	for_each_possible_cpu(cpu) {
++		struct io_mon_cpu *pcpu = per_cpu_ptr(&io_mon_pcpu, cpu);
++		unsigned int cn;
++
++		raw_spin_lock_irqsave(&pcpu->lock, flags);
++		cn = min(pcpu->count, (unsigned int)IO_MON_CPU_SLOTS);
++		memcpy(cpu_buf, pcpu->table, cn * sizeof(*cpu_buf));
++		raw_spin_unlock_irqrestore(&pcpu->lock, flags);
++
++		for (i = 0; i < cn; i++) {
++			struct io_mon_entry *dst = NULL;
++
++			for (j = 0; j < n; j++) {
++				if (snap[j].pid == cpu_buf[i].pid) {
++					dst = &snap[j];
++					break;
++				}
++			}
++			if (!dst) {
++				if (n < IO_MON_MERGE_SLOTS) {
++					dst = &snap[n++];
++				} else {
++					unsigned int min_idx = 0;
++					u64 min_b = snap[0].r_bytes + snap[0].w_bytes;
++					u64 cur_b = cpu_buf[i].r_bytes + cpu_buf[i].w_bytes;
++
++					for (j = 1; j < IO_MON_MERGE_SLOTS; j++) {
++						u64 b = snap[j].r_bytes + snap[j].w_bytes;
++
++						if (b < min_b) {
++							min_b = b;
++							min_idx = j;
++						}
++					}
++					if (cur_b <= min_b)
++						continue;
++					dst = &snap[min_idx];
++				}
++				memset(dst, 0, sizeof(*dst));
++				dst->pid = cpu_buf[i].pid;
++				strscpy(dst->comm, cpu_buf[i].comm, sizeof(dst->comm));
++			}
++			dst->r_cnt += cpu_buf[i].r_cnt;
++			dst->r_bytes += cpu_buf[i].r_bytes;
++			dst->w_cnt += cpu_buf[i].w_cnt;
++			dst->w_bytes += cpu_buf[i].w_bytes;
++			if (cpu_buf[i].max_lat_ns > dst->max_lat_ns)
++				dst->max_lat_ns = cpu_buf[i].max_lat_ns;
++		}
++	}
++	kfree(cpu_buf);
 +
 +	sort(snap, n, sizeof(*snap), io_mon_cmp, NULL);
 +	limit = min(n, READ_ONCE(io_mon_output_rows));
@@ -963,7 +1042,9 @@ index 98c847c..30c4f28 100644
  static int __init oplus_ufs_init(void)
  {
  	struct proc_dir_entry *metrics, *forever;
-@@ -422,9 +1135,15 @@ static int __init oplus_ufs_init(void)
+@@ -422,9 +1214,17 @@ static int __init oplus_ufs_init(void)
++	for_each_possible_cpu(cpu)
++		raw_spin_lock_init(&per_cpu_ptr(&io_mon_pcpu, cpu)->lock);
  	ret = register_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
  	if (ret)
  		return ret;
@@ -980,7 +1061,7 @@ index 98c847c..30c4f28 100644
  
  	storage_dir = proc_mkdir("oplus_storage", NULL);
  	ret = -ENOMEM;
-@@ -438,13 +1157,22 @@ static int __init oplus_ufs_init(void)
+@@ -438,13 +1238,22 @@ static int __init oplus_ufs_init(void)
  		goto err_proc;
  	if (oplus_ufs_add_files(forever, forever_files, ARRAY_SIZE(forever_files)) ||
  	    oplus_ufs_add_files(metrics, window_files, ARRAY_SIZE(window_files)) ||
@@ -1004,7 +1085,7 @@ index 98c847c..30c4f28 100644
  err_ufs:
  	unregister_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
  	tracepoint_synchronize_unregister();
-@@ -453,13 +1181,18 @@ err_ufs:
+@@ -453,13 +1262,18 @@ err_ufs:
  
  static void __exit oplus_ufs_exit(void)
  {
@@ -1095,7 +1176,7 @@ index c234ddf..880d91b 100644
  #include <linux/sched/cputime.h>
  #include <linux/sched/signal.h>
  #include <linux/sched/task.h>
-@@ -432,6 +435,73 @@ static const struct proc_ops control_ops = {
+@@ -432,6 +435,141 @@ static const struct proc_ops control_ops = {
  	.proc_write = control_write,
  };
  
@@ -1166,10 +1247,78 @@ index c234ddf..880d91b 100644
 +}
 +EXPORT_SYMBOL_GPL(marble_osvelte_gpu_show);
 +
++#define MARBLE_OSVELTE_MAX_SCENE_CBS	8
++static DEFINE_MUTEX(osvelte_scene_cb_lock);
++static marble_osvelte_scene_cb_t osvelte_scene_cbs[MARBLE_OSVELTE_MAX_SCENE_CBS];
++
++int marble_osvelte_register_scene_cb(marble_osvelte_scene_cb_t cb)
++{
++	int i, free_slot = -1, ret = 0;
++
++	if (!cb)
++		return -EINVAL;
++	mutex_lock(&osvelte_scene_cb_lock);
++	for (i = 0; i < MARBLE_OSVELTE_MAX_SCENE_CBS; i++) {
++		marble_osvelte_scene_cb_t cur = READ_ONCE(osvelte_scene_cbs[i]);
++
++		if (cur == cb) {
++			ret = -EEXIST;
++			goto out;
++		}
++		if (!cur && free_slot < 0)
++			free_slot = i;
++	}
++	if (free_slot < 0)
++		ret = -ENOSPC;
++	else
++		smp_store_release(&osvelte_scene_cbs[free_slot], cb);
++out:
++	mutex_unlock(&osvelte_scene_cb_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(marble_osvelte_register_scene_cb);
++
++void marble_osvelte_unregister_scene_cb(marble_osvelte_scene_cb_t cb)
++{
++	int i;
++	bool found = false;
++
++	if (!cb)
++		return;
++	mutex_lock(&osvelte_scene_cb_lock);
++	for (i = 0; i < MARBLE_OSVELTE_MAX_SCENE_CBS; i++) {
++		if (READ_ONCE(osvelte_scene_cbs[i]) == cb) {
++			WRITE_ONCE(osvelte_scene_cbs[i], NULL);
++			found = true;
++		}
++	}
++	mutex_unlock(&osvelte_scene_cb_lock);
++	if (found)
++		synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(marble_osvelte_unregister_scene_cb);
++
++void marble_osvelte_notify_scene(enum oplus_mm_scene_bit scene, bool on)
++{
++	int i;
++
++	if (scene >= NR_MM_SCENE_BIT)
++		return;
++	rcu_read_lock();
++	for (i = 0; i < MARBLE_OSVELTE_MAX_SCENE_CBS; i++) {
++		marble_osvelte_scene_cb_t cb = smp_load_acquire(&osvelte_scene_cbs[i]);
++
++		if (cb)
++			cb(scene, on);
++	}
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL_GPL(marble_osvelte_notify_scene);
++
  static int __init oplus_reclaim_init(void)
  {
  	struct proc_dir_entry *dir = proc_mkdir("oplus_mem", NULL);
-@@ -447,6 +517,7 @@ static int __init oplus_reclaim_init(void)
+@@ -447,6 +585,7 @@ static int __init oplus_reclaim_init(void)
  			return -ENOMEM;
  		}
  	}

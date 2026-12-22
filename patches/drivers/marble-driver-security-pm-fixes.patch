@@ -621,10 +621,58 @@ index c275075..f2b3b54 100644
  	}
  
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
-index 86eefba..26761e0 100644
+index 86eefba3..c7812af5 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
-@@ -674,8 +674,6 @@ static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf
+@@ -536,6 +536,12 @@ static void goodix_game_restore(struct goodix_ts_core *cd)
+ 		if (ret)
+ 			ts_err("failed to restore palm mode: %d", ret);
+ 	}
++	if (READ_ONCE(cd->high_report_rate) &&
++	    cd->hw_ops && cd->hw_ops->switch_report_rate) {
++		ret = cd->hw_ops->switch_report_rate(cd, 1);
++		if (ret)
++			ts_err("failed to restore high report rate: %d", ret);
++	}
+ }
+ 
+ static ssize_t goodix_game_read(struct file *file, char __user *buf,
+@@ -573,6 +579,8 @@ static bool goodix_game_privileged(void)
+ 	return uid_eq(uid, GLOBAL_ROOT_UID) || uid_eq(uid, KUIDT_INIT(1000));
+ }
+ 
++static int goodix_apply_report_rate(struct goodix_ts_core *cd, int high);
++
+ static ssize_t goodix_game_write_value(struct file *file, const char __user *buf,
+ 				       size_t count, bool direction)
+ {
+@@ -593,8 +601,23 @@ static ssize_t goodix_game_write_value(struct file *file, const char __user *buf
+ 	trimmed = strim(text);
+ 	if (!*trimmed)
+ 		return -EINVAL;
+-	if (!direction && !strncmp(trimmed, "high_frame_rate", 15))
+-		return -EOPNOTSUPP;
++	if (!direction && !strncmp(trimmed, "high_frame_rate", 15)) {
++		const char *arg = skip_spaces(trimmed + 15);
++		int hfr_val, high;
++
++		if (*arg == ':' || *arg == '=' || *arg == ',')
++			arg = skip_spaces(arg + 1);
++		if (!*arg || kstrtoint(arg, 0, &hfr_val))
++			return -EINVAL;
++		if (hfr_val == 0 || hfr_val == 240)
++			high = 0;
++		else if (hfr_val == 1 || hfr_val == 480)
++			high = 1;
++		else
++			return -EINVAL;
++		ret = goodix_apply_report_rate(cd, high);
++		return ret ? ret : (ssize_t)count;
++	}
+ 	ret = kstrtoint(trimmed, direction ? 10 : 16, &value);
+ 	if (ret)
+ 		return ret;
+@@ -674,8 +697,6 @@ static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf
  
  	mutex_lock(&cd->game.lock);
  	cd->game.double_tap_enable = val;
@@ -633,7 +681,7 @@ index 86eefba..26761e0 100644
  	/* ColorOS semantics: 0=off, 1=DT, 2=nonui/pocket suppress, 3=DT+ST */
  	switch (val) {
  	case 0:
-@@ -697,6 +695,7 @@ static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf
+@@ -697,6 +718,7 @@ static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf
  		goodix_set_cur_value(cd, TOUCH_MODE_SINGLETAP_GESTURE, 1);
  		break;
  	}
@@ -641,18 +689,36 @@ index 86eefba..26761e0 100644
  	return count;
  }
  
-@@ -740,9 +739,8 @@ static ssize_t goodix_fp_write(struct file *file, const char __user *buf,
+@@ -738,12 +760,23 @@ static ssize_t goodix_fp_write(struct file *file, const char __user *buf,
+ 	if (kstrtoint(strim(text), 10, &val) || val < 0 || val > 2)
+ 		return -EINVAL;
  
- 	mutex_lock(&cd->game.lock);
- 	cd->game.fp_enable = val;
+-	mutex_lock(&cd->game.lock);
+-	cd->game.fp_enable = val;
 -	mutex_unlock(&cd->game.lock);
--
- 	goodix_set_cur_value(cd, TOUCH_MODE_FOD_PRESS_GESTURE, val ? 1 : 0);
-+	mutex_unlock(&cd->game.lock);
- 	return count;
++	{
++		int prev, ret;
+ 
+-	goodix_set_cur_value(cd, TOUCH_MODE_FOD_PRESS_GESTURE, val ? 1 : 0);
+-	return count;
++		mutex_lock(&cd->game.lock);
++		if (cd->init_stage < CORE_INIT_STAGE2 || !cd->gesture_wq ||
++		    cd->game.updating) {
++			mutex_unlock(&cd->game.lock);
++			return -EBUSY;
++		}
++		prev = cd->game.fp_enable;
++		cd->game.fp_enable = val;
++		ret = goodix_set_cur_value(cd, TOUCH_MODE_FOD_PRESS_GESTURE, val ? 1 : 0);
++		if (ret)
++			cd->game.fp_enable = prev;
++		mutex_unlock(&cd->game.lock);
++		return ret ? ret : (ssize_t)count;
++	}
  }
  
-@@ -1388,6 +1386,7 @@ exit:
+ static const struct proc_ops goodix_fp_ops = {
+@@ -1388,6 +1421,7 @@ exit:
  }
  
  /* reg read/write */
@@ -660,7 +726,7 @@ index 86eefba..26761e0 100644
  static u32 rw_addr;
  static u32 rw_len;
  static u8 rw_flag;
-@@ -1398,29 +1397,37 @@ static ssize_t goodix_ts_reg_rw_show(struct device *dev,
+@@ -1398,29 +1432,37 @@ static ssize_t goodix_ts_reg_rw_show(struct device *dev,
  {
  	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
  	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
@@ -702,7 +768,7 @@ index 86eefba..26761e0 100644
  }
  
  static ssize_t goodix_ts_reg_rw_store(struct device *dev,
-@@ -1429,20 +1436,31 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
+@@ -1429,20 +1471,31 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
  {
  	struct goodix_ts_core *core_data = dev_get_drvdata(dev);
  	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
@@ -737,7 +803,7 @@ index 86eefba..26761e0 100644
  		rw_flag = 2;
  	else {
  		ts_err("string must start with 'r/w'");
-@@ -1450,14 +1468,13 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
+@@ -1450,14 +1503,13 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
  	}
  
  	/* get addr */
@@ -754,7 +820,7 @@ index 86eefba..26761e0 100644
  			ts_err("failed get addr info");
  			goto err_out;
  		}
-@@ -1471,20 +1488,23 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
+@@ -1471,20 +1523,23 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
  		ts_err("invalid length info");
  		goto err_out;
  	} else {
@@ -782,7 +848,7 @@ index 86eefba..26761e0 100644
  
  	for (i = 0; i < rw_len; i++) {
  		token = strsep(&pos, ":");
-@@ -1509,13 +1529,15 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
+@@ -1509,13 +1564,15 @@ static ssize_t goodix_ts_reg_rw_store(struct device *dev,
  
  	ts_info("%s write to addr (%x) with data %*ph",
  		"success", rw_addr, rw_len, store_buf);
@@ -801,7 +867,7 @@ index 86eefba..26761e0 100644
  }
  
  /* show irq infomation */
-@@ -1652,13 +1674,13 @@ static DEVICE_ATTR(send_cfg, 0220,
+@@ -1652,13 +1709,13 @@ static DEVICE_ATTR(send_cfg, 0220,
  		NULL, goodix_ts_send_cfg_store);
  static DEVICE_ATTR(read_cfg, 0440,
  		read_cfg_show, NULL);
@@ -819,7 +885,7 @@ index 86eefba..26761e0 100644
  		goodix_ts_debug_log_show, goodix_ts_debug_log_store);
  
  static struct attribute *sysfs_attrs[] = {
-@@ -1777,7 +1799,7 @@ static void goodix_ts_procfs_init(struct goodix_ts_core *core_data)
+@@ -1777,7 +1834,7 @@ static void goodix_ts_procfs_init(struct goodix_ts_core *core_data)
  	if (!proc_mkdir("goodix_ts", NULL))
  		return;
  	proc_entry = proc_create_data("goodix_ts/tp_capacitance_data",
@@ -828,7 +894,7 @@ index 86eefba..26761e0 100644
  	if (!proc_entry)
  		ts_err("failed to create proc entry");
  }
-@@ -2596,7 +2618,7 @@ static void goodix_ts_esd_work(struct work_struct *work)
+@@ -2596,7 +2653,7 @@ static void goodix_ts_esd_work(struct work_struct *work)
  		usleep_range(5000, 5100);
  		ret = goodix_ts_power_on(cd);
  		mutex_lock(&cd->game.lock);
@@ -837,7 +903,7 @@ index 86eefba..26761e0 100644
  			cd->game.paused = false;
  			if (!ret)
  				goodix_game_restore(cd);
-@@ -2741,6 +2763,7 @@ static int goodix_ts_suspend(struct goodix_ts_core *core_data)
+@@ -2741,6 +2798,7 @@ static int goodix_ts_suspend(struct goodix_ts_core *core_data)
  
  	ts_info("Suspend start");
  	mutex_lock(&core_data->game.lock);
@@ -845,7 +911,7 @@ index 86eefba..26761e0 100644
  	core_data->game.paused = true;
  	mutex_unlock(&core_data->game.lock);
  	cancel_delayed_work_sync(&core_data->gesture_work);
-@@ -2887,6 +2910,7 @@ out:
+@@ -2887,6 +2945,7 @@ out:
  	}
  	/* Also reached from a gesture module's EVT_CANCEL_RESUME reset. */
  	mutex_lock(&core_data->game.lock);
@@ -853,6 +919,50 @@ index 86eefba..26761e0 100644
  	core_data->game.paused = false;
  	goodix_game_restore(core_data);
  	mutex_unlock(&core_data->game.lock);
+@@ -3137,16 +3196,22 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
+ 		break;
+ 	case NOTIFY_FWUPDATE_SUCCESS:
+ 	case NOTIFY_FWUPDATE_FAILED:
+-		ret = hw_ops->read_version(cd, &cd->fw_version);
+-		if (ret)
+-			ts_info("failed read fw version info[ignore]");
+-		hw_ops->irq_enable(cd, 1);
+-		mutex_lock(&cd->game.lock);
+-		if (ret)
+-			memset(&cd->tp_version, 0, sizeof(cd->tp_version));
+-		else
+-			cd->tp_version = cd->fw_version;
+-		cd->game.updating = false;
++		{
++			struct goodix_fw_version tmp_ver = {};
++
++			ret = hw_ops->read_version(cd, &tmp_ver);
++			if (ret)
++				ts_info("failed read fw version info[ignore]");
++			hw_ops->irq_enable(cd, 1);
++			mutex_lock(&cd->game.lock);
++			if (ret) {
++				memset(&cd->tp_version, 0, sizeof(cd->tp_version));
++			} else {
++				cd->fw_version = tmp_ver;
++				cd->tp_version = tmp_ver;
++			}
++			cd->game.updating = false;
++		}
+ 		if (action == NOTIFY_FWUPDATE_SUCCESS)
+ 			goodix_game_restore(cd);
+ 		mutex_unlock(&cd->game.lock);
+@@ -3356,8 +3421,10 @@ skip_to_stage2_init:
+ 		ts_err("stage2 init failed");
+ 		goto uninit_fw;
+ 	}
++	mutex_lock(&cd->game.lock);
+ 	cd->tp_version = cd->fw_version;
+ 	cd->init_stage = CORE_INIT_STAGE2;
++	mutex_unlock(&cd->game.lock);
+ 	if (cd->board_data.support_thp_fw) {
+ 		cd->hw_ops->set_coor_mode(cd);
+ 	}
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
 index aa13c80..ccbc8ba 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h

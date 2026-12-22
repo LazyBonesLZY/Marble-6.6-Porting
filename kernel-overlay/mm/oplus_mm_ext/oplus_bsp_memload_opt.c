@@ -79,6 +79,8 @@ static bool mglru_cool_unmap_enable = true;
 module_param(mglru_cool_unmap_enable, bool, 0644);
 static unsigned int mapcount_threshold = MAPCOUNT_PROTECT_THRESHOLD;
 module_param(mapcount_threshold, uint, 0644);
+static bool fg_level_protect_enable = true;
+module_param(fg_level_protect_enable, bool, 0644);
 
 /* ---------------- look_around state ---------------- */
 static atomic64_t lookaround_skip_rmap = ATOMIC64_INIT(0);
@@ -335,6 +337,18 @@ static void vh_page_should_be_protected(void *unused, struct folio *folio,
 
 	file = folio_is_file_lru(folio) ? 1 : 0;
 	thr = READ_ONCE(mapcount_threshold);
+	if (thr && READ_ONCE(fg_level_protect_enable)) {
+		/*
+		 * OPlus multi-tier priority scaling:
+		 *   priority >= 8 (light scan): protect shared .so/APEX at 75% threshold
+		 *   priority 5..7 (moderate):   protect at configured threshold
+		 *   priority 3..4 (heavy):      require 2x mapcount before keeping
+		 */
+		if (priority >= 8)
+			thr = max(4U, (thr * 3U) / 4U);
+		else if (priority <= 4)
+			thr = min(256U, thr * 2U);
+	}
 
 	if (thr && folio_mapcount(folio) >= (int)thr) {
 		if (!mapped_protected_full(file)) {

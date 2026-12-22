@@ -25,6 +25,7 @@
 #include <net/ipv6.h>
 #include <net/sock.h>
 #include <net/tcp.h>
+#include <net/udp.h>
 #include <uapi/linux/android/binder.h>
 #include <trace/hooks/binder.h>
 #include <trace/hooks/signal.h>
@@ -566,17 +567,22 @@ static unsigned int hans_input(void *unused, struct sk_buff *skb,
 			       const struct nf_hook_state *state)
 {
 	u32 portid = READ_ONCE(hans_portid);
-	struct tcphdr header, *th;
 	struct hans_watch *watch;
 	int offset = skb_network_offset(skb);
 	unsigned short frag_off = 0;
+	unsigned int l4_hdr_len;
+	bool has_payload = false;
 	struct sock *sk;
+	u8 proto;
 	uid_t uid;
 
 	if (!portid || !READ_ONCE(hans_nr_watches) || offset < 0)
 		return NF_ACCEPT;
 	sk = skb_to_full_sk(skb);
-	if (!sk || !sk_fullsock(sk) || sk->sk_protocol != IPPROTO_TCP)
+	if (!sk || !sk_fullsock(sk))
+		return NF_ACCEPT;
+	proto = READ_ONCE(sk->sk_protocol);
+	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
 		return NF_ACCEPT;
 	uid = __kuid_val(sock_i_uid(sk));
 	if (uid < HANS_APP_UID)
@@ -585,21 +591,46 @@ static unsigned int hans_input(void *unused, struct sk_buff *skb,
 		struct iphdr iph_buf, *ih;
 
 		ih = skb_header_pointer(skb, offset, sizeof(iph_buf), &iph_buf);
-		if (!ih || ih->ihl < 5 || ih->protocol != IPPROTO_TCP ||
+		if (!ih || ih->ihl < 5 || ih->protocol != proto ||
 		    ip_is_fragment(ih))
 			return NF_ACCEPT;
 		offset += ih->ihl * 4;
-	} else if (ipv6_find_hdr(skb, &offset, -1, &frag_off, NULL) != IPPROTO_TCP ||
-		   frag_off) {
-		return NF_ACCEPT;
+	} else {
+		int nexthdr = ipv6_find_hdr(skb, &offset, -1, &frag_off, NULL);
+
+		if (nexthdr != proto || frag_off)
+			return NF_ACCEPT;
 	}
-	th = skb_header_pointer(skb, offset, sizeof(header), &header);
-	if (!th || th->doff < 5 || offset + th->doff * 4 > skb->len)
-		return NF_ACCEPT;
+	if (proto == IPPROTO_TCP) {
+		struct tcphdr header, *th;
+
+		th = skb_header_pointer(skb, offset, sizeof(header), &header);
+		if (!th || th->doff < 5)
+			return NF_ACCEPT;
+		l4_hdr_len = (unsigned int)th->doff * 4U;
+		if (offset + l4_hdr_len > skb->len)
+			return NF_ACCEPT;
+		has_payload = (offset + l4_hdr_len < skb->len);
+	} else {
+		struct udphdr uh_buf, *uh;
+		unsigned int ulen;
+
+		uh = skb_header_pointer(skb, offset, sizeof(uh_buf), &uh_buf);
+		if (!uh)
+			return NF_ACCEPT;
+		l4_hdr_len = sizeof(struct udphdr);
+		ulen = ntohs(uh->len);
+		if (ulen < l4_hdr_len || offset + l4_hdr_len > skb->len)
+			return NF_ACCEPT;
+		has_payload = (ulen > l4_hdr_len && offset + l4_hdr_len < skb->len);
+		/* Ignore zero-length UDP probes when waking frozen apps. */
+		if (!has_payload)
+			return NF_ACCEPT;
+	}
 	spin_lock_bh(&hans_watch_lock);
 	watch = hans_lookup(uid);
 	if (watch && portid == READ_ONCE(hans_portid)) {
-		if (watch->persistent && offset + th->doff * 4 < skb->len)
+		if (watch->persistent && has_payload)
 			watch->last_payload = ktime_get_ns();
 		if (watch->armed) {
 			struct hans_message msg = hans_msg(PKG, uid, "PKG", -1);

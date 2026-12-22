@@ -182,7 +182,7 @@ diff --git a/kernel/sched/walt/input-boost.c b/kernel/sched/walt/input-boost.c
 index 516e170..9718d6e 100644
 --- a/kernel/sched/walt/input-boost.c
 +++ b/kernel/sched/walt/input-boost.c
-@@ -117,6 +117,17 @@ static void do_input_boost_rem(struct work_struct *work)
+@@ -117,12 +117,23 @@ static void do_input_boost_rem(struct work_struct *work)
  		i_sync_info->input_boost_min = 0;
  	}
  
@@ -200,6 +200,13 @@ index 516e170..9718d6e 100644
  	/* Update policies for all online CPUs */
  	update_policy_online();
  
+ 	if (sched_boost_active) {
+ 		ret = sched_set_boost(0);
+-		if (!ret)
++		if (ret)
+ 			pr_err("input-boost: sched boost disable failed\n");
+ 		sched_boost_active = false;
+ 	}
 @@ -146,6 +157,17 @@ static void do_input_boost(struct work_struct *work)
  		i_sync_info->input_boost_min = sysctl_input_boost_freq[cpu];
  	}
@@ -292,7 +299,7 @@ index ec19857..0591b2f 100644
 +			cb_ops = rcu_dereference(walt_cb_ops);
 +			if (cb_ops && cb_ops->cb_update) {
 +				pol = cpufreq_cpu_get_raw(cpumask_first(&cluster_online_cpus));
-+				if (pol)
++				if (pol && !policy_is_inactive(pol))
 +					cb_ops->cb_update(pol, walt_sched_clock());
 +			}
 +			rcu_read_unlock();
@@ -489,12 +496,13 @@ index cca867c..a17d7b8 100644
  	id = bndrtrans ? (u32)READ_ONCE(bndrtrans->debug_id) : 0;
  	scoped = walt_binder_sync_ux_begin(wts, id,
  			bndrtrans && bndrtrans->need_reply && !(bndrtrans->flags & TF_ONE_WAY),
-@@ -1393,13 +1432,20 @@ static void binder_restore_priority_hook(void *data,
+@@ -1393,13 +1432,21 @@ static void binder_restore_priority_hook(void *data,
   */
  int walt_get_mvp_task_prio(struct task_struct *p)
  {
 +#ifdef CONFIG_MARBLE_SA_CORE
-+	if (READ_ONCE(marble_p1_ext(p)->ddl_active) & MSA_DDL_EXPIRED)
++	if (READ_ONCE(marble_p1_ext(p)->ddl_ms) &&
++	    (READ_ONCE(marble_p1_ext(p)->ddl_active) & MSA_DDL_EXPIRED))
 +		return WALT_DDL_MVP;
 +#endif
  	if (walt_pipeline_low_latency_task(p))

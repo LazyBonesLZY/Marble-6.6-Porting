@@ -615,11 +615,23 @@ static int ofb_sf(struct ofb_ctrl_data *d, u64 now)
 			ofb_start(SF_FRAME_GROUP_ID, now);
 		return 0;
 	}
-	/*
-	 * Match donor frame_ioctl.c: non-execution SF telemetry stages
-	 * (BOOST_CLIENT_COMPOSITION, BOOST_RT_QBUF_END, BOOST_TD_APP_NOTIFY,
-	 * etc.) succeed as no-ops instead of failing SurfaceFlinger ioctls.
-	 */
+	if (d->stage == BOOST_CLIENT_COMPOSITION) {
+		int gpu_on = (d->capacity_need > 0 || d->m_rtg1.data > 0 ||
+			      d->m_rtg.frame_buffer_count > 0) ? 1 : 0;
+
+		fbg_freq_set_sf_gpu(gpu_on);
+		if (gpu_on && g->ui && !g->start)
+			ofb_start(SF_FRAME_GROUP_ID, now);
+		return 0;
+	}
+	if (d->stage == BOOST_RT_QBUF_END && g->ui && g->start) {
+		ofb_sample_group(SF_FRAME_GROUP_ID, false);
+		return 0;
+	}
+	if (d->stage == BOOST_TD_APP_NOTIFY && g->ui && !g->start) {
+		ofb_start(SF_FRAME_GROUP_ID, now);
+		return 0;
+	}
 	return 0;
 }
 
@@ -640,6 +652,12 @@ static int ofb_app(unsigned int cmd, struct ofb_ctrl_data *d, u64 now)
 	int id = ofb_caller();
 	int stage = cmd == CMD_ID_END_FRAME ? FRAME_BOOST_END : d->stage;
 
+	/* Match OPlus frame_ioctl.c: touch-driven app notify succeeds pre-enrollment. */
+	if (cmd == CMD_ID_BOOST_HIT && stage == BOOST_TD_APP_NOTIFY) {
+		if (id >= MULTI_FBG_ID && id < MAX_NUM_FBG_ID && !groups[id].start)
+			ofb_start(id, now);
+		return 0;
+	}
 	/* Only sys_ctrl can enroll a process. A delegated VSYNC or FPS update
 	 * from the system dispatcher may target an enrolled app; unenrolled
 	 * self-calls to CMD_ID_SET_FPS return 0 to match donor frame_ioctl.c.
@@ -724,6 +742,10 @@ static int ofb_app(unsigned int cmd, struct ofb_ctrl_data *d, u64 now)
 		g->step_at = g->half_at = 0;
 		g->step = stage;
 		g->rescue = false;
+		break;
+	case BOOST_RT_QBUF_END:
+		if (g->start)
+			ofb_sample_group(id, false);
 		break;
 	case BOOST_INPUT_TIMEOUT ... BOOST_COMMIT_TIMEOUT:
 	case BOOST_FRAME_TIMEOUT:
@@ -1371,12 +1393,15 @@ static long ofb_ioctl(enum fb_node node, unsigned int cmd, void __user *arg, boo
 	if (cmd == CMD_ID_IS_HWUI_RT || cmd == CMD_ID_SET_TASK_TAGGING) {
 		ret = 0;
 	} else if (cmd == CMD_ID_SF_COMPOSE_HINT) {
-		if (data.stage == GPU_BOOST_HINT_START)
+		if (data.stage == GPU_BOOST_HINT_START) {
 			ret = fbg_freq_set_sf_gpu(1);
-		else if (data.stage == GPU_BOOST_HINT_END)
+			if (groups[SF_FRAME_GROUP_ID].ui && !groups[SF_FRAME_GROUP_ID].start)
+				ofb_start(SF_FRAME_GROUP_ID, now);
+		} else if (data.stage == GPU_BOOST_HINT_END) {
 			ret = fbg_freq_set_sf_gpu(0);
-		else
+		} else {
 			ret = 0;
+		}
 	} else if (cmd == CMD_ID_SF_FRAME_MISSED) {
 		if (groups[SF_FRAME_GROUP_ID].ui) {
 			ofb_start(SF_FRAME_GROUP_ID, now);

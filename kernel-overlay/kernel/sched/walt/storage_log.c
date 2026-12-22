@@ -152,13 +152,15 @@ static int log_open(struct inode *inode, struct file *file)
 			return -ENOMEM;
 		}
 		spin_lock_irqsave(&sbuf_lock, flags);
-		used = min(used, sbuf_used);
-		head = sbuf_head;
-		first = min(used, STORAGE_LOG_BUF_SIZE - head);
-		memcpy(snap->data, sbuf_mem + head, first);
-		if (used > first)
-			memcpy(snap->data + first, sbuf_mem, used - first);
-		snap->len = used;
+		if (sbuf_mem && sbuf_used) {
+			used = min(used, sbuf_used);
+			head = sbuf_head;
+			first = min(used, STORAGE_LOG_BUF_SIZE - head);
+			memcpy(snap->data, sbuf_mem + head, first);
+			if (used > first)
+				memcpy(snap->data + first, sbuf_mem, used - first);
+			snap->len = used;
+		}
 		spin_unlock_irqrestore(&sbuf_lock, flags);
 	}
 	file->private_data = snap;

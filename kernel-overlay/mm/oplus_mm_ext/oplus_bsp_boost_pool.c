@@ -135,6 +135,9 @@ static atomic64_t dmabuf_alloc_inflight = ATOMIC64_INIT(0);
 static atomic64_t qcom_boost_alloc_hits = ATOMIC64_INIT(0);
 static atomic64_t qcom_boost_alloc_misses = ATOMIC64_INIT(0);
 static bool qcom_boost_ops_registered;
+static bool bp_scene_cb_registered;
+static atomic64_t bp_prefill_triggers = ATOMIC64_INIT(0);
+static atomic64_t bp_emergency_shrinks = ATOMIC64_INIT(0);
 
 static DEFINE_SPINLOCK(cma_cache_lock);
 static LIST_HEAD(cma_cache_list);
@@ -179,11 +182,18 @@ static long bp_total_pages(struct bp_state *bp)
 	return atomic64_read(&bp_pool_pages);
 }
 
+static bool bp_mem_emergency(void)
+{
+	/* Drop pool floor when MemAvailable falls below 128 MiB so shrinker prevents OOM. */
+	return si_mem_available() <= (long)BP_PAGES(SZ_128M);
+}
+
 static int bp_effective_wm(struct bp_state *bp)
 {
 	int cam = READ_ONCE(bp->camera_pages);
 
-	if (marble_osvelte_test_scene(MM_SCENE_CAMERA))
+	if (marble_osvelte_test_scene(MM_SCENE_CAMERA) ||
+	    marble_osvelte_test_scene(MM_SCENE_CAMERA_PREOPEN))
 		cam = max(cam, READ_ONCE(bp->camera_origin_pages));
 	else if (marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF))
 		return 0;
@@ -292,13 +302,43 @@ static unsigned long bp_shrink_cma_cache(unsigned long nr_to_scan)
 static void bp_wakeup_fill(struct bp_state *bp)
 {
 	if (!atomic_read(&bp_active) || READ_ONCE(bp->force_stop) ||
-	    READ_ONCE(bp->prefill))
+	    READ_ONCE(bp->prefill) || bp_mem_emergency())
 		return;
 	if (marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF) &&
-	    !marble_osvelte_test_scene(MM_SCENE_CAMERA))
+	    !marble_osvelte_test_scene(MM_SCENE_CAMERA) &&
+	    !marble_osvelte_test_scene(MM_SCENE_CAMERA_PREOPEN))
 		return;
 	atomic_set(&bp->wait_flag, 1);
 	wake_up_interruptible(&bp->waitq);
+}
+
+static void bp_wakeup_prefill(struct bp_state *bp)
+{
+	int target;
+
+	if (!bp || !atomic_read(&bp_active) || READ_ONCE(bp->force_stop) ||
+	    bp_mem_emergency())
+		return;
+	target = bp_effective_wm(bp);
+	if (bp_total_pages(bp) >= target)
+		return;
+	WRITE_ONCE(bp->high, max(READ_ONCE(bp->high), target));
+	WRITE_ONCE(bp->prefill, true);
+	atomic64_inc(&bp_prefill_triggers);
+	atomic_set(&bp->prefill_wait_flag, 1);
+	wake_up_interruptible(&bp->prefill_waitq);
+}
+
+static void bp_on_scene_change(enum oplus_mm_scene_bit scene, bool on)
+{
+	struct bp_state *bp = READ_ONCE(g_bp);
+
+	if (!bp || !atomic_read(&bp_active) || !on)
+		return;
+	if (scene == MM_SCENE_CAMERA_PREOPEN)
+		bp_wakeup_prefill(bp);
+	else if (scene == MM_SCENE_CAMERA)
+		bp_wakeup_fill(bp);
 }
 
 static bool bp_pin_little_cores(void)
@@ -371,6 +411,7 @@ static int bp_fill_fn(void *data)
 			while (!READ_ONCE(bp->force_stop) &&
 			       !kthread_should_stop() &&
 			       !freezing(current) &&
+			       !bp_mem_emergency() &&
 			       bp_total_pages(bp) < target) {
 				if (bp_refill_one(bp->pools[i]) < 0)
 					break;
@@ -408,6 +449,7 @@ static int bp_prefill_fn(void *data)
 			while (!READ_ONCE(bp->force_stop) &&
 			       !kthread_should_stop() &&
 			       !freezing(current) &&
+			       !bp_mem_emergency() &&
 			       bp_total_pages(bp) < READ_ONCE(bp->high)) {
 				if (time_after64(get_jiffies_64(), deadline))
 					break;
@@ -434,8 +476,12 @@ static unsigned long bp_shrink_count(struct shrinker *s,
 
 	if (!bp || !atomic_read(&bp_active))
 		return 0;
-	wm = bp_effective_wm(bp);
-	reserve = wm > 0 ? (wm + BP_LOWORDER_WMASK) : 0;
+	if (bp_mem_emergency()) {
+		reserve = 0;
+	} else {
+		wm = bp_effective_wm(bp);
+		reserve = wm > 0 ? (wm + BP_LOWORDER_WMASK) : 0;
+	}
 	surplus = bp_total_pages(bp) - reserve;
 	total = (surplus > 0 ? (unsigned long)surplus : 0);
 	if ((sc->gfp_mask & __GFP_FS) && gfpflags_allow_blocking(sc->gfp_mask))
@@ -466,8 +512,13 @@ static unsigned long bp_shrink_scan(struct shrinker *s,
 			return freed;
 	}
 
-	wm = bp_effective_wm(bp);
-	reserve = wm > 0 ? (wm + BP_LOWORDER_WMASK) : 0;
+	if (bp_mem_emergency()) {
+		reserve = 0;
+		atomic64_inc(&bp_emergency_shrinks);
+	} else {
+		wm = bp_effective_wm(bp);
+		reserve = wm > 0 ? (wm + BP_LOWORDER_WMASK) : 0;
+	}
 	surplus = bp_total_pages(bp) - reserve;
 	if (surplus <= 0)
 		return freed;
@@ -1186,8 +1237,13 @@ static int __init oplus_boost_pool_init(void)
 
 	if (!qcom_sys_heap_register_boost_ops(&bp_qcom_ops))
 		qcom_boost_ops_registered = true;
+	if (!marble_osvelte_register_scene_cb(bp_on_scene_change))
+		bp_scene_cb_registered = true;
 
-	bp_wakeup_fill(bp);
+	if (marble_osvelte_test_scene(MM_SCENE_CAMERA_PREOPEN))
+		bp_wakeup_prefill(bp);
+	else
+		bp_wakeup_fill(bp);
 	pr_info("initialized (sf=%uMiB cam=%uMiB cma_cache=%uMiB qcom_bridge=%d)\n",
 		sf_mb, camera_mb, cma_pool_max_mb, qcom_boost_ops_registered ? 1 : 0);
 	return 0;
@@ -1247,6 +1303,10 @@ static void __exit oplus_boost_pool_exit(void)
 	bp->root_dir = NULL;
 
 	atomic_set(&bp_active, 0);
+	if (bp_scene_cb_registered) {
+		marble_osvelte_unregister_scene_cb(bp_on_scene_change);
+		bp_scene_cb_registered = false;
+	}
 	if (qcom_boost_ops_registered) {
 		qcom_sys_heap_unregister_boost_ops(&bp_qcom_ops);
 		qcom_boost_ops_registered = false;

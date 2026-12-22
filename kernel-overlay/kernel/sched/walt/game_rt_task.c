@@ -201,6 +201,7 @@ void game_rt_task_clear_hints(void)
 		put_pid(id);
 		if (p) {
 			marble_sa_game_hint(p, 0, false);
+			marble_sa_set_pref_cluster(p, -1);
 			put_task_struct(p);
 		}
 	}
@@ -220,12 +221,39 @@ void game_rt_task_on_bind(pid_t game_tgid, pid_t render_tid)
 	raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
 }
 
+static void game_rt_try_promote_tid(pid_t tgid, pid_t tid, u64 until_ns,
+				    bool rescue, int pref_cluster)
+{
+	unsigned int j;
+	struct pid *id;
+	struct task_struct *p;
+
+	if (tid <= 0 || boosted_nr >= ARRAY_SIZE(boosted_tids))
+		return;
+	for (j = 0; j < boosted_nr; j++)
+		if (boosted_tids[j] == tid)
+			return;
+	id = find_get_pid(tid);
+	p = id ? get_pid_task(id, PIDTYPE_PID) : NULL;
+	put_pid(id);
+	if (!p)
+		return;
+	if (p->tgid == tgid && marble_sa_normal(p)) {
+		marble_sa_game_hint(p, until_ns, rescue);
+		if (pref_cluster >= 1)
+			marble_sa_set_pref_cluster(p, pref_cluster);
+		boosted_tids[boosted_nr++] = tid;
+	}
+	put_task_struct(p);
+}
+
 void game_rt_task_on_frame(u64 until_ns, bool rescue, bool boost)
 {
 	struct game_thread_stat *snap;
 	unsigned long flags;
-	unsigned int k, i, n = 0;
+	unsigned int k, heavy_quota, i, n = 0;
 	pid_t tgid = READ_ONCE(primary_tgid);
+	pid_t rtid = READ_ONCE(primary_render_tid);
 
 	if (!boost || !tgid) {
 		game_rt_task_clear_hints();
@@ -248,21 +276,22 @@ void game_rt_task_on_frame(u64 until_ns, bool rescue, bool boost)
 		kfree(snap);
 		return;
 	}
-	sort(snap, n, sizeof(snap[0]), cmp_by_exec, NULL);
-
 	game_rt_task_clear_hints();
-	for (i = 0; i < n && boosted_nr < k; i++) {
-		struct pid *id = find_get_pid(snap[i].tid);
-		struct task_struct *p = id ? get_pid_task(id, PIDTYPE_PID) : NULL;
+	/* 1. Anchor primary RenderThread on Prime/Gold first when late/rescue. */
+	if (rtid > 0)
+		game_rt_try_promote_tid(tgid, rtid, until_ns, rescue, rescue ? 2 : 1);
 
-		put_pid(id);
-		if (!p)
-			continue;
-		if (p->tgid == tgid && marble_sa_normal(p)) {
-			marble_sa_game_hint(p, until_ns, rescue);
-			boosted_tids[boosted_nr++] = snap[i].tid;
-		}
-		put_task_struct(p);
+	/* 2. Top exec_scale heavy render/RHI workers -> Gold cluster (1). */
+	sort(snap, n, sizeof(snap[0]), cmp_by_exec, NULL);
+	heavy_quota = max(1U, (k + 1U) / 2U);
+	for (i = 0; i < n && boosted_nr < heavy_quota; i++)
+		game_rt_try_promote_tid(tgid, snap[i].tid, until_ns, rescue, 1);
+
+	/* 3. Top intra-process wake_count critical pipeline threads -> Gold cluster (1). */
+	if (boosted_nr < k) {
+		sort(snap, n, sizeof(snap[0]), cmp_by_wake, NULL);
+		for (i = 0; i < n && boosted_nr < k; i++)
+			game_rt_try_promote_tid(tgid, snap[i].tid, until_ns, rescue, 1);
 	}
 	kfree(snap);
 }

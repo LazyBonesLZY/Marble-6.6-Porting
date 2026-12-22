@@ -100,11 +100,24 @@ static unsigned long ra_high_wm;
 static atomic64_t ra_tuned_readaround = ATOMIC64_INIT(0);
 static atomic64_t ra_tuned_readahead = ATOMIC64_INIT(0);
 
-static bool is_lowmem(void)
+static int ra_pressure_level(void)
 {
 	unsigned long wm = READ_ONCE(ra_high_wm);
+	unsigned long free_pg;
 
-	return wm && global_zone_page_state(NR_FREE_PAGES) < wm;
+	if (!wm)
+		return 0;
+	free_pg = global_zone_page_state(NR_FREE_PAGES);
+	if (free_pg < (wm >> 1))
+		return 2;
+	if (free_pg < wm)
+		return 1;
+	return 0;
+}
+
+static bool is_lowmem(void)
+{
+	return ra_pressure_level() > 0;
 }
 
 static unsigned int effective_bg_ra_pages(void)
@@ -140,15 +153,21 @@ static void vh_tune_mmap_readaround(void *unused, unsigned int ra_pages,
 		return;
 
 	bg_pages = effective_bg_ra_pages();
-	if (bg_pages || is_lowmem()) {
-		unsigned int win = bg_pages ? bg_pages : ra_pages;
+	{
+		int plevel = ra_pressure_level();
 
-		if (is_lowmem())
-			win = max(1U, win / 2);
-		*start = offset - min_t(pgoff_t, offset, win / 2);
-		*size = win;
-		*async_size = win / 4;
-		atomic64_inc(&ra_tuned_readaround);
+		if (bg_pages || plevel > 0) {
+			unsigned int win = bg_pages ? bg_pages : ra_pages;
+
+			if (plevel >= 2)
+				win = clamp(win / 4, 1U, 4U);
+			else if (plevel == 1)
+				win = max(1U, win / 2);
+			*start = offset - min_t(pgoff_t, offset, win / 2);
+			*size = win;
+			*async_size = win / 4;
+			atomic64_inc(&ra_tuned_readaround);
+		}
 	}
 }
 
@@ -168,11 +187,20 @@ static void vh_ra_tuning_max_page(void *unused,
 		*max_pages = min_t(unsigned long, *max_pages, bg_pages);
 		atomic64_inc(&ra_tuned_readahead);
 	}
-	if (is_lowmem()) {
-		unsigned long half = max(1UL, ractl->file->f_ra.ra_pages / 2);
+	{
+		int plevel = ra_pressure_level();
 
-		*max_pages = min(*max_pages, half);
-		atomic64_inc(&ra_tuned_readahead);
+		if (plevel >= 2) {
+			unsigned long cap = clamp(ractl->file->f_ra.ra_pages / 4, 1UL, 4UL);
+
+			*max_pages = min(*max_pages, cap);
+			atomic64_inc(&ra_tuned_readahead);
+		} else if (plevel == 1) {
+			unsigned long half = max(1UL, ractl->file->f_ra.ra_pages / 2);
+
+			*max_pages = min(*max_pages, half);
+			atomic64_inc(&ra_tuned_readahead);
+		}
 	}
 }
 

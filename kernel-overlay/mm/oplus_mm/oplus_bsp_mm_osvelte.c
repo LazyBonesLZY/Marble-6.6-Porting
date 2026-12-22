@@ -536,12 +536,15 @@ static long osv_dev_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			return -EFAULT;
 		if (hdr.private_data >= NR_MM_SCENE_BIT)
 			return -EINVAL;
-		if (hdr.private_data == MM_SCENE_CAMERA_PREOPEN)
-			return 0;
-		if (cmd == CMD_OSVELTE_SET_SCENE)
+		if (cmd == CMD_OSVELTE_SET_SCENE) {
 			set_bit((unsigned long)hdr.private_data, &marble_osvelte_scene_mask);
-		else
+			marble_osvelte_notify_scene((enum oplus_mm_scene_bit)hdr.private_data,
+						    true);
+		} else {
 			clear_bit((unsigned long)hdr.private_data, &marble_osvelte_scene_mask);
+			marble_osvelte_notify_scene((enum oplus_mm_scene_bit)hdr.private_data,
+						    false);
+		}
 		return 0;
 	}
 

@@ -8,6 +8,7 @@
  * - Atomic dynamic UX inheritance, preferred cluster, abnormal flag helpers.
  * - Per-rq deadline (sa_ddl) queue under rq->__lock.
  */
+#include <linux/cpuhotplug.h>
 #include <linux/irq_work.h>
 #include <linux/marble_sa.h>
 #include <linux/rcupdate.h>
@@ -274,6 +275,7 @@ static DEFINE_PER_CPU(struct msa_refresh_cpu, msa_refresh_q);
 static DEFINE_RAW_SPINLOCK(msa_put_lock);
 static struct task_struct *msa_put_ring[MSA_PUT_RING];
 static unsigned int msa_put_head, msa_put_tail;
+static atomic_t msa_put_reserved = ATOMIC_INIT(0);
 
 static void msa_put_work_fn(struct work_struct *work)
 {
@@ -290,6 +292,7 @@ static void msa_put_work_fn(struct work_struct *work)
 		msa_put_ring[msa_put_tail % MSA_PUT_RING] = NULL;
 		msa_put_tail++;
 		raw_spin_unlock_irqrestore(&msa_put_lock, flags);
+		atomic_dec(&msa_put_reserved);
 		if (p)
 			put_task_struct(p);
 	}
@@ -302,23 +305,27 @@ static void msa_put_task_from_irq(struct task_struct *p)
 	bool queued = false;
 
 	/* Fast path: task still has >= 2 references, safe to drop in irq_work. */
-	if (refcount_dec_not_one(&p->usage))
+	if (refcount_dec_not_one(&p->usage)) {
+		atomic_dec(&msa_put_reserved);
 		return;
+	}
+	/* Guaranteed slot reserved at marble_walt_sa_refresh_deferred() enqueue time. */
 	raw_spin_lock_irqsave(&msa_put_lock, flags);
-	if (msa_put_head - msa_put_tail < MSA_PUT_RING) {
+	if (likely(msa_put_head - msa_put_tail < MSA_PUT_RING)) {
 		msa_put_ring[msa_put_head % MSA_PUT_RING] = p;
 		msa_put_head++;
 		queued = true;
 	}
 	raw_spin_unlock_irqrestore(&msa_put_lock, flags);
 	queue_work(system_highpri_wq, &msa_put_work);
-	if (unlikely(!queued))
+	if (unlikely(!queued)) {
+		atomic_dec(&msa_put_reserved);
 		pr_warn_ratelimited("marble_sa: msa_put_ring full (%u)\n", MSA_PUT_RING);
+	}
 }
 
-static void msa_refresh_irq_fn(struct irq_work *work)
+static void msa_drain_refresh_cpu(struct msa_refresh_cpu *q)
 {
-	struct msa_refresh_cpu *q = container_of(work, struct msa_refresh_cpu, work);
 	unsigned long flags;
 	struct task_struct *p;
 
@@ -339,6 +346,22 @@ static void msa_refresh_irq_fn(struct irq_work *work)
 	}
 }
 
+static void msa_refresh_irq_fn(struct irq_work *work)
+{
+	struct msa_refresh_cpu *q = container_of(work, struct msa_refresh_cpu, work);
+
+	msa_drain_refresh_cpu(q);
+}
+
+static int msa_refresh_cpu_offline(unsigned int cpu)
+{
+	struct msa_refresh_cpu *q = &per_cpu(msa_refresh_q, cpu);
+
+	irq_work_sync(&q->work);
+	msa_drain_refresh_cpu(q);
+	return 0;
+}
+
 void marble_walt_sa_refresh_deferred(struct task_struct *p)
 {
 	struct msa_refresh_cpu *q;
@@ -347,10 +370,14 @@ void marble_walt_sa_refresh_deferred(struct task_struct *p)
 
 	if (!p || !marble_walt_sa_ready() || !marble_sa_normal(p))
 		return;
+	if (unlikely(atomic_fetch_add_unless(&msa_put_reserved, 1, MSA_PUT_RING) >=
+		     MSA_PUT_RING))
+		return;
 	local_irq_save(flags);
 	q = this_cpu_ptr(&msa_refresh_q);
 	raw_spin_lock(&q->lock);
-	if (q->head - q->tail < MSA_REFRESH_RING) {
+	if (cpu_online(smp_processor_id()) &&
+	    q->head - q->tail < MSA_REFRESH_RING) {
 		if (refcount_inc_not_zero(&p->usage)) {
 			q->ring[q->head % MSA_REFRESH_RING] = p;
 			q->head++;
@@ -360,6 +387,8 @@ void marble_walt_sa_refresh_deferred(struct task_struct *p)
 	raw_spin_unlock(&q->lock);
 	if (queued)
 		irq_work_queue(&q->work);
+	else
+		atomic_dec(&msa_put_reserved);
 	local_irq_restore(flags);
 }
 EXPORT_SYMBOL_GPL(marble_walt_sa_refresh_deferred);
@@ -754,4 +783,7 @@ void marble_p1_walt_init(void)
 		INIT_LIST_HEAD(&per_cpu(msa_ddl_rq, cpu));
 		memset(&per_cpu(msa_ux_tl, cpu), 0, sizeof(struct msa_ux_tl_cpu));
 	}
+	cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+				  "sched/marble_p1_walt:online",
+				  NULL, msa_refresh_cpu_offline);
 }

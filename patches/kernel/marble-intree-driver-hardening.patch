@@ -421,3 +421,139 @@ index 6a43ca8..ca00bad 100644
  	if (NULL != mi_thermal_dev.class) {
  		device_destroy(mi_thermal_dev.class, 'H');
  		mi_thermal_dev.class = NULL;
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+index 5846adf..2511ee3 100644
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -280,6 +280,12 @@ static int battery_chg_xfer(struct battery_chg_dev *bcdev, void *data,
+ 		return battery_reply ? -EAGAIN : 0;
+ 
+ 	mutex_lock(&bcdev->rw_lock);
++	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN ||
++	    (battery_reply && !bcdev->initialized)) {
++		pr_debug("glink state went down while waiting for rw_lock\n");
++		mutex_unlock(&bcdev->rw_lock);
++		return battery_reply ? -ENOTCONN : 0;
++	}
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+ 	if (battery_reply) {
+ 		const struct battery_charger_req_msg *req = data;
+@@ -454,13 +460,16 @@ static void oplus_wired_work(struct work_struct *work)
+ 	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
+ 					struct battery_chg_dev, oplus_wired_work);
+ 	struct power_supply *batt_psy = NULL;
++	unsigned long flags;
+ 
+-	down_write(&bcdev->state_sem);
++	down_read(&bcdev->state_sem);
++	spin_lock_irqsave(&bcdev->oplus_wired_lock, flags);
+ 	if (bcdev->initialized && bcdev->oplus_wired_changed &&
+ 	    atomic_read(&bcdev->state) == PMIC_GLINK_STATE_UP)
+ 		batt_psy = bcdev->psy_list[PSY_TYPE_BATTERY].psy;
+ 	bcdev->oplus_wired_changed = false;
+-	up_write(&bcdev->state_sem);
++	spin_unlock_irqrestore(&bcdev->oplus_wired_lock, flags);
++	up_read(&bcdev->state_sem);
+ 
+ 	if (batt_psy)
+ 		power_supply_changed(batt_psy);
+@@ -468,19 +477,22 @@ static void oplus_wired_work(struct work_struct *work)
+ 
+ static void oplus_wired_notify(struct battery_chg_dev *bcdev)
+ {
+-	down_write(&bcdev->state_sem);
+-	if (bcdev->initialized && bcdev->oplus_wired_ready &&
++	unsigned long flags;
++
++	spin_lock_irqsave(&bcdev->oplus_wired_lock, flags);
++	if (READ_ONCE(bcdev->initialized) && bcdev->oplus_wired_ready &&
+ 	    atomic_read(&bcdev->state) == PMIC_GLINK_STATE_UP) {
+ 		bcdev->oplus_wired_pending = BIT(USB_ONLINE) | BIT(USB_ADAP_TYPE);
+ 		bcdev->oplus_wired_deadline = ktime_add_ms(ktime_get_boottime(), BC_WAIT_TIME_MS);
+ 	}
+-	up_write(&bcdev->state_sem);
++	spin_unlock_irqrestore(&bcdev->oplus_wired_lock, flags);
+ }
+ 
+ static void oplus_wired_sample(struct battery_chg_dev *bcdev,
+ 			       const struct battery_charger_resp_msg *resp, size_t len)
+ {
+ 	u32 id, val, *last;
++	unsigned long flags;
+ 	ktime_t now;
+ 	bool changed;
+ 
+@@ -498,8 +510,9 @@ static void oplus_wired_sample(struct battery_chg_dev *bcdev,
+ 	else
+ 		return;
+ 
+-	down_write(&bcdev->state_sem);
+-	if (!bcdev->initialized || atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
++	spin_lock_irqsave(&bcdev->oplus_wired_lock, flags);
++	if (!READ_ONCE(bcdev->initialized) || !bcdev->oplus_wired_ready ||
++	    atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+ 		goto out;
+ 
+ 	/* First sample is a baseline. A poll alone must not cause a uevent. */
+@@ -516,7 +529,7 @@ static void oplus_wired_sample(struct battery_chg_dev *bcdev,
+ 	bcdev->oplus_wired_seen |= BIT(id);
+ 	*last = val;
+ out:
+-	up_write(&bcdev->state_sem);
++	spin_unlock_irqrestore(&bcdev->oplus_wired_lock, flags);
+ }
+ #endif
+ 
+@@ -539,9 +552,13 @@ static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
+ #endif
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+ 	if (state == PMIC_GLINK_STATE_DOWN) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&bcdev->oplus_wired_lock, flags);
+ 		bcdev->oplus_wired_seen = 0;
+ 		bcdev->oplus_wired_pending = 0;
+ 		bcdev->oplus_wired_changed = false;
++		spin_unlock_irqrestore(&bcdev->oplus_wired_lock, flags);
+ 	}
+ #endif
+ 	up_write(&bcdev->state_sem);
+@@ -4489,6 +4506,7 @@ static int battery_chg_probe(struct platform_device *pdev)
+ #endif
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+ 	mutex_init(&bcdev->oplus_chg_lock);
++	spin_lock_init(&bcdev->oplus_wired_lock);
+ #endif
+ 	init_rwsem(&bcdev->state_sem);
+ 	init_completion(&bcdev->ack);
+@@ -4584,9 +4602,13 @@ static int battery_chg_probe(struct platform_device *pdev)
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+ 	/* All native supplies are live, past the last probe failure path. */
+ 	INIT_DELAYED_WORK(&bcdev->oplus_wired_work, oplus_wired_work);
+-	down_write(&bcdev->state_sem);
+-	bcdev->oplus_wired_ready = true;
+-	up_write(&bcdev->state_sem);
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&bcdev->oplus_wired_lock, flags);
++		bcdev->oplus_wired_ready = true;
++		spin_unlock_irqrestore(&bcdev->oplus_wired_lock, flags);
++	}
+ #endif
+ 	bcdev->wls_fw_update_time_ms = WLS_FW_UPDATE_TIME_MS;
+ 	battery_chg_add_debugfs(bcdev);
+diff --git a/drivers/power/supply/qti_battery_charger.h b/drivers/power/supply/qti_battery_charger.h
+index 333c0e3..4292bed 100644
+--- a/drivers/power/supply/qti_battery_charger.h
++++ b/drivers/power/supply/qti_battery_charger.h
+@@ -697,7 +697,8 @@ struct battery_chg_dev {
+ 	int				oplus_super_endurance_status;
+ 	int				oplus_super_endurance_count;
+ 	int				oplus_time_zone;
+-	/* Protected by state_sem; never used to drive charger policy. */
++	/* Protected by oplus_wired_lock; never blocks GLINK RX on state_sem. */
++	spinlock_t			oplus_wired_lock;
+ 	struct delayed_work		oplus_wired_work;
+ 	ktime_t				oplus_wired_deadline;
+ 	u32				oplus_wired_online;

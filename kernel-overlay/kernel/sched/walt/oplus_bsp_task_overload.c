@@ -5,6 +5,7 @@
  * from Prime (CPU 7) via walt_register_overload_ops().
  */
 #include <linux/cred.h>
+#include <linux/hash.h>
 #include <linux/marble_sa.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
@@ -26,13 +27,18 @@ struct ov_record {
 	u64 ts_ms;
 };
 
-struct ov_cpu_watch {
+#define OV_HASH_BITS		7
+#define OV_HASH_SIZE		(1U << OV_HASH_BITS)
+
+struct ov_task_watch {
+	raw_spinlock_t lock;
 	pid_t pid;
+	u64 start_time;
 	u64 win_start_ns;
 	u64 base_exec_ns;
 };
 
-static DEFINE_PER_CPU(struct ov_cpu_watch, ov_watch);
+static struct ov_task_watch ov_tbl[OV_HASH_SIZE];
 static DEFINE_RAW_SPINLOCK(ov_ring_lock);
 static struct ov_record ov_ring[OV_RING_SIZE];
 static unsigned int ov_head, ov_count;
@@ -82,8 +88,10 @@ static void ov_record_task(struct task_struct *p)
 
 static void marble_test_overload(struct task_struct *p)
 {
-	struct ov_cpu_watch *w;
-	u64 now, exec;
+	struct ov_task_watch *w;
+	unsigned long flags;
+	u64 now, exec, delta = 0;
+	bool eval = false;
 
 	if (!READ_ONCE(abnormal_enable) || !p || !p->pid)
 		return;
@@ -92,30 +100,40 @@ static void marble_test_overload(struct task_struct *p)
 			marble_sa_set_abnormal_flag(p, 0);
 		return;
 	}
-	w = this_cpu_ptr(&ov_watch);
-	now = local_clock();
+	w = &ov_tbl[hash_32((u32)p->pid ^ (u32)p->start_time, OV_HASH_BITS)];
+	now = ktime_get_mono_fast_ns();
 	exec = READ_ONCE(p->se.sum_exec_runtime);
 
-	if (w->pid != p->pid || now < w->win_start_ns ||
-	    now - w->win_start_ns > 2 * OV_WINDOW_NS) {
-		w->pid = p->pid;
-		w->win_start_ns = now;
-		w->base_exec_ns = exec;
-		return;
-	}
-	if (now - w->win_start_ns >= OV_WINDOW_NS) {
-		u64 delta = exec > w->base_exec_ns ? exec - w->base_exec_ns : 0;
-
-		if (delta >= OV_RUNTIME_THRESH_NS) {
-			if (!(marble_sa_abnormal_flags(p) & MSA_ABNORMAL_OVERLOAD)) {
-				marble_sa_set_abnormal_flag(p, MSA_ABNORMAL_OVERLOAD);
-				ov_record_task(p);
-			}
-		} else if (marble_sa_abnormal_flags(p) & MSA_ABNORMAL_OVERLOAD) {
-			marble_sa_set_abnormal_flag(p, 0);
+	raw_spin_lock_irqsave(&w->lock, flags);
+	if (w->pid != p->pid || w->start_time != p->start_time) {
+		/* Evict stale or expired slot (>2s idle) without thrashing active windows. */
+		if (!w->pid || now < w->win_start_ns ||
+		    now - w->win_start_ns > 2 * OV_WINDOW_NS) {
+			w->pid = p->pid;
+			w->start_time = p->start_time;
+			w->win_start_ns = now;
+			w->base_exec_ns = exec;
 		}
+	} else if (now < w->win_start_ns || now - w->win_start_ns > 2 * OV_WINDOW_NS) {
 		w->win_start_ns = now;
 		w->base_exec_ns = exec;
+	} else if (now - w->win_start_ns >= OV_WINDOW_NS) {
+		delta = exec > w->base_exec_ns ? exec - w->base_exec_ns : 0;
+		w->win_start_ns = now;
+		w->base_exec_ns = exec;
+		eval = true;
+	}
+	raw_spin_unlock_irqrestore(&w->lock, flags);
+
+	if (!eval)
+		return;
+	if (delta >= OV_RUNTIME_THRESH_NS) {
+		if (!(marble_sa_abnormal_flags(p) & MSA_ABNORMAL_OVERLOAD)) {
+			marble_sa_set_abnormal_flag(p, MSA_ABNORMAL_OVERLOAD);
+			ov_record_task(p);
+		}
+	} else if (marble_sa_abnormal_flags(p) & MSA_ABNORMAL_OVERLOAD) {
+		marble_sa_set_abnormal_flag(p, 0);
 	}
 }
 
@@ -218,7 +236,11 @@ static int __init marble_ov_init(void)
 {
 	struct proc_dir_entry *parent = marble_sa_proc_root();
 	struct proc_dir_entry *e;
+	unsigned int i;
 	int ret = -ENOMEM;
+
+	for (i = 0; i < OV_HASH_SIZE; i++)
+		raw_spin_lock_init(&ov_tbl[i].lock);
 
 	ov_dir = proc_mkdir("task_overload", parent);
 	if (!ov_dir)

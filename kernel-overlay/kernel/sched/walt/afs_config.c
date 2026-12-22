@@ -4,6 +4,8 @@
  * Fixes donor sleeping-in-atomic bugs (GFP_KERNEL + mutex + RCU + compat32).
  */
 #include <linux/compat.h>
+#include <linux/marble_sa.h>
+#include <linux/module.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/proc_fs.h>
@@ -100,6 +102,27 @@ static int afs_update_table(int version, int scene_type_max,
 	}
 	return 0;
 }
+
+bool afs_config_get_scene(int scene_type, int *anim_type, int *enhance_level)
+{
+	struct afs_table *tbl;
+	bool ok = false;
+
+	if (!READ_ONCE(afs_enable) || scene_type < 0)
+		return false;
+	rcu_read_lock();
+	tbl = rcu_dereference(afs_current);
+	if (tbl && scene_type < tbl->count && tbl->scenes[scene_type].enable) {
+		if (anim_type)
+			*anim_type = tbl->scenes[scene_type].animation_type;
+		if (enhance_level)
+			*enhance_level = tbl->scenes[scene_type].enhance_level;
+		ok = true;
+	}
+	rcu_read_unlock();
+	return ok;
+}
+EXPORT_SYMBOL_GPL(afs_config_get_scene);
 
 static int afs_get_scene(struct scene_config_request __user *u_req)
 {

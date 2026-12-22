@@ -55,13 +55,20 @@ index 7d90211..d6eefa9 100644
  		gro_pull_from_frag0(skb, grow);
  		return true;
  	}
-@@ -770,7 +775,8 @@ static struct sk_buff *napi_frags_skb(struct napi_struct *napi)
+@@ -770,7 +775,13 @@ static struct sk_buff *napi_frags_skb(struct napi_struct *napi)
  		}
  	} else {
  		eth = (const struct ethhdr *)skb->data;
 -		gro_pull_from_frag0(skb, hlen);
+-		NAPI_GRO_CB(skb)->frag0 += hlen;
+-		NAPI_GRO_CB(skb)->frag0_len -= hlen;
 +		if (NAPI_GRO_CB(skb)->frag0 != skb->data)
 +			gro_pull_from_frag0(skb, hlen);
- 		NAPI_GRO_CB(skb)->frag0 += hlen;
- 		NAPI_GRO_CB(skb)->frag0_len -= hlen;
++		if (likely(NAPI_GRO_CB(skb)->frag0_len >= hlen)) {
++			NAPI_GRO_CB(skb)->frag0 += hlen;
++			NAPI_GRO_CB(skb)->frag0_len -= hlen;
++		} else {
++			NAPI_GRO_CB(skb)->frag0 = NULL;
++			NAPI_GRO_CB(skb)->frag0_len = 0;
++		}
  	}

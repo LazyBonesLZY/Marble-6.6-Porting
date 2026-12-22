@@ -29,6 +29,12 @@ enum oplus_mm_scene_bit {
 
 extern unsigned long marble_osvelte_scene_mask;
 
+typedef void (*marble_osvelte_scene_cb_t)(enum oplus_mm_scene_bit scene, bool on);
+
+int marble_osvelte_register_scene_cb(marble_osvelte_scene_cb_t cb);
+void marble_osvelte_unregister_scene_cb(marble_osvelte_scene_cb_t cb);
+void marble_osvelte_notify_scene(enum oplus_mm_scene_bit scene, bool on);
+
 static inline bool marble_osvelte_test_scene(enum oplus_mm_scene_bit nr)
 {
 	return nr < NR_MM_SCENE_BIT && test_bit(nr, &marble_osvelte_scene_mask);

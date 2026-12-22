@@ -150,8 +150,8 @@ static bool fbg_freq_policy_util(unsigned int policy_flags,
 {
 	unsigned long flags, max_u = 0;
 	u64 now;
-	u32 qmask = 0;
-	int cpu, i;
+	u32 qmask = 0, scene;
+	int cpu, i, afs_enh = 0;
 	bool slide, input;
 
 	if (!fbg_sysctl_enabled() || !READ_ONCE(fbg_active_mask) || !query_cpus || !util)
@@ -166,6 +166,13 @@ static bool fbg_freq_policy_util(unsigned int policy_flags,
 	now = ktime_get_ns();
 	slide = fbg_sysctl_slide() != 0;
 	input = fbg_sysctl_input() != 0;
+	scene = READ_ONCE(marble_sa.scene);
+	if (scene) {
+		int enh = 0;
+
+		if (afs_config_get_scene(__ffs(scene) + 1, NULL, &enh) && enh > 0)
+			afs_enh = clamp(enh * 5, 0, 25);
+	}
 
 	raw_spin_lock_irqsave(&fbg_rt_lock, flags);
 	for (i = SF_FRAME_GROUP_ID; i < MAX_NUM_FBG_ID; i++) {
@@ -218,11 +225,16 @@ static bool fbg_freq_policy_util(unsigned int policy_flags,
 			gu = max_t(unsigned long, gu, 400UL);
 
 		if (i == SF_FRAME_GROUP_ID) {
+			if (g->stune[BOOST_SF_IN_GPU] &&
+			    fbg_effective_period(g) <= 9000000ULL)
+				gu = max_t(unsigned long, gu, 420UL);
 			margin = g->stune[BOOST_SF_IN_GPU] ?
 				 g->stune[BOOST_SF_FREQ_GPU] : g->stune[BOOST_SF_FREQ_NONGPU];
 		} else if (gu >= (unsigned long)max(0, g->stune[BOOST_UTIL_MIN_THRESHOLD])) {
 			margin = g->stune[BOOST_DEF_FREQ];
 		}
+		if (afs_enh && i >= MULTI_FBG_ID)
+			margin = min(100, margin + afs_enh);
 
 		gu = min_t(unsigned long, SCHED_CAPACITY_SCALE, fbg_apply_margin(gu, margin));
 		if (gu > max_u)

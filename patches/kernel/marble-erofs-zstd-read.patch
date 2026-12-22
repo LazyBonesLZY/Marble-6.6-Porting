@@ -255,7 +255,7 @@ new file mode 100644
 index 0000000..d3351a1
 --- /dev/null
 +++ b/fs/erofs/decompressor_zstd.c
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,233 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include <linux/zstd.h>
 +#include "compress.h"
@@ -264,6 +264,7 @@ index 0000000..d3351a1
 +	struct z_erofs_zstd *next;
 +	u8 bounce[PAGE_SIZE];
 +	void *wksp;
++	void *pending_wksp;
 +	unsigned int wkspsz;
 +};
 +
@@ -336,7 +337,7 @@ index 0000000..d3351a1
 +	static DEFINE_MUTEX(zstd_resize_mutex);
 +	struct z_erofs_zstd_cfgs *zstd = data;
 +	unsigned int dict_size, wkspsz;
-+	struct z_erofs_zstd *strm, *head = NULL;
++	struct z_erofs_zstd *strm, *s, *head = NULL;
 +	void *wksp;
 +
 +	if (!zstd || size < sizeof(struct z_erofs_zstd_cfgs) || zstd->format) {
@@ -369,26 +370,40 @@ index 0000000..d3351a1
 +		}
 +	}
 +
-+	/* 2. walk each isolated stream and grow max dict_size if needed */
++	/*
++	 * 2. Two-phase atomic workspace resize: pre-allocate pending_wksp for
++	 * every stream first so a mid-loop ENOMEM never leaves already-mounted
++	 * streams with mixed workspace sizes relative to z_erofs_zstd_max_dictsize.
++	 */
 +	wkspsz = zstd_dstream_workspace_bound(dict_size);
 +	for (strm = head; strm; strm = strm->next) {
 +		wksp = kvmalloc(wkspsz, GFP_KERNEL);
 +		if (!wksp)
 +			break;
-+		kvfree(strm->wksp);
-+		strm->wksp = wksp;
-+		strm->wkspsz = wkspsz;
++		strm->pending_wksp = wksp;
++	}
++	if (!strm) {
++		for (s = head; s; s = s->next) {
++			kvfree(s->wksp);
++			s->wksp = s->pending_wksp;
++			s->pending_wksp = NULL;
++			s->wkspsz = wkspsz;
++		}
++		z_erofs_zstd_max_dictsize = dict_size;
++	} else {
++		for (s = head; s; s = s->next) {
++			kvfree(s->pending_wksp);
++			s->pending_wksp = NULL;
++		}
 +	}
 +
-+	/* 3. push back all to the global list and update max dict_size */
++	/* 3. push back all to the global list */
 +	spin_lock(&z_erofs_zstd_lock);
 +	DBG_BUGON(z_erofs_zstd_head);
 +	z_erofs_zstd_head = head;
 +	spin_unlock(&z_erofs_zstd_lock);
 +	z_erofs_zstd_avail_strms = z_erofs_zstd_nstrms;
 +	wake_up_all(&z_erofs_zstd_wq);
-+	if (!strm)
-+		z_erofs_zstd_max_dictsize = dict_size;
 +	mutex_unlock(&zstd_resize_mutex);
 +	return strm ? -ENOMEM : 0;
 +}
