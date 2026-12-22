@@ -10,6 +10,7 @@
 
 #include <asm/unaligned.h>
 #include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
 #include <linux/etherdevice.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
@@ -457,6 +458,9 @@ static int wonder_rx_setup(struct wonder_data *wonder)
 	if (!wonder->pdev)
 		return -ENODEV;
 
+	if (WARN_ON_ONCE(!rtnl_is_locked()))
+		return -EAGAIN;
+
 	if (!READ_ONCE(wonder->vdev)) {
 		struct net_device *vdev = dev_get_by_name(&init_net, VDEV_NAME);
 
@@ -496,8 +500,10 @@ static void wonder_rx_reset(struct wonder_data *wonder)
 	struct net_device *old;
 
 	if (wonder->pdev && wonder->rx_handler_registered) {
-		netdev_rx_handler_unregister(wonder->pdev);
-		wonder->rx_handler_registered = false;
+		if (!WARN_ON_ONCE(!rtnl_is_locked())) {
+			netdev_rx_handler_unregister(wonder->pdev);
+			wonder->rx_handler_registered = false;
+		}
 	}
 
 	old = xchg(&wonder->vdev, NULL);
