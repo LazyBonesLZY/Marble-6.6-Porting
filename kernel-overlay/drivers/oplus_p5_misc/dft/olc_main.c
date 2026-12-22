@@ -87,6 +87,7 @@ static const struct nla_policy olc_genl_policy[OLC_ATTR_MAX + 1] = {
 		NLA_POLICY_EXACT_LEN(sizeof(struct exception_info)),
 	[OLC_ATTR_NOTIFY_USER_INFO] = {
 		.type = NLA_NUL_STRING,
+		.len = OLC_NOTIFY_INFO_MAX_LEN,
 	},
 };
 

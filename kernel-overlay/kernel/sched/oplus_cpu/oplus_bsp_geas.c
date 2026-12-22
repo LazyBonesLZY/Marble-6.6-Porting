@@ -18,6 +18,7 @@
 #include <linux/rcupdate.h>
 #include <linux/sched/topology.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/sysctl.h>
 #include <linux/uaccess.h>
 #include <linux/units.h>
@@ -237,17 +238,28 @@ static int geas_show(struct seq_file *m, void *unused)
 				continue;
 			seq_printf(m, "cluster=%u cpus=%*pbl states=%d\n",
 				   i, cpumask_pr_args(&c->cpus), pd->nr_perf_states);
-			rcu_read_lock();
-			tbl = rcu_dereference(pd->em_table);
-			if (tbl) {
-				for (j = 0; j < pd->nr_perf_states; j++)
-					seq_printf(m, "  ps=%d khz=%lu perf=%lu power=%lu cost=%lu\n",
-						   j, tbl->state[j].frequency,
-						   tbl->state[j].performance,
-						   tbl->state[j].power,
-						   tbl->state[j].cost);
+			if (pd->nr_perf_states > 0) {
+				struct em_perf_state *snap =
+					kcalloc(pd->nr_perf_states, sizeof(*snap), GFP_KERNEL);
+				int nr_states = 0;
+
+				if (snap) {
+					rcu_read_lock();
+					tbl = rcu_dereference(pd->em_table);
+					if (tbl) {
+						nr_states = pd->nr_perf_states;
+						memcpy(snap, tbl->state, nr_states * sizeof(*snap));
+					}
+					rcu_read_unlock();
+					for (j = 0; j < nr_states; j++)
+						seq_printf(m, "  ps=%d khz=%lu perf=%lu power=%lu cost=%lu\n",
+							   j, snap[j].frequency,
+							   snap[j].performance,
+							   snap[j].power,
+							   snap[j].cost);
+					kfree(snap);
+				}
 			}
-			rcu_read_unlock();
 		}
 		break;
 	}

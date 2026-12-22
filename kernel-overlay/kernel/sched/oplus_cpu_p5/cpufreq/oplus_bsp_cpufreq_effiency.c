@@ -6,6 +6,7 @@
  * SM8850 tables. Never raises ceilings above policy->max or thermal limits.
  */
 #include <linux/atomic.h>
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cred.h>
 #include <linux/energy_model.h>
@@ -20,6 +21,7 @@
 #include <linux/rcupdate.h>
 #include <linux/sched/topology.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/tracepoint.h>
 #include <trace/hooks/cpufreq.h>
 
@@ -232,40 +234,55 @@ static int eff_status_show(struct seq_file *m, void *unused)
 		   READ_ONCE(affect_mode), READ_ONCE(debug_mode), rcnt, acnt);
 
 	cpumask_clear(&seen);
+	cpus_read_lock();
 	for_each_online_cpu(cpu) {
 		struct cpufreq_policy *pol;
 		struct em_perf_domain *pd;
 		struct em_perf_table *tbl;
-		int first, clus, i;
+		struct em_perf_state *snap = NULL;
+		unsigned int cur, min_f, max_f;
+		int first, clus, i, nr_states = 0;
 
 		if (cpumask_test_cpu(cpu, &seen))
 			continue;
 		pol = cpufreq_cpu_get(cpu);
 		if (!pol)
 			continue;
+		down_read(&pol->rwsem);
 		cpumask_or(&seen, &seen, pol->related_cpus);
 		first = (int)cpumask_first(pol->related_cpus);
+		cur = pol->cur;
+		min_f = pol->min;
+		max_f = pol->max;
+		up_read(&pol->rwsem);
 		clus = eff_cluster_of_cpu(first);
 		pd = em_cpu_get(first);
 		seq_printf(m, "cluster=%d cpus=%*pbl cur=%u min=%u max=%u states=%d\n",
 			   clus, cpumask_pr_args(pol->related_cpus),
-			   pol->cur, pol->min, pol->max, pd ? pd->nr_perf_states : 0);
-		if (pd) {
-			rcu_read_lock();
-			tbl = rcu_dereference(pd->em_table);
-			if (tbl) {
-				for (i = 0; i < pd->nr_perf_states; i++) {
-					const struct em_perf_state *ps = &tbl->state[i];
+			   cur, min_f, max_f, pd ? pd->nr_perf_states : 0);
+		if (pd && pd->nr_perf_states > 0) {
+			snap = kcalloc(pd->nr_perf_states, sizeof(*snap), GFP_KERNEL);
+			if (snap) {
+				rcu_read_lock();
+				tbl = rcu_dereference(pd->em_table);
+				if (tbl) {
+					nr_states = pd->nr_perf_states;
+					memcpy(snap, tbl->state, nr_states * sizeof(*snap));
+				}
+				rcu_read_unlock();
+				for (i = 0; i < nr_states; i++) {
+					const struct em_perf_state *ps = &snap[i];
 
 					seq_printf(m, "  khz=%lu perf=%lu power=%lu cost=%lu ineff=%d\n",
 						   ps->frequency, ps->performance, ps->power,
 						   ps->cost, !!(ps->flags & EM_PERF_STATE_INEFFICIENT));
 				}
+				kfree(snap);
 			}
-			rcu_read_unlock();
 		}
 		cpufreq_cpu_put(pol);
 	}
+	cpus_read_unlock();
 	return 0;
 }
 

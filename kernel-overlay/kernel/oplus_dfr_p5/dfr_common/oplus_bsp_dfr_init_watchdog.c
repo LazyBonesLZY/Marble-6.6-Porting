@@ -95,17 +95,21 @@ static void wdg_work_fn(struct work_struct *work)
 		return;
 	}
 
-	mutex_lock(&wdg_lock);
-	wdg_block_count++;
-	if (debug || st == TASK_UNINTERRUPTIBLE) {
-		pr_warn("init blocked in D-state (count=%u, log-only)\n",
-			wdg_block_count);
-		sched_show_task(init_t);
-		if (debug || wdg_block_count == 1)
-			wdg_dump_d_tasks();
+	{
+		unsigned int cnt;
+		bool do_dump = (debug || st == TASK_UNINTERRUPTIBLE);
+
+		mutex_lock(&wdg_lock);
+		cnt = ++wdg_block_count;
+		wdg_state = STATE_DISABLE;
+		mutex_unlock(&wdg_lock);
+		if (do_dump) {
+			pr_warn("init blocked in D-state (count=%u, log-only)\n", cnt);
+			sched_show_task(init_t);
+			if (debug || cnt == 1)
+				wdg_dump_d_tasks();
+		}
 	}
-	wdg_state = STATE_DISABLE;
-	mutex_unlock(&wdg_lock);
 	put_task_struct(init_t);
 }
 
