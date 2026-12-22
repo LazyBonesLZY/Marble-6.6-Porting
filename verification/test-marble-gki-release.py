@@ -39,7 +39,7 @@ def seed(src, files):
 
 config = """CONFIG_ARM64=y
 CONFIG_ARM64_4K_PAGES=y
-CONFIG_LOCALVERSION=""
+CONFIG_LOCALVERSION="-Lazzyy-4k"
 # CONFIG_LOCALVERSION_AUTO is not set
 """
 
@@ -75,7 +75,9 @@ with tempfile.TemporaryDirectory(prefix="marble-release-test-") as tmp:
     original_index = local_git(src,"write-tree")
     actual = provenance(src,out,kernel_lock,prepare=True)
     release, stamp = actual["kernel_release"], actual["prepared_source"]["commit"]
-    assert re.fullmatch(r"6\.6\.165-android15-8-g[0-9a-f]{12}-4k",release)
+    assert re.fullmatch(r"6\.6\.165-android15-8-g[0-9a-f]{12}-Lazzyy-4k",release)
+    assert actual["kbuild_localversion_file"] == f"-android15-8-g{stamp[:12]}"
+    assert actual["config_localversion"] == "-Lazzyy-4k"
     assert stamp != original and stamp[:12] in release and actual["official_android_build_number"] is None
     assert local_git(src,"show",f"{stamp}:abi_symbollist.raw") == "known_symbol"
     assert local_git(src,"show",f"{stamp}:kernel/portable.c") == "/* added built source */"
@@ -96,7 +98,9 @@ with tempfile.TemporaryDirectory(prefix="marble-release-test-") as tmp:
     assert later["prepared_source"]["commit"] != stamp and later["kernel_release"] != release
     (out/"localversion.other").write_text("-refuse\n")
     fails(lambda: provenance(src,out,kernel_lock),"Unexpected additional kernel localversion")
-    fails(lambda: provenance(src,outdir(root,"custom",config.replace('LOCALVERSION=""','LOCALVERSION="-custom"')),
+    fails(lambda: provenance(src,outdir(root,"empty-lv",config.replace('LOCALVERSION="-Lazzyy-4k"','LOCALVERSION=""')),
+                             kernel_lock,prepare=True),"CONFIG_LOCALVERSION")
+    fails(lambda: provenance(src,outdir(root,"custom",config.replace('LOCALVERSION="-Lazzyy-4k"','LOCALVERSION="-custom"')),
                              kernel_lock,prepare=True),"CONFIG_LOCALVERSION")
     fails(lambda: provenance(src,outdir(root,"wrong-page",config.replace("4K_PAGES=y","16K_PAGES=y")),
                              kernel_lock,prepare=True),"CONFIG_ARM64_4K_PAGES")

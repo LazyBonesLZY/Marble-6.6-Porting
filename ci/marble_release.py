@@ -96,7 +96,7 @@ def release_identity(src, out, lock_path, prepare=False):
     if (value(config, "CONFIG_ARM64_4K_PAGES", "y") != "y" or
             re.search(r"(?m)^CONFIG_ARM64_(?:16K|64K)_PAGES=y$", config)):
         raise ValueError("Expected a 4 KiB ARM64 build")
-    value(config, "CONFIG_LOCALVERSION", r'""')
+    localversion = value(config, "CONFIG_LOCALVERSION", r'"-Lazzyy-4k"')[1:-1]
     if re.search(r"(?m)^CONFIG_LOCALVERSION_AUTO=y$", config):
         raise ValueError("Unexpected extra Kbuild SCM suffix")
     policy = {"android_common_branch": branch, "kmi_generation": int(generation),
@@ -120,13 +120,14 @@ def release_identity(src, out, lock_path, prepare=False):
         pin_prepared_snapshot(src, snapshot)
     # Use the real reconstructed source revision, not the unpatched base
     # called the build tip and not an official Android Build number.
-    suffix = f"-{platform}-{generation}-g{snapshot['commit'][:12]}-4k"
-    release = upstream_version + suffix
+    suffix = f"-{platform}-{generation}-g{snapshot['commit'][:12]}"
+    release = upstream_version + suffix + localversion
     if len(release) > 64:
         raise ValueError("Resolved KERNELRELEASE exceeds the UTS release limit")
     return {
         "kernel_release": release,
         "kbuild_localversion_file": suffix,
+        "config_localversion": localversion,
         "kernel_version_after_stable_overlay": upstream_version,
         "android_common_branch": branch,
         "kmi_generation": int(generation),
