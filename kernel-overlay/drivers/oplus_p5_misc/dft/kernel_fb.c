@@ -132,13 +132,6 @@ static int fb_keventupload_sendpid_cmd(struct sk_buff *skb,
 		if (!fb_attr_valid(info, na) ||
 		    nla_len(na) > OPLUS_FB_GUARD_MSG_TO_KERNEL_BUF_LEN)
 			return -EINVAL;
-		if (nla_len(na) == sizeof(u32)) {
-			u32 payload_pid = 0;
-
-			memcpy(&payload_pid, nla_data(na), sizeof(payload_pid));
-			if (payload_pid != 0)
-				pid = payload_pid;
-		}
 	}
 
 	if (pid == 0)

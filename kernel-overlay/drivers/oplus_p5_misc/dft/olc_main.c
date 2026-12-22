@@ -222,7 +222,6 @@ static int olc_netlink_get_record(struct sk_buff *skb, struct genl_info *info)
 		if (count >= OLC_MAX_EXCEPTION_NODES)
 			break;
 		snapshot[count++] = node->data;
-		node->data.dropped = 0;
 	}
 	spin_unlock_irqrestore(&olc_lock, flags);
 
@@ -262,6 +261,22 @@ static int olc_netlink_get_record(struct sk_buff *skb, struct genl_info *info)
 
 	genlmsg_end(msg, msg_head);
 	ret = genlmsg_reply(msg, info);
+	if (!ret && count) {
+		spin_lock_irqsave(&olc_lock, flags);
+		for (i = 0; i < count; i++) {
+			if (!snapshot[i].dropped)
+				continue;
+			list_for_each_entry(node, &olc_exception_list, list) {
+				if (node->data.exception_id == snapshot[i].exception_id) {
+					u32 sub = min(node->data.dropped, snapshot[i].dropped);
+
+					node->data.dropped -= sub;
+					break;
+				}
+			}
+		}
+		spin_unlock_irqrestore(&olc_lock, flags);
+	}
 
 out_free:
 	kfree(snapshot);
