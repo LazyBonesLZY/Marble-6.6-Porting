@@ -12,6 +12,7 @@
 #include <linux/mutex.h>
 #include <linux/pid.h>
 #include <linux/proc_fs.h>
+#include <linux/sched/clock.h>
 #include <linux/sched/cputime.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/topology.h>
@@ -1119,7 +1120,7 @@ static void fb_publish(void)
 						marble_sa_set_pref_cluster(p, -1);
 				}
 				if (v.until && !t->applied.until)
-					WRITE_ONCE(ext->fbg_wake_ts, now);
+					WRITE_ONCE(ext->fbg_wake_ts, sched_clock());
 				else if (!v.until)
 					WRITE_ONCE(ext->fbg_wake_ts, 0);
 				if (cpu >= 0 && cpu < 32) {

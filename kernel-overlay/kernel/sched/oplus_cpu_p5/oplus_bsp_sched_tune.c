@@ -38,11 +38,13 @@ static void stune_on_enqueue(struct task_struct *p, int cpu)
 {
 	struct stune_cpu_state *st;
 
-	if (!READ_ONCE(stune_enable) || !p || cpu < 0 || cpu >= nr_cpu_ids)
+	if (!p || cpu < 0 || cpu >= nr_cpu_ids)
 		return;
 	st = &per_cpu(stune_cpu, cpu);
+	/* Serialized per-CPU by rq->__lock in walt_cfs_enqueue_task(). */
 	WRITE_ONCE(st->runnable_cnt, READ_ONCE(st->runnable_cnt) + 1);
-	WRITE_ONCE(st->enqueues, READ_ONCE(st->enqueues) + 1);
+	if (READ_ONCE(stune_enable))
+		WRITE_ONCE(st->enqueues, READ_ONCE(st->enqueues) + 1);
 }
 
 static void stune_on_dequeue(struct task_struct *p, int cpu)
@@ -50,13 +52,15 @@ static void stune_on_dequeue(struct task_struct *p, int cpu)
 	struct stune_cpu_state *st;
 	int cnt;
 
-	if (!READ_ONCE(stune_enable) || !p || cpu < 0 || cpu >= nr_cpu_ids)
+	if (!p || cpu < 0 || cpu >= nr_cpu_ids)
 		return;
 	st = &per_cpu(stune_cpu, cpu);
+	/* Serialized per-CPU by rq->__lock in walt_cfs_dequeue_task(). */
 	cnt = READ_ONCE(st->runnable_cnt);
 	if (cnt > 0)
 		WRITE_ONCE(st->runnable_cnt, cnt - 1);
-	WRITE_ONCE(st->dequeues, READ_ONCE(st->dequeues) + 1);
+	if (READ_ONCE(stune_enable))
+		WRITE_ONCE(st->dequeues, READ_ONCE(st->dequeues) + 1);
 }
 
 unsigned long stune_util(int cpu, unsigned long util);
@@ -67,8 +71,7 @@ static bool stune_apply_util(int cpu, unsigned long *util)
 
 	if (!util || !READ_ONCE(stune_enable) || cpu < 0 || cpu >= nr_cpu_ids)
 		return false;
-	if (!READ_ONCE(stune_global_boost) ||
-	    READ_ONCE(per_cpu(stune_cpu, cpu).runnable_cnt) <= 0)
+	if (!READ_ONCE(stune_global_boost))
 		return false;
 	next = stune_util(cpu, *util);
 	if (next == *util)
@@ -159,13 +162,6 @@ static ssize_t stune_write(struct file *f, const char __user *buf, size_t n, lof
 		if (val != 0 && val != 1)
 			return -EINVAL;
 		WRITE_ONCE(stune_enable, (unsigned int)val);
-		if (!val) {
-			int cpu;
-
-			synchronize_rcu();
-			for_each_possible_cpu(cpu)
-				WRITE_ONCE(per_cpu(stune_cpu, cpu).runnable_cnt, 0);
-		}
 	} else {
 		if (val < -100 || val > 100)
 			return -EINVAL;

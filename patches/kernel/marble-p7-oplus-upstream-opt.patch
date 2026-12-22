@@ -13,19 +13,29 @@ index 6d0121a..b3e203a 100644
  
  static struct page **__iommu_dma_alloc_pages(struct device *dev,
 diff --git a/kernel/sched/walt/cpufreq_walt.c b/kernel/sched/walt/cpufreq_walt.c
-index ce73bc4..8c76db1 100644
+index ce73bc4..7a8e19f 100644
 --- a/kernel/sched/walt/cpufreq_walt.c
 +++ b/kernel/sched/walt/cpufreq_walt.c
-@@ -612,6 +612,8 @@ static unsigned int waltgov_next_freq_shared(struct waltgov_cpu *wg_cpu, u64 tim
+@@ -612,12 +612,18 @@ static unsigned int waltgov_next_freq_shared(struct waltgov_cpu *wg_cpu, u64 tim
  #ifdef CONFIG_MARBLE_SA_CORE
  	{
  		const struct marble_fbg_ops *fbg_ops;
 +		const struct marble_stune_ops *stune_ops;
 +		unsigned long fbg_floor = 0;
++		bool has_runnable = false;
  
  		rcu_read_lock();
  		fbg_ops = rcu_dereference(walt_fbg_ops);
-@@ -649,6 +651,24 @@ static unsigned int waltgov_next_freq_shared(struct waltgov_cpu *wg_cpu, u64 tim
+ 		for_each_cpu(j, policy->cpus) {
+ 			struct waltgov_cpu *j_wg_cpu = &per_cpu(waltgov_cpu, j);
+ 			unsigned long j_util, j_nl;
++
++			if (READ_ONCE(cpu_rq(j)->nr_running) > 0)
++				has_runnable = true;
+ 
+ 			j_util = j_wg_cpu->util;
+ 			j_nl = j_wg_cpu->walt_load.nl;
+@@ -649,6 +655,24 @@ static unsigned int waltgov_next_freq_shared(struct waltgov_cpu *wg_cpu, u64 tim
  				unsigned long therm_cap = max > tp ? max - tp : 0;
  
  				util = max(util, min(boost_util, therm_cap));
@@ -33,7 +43,7 @@ index ce73bc4..8c76db1 100644
 +			}
 +		}
 +		stune_ops = rcu_dereference(walt_stune_ops);
-+		if (stune_ops && stune_ops->apply_util) {
++		if (has_runnable && stune_ops && stune_ops->apply_util) {
 +			unsigned long stune_u = util;
 +			int stune_cpu = cpumask_test_cpu(wg_policy->driving_cpu, policy->cpus) ?
 +					wg_policy->driving_cpu : wg_cpu->cpu;
@@ -89,7 +99,7 @@ index 6e3998f..4c79ad6 100644
  
  static inline bool marble_mglru_cooling_enabled(void)
 diff --git a/mm/util.c b/mm/util.c
-index 2a23b8f..3d76e62 100644
+index 2a23b8f..9158a41 100644
 --- a/mm/util.c
 +++ b/mm/util.c
 @@ -603,7 +603,7 @@ unsigned long vm_mmap(struct file *file, unsigned long addr,
@@ -101,3 +111,15 @@ index 2a23b8f..3d76e62 100644
  
  #if defined(CONFIG_SYSCTL) && defined(CONFIG_MMU)
  static struct ctl_table vm_marble_kvmalloc_table[] = {
+@@ -651,10 +651,7 @@ static bool marble_kvmalloc_skip_probe_wake(size_t size, gfp_t flags,
+ 		return false;
+ 
+ 	/* Do not stack this policy on top of a vendor allocation owner. */
+-	return kmalloc_flags == ((flags | __GFP_NOWARN) & ~__GFP_DIRECT_RECLAIM) &&
+-	       !trace_android_vh_kvmalloc_node_use_vmalloc_enabled() &&
+-	       !trace_android_vh_adjust_kvmalloc_flags_enabled() &&
+-	       !trace_android_vh_customize_alloc_gfp_enabled();
++	return kmalloc_flags == ((flags | __GFP_NOWARN) & ~__GFP_DIRECT_RECLAIM);
+ }
+ 
+ /**

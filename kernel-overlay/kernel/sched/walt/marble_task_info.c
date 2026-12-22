@@ -105,10 +105,12 @@ static void ti_rwsem_done(void *d, struct rw_semaphore *sem, bool taken)
  * pointer. Overflow only loses a sample/veto; no allocations or list walks.
  */
 #define TI_WAIT_BITS 8
+#define TI_WAIT_STALE_NS (10ULL * NSEC_PER_SEC)
 enum ti_group { TI_UX, TI_RT, TI_OTHER, TI_GROUPS };
 struct ti_waiter {
 	const void *lock;
 	struct task_struct *task;
+	u64 birth;
 	u64 start;
 	int group;
 };
@@ -133,31 +135,62 @@ static void ti_wait(const void *lock, int type, bool start)
 	u64 now, delta = 0;
 	int i, group = TI_OTHER;
 
-	if (unlikely(!READ_ONCE(ti_ready)))
+	if (start && unlikely(!READ_ONCE(ti_ready)))
 		return;
 	now = ktime_get_ns();
 	raw_spin_lock_irqsave(&b->guard, flags);
-	for (i = 0; i < ARRAY_SIZE(b->waiters); i++) {
-		struct ti_waiter *w = &b->waiters[i];
+	if (start) {
+		int slot = -1, stale = -1, other = -1;
+		u64 oldest_other = U64_MAX;
 
-		if (start && !w->task) {
+		group = rt_task(current) ? TI_RT :
+			(marble_sa_task_ux(current) ? TI_UX : TI_OTHER);
+		for (i = 0; i < ARRAY_SIZE(b->waiters); i++) {
+			struct ti_waiter *w = &b->waiters[i];
+
+			if (!w->task) {
+				if (slot < 0)
+					slot = i;
+				continue;
+			}
+			if (stale < 0 && now > w->start &&
+			    now - w->start > TI_WAIT_STALE_NS)
+				stale = i;
+			if (group != TI_OTHER && w->group == TI_OTHER &&
+			    w->start < oldest_other) {
+				oldest_other = w->start;
+				other = i;
+			}
+		}
+		if (slot < 0)
+			slot = stale >= 0 ? stale : other;
+		if (slot >= 0) {
+			struct ti_waiter *w = &b->waiters[slot];
+
 			w->lock = lock;
 			w->task = current;
+			w->birth = current->start_boottime;
 			w->start = now;
-			w->group = rt_task(current) ? TI_RT :
-				(marble_sa_task_ux(current) ? TI_UX : TI_OTHER);
-			break;
+			w->group = group;
 		}
-		if (!start && w->task == current && w->lock == lock) {
-			delta = now - w->start;
-			group = w->group;
-			w->task = NULL;
-			w->lock = NULL;
-			break;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(b->waiters); i++) {
+			struct ti_waiter *w = &b->waiters[i];
+
+			if (w->task == current &&
+			    w->birth == current->start_boottime &&
+			    w->lock == lock) {
+				if (now > w->start)
+					delta = now - w->start;
+				group = w->group;
+				w->task = NULL;
+				w->lock = NULL;
+				break;
+			}
 		}
 	}
 	raw_spin_unlock_irqrestore(&b->guard, flags);
-	if (!delta)
+	if (!delta || unlikely(!READ_ONCE(ti_ready)))
 		return;
 	for (i = 2; i >= 0; i--)
 		if (delta > ti_limits_ms[group][type][i] * NSEC_PER_MSEC) {
@@ -180,16 +213,31 @@ static bool ti_defer_spin(const void *lock, int type)
 {
 	struct ti_bucket *b = &ti_waits[hash_ptr(lock, TI_WAIT_BITS)];
 	unsigned long flags;
+	u64 now;
+	bool found = false;
 	int i;
 
 	if (unlikely(!READ_ONCE(ti_ready)) || rt_task(current) || marble_sa_task_ux(current))
 		return false;
+	now = ktime_get_ns();
 	raw_spin_lock_irqsave(&b->guard, flags);
-	for (i = 0; i < ARRAY_SIZE(b->waiters); i++)
-		if (b->waiters[i].lock == lock && b->waiters[i].group != TI_OTHER)
+	for (i = 0; i < ARRAY_SIZE(b->waiters); i++) {
+		struct ti_waiter *w = &b->waiters[i];
+
+		if (w->lock != lock)
+			continue;
+		if (now > w->start && now - w->start > TI_WAIT_STALE_NS) {
+			w->task = NULL;
+			w->lock = NULL;
+			continue;
+		}
+		if (w->group != TI_OTHER) {
+			found = true;
 			break;
+		}
+	}
 	raw_spin_unlock_irqrestore(&b->guard, flags);
-	if (i == ARRAY_SIZE(b->waiters))
+	if (!found)
 		return false;
 	this_cpu_ptr(ti_spins)[type].skipped++;
 	return true;

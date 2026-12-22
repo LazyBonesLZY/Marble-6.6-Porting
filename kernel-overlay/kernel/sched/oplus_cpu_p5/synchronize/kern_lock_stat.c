@@ -49,7 +49,7 @@
 #define LK_WAIT_BITS		8
 #define LK_WAIT_BUCKETS		(1U << LK_WAIT_BITS)
 #define LK_WAIT_SLOTS		8
-#define LK_WAIT_STALE_NS	(60ULL * NSEC_PER_SEC)
+#define LK_WAIT_STALE_NS	(10ULL * NSEC_PER_SEC)
 
 #define LK_FATAL_MAX		5
 #define LK_FATAL_DEPTH		6
@@ -352,7 +352,8 @@ static void lk_wait_event(const void *lock, int stat_type, int rel_type,
 	unsigned long flags;
 	u32 active = 0;
 	u64 now, delta = 0;
-	int i, empty = -1, stale = -1, grp = LK_GRP_OT;
+	int i, empty = -1, stale = -1, other = -1, grp = LK_GRP_OT;
+	u64 oldest_other = U64_MAX;
 	bool need_stat, need_rel, need_osq;
 
 	if (!lock || !locking_opt_ready())
@@ -361,7 +362,7 @@ static void lk_wait_event(const void *lock, int stat_type, int rel_type,
 	need_stat = locking_opt_enable(LK_MONITOR_ENABLE);
 	need_rel = krn_reliab_enabled();
 	need_osq = locking_opt_enable(LK_OSQ_ENABLE);
-	if (!need_stat && !need_rel && !need_osq)
+	if (start && !need_stat && !need_rel && !need_osq)
 		return;
 
 	b = &lk_wait_table[hash_ptr(lock, LK_WAIT_BITS)];
@@ -369,6 +370,7 @@ static void lk_wait_event(const void *lock, int stat_type, int rel_type,
 
 	raw_spin_lock_irqsave(&b->guard, flags);
 	if (start) {
+		grp = lk_task_group(current);
 		for (i = 0; i < LK_WAIT_SLOTS; i++) {
 			struct lk_wait_slot *s = &b->slots[i];
 
@@ -382,13 +384,19 @@ static void lk_wait_event(const void *lock, int stat_type, int rel_type,
 			if (stale < 0 && now >= s->start_ns &&
 			    now - s->start_ns > LK_WAIT_STALE_NS)
 				stale = i;
+			if (grp != LK_GRP_OT && !s->ux_or_rt &&
+			    s->start_ns < oldest_other) {
+				oldest_other = s->start_ns;
+				other = i;
+			}
 		}
 		if (empty < 0)
-			empty = stale;
+			empty = stale >= 0 ? stale : other;
 		if (empty >= 0) {
 			struct lk_wait_slot *s = &b->slots[empty];
 
-			grp = lk_task_group(current);
+			if (s->task && s->lock == lock)
+				active--;
 			s->lock = lock;
 			s->task = current;
 			s->birth = current->start_boottime;

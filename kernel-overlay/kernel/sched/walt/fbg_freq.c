@@ -11,6 +11,7 @@
 #include <linux/irq_work.h>
 #include <linux/marble_sa.h>
 #include <linux/proc_fs.h>
+#include <linux/sched/clock.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/sched/topology.h>
@@ -185,11 +186,13 @@ static bool fbg_freq_policy_util(unsigned int policy_flags,
 		if (g->start && now > g->start) {
 			u64 elapsed = now - g->start;
 			u64 eff_period = fbg_effective_period(g);
+			u64 to_ns = fbg_resolve_ed_duration_ns(
+				eff_period, g->stune[BOOST_ED_TASK_TIME_OUT_DURATION]);
 			u64 target = eff_period;
 
 			if (g->vutil_margin && g->vutil_margin < 50)
 				target = mult_frac(target, 100 - g->vutil_margin, 100);
-			if (elapsed * 2 >= target) {
+			if ((!to_ns || elapsed < to_ns) && elapsed * 2 >= target) {
 				vutil = min_t(unsigned long, SCHED_CAPACITY_SCALE,
 					      div64_u64(elapsed << SCHED_CAPACITY_SHIFT,
 							max_t(u64, target, 1)));
@@ -234,6 +237,14 @@ static bool fbg_freq_policy_util(unsigned int policy_flags,
 	return false;
 }
 
+static inline u64 fbg_task_wake_ts(struct task_struct *tsk)
+{
+	u64 walt_wake = READ_ONCE(marble_sa_wts(tsk)->last_wake_ts);
+	u64 vote_wake = READ_ONCE(marble_p1_ext(tsk)->fbg_wake_ts);
+
+	return max(walt_wake, vote_wake);
+}
+
 static bool fbg_is_ed_task(struct task_struct *tsk, u64 wall_clock)
 {
 	struct marble_p1_task_ext *ext;
@@ -249,7 +260,7 @@ static bool fbg_is_ed_task(struct task_struct *tsk, u64 wall_clock)
 	st &= ~((u32)(BIT(GAME_FRAME_GROUP_ID) | BIT(INPUTMETHOD_FRAME_GROUP_ID)));
 	if (!st)
 		return false;
-	wake_ts = READ_ONCE(ext->fbg_wake_ts);
+	wake_ts = fbg_task_wake_ts(tsk);
 	if (!wake_ts || wall_clock <= wake_ts)
 		return false;
 	id = __ffs(st);
@@ -380,7 +391,7 @@ static void fbg_game_ed_irq_fn(struct irq_work *work)
 static void fbg_game_ed_tick(struct task_struct *p)
 {
 	struct marble_p1_task_ext *ext;
-	u64 now, start, ref_ts, dur;
+	u64 now, start, walt_now, wake_ts, dur;
 	unsigned long flags;
 
 	if (!p || !fbg_sysctl_enabled())
@@ -392,10 +403,13 @@ static void fbg_game_ed_tick(struct task_struct *p)
 	if (!dur || !READ_ONCE(game_ed_user_pid_ref))
 		return;
 
+	walt_now = sched_clock();
+	wake_ts = fbg_task_wake_ts(p);
+	if (!wake_ts || walt_now <= wake_ts || (walt_now - wake_ts) < dur)
+		return;
 	now = ktime_get_ns();
 	start = READ_ONCE(fbg_rt[GAME_FRAME_GROUP_ID].start);
-	ref_ts = max(READ_ONCE(ext->fbg_wake_ts), start);
-	if (!ref_ts || now <= ref_ts || (now - ref_ts) < dur)
+	if (start && (now <= start || (now - start) < dur))
 		return;
 
 	raw_spin_lock_irqsave(&fbg_ed_lock, flags);

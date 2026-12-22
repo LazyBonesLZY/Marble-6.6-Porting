@@ -34,6 +34,7 @@ struct cb_cluster {
 	unsigned int cur_idx;
 	unsigned int limit_idx;
 	unsigned int min_limit_idx;
+	unsigned int req_min_limit_idx;
 };
 
 static struct cb_cluster cb_clusters[CB_MAX_CLUSTERS];
@@ -90,8 +91,9 @@ static void marble_cb_stuff_init(struct cpufreq_policy *policy)
 		c->freqs[c->nr_freqs++] = pos->frequency;
 	}
 	c->cur_idx = cb_find_idx(c, policy->cur);
-	c->limit_idx = c->nr_freqs ? c->nr_freqs - 1 : 0;
-	c->min_limit_idx = 0;
+	c->min_limit_idx = c->nr_freqs ?
+			   min_t(unsigned int, c->req_min_limit_idx, c->nr_freqs - 1) : 0U;
+	c->limit_idx = c->nr_freqs ? max(c->min_limit_idx, c->nr_freqs - 1) : 0U;
 	c->last_ts = ktime_get_ns();
 	c->bound = c->nr_freqs > 1;
 	memset(c->resident_ns, 0, sizeof(c->resident_ns));
@@ -213,7 +215,7 @@ static int param_enable_set(const char *val, const struct kernel_param *kp)
 		memset(c->resident_ns, 0, sizeof(c->resident_ns));
 		c->last_ts = 0;
 		c->limit_since = 0;
-		c->limit_idx = c->nr_freqs ? c->nr_freqs - 1 : 0;
+		c->limit_idx = c->nr_freqs ? max(c->min_limit_idx, c->nr_freqs - 1) : 0U;
 		raw_spin_unlock_irqrestore(&c->lock, flags);
 	}
 	return 0;
@@ -259,9 +261,10 @@ static int param_config_set(const char *val, const struct kernel_param *kp)
 		memset(c->resident_ns, 0, sizeof(c->resident_ns));
 		c->last_ts = 0;
 		c->limit_since = 0;
+		c->req_min_limit_idx = (unsigned int)limit_lvl;
 		c->min_limit_idx = c->nr_freqs ?
-				   min_t(unsigned int, (unsigned int)limit_lvl, c->nr_freqs - 1) : 0U;
-		c->limit_idx = c->nr_freqs ? c->nr_freqs - 1 : 0U;
+				   min_t(unsigned int, c->req_min_limit_idx, c->nr_freqs - 1) : 0U;
+		c->limit_idx = c->nr_freqs ? max(c->min_limit_idx, c->nr_freqs - 1) : 0U;
 		c->limit_thres_ns = l_thres_ms * NSEC_PER_MSEC;
 		c->down_speed = min_t(unsigned int, (unsigned int)d_spd, CB_MAX_FREQS);
 		c->down_limit_ns = (u64)d_lim_ms * NSEC_PER_MSEC;
@@ -280,11 +283,16 @@ static int param_config_set(const char *val, const struct kernel_param *kp)
 		return -EINVAL;
 	c = &cb_clusters[cid];
 	raw_spin_lock_irqsave(&c->lock, flags);
+	WRITE_ONCE(c->enable, false);
+	memset(c->resident_ns, 0, sizeof(c->resident_ns));
+	c->last_ts = 0;
+	c->limit_since = 0;
+	c->limit_idx = c->nr_freqs ? max(c->min_limit_idx, c->nr_freqs - 1) : 0U;
 	c->down_limit_ns = (u64)down_ms * NSEC_PER_MSEC;
 	c->up_limit_ns = (u64)up_ms * NSEC_PER_MSEC;
 	c->limit_thres_ns = (u64)thres_ms * NSEC_PER_MSEC;
-	c->down_speed = min(down_spd, 8U);
-	c->up_speed = min(up_spd, 8U);
+	c->down_speed = min_t(unsigned int, down_spd, CB_MAX_FREQS);
+	c->up_speed = min_t(unsigned int, up_spd, CB_MAX_FREQS);
 	if (cid > 0)
 		WRITE_ONCE(c->enable, down_spd > 0);
 	raw_spin_unlock_irqrestore(&c->lock, flags);
@@ -300,8 +308,9 @@ static int param_config_get(char *buf, const struct kernel_param *kp)
 		unsigned long flags;
 
 		raw_spin_lock_irqsave(&c->lock, flags);
-		len += sysfs_emit_at(buf, len, "c%d en=%d down=%llu up=%llu thres=%llu spd=%u/%u\n",
-				     i, c->enable,
+		len += sysfs_emit_at(buf, len,
+				     "c%d en=%d min_idx=%u cur_lim=%u/%u down=%llu up=%llu thres=%llu spd=%u/%u\n",
+				     i, c->enable, c->min_limit_idx, c->limit_idx, c->nr_freqs,
 				     div64_u64(c->down_limit_ns, NSEC_PER_MSEC),
 				     div64_u64(c->up_limit_ns, NSEC_PER_MSEC),
 				     div64_u64(c->limit_thres_ns, NSEC_PER_MSEC),

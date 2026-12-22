@@ -159,12 +159,50 @@ def check_static_invariants() -> None:
     # Explicit regression guards: rejected Opt18 hunks must stay out
     kopt_c = (REPO / "kernel-overlay/mm/oplus_mm_p5/kswapd_opt/oplus_bsp_kswapd_opt.c").read_text()
     assert "vh_adjust_alloc_flags" not in kopt_c
+    assert "!(*alloc_gfp & __GFP_NORETRY)" in kopt_c
     memload_c = (REPO / "kernel-overlay/mm/oplus_mm_ext/oplus_bsp_memload_opt.c").read_text()
     assert "vh_mglru_shrink_folio_list" not in memload_c
+    assert "if (lru_gen_enabled() || !atomic_read(&mapcount_protect_ready))" in memload_c
+    assert "oplus_mglru_inc_refs_lockless(folio)" in memload_c
+    assert "smp_load_acquire(&last_jiffies)" in memload_c
+    assert "smp_store_release(&last_jiffies" in memload_c
+    assert "folio_mark_accessed(folio);" not in memload_c
     lk_c = (REPO / "kernel-overlay/kernel/sched/oplus_cpu_p5/synchronize/locking_main.c").read_text()
     assert "unsigned int g_opt_enable;" in lk_c
     reclaim_c = (REPO / "kernel-overlay/mm/oplus_mm_ext/oplus_bsp_mm_reclaim_ext.c").read_text()
     assert "marble_balance_anon_file_reclaim" not in reclaim_c
+    assert "zone->_watermark[WMARK_PROMO] += delta;" in reclaim_c
+
+    # OptFix19 post-7e2f7ef full-review invariants
+    assert "WRITE_ONCE(ext->fbg_wake_ts, sched_clock());" in fbm
+    assert "wake_ts = fbg_task_wake_ts(tsk);" in fbg_c
+    assert "return kmalloc_flags == ((flags | __GFP_NOWARN) & ~__GFP_DIRECT_RECLAIM);" in p7
+    assert "oplus_game_first_claim_thread_report(&s_last_rx_thread" in gf_c
+    assert "oplus_game_first_claim_thread_report(&s_last_tx_thread" in gf_c
+    for cfg in ("rootless.config", "nova.config", "marble-cos.fragment"):
+        cfg_txt = (REPO / "config/kernels" / cfg).read_text()
+        assert "CONFIG_NET_SCH_DEFAULT=y" in cfg_txt
+        assert "CONFIG_DEFAULT_FQ=y" in cfg_txt
+        assert 'CONFIG_DEFAULT_NET_SCH="fq"' in cfg_txt
+
+    ti_c = (REPO / "kernel-overlay/kernel/sched/walt/marble_task_info.c").read_text()
+    assert "TI_WAIT_STALE_NS" in ti_c and "w->birth = current->start_boottime;" in ti_c
+    lks_c = (REPO / "kernel-overlay/kernel/sched/oplus_cpu_p5/synchronize/kern_lock_stat.c").read_text()
+    assert "if (start && !need_stat && !need_rel && !need_osq)" in lks_c
+    sal_c = (REPO / "kernel-overlay/kernel/sched/walt/sa_locking.c").read_text()
+    assert "sa_inh_remove_waiter(" in sal_c and "sa_inh_add_waiter(" in sal_c
+    assert "sa_inh_has_other_waiter(" in sal_c and "get_task_pid(owner, PIDTYPE_PID)" in sal_c
+    assert "register_trace_android_vh_mutex_unlock_slowpath_bf_wakeq(" in sal_c
+    assert "overflow_waiters" not in sal_c
+    sba_c = (REPO / "kernel-overlay/kernel/sched/walt/sa_binder_async.c").read_text()
+    assert "get_task_pid(task, PIDTYPE_PID)" in sba_c
+    assert "GAME_WLAN_DSCP_EF" in gf_c and "oplus_game_first_mark_wlan_dscp(" in gf_c
+    assert "READ_ONCE(sk->android_oem_data1)" in gf_c
+    cb_c = (REPO / "kernel-overlay/kernel/sched/walt/cpufreq_bouncing.c").read_text()
+    assert "c->req_min_limit_idx" in cb_c
+    assert "if (!READ_ONCE(stune_enable) || !p" not in stune_c
+    fgio_p = (REPO / "patches/kernel/marble-oplus-fgio-01-bio-bfq.patch").read_text()
+    assert 'if (!cpu && !strcmp(name, "foreground"))' in fgio_p
 
 
 def run_host_c_tests() -> None:
@@ -180,6 +218,22 @@ def run_host_c_tests() -> None:
     eff_period = extract_func(fbg_c, "static u64 fbg_effective_period(")
     resolve_ed = extract_func(fbg_c, "static u64 fbg_resolve_ed_duration_ns(")
     ed_boost_u = extract_func(fbg_c, "static unsigned long fbg_ed_boost_util(")
+    wake_ts_fn = extract_func(fbg_c, "static inline u64 fbg_task_wake_ts(")
+    is_ed_fn = extract_func(fbg_c, "static bool fbg_is_ed_task(")
+    gf_c = (REPO / "kernel-overlay/net/oplus_net/oplus_game_first.c").read_text()
+    gf_claim_fn = extract_func(gf_c, "static bool oplus_game_first_claim_thread_report(")
+    gf_prio_fn = extract_func(gf_c, "static inline u32 oplus_game_first_skb_prio(")
+    memload_c = (REPO / "kernel-overlay/mm/oplus_mm_ext/oplus_bsp_memload_opt.c").read_text()
+    mglru_inc_fn = extract_func(memload_c, "static inline bool oplus_mglru_inc_refs_lockless(")
+    sal_c = (REPO / "kernel-overlay/kernel/sched/walt/sa_locking.c").read_text()
+    sal_add_fn = extract_func(sal_c, "static inline void sa_inh_add_waiter(")
+    sal_rem_fn = extract_func(sal_c, "static inline bool sa_inh_remove_waiter(")
+    sal_oth_fn = extract_func(sal_c, "static inline bool sa_inh_has_other_waiter(")
+    fgio_lines = [
+        ln[1:] for ln in (REPO / "patches/kernel/marble-oplus-fgio-01-bio-bfq.patch").read_text().splitlines()
+        if ln.startswith("+") and not ln.startswith("+++")
+    ]
+    fg_grp_fn = extract_func("\n".join(fgio_lines), "static bool marble_fg_group(")
     enum_boost = re.search(r"enum fbg_boost_type \{.*?\};", fbg_h, re.S).group(0)
     struct_stune = re.search(r"struct ofb_stune_data \{.*?\};", fbg_h, re.S).group(0)
 
@@ -230,6 +284,84 @@ static struct fbg_group_rt fbg_rt[MAX_NUM_FBG_ID];
 {eff_period}
 {resolve_ed}
 {ed_boost_u}
+
+typedef int64_t s64;
+typedef int pid_t;
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define likely(x) (x)
+#define unlikely(x) (x)
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define __ffs(x) (__builtin_ctz(x))
+struct walt_task_struct {{ u64 last_wake_ts; u32 sa_im; }};
+struct marble_p1_task_ext {{ u64 fbg_wake_ts; u32 fbg_state; }};
+struct task_struct {{ struct walt_task_struct wts; struct marble_p1_task_ext ext; bool is_ux; }};
+static inline struct walt_task_struct *marble_sa_wts(struct task_struct *p) {{ return &p->wts; }}
+static inline struct marble_p1_task_ext *marble_p1_ext(struct task_struct *p) {{ return &p->ext; }}
+static bool fbg_sysctl_enabled(void) {{ return true; }}
+{wake_ts_fn}
+{is_ed_fn}
+
+#define HZ 250
+#define GAME_REPORT_COOLDOWN_JIFFIES (HZ / 4)
+typedef struct {{ s64 counter; }} atomic64_t;
+static int s_report_lock;
+static inline s64 atomic64_read(const atomic64_t *v) {{ return v->counter; }}
+static inline void atomic64_set(atomic64_t *v, s64 i) {{ v->counter = i; }}
+static inline bool time_before(unsigned long a, unsigned long b) {{ return (long)(a - b) < 0; }}
+{gf_claim_fn}
+
+#define IPPROTO_UDP 17
+#define IPPROTO_TCP 6
+#define TC_PRIO_INTERACTIVE 6
+#define TC_PRIO_CONTROL 7
+#define GAME_SKB_PRIORITY TC_PRIO_INTERACTIVE
+#define GAME_FAST_UDP_MAX_LEN 512U
+struct sock {{ uint8_t sk_protocol; }};
+struct sk_buff {{ unsigned int len; bool gso; }};
+static inline bool skb_is_gso(const struct sk_buff *skb) {{ return skb->gso; }}
+{gf_prio_fn}
+
+#define CONFIG_LRU_GEN 1
+#define PG_lru 0
+#define PG_referenced 1
+#define PG_workingset 2
+#define PG_unevictable 3
+#define LRU_REFS_PGOFF 4
+#define LRU_REFS_MASK (3UL << LRU_REFS_PGOFF)
+struct folio {{ unsigned long flags; }};
+static inline bool folio_test_unevictable(const struct folio *f) {{ return !!(f->flags & BIT(PG_unevictable)); }}
+static inline bool folio_test_referenced(const struct folio *f) {{ return !!(f->flags & BIT(PG_referenced)); }}
+static inline void folio_set_referenced(struct folio *f) {{ f->flags |= BIT(PG_referenced); }}
+static inline bool folio_test_workingset(const struct folio *f) {{ return !!(f->flags & BIT(PG_workingset)); }}
+static inline void folio_set_workingset(struct folio *f) {{ f->flags |= BIT(PG_workingset); }}
+static inline bool try_cmpxchg(unsigned long *ptr, unsigned long *oldp, unsigned long newv) {{
+    if (*ptr == *oldp) {{ *ptr = newv; return true; }}
+    *oldp = *ptr;
+    return false;
+}}
+{mglru_inc_fn}
+
+#define SA_INH_WAITERS 8
+struct sa_inh_slot {{ const struct task_struct *waiters[SA_INH_WAITERS]; }};
+{sal_add_fn}
+{sal_rem_fn}
+{sal_oth_fn}
+
+#define CONFIG_MARBLE_SA_CORE 1
+struct cgroup {{ int level; const char *nm; }};
+static struct {{ int enabled; }} marble_sa = {{ .enabled = 1 }};
+static struct task_struct *current_mock;
+#define current current_mock
+static inline bool marble_sa_task_ux(struct task_struct *p) {{ return p->is_ux; }}
+static inline bool marble_sa_current(const struct walt_task_struct *w) {{ (void)w; return true; }}
+static int cgroup_name(struct cgroup *g, char *buf, size_t sz) {{
+    size_t l = strlen(g->nm);
+    if (l >= sz) return (int)l;
+    memcpy(buf, g->nm, l + 1);
+    return (int)l;
+}}
+{fg_grp_fn}
 
 int main(void) {{
     unsigned int cmd = _IOC(_IOC_WRITE, 'i', 0, 'z');
@@ -340,7 +472,108 @@ int main(void) {{
     assert(fbg_ed_boost_util(&fbg_rt[id], p120, 6700000ULL) == 600UL);
     assert(fbg_ed_boost_util(&fbg_rt[id], p120, 16700000ULL) == 0);
 
-    puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost 2-tier ED, stune sentinels, KGSL & vetted Opt18");
+    /* OptFix19 Test 1: fbg_is_ed_task refreshes per-wakeup in sched_clock() domain */
+    fbg_init_group_defaults(id);
+    fbg_rt[id].period = 16666667ULL;
+    struct task_struct ed_tsk = {{
+        .wts = {{ .last_wake_ts = 100000000ULL }},
+        .ext = {{ .fbg_wake_ts = 120000000ULL, .fbg_state = BIT(id) }},
+    }};
+    /* Pre-vote wake_ts is clamped up to vote_start (120ms): 125ms -> 5ms (<6ms) => false; 127ms -> 7ms => true */
+    assert(!fbg_is_ed_task(&ed_tsk, 125000000ULL));
+    assert(fbg_is_ed_task(&ed_tsk, 127000000ULL));
+    /* Many frames later (500ms), WALT updates wts.last_wake_ts on wakeup so ED still triggers instead of timing out! */
+    ed_tsk.wts.last_wake_ts = 500000000ULL;
+    assert(!fbg_is_ed_task(&ed_tsk, 504000000ULL));
+    assert(fbg_is_ed_task(&ed_tsk, 507000000ULL));
+    assert(!fbg_is_ed_task(&ed_tsk, 521000000ULL));
+
+    /* OptFix19 Test 2: oplus_game_first independent RX & TX reporting + cooldown re-report */
+    atomic64_t rx_k = {{0}}, tx_k = {{0}};
+    unsigned long rx_j = 0, tx_j = 0;
+    assert(oplus_game_first_claim_thread_report(&tx_k, &tx_j, 2000, 2005, 1000UL));
+    /* TX firing first must NOT suppress RX UDP thread report! */
+    assert(oplus_game_first_claim_thread_report(&rx_k, &rx_j, 2000, 2009, 1000UL));
+    /* Same TID does not re-report; rapid TID flip inside cooldown is suppressed; respawn after cooldown re-reports */
+    assert(!oplus_game_first_claim_thread_report(&rx_k, &rx_j, 2000, 2009, 1500UL));
+    assert(!oplus_game_first_claim_thread_report(&rx_k, &rx_j, 2000, 2012, 1010UL));
+    assert(oplus_game_first_claim_thread_report(&rx_k, &rx_j, 2000, 2012, 1000UL + GAME_REPORT_COOLDOWN_JIFFIES));
+
+    /* OptFix19 Test 3: sa_locking 8-slot waiter identity caps gracefully without overflow leak */
+    struct sa_inh_slot slot = {{0}};
+    struct task_struct ux1 = {{0}}, ux2 = {{0}}, ux3 = {{0}}, ux4 = {{0}},
+                       ux5 = {{0}}, ux6 = {{0}}, ux7 = {{0}}, ux8 = {{0}},
+                       ux9 = {{0}}, bg = {{0}};
+    bool still = false;
+    sa_inh_add_waiter(&slot, &ux1);
+    sa_inh_add_waiter(&slot, &ux2);
+    sa_inh_add_waiter(&slot, &ux3);
+    sa_inh_add_waiter(&slot, &ux4);
+    sa_inh_add_waiter(&slot, &ux5);
+    sa_inh_add_waiter(&slot, &ux6);
+    sa_inh_add_waiter(&slot, &ux7);
+    sa_inh_add_waiter(&slot, &ux8);
+    sa_inh_add_waiter(&slot, &ux9);
+    assert(!sa_inh_remove_waiter(&slot, &bg, &still) && still);
+    assert(sa_inh_remove_waiter(&slot, &ux1, &still) && still);
+    assert(sa_inh_remove_waiter(&slot, &ux2, &still) && still);
+    assert(sa_inh_remove_waiter(&slot, &ux3, &still) && still);
+    assert(sa_inh_remove_waiter(&slot, &ux4, &still) && still);
+    assert(sa_inh_remove_waiter(&slot, &ux5, &still) && still);
+    assert(sa_inh_remove_waiter(&slot, &ux6, &still) && still);
+    assert(sa_inh_remove_waiter(&slot, &ux7, &still) && still);
+    assert(!sa_inh_remove_waiter(&slot, &bg, &still) && still);
+    assert(sa_inh_remove_waiter(&slot, &ux8, &still) && !still);
+    /* Pass-3 handoff / spinner-steal waiter retention checks */
+    sa_inh_add_waiter(&slot, &ux1);
+    assert(!sa_inh_has_other_waiter(&slot, &ux1));
+    assert(sa_inh_has_other_waiter(&slot, &bg));
+    sa_inh_add_waiter(&slot, &ux2);
+    assert(sa_inh_has_other_waiter(&slot, &ux1));
+
+    /* OptFix19 Test 4: marble_fg_group allows SF/RenderEngine/UX in root, /system & /systemui blkcg while blocking non-UX */
+    struct cgroup cg_root = {{ .level = 0, .nm = "/" }};
+    struct cgroup cg_sys = {{ .level = 1, .nm = "system" }};
+    struct cgroup cg_sysui = {{ .level = 1, .nm = "systemui" }};
+    struct cgroup cg_bg = {{ .level = 1, .nm = "background" }};
+    struct task_struct sf_tsk = {{ .wts = {{ .sa_im = MSA_IM_SF }}, .is_ux = false }};
+    struct task_struct bg_tsk = {{ .wts = {{ .sa_im = 0 }}, .is_ux = false }};
+    current_mock = &sf_tsk;
+    assert(marble_fg_group(&cg_sys, false) && marble_fg_group(&cg_sys, true));
+    assert(marble_fg_group(&cg_sysui, false) && marble_fg_group(&cg_sysui, true));
+    assert(!marble_fg_group(&cg_bg, false));
+    assert(marble_fg_group(&cg_root, false) && marble_fg_group(&cg_root, true));
+    current_mock = &bg_tsk;
+    assert(!marble_fg_group(&cg_sys, false) && !marble_fg_group(&cg_sys, true));
+    assert(marble_fg_group(&cg_root, false) && !marble_fg_group(&cg_root, true));
+
+    /* OptFix19 Test 5: sch_fq priority classification for small interactive UDP vs bulk/TCP */
+    struct sock udp_sk = {{ .sk_protocol = IPPROTO_UDP }};
+    struct sock tcp_sk = {{ .sk_protocol = IPPROTO_TCP }};
+    struct sk_buff fast_udp = {{ .len = 180, .gso = false }};
+    struct sk_buff bulk_udp = {{ .len = 1200, .gso = false }};
+    struct sk_buff gso_udp = {{ .len = 256, .gso = true }};
+    assert(oplus_game_first_skb_prio(&udp_sk, &fast_udp) == TC_PRIO_CONTROL);
+    assert(oplus_game_first_skb_prio(&udp_sk, &bulk_udp) == GAME_SKB_PRIORITY);
+    assert(oplus_game_first_skb_prio(&udp_sk, &gso_udp) == GAME_SKB_PRIORITY);
+    assert(oplus_game_first_skb_prio(&tcp_sk, &fast_udp) == GAME_SKB_PRIORITY);
+
+    /* OptFix19 Test 6: lockless MGLRU ref-tier promotion progression, !PG_lru skip & saturation */
+    struct folio mf_iso = {{ .flags = 0 }};
+    assert(!oplus_mglru_inc_refs_lockless(&mf_iso) && mf_iso.flags == 0);
+    struct folio mf = {{ .flags = BIT(PG_lru) }};
+    assert(oplus_mglru_inc_refs_lockless(&mf));
+    assert(folio_test_referenced(&mf) && !folio_test_workingset(&mf));
+    assert(oplus_mglru_inc_refs_lockless(&mf));
+    assert(folio_test_workingset(&mf) && ((mf.flags & LRU_REFS_MASK) == 0));
+    int bumps = 0;
+    for (int r = 0; r < 8; r++)
+        if (oplus_mglru_inc_refs_lockless(&mf))
+            bumps++;
+    assert(bumps == 3 && !oplus_mglru_inc_refs_lockless(&mf));
+    assert((mf.flags & LRU_REFS_MASK) == LRU_REFS_MASK);
+
+    puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost 2-tier ED, stune sentinels, KGSL, vetted Opt18 & OptFix19");
     return 0;
 }}
 """

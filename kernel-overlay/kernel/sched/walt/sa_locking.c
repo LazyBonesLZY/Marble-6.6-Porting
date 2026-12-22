@@ -39,17 +39,68 @@ struct rwsem_waiter {
 /* Bounded lock->owner table so fastpath unlocks cannot leak UX inherit counts. */
 #define SA_INH_BITS	4
 #define SA_INH_WAYS	4
+#define SA_INH_WAITERS	8
 
 struct sa_inh_slot {
 	const void *lock;
 	struct pid *owner_pid;
 	u64 owner_start;
+	/* Waiter identity tags only (never dereferenced; paired within slowpath frame). */
+	const struct task_struct *waiters[SA_INH_WAITERS];
+	u8 max_prio;
+	u8 min_depth;
 	u8 type;
 	bool used;
 };
 
 static DEFINE_RAW_SPINLOCK(sa_inh_lock);
 static struct sa_inh_slot sa_inh_tbl[1U << SA_INH_BITS][SA_INH_WAYS];
+
+static inline void sa_inh_add_waiter(struct sa_inh_slot *slot,
+				     const struct task_struct *waiter)
+{
+	int k, empty = -1;
+
+	for (k = 0; k < SA_INH_WAITERS; k++) {
+		if (slot->waiters[k] == waiter)
+			return;
+		if (empty < 0 && !slot->waiters[k])
+			empty = k;
+	}
+	if (empty >= 0)
+		slot->waiters[empty] = waiter;
+}
+
+static inline bool sa_inh_remove_waiter(struct sa_inh_slot *slot,
+					const struct task_struct *waiter,
+					bool *still_waiting)
+{
+	bool matched = false, any = false;
+	int k;
+
+	for (k = 0; k < SA_INH_WAITERS; k++) {
+		if (slot->waiters[k] == waiter) {
+			slot->waiters[k] = NULL;
+			matched = true;
+		} else if (slot->waiters[k]) {
+			any = true;
+		}
+	}
+	*still_waiting = any;
+	return matched;
+}
+
+static inline bool sa_inh_has_other_waiter(const struct sa_inh_slot *slot,
+					   const struct task_struct *exclude)
+{
+	int k;
+
+	for (k = 0; k < SA_INH_WAITERS; k++) {
+		if (slot->waiters[k] && slot->waiters[k] != exclude)
+			return true;
+	}
+	return false;
+}
 
 static inline bool sa_skip_compress_thread(struct task_struct *p)
 {
@@ -64,6 +115,23 @@ static inline struct task_struct *lock_owner_task(unsigned long raw)
 	return (struct task_struct *)(raw & ~MARBLE_OWNER_FLAG_MASK);
 }
 
+static inline struct task_struct *sa_inh_current_owner(const void *lock,
+						       enum msa_inherit_type type)
+{
+	unsigned long raw;
+
+	if (type == MSA_INH_MUTEX) {
+		raw = atomic_long_read(&((const struct mutex *)lock)->owner);
+		return lock_owner_task(raw);
+	}
+	if (type == MSA_INH_RWSEM) {
+		raw = atomic_long_read(&((const struct rw_semaphore *)lock)->owner);
+		if (raw && !(raw & MARBLE_RWSEM_READER_OWNED))
+			return lock_owner_task(raw);
+	}
+	return NULL;
+}
+
 static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 				   enum msa_inherit_type type, u8 prio, u8 depth)
 {
@@ -73,8 +141,8 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 	unsigned long flags;
 	int i;
 
-	/* Caller holds rcu_read_lock(); ref-counted struct pid is namespace-independent. */
-	owner_pid = get_pid(task_pid(owner));
+	/* Caller holds rcu_read_lock(); get_task_pid() RCU-dereferences thread_pid safely. */
+	owner_pid = get_task_pid(owner, PIDTYPE_PID);
 	if (!owner_pid)
 		return false;
 
@@ -87,6 +155,11 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 			if (bucket[i].used && bucket[i].lock == lock && bucket[i].type == type) {
 				if (bucket[i].owner_pid == owner_pid &&
 				    bucket[i].owner_start == owner->start_time) {
+					sa_inh_add_waiter(&bucket[i], current);
+					if (prio > bucket[i].max_prio)
+						bucket[i].max_prio = prio;
+					if (depth < bucket[i].min_depth)
+						bucket[i].min_depth = depth;
 					raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
 					put_pid(owner_pid);
 					return false;
@@ -108,6 +181,18 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 		free_slot->lock = lock;
 		free_slot->owner_pid = owner_pid;
 		free_slot->owner_start = owner->start_time;
+		if (evict_pid) {
+			sa_inh_add_waiter(free_slot, current);
+			if (prio > free_slot->max_prio)
+				free_slot->max_prio = prio;
+			if (depth < free_slot->min_depth)
+				free_slot->min_depth = depth;
+		} else {
+			memset(free_slot->waiters, 0, sizeof(free_slot->waiters));
+			free_slot->waiters[0] = current;
+			free_slot->max_prio = prio;
+			free_slot->min_depth = depth;
+		}
 		free_slot->type = (u8)type;
 		if (evict_pid) {
 			struct task_struct *old_owner = pid_task(evict_pid, PIDTYPE_PID);
@@ -115,7 +200,8 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 			if (old_owner && old_owner->start_time == evict_start)
 				marble_sa_unset_inherit_ux(old_owner, type);
 		}
-		marble_sa_set_inherit_ux(owner, type, prio, depth);
+		marble_sa_set_inherit_ux(owner, type, free_slot->max_prio,
+					 free_slot->min_depth);
 		raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
 
 		if (evict_pid)
@@ -126,30 +212,71 @@ static bool sa_inh_track_and_boost(const void *lock, struct task_struct *owner,
 }
 
 static void sa_inh_release(const void *lock, enum msa_inherit_type type,
-			   struct task_struct *hint_owner)
+			   struct task_struct *hint_owner, bool is_unlock)
 {
 	struct sa_inh_slot *bucket = sa_inh_tbl[hash_ptr(lock, SA_INH_BITS)];
 	unsigned long flags;
 	struct pid *owner_pid = NULL;
+	struct pid *hint_pid;
+	struct task_struct *rehome_owner = NULL;
+	u8 rehome_prio = 0, rehome_depth = 0;
 	u64 start = 0;
 	bool found = false;
 	int i;
 
 	rcu_read_lock();
+	hint_pid = hint_owner ? rcu_dereference(hint_owner->thread_pid) : NULL;
 	raw_spin_lock_irqsave(&sa_inh_lock, flags);
 	for (i = 0; i < SA_INH_WAYS; i++) {
+		bool still_waiting = false;
+
 		if (!bucket[i].used || bucket[i].lock != lock || bucket[i].type != type)
 			continue;
-		owner_pid = bucket[i].owner_pid;
-		start = bucket[i].owner_start;
+		if (is_unlock) {
+			struct task_struct *new_owner;
+			struct pid *new_pid = NULL;
+
+			if (hint_owner &&
+			    (bucket[i].owner_pid != hint_pid ||
+			     bucket[i].owner_start != hint_owner->start_time))
+				continue;
+			owner_pid = bucket[i].owner_pid;
+			start = bucket[i].owner_start;
+			found = true;
+
+			new_owner = READ_ONCE(marble_sa.enabled) ?
+				    sa_inh_current_owner(lock, type) : NULL;
+			if (new_owner && new_owner != hint_owner &&
+			    pid_alive(new_owner) &&
+			    sa_inh_has_other_waiter(&bucket[i], new_owner))
+				new_pid = get_task_pid(new_owner, PIDTYPE_PID);
+			if (new_pid) {
+				bucket[i].owner_pid = new_pid;
+				bucket[i].owner_start = new_owner->start_time;
+				rehome_owner = new_owner;
+				rehome_prio = bucket[i].max_prio;
+				rehome_depth = bucket[i].min_depth;
+				break;
+			}
+		} else {
+			if (!sa_inh_remove_waiter(&bucket[i], current,
+						  &still_waiting) ||
+			    still_waiting)
+				break;
+			owner_pid = bucket[i].owner_pid;
+			start = bucket[i].owner_start;
+			found = true;
+		}
 		bucket[i].used = false;
 		bucket[i].lock = NULL;
 		bucket[i].owner_pid = NULL;
-		found = true;
+		bucket[i].max_prio = 0;
+		bucket[i].min_depth = 0;
+		memset(bucket[i].waiters, 0, sizeof(bucket[i].waiters));
 		break;
 	}
 	if (found && owner_pid) {
-		if (hint_owner && task_pid(hint_owner) == owner_pid &&
+		if (hint_owner && hint_pid == owner_pid &&
 		    hint_owner->start_time == start) {
 			marble_sa_unset_inherit_ux(hint_owner, type);
 		} else {
@@ -159,6 +286,9 @@ static void sa_inh_release(const void *lock, enum msa_inherit_type type,
 				marble_sa_unset_inherit_ux(t, type);
 		}
 	}
+	if (rehome_owner)
+		marble_sa_set_inherit_ux(rehome_owner, type,
+					 rehome_prio, rehome_depth);
 	raw_spin_unlock_irqrestore(&sa_inh_lock, flags);
 	rcu_read_unlock();
 
@@ -193,13 +323,13 @@ static void sa_mutex_wait_start(void *unused, struct mutex *lock)
 static void sa_mutex_wait_finish(void *unused, struct mutex *lock)
 {
 	if (lock)
-		sa_inh_release(lock, MSA_INH_MUTEX, NULL);
+		sa_inh_release(lock, MSA_INH_MUTEX, NULL, false);
 }
 
 static void sa_mutex_unlock_slowpath(void *unused, struct mutex *lock)
 {
 	if (lock)
-		sa_inh_release(lock, MSA_INH_MUTEX, current);
+		sa_inh_release(lock, MSA_INH_MUTEX, current, true);
 }
 
 static void sa_alter_rwsem_list_add(void *unused, struct rwsem_waiter *waiter,
@@ -275,13 +405,13 @@ static void sa_rwsem_write_wait_start(void *unused, struct rw_semaphore *sem)
 static void sa_rwsem_wait_finish(void *unused, struct rw_semaphore *sem)
 {
 	if (sem)
-		sa_inh_release(sem, MSA_INH_RWSEM, NULL);
+		sa_inh_release(sem, MSA_INH_RWSEM, NULL, false);
 }
 
 static void sa_rwsem_release_inherit(void *unused, struct rw_semaphore *sem)
 {
 	if (sem)
-		sa_inh_release(sem, MSA_INH_RWSEM, current);
+		sa_inh_release(sem, MSA_INH_RWSEM, current, true);
 }
 
 static void sa_alter_futex_plist_add(void *unused, struct plist_node *node,
@@ -320,7 +450,7 @@ int sa_locking_init(void)
 	ret = register_trace_android_vh_mutex_wait_finish(sa_mutex_wait_finish, NULL);
 	if (ret)
 		goto err_m_wf;
-	ret = register_trace_android_vh_mutex_unlock_slowpath(sa_mutex_unlock_slowpath, NULL);
+	ret = register_trace_android_vh_mutex_unlock_slowpath_bf_wakeq(sa_mutex_unlock_slowpath, NULL);
 	if (ret)
 		goto err_m_unlock;
 	ret = register_trace_android_vh_alter_rwsem_list_add(sa_alter_rwsem_list_add, NULL);
@@ -369,7 +499,7 @@ err_rw_rf:
 err_rw_r:
 	unregister_trace_android_vh_alter_rwsem_list_add(sa_alter_rwsem_list_add, NULL);
 err_rw_list:
-	unregister_trace_android_vh_mutex_unlock_slowpath(sa_mutex_unlock_slowpath, NULL);
+	unregister_trace_android_vh_mutex_unlock_slowpath_bf_wakeq(sa_mutex_unlock_slowpath, NULL);
 err_m_unlock:
 	unregister_trace_android_vh_mutex_wait_finish(sa_mutex_wait_finish, NULL);
 err_m_wf:
@@ -393,7 +523,7 @@ void sa_locking_exit(void)
 	unregister_trace_android_vh_rwsem_read_wait_finish(sa_rwsem_wait_finish, NULL);
 	unregister_trace_android_vh_rwsem_read_wait_start(sa_rwsem_read_wait_start, NULL);
 	unregister_trace_android_vh_alter_rwsem_list_add(sa_alter_rwsem_list_add, NULL);
-	unregister_trace_android_vh_mutex_unlock_slowpath(sa_mutex_unlock_slowpath, NULL);
+	unregister_trace_android_vh_mutex_unlock_slowpath_bf_wakeq(sa_mutex_unlock_slowpath, NULL);
 	unregister_trace_android_vh_mutex_wait_finish(sa_mutex_wait_finish, NULL);
 	unregister_trace_android_vh_mutex_wait_start(sa_mutex_wait_start, NULL);
 	tracepoint_synchronize_unregister();

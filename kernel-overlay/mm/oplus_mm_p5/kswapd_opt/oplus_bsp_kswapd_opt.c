@@ -72,9 +72,12 @@ static int parse_int_user(const char __user *buf, size_t count, int *out)
 static void vh_customize_alloc_gfp(void *unused, gfp_t *alloc_gfp,
 				   unsigned int order)
 {
-	if (!static_branch_unlikely(&costly_alloc_mask_reclaim))
+	const unsigned int restricted = PF_MEMALLOC | PF_MEMALLOC_NOIO |
+					PF_MEMALLOC_NOFS | PF_MEMALLOC_PIN;
+
+	if (!static_branch_unlikely(&costly_alloc_mask_reclaim) || !alloc_gfp)
 		return;
-	if ((*alloc_gfp & __GFP_NOFAIL) || (current->flags & PF_MEMALLOC))
+	if ((*alloc_gfp & __GFP_NOFAIL) || (current->flags & restricted))
 		return;
 	if (READ_ONCE(g_mask_kswapd_reclaim_status) > 0 &&
 	    order == ALLOC_MASK_KSWAPD_RECLAIM_ORDER &&
@@ -82,7 +85,8 @@ static void vh_customize_alloc_gfp(void *unused, gfp_t *alloc_gfp,
 		*alloc_gfp &= ~__GFP_KSWAPD_RECLAIM;
 		atomic64_inc(&masked_kswapd_cnt);
 	}
-	if (likely(order <= PAGE_ALLOC_COSTLY_ORDER))
+	if (likely(order <= PAGE_ALLOC_COSTLY_ORDER) ||
+	    !(*alloc_gfp & __GFP_NORETRY))
 		return;
 	*alloc_gfp &= ~__GFP_RECLAIM;
 	atomic64_inc(&masked_reclaim_cnt);

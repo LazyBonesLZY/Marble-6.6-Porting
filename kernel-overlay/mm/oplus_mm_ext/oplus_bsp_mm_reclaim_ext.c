@@ -803,6 +803,7 @@ static void vh_init_adjust_zone_wmark(void *unused, struct zone *zone,
 	delta = min(delta, zone_managed_pages(zone) / 4);
 	zone->_watermark[WMARK_LOW] += delta;
 	zone->_watermark[WMARK_HIGH] += delta;
+	zone->_watermark[WMARK_PROMO] += delta;
 }
 
 static int zram_opt_stat_show(struct seq_file *m, void *unused)

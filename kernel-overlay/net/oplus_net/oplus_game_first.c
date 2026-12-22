@@ -7,6 +7,7 @@
  * - Fixes donor inverted UID guard & matches either DPI OEM tag or active s_game_uid
  * - Properly unregisters netfilter hooks + synchronize_net() on module exit
  */
+#include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/capability.h>
 #include <linux/cred.h>
@@ -14,6 +15,7 @@
 #include <linux/file.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/marble_sa.h>
 #include <linux/module.h>
@@ -22,12 +24,14 @@
 #include <linux/netlink.h>
 #include <linux/preempt.h>
 #include <linux/skbuff.h>
+#include <linux/spinlock.h>
 #include <linux/sysctl.h>
 #include <linux/tracepoint.h>
 #include <trace/events/net.h>
 #include <linux/tcp.h>
 #include <linux/types.h>
 #include <linux/version.h>
+#include <net/dsfield.h>
 #include <net/dst.h>
 #include <net/genetlink.h>
 #include <net/inet_connection_sock.h>
@@ -37,6 +41,7 @@
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <net/tcp_states.h>
+#include <uapi/linux/pkt_sched.h>
 
 #define LOG_TAG "GAME_FIRST"
 #define LOGK(fmt, args...)						\
@@ -49,7 +54,9 @@
 #define OPLUS_FALSE	0
 
 #define DPI_ID_TMGP_SGAME_STREAM_GAME_DATA	0x10101
-#define GAME_SKB_PRIORITY			6
+#define GAME_SKB_PRIORITY			TC_PRIO_INTERACTIVE
+#define GAME_FAST_UDP_MAX_LEN			512U
+#define GAME_WLAN_DSCP_EF			0xB8U /* DSCP 46 (EF) -> UP 6 -> HDD_LINUX_AC_VO */
 #define GAME_THREAD_NAME			"Apoll"
 
 static int s_debug;
@@ -58,8 +65,56 @@ static int s_battle_flag = OPLUS_FALSE;
 static int s_game_alive = OPLUS_FALSE;
 static struct ctl_table_header *oplus_game_first_ctl_header;
 static u32 oplus_game_first_user_pid;
-static int s_last_tgid;
-static int s_last_pid;
+#define GAME_REPORT_COOLDOWN_JIFFIES	(HZ / 4)
+
+static DEFINE_RAW_SPINLOCK(s_report_lock);
+static atomic64_t s_last_rx_thread = ATOMIC64_INIT(0);
+static atomic64_t s_last_tx_thread = ATOMIC64_INIT(0);
+static unsigned long s_last_rx_jiffies;
+static unsigned long s_last_tx_jiffies;
+
+static void oplus_game_first_reset_reported_threads(void)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&s_report_lock, flags);
+	WRITE_ONCE(s_last_rx_jiffies, 0);
+	WRITE_ONCE(s_last_tx_jiffies, 0);
+	atomic64_set(&s_last_rx_thread, 0);
+	atomic64_set(&s_last_tx_thread, 0);
+	raw_spin_unlock_irqrestore(&s_report_lock, flags);
+}
+
+static bool oplus_game_first_claim_thread_report(atomic64_t *last_key,
+						 unsigned long *last_jif,
+						 pid_t tgid, pid_t pid,
+						 unsigned long now_jif)
+{
+	s64 key = (s64)(((u64)(u32)tgid << 32) | (u32)pid);
+	unsigned long flags;
+	s64 old;
+
+	if (unlikely(tgid <= 0 || pid <= 0))
+		return false;
+	if (likely(atomic64_read(last_key) == key))
+		return false;
+
+	raw_spin_lock_irqsave(&s_report_lock, flags);
+	old = atomic64_read(last_key);
+	if (old == key) {
+		raw_spin_unlock_irqrestore(&s_report_lock, flags);
+		return false;
+	}
+	if (old != 0 && *last_jif &&
+	    time_before(now_jif, *last_jif + GAME_REPORT_COOLDOWN_JIFFIES)) {
+		raw_spin_unlock_irqrestore(&s_report_lock, flags);
+		return false;
+	}
+	WRITE_ONCE(*last_jif, now_jif ?: 1UL);
+	atomic64_set(last_key, key);
+	raw_spin_unlock_irqrestore(&s_report_lock, flags);
+	return true;
+}
 static int s_tx_first = OPLUS_FALSE;
 static int s_rx_first = OPLUS_FALSE;
 static int s_test_tgid;
@@ -221,12 +276,19 @@ static int oplus_game_first_netlink_rcv_msg(struct sk_buff *skb, struct genl_inf
 
 	LOGK("netlink_rcv_msg type=%u len=%u", nla_type(nla), nla_len(nla));
 	switch (nla_type(nla)) {
-	case OPLUS_GAME_FIRST_MSG_SET_GAME_UID:
+	case OPLUS_GAME_FIRST_MSG_SET_GAME_UID: {
+		int new_uid;
+
 		if (nla_len(nla) < sizeof(u32))
 			return -EINVAL;
-		WRITE_ONCE(s_game_uid, (int)*(const u32 *)nla_data(nla));
-		LOGK("set s_game_uid = %d", READ_ONCE(s_game_uid));
+		new_uid = (int)*(const u32 *)nla_data(nla);
+		if (READ_ONCE(s_game_uid) != new_uid) {
+			WRITE_ONCE(s_game_uid, new_uid);
+			oplus_game_first_reset_reported_threads();
+		}
+		LOGK("set s_game_uid = %d", new_uid);
 		return 0;
+	}
 	case OPLUS_GAME_FIRST_MSG_BATTLE_STATE: {
 		const u32 *data;
 
@@ -238,8 +300,7 @@ static int oplus_game_first_netlink_rcv_msg(struct sk_buff *skb, struct genl_inf
 		WRITE_ONCE(s_rx_first, (int)data[2]);
 		if (data[0]) {
 			WRITE_ONCE(s_game_alive, OPLUS_TRUE);
-			WRITE_ONCE(s_last_tgid, 0);
-			WRITE_ONCE(s_last_pid, 0);
+			oplus_game_first_reset_reported_threads();
 		}
 		return 0;
 	}
@@ -248,8 +309,7 @@ static int oplus_game_first_netlink_rcv_msg(struct sk_buff *skb, struct genl_inf
 		WRITE_ONCE(s_game_alive, OPLUS_FALSE);
 		WRITE_ONCE(s_tx_first, OPLUS_FALSE);
 		WRITE_ONCE(s_rx_first, OPLUS_FALSE);
-		WRITE_ONCE(s_last_tgid, 0);
-		WRITE_ONCE(s_last_pid, 0);
+		oplus_game_first_reset_reported_threads();
 		return 0;
 	default:
 		return -EINVAL;
@@ -263,7 +323,7 @@ static bool oplus_game_first_match_sock(struct sock *sk)
 	if (!sk_fullsock(sk))
 		return false;
 #ifdef CONFIG_ANDROID_VENDOR_OEM_DATA
-	if (sk->android_oem_data1 == DPI_ID_TMGP_SGAME_STREAM_GAME_DATA)
+	if (READ_ONCE(sk->android_oem_data1) == DPI_ID_TMGP_SGAME_STREAM_GAME_DATA)
 		return true;
 #endif
 	if (game_uid > 0 && __kuid_val(sock_i_uid(sk)) == (u32)game_uid)
@@ -297,26 +357,38 @@ static void oplus_game_first_report_rx_task(struct sock *sk)
 	if (!sk || !oplus_game_first_match_sock(sk))
 		return;
 
-	if (!READ_ONCE(s_last_tgid) && !READ_ONCE(s_last_pid)) {
-		if (cmpxchg(&s_last_tgid, 0, current->tgid) == 0) {
-			WRITE_ONCE(s_last_pid, current->pid);
-			info_msg.uid = (u32)READ_ONCE(s_game_uid);
-			info_msg.tgid = (u32)current->tgid;
-			info_msg.pid = (u32)current->pid;
-			oplus_game_first_send_netlink_msg(
-				OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
-				&info_msg, sizeof(info_msg));
-		}
-	} else if (READ_ONCE(s_last_tgid) != current->tgid ||
-		   READ_ONCE(s_last_pid) != current->pid) {
-		WRITE_ONCE(s_last_tgid, current->tgid);
-		WRITE_ONCE(s_last_pid, current->pid);
+	if (oplus_game_first_claim_thread_report(&s_last_rx_thread,
+						 &s_last_rx_jiffies,
+						 current->tgid, current->pid,
+						 jiffies)) {
+		info_msg.uid = (u32)READ_ONCE(s_game_uid);
+		info_msg.tgid = (u32)current->tgid;
+		info_msg.pid = (u32)current->pid;
+		oplus_game_first_send_netlink_msg(
+			OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
+			&info_msg, sizeof(info_msg));
 	}
 }
 
 static const struct marble_net_rvh_ops oplus_game_first_rvh_ops = {
 	.udp_recvmsg = oplus_game_first_report_rx_task,
 };
+
+static inline u32 oplus_game_first_skb_prio(const struct sock *sk,
+					    const struct sk_buff *skb)
+{
+	/*
+	 * Under CONFIG_DEFAULT_FQ=y, sch_fq classifies only TC_PRIO_CONTROL (7)
+	 * into &q->internal while both UP 6 and UP 7 map to HDD_LINUX_AC_VO in
+	 * qcacld-3.0. Promote small non-GSO interactive UDP frames (<= 512B) to
+	 * TC_PRIO_CONTROL for zero-queuing bypass, and keep bulk/TCP flows at
+	 * TC_PRIO_INTERACTIVE (6) so asset downloads remain FQ-paced and fair.
+	 */
+	if (sk->sk_protocol == IPPROTO_UDP && skb->len <= GAME_FAST_UDP_MAX_LEN &&
+	    !skb_is_gso(skb))
+		return TC_PRIO_CONTROL;
+	return GAME_SKB_PRIORITY;
+}
 
 static void oplus_game_first_net_dev_queue(void *unused, struct sk_buff *skb)
 {
@@ -327,21 +399,55 @@ static void oplus_game_first_net_dev_queue(void *unused, struct sk_buff *skb)
 		return;
 	sk = skb_to_full_sk(skb);
 	if (sk && oplus_game_first_match_sock(sk))
-		skb->priority = GAME_SKB_PRIORITY;
+		skb->priority = oplus_game_first_skb_prio(sk, skb);
+}
+
+static void oplus_game_first_mark_wlan_dscp(struct sk_buff *skb,
+					    const struct nf_hook_state *state)
+{
+	int nh_off;
+
+	/*
+	 * qcacld-3.0 hdd_select_queue() runs before trace_net_dev_queue/sch_fq,
+	 * ignores incoming skb->priority, and maps IP header DSCP -> WMM AC.
+	 * Stamp DSCP EF (46 -> UP 6 -> HDD_LINUX_AC_VO) on unmarked small UDP
+	 * game frames egressing wlan* without touching cellular rmnet_data* TOS.
+	 */
+	if (!state || !state->out || strncmp(state->out->name, "wlan", 4) != 0)
+		return;
+	nh_off = skb_network_offset(skb);
+	if (nh_off < 0)
+		return;
+	if (state->pf == NFPROTO_IPV4) {
+		if (!skb_ensure_writable(skb, nh_off + sizeof(struct iphdr)) &&
+		    (ip_hdr(skb)->tos & ~INET_ECN_MASK) == 0)
+			ipv4_change_dsfield(ip_hdr(skb), INET_ECN_MASK,
+					    GAME_WLAN_DSCP_EF);
+	} else if (state->pf == NFPROTO_IPV6) {
+		if (!skb_ensure_writable(skb, nh_off + sizeof(struct ipv6hdr)) &&
+		    (ipv6_get_dsfield(ipv6_hdr(skb)) & ~INET_ECN_MASK) == 0)
+			ipv6_change_dsfield(ipv6_hdr(skb), INET_ECN_MASK,
+					    GAME_WLAN_DSCP_EF);
+	}
 }
 
 static unsigned int oplus_tx_class_postrouting_hook(void *priv, struct sk_buff *skb,
 						    const struct nf_hook_state *state)
 {
 	struct sock *sk;
+	u32 prio;
 
 	if (!READ_ONCE(s_tx_first))
 		return NF_ACCEPT;
 	sk = skb_to_full_sk(skb);
 	if (!sk)
 		return NF_ACCEPT;
-	if (oplus_game_first_match_sock(sk))
-		skb->priority = GAME_SKB_PRIORITY;
+	if (oplus_game_first_match_sock(sk)) {
+		prio = oplus_game_first_skb_prio(sk, skb);
+		skb->priority = prio;
+		if (prio == TC_PRIO_CONTROL)
+			oplus_game_first_mark_wlan_dscp(skb, state);
+	}
 	return NF_ACCEPT;
 }
 
@@ -378,19 +484,15 @@ static unsigned int oplus_rx_thread_info_output_hook(void *priv, struct sk_buff 
 	if (strnstr(current->comm, GAME_THREAD_NAME, 5) == NULL)
 		return NF_ACCEPT;
 
-	if (!READ_ONCE(s_last_tgid) && !READ_ONCE(s_last_pid)) {
-		if (cmpxchg(&s_last_tgid, 0, current->tgid) == 0) {
-			WRITE_ONCE(s_last_pid, current->pid);
-			info_msg.uid = (u32)READ_ONCE(s_game_uid);
-			info_msg.tgid = (u32)current->tgid;
-			info_msg.pid = (u32)current->pid;
-			oplus_game_first_send_netlink_msg(OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
-							  &info_msg, sizeof(info_msg));
-		}
-	} else if (READ_ONCE(s_last_tgid) != current->tgid ||
-		   READ_ONCE(s_last_pid) != current->pid) {
-		WRITE_ONCE(s_last_tgid, current->tgid);
-		WRITE_ONCE(s_last_pid, current->pid);
+	if (oplus_game_first_claim_thread_report(&s_last_tx_thread,
+						 &s_last_tx_jiffies,
+						 current->tgid, current->pid,
+						 jiffies)) {
+		info_msg.uid = (u32)READ_ONCE(s_game_uid);
+		info_msg.tgid = (u32)current->tgid;
+		info_msg.pid = (u32)current->pid;
+		oplus_game_first_send_netlink_msg(OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
+						  &info_msg, sizeof(info_msg));
 	}
 	return NF_ACCEPT;
 }

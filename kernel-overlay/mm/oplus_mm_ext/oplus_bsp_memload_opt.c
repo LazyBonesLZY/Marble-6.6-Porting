@@ -16,6 +16,7 @@
 #include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/cred.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/marble_mm_osvelte.h>
 #include <linux/marble_sa.h>
@@ -281,7 +282,18 @@ static bool mapped_protected_full(int file)
 
 static bool mem_available_low(void)
 {
-	return si_mem_available() < (long)READ_ONCE(memavail_noprotected);
+	static unsigned long last_jiffies;
+	static bool last_low;
+	unsigned long now = jiffies;
+	unsigned long prev = smp_load_acquire(&last_jiffies);
+	bool low;
+
+	if (prev && time_before(now, prev + HZ / 10))
+		return READ_ONCE(last_low);
+	low = si_mem_available() < (long)READ_ONCE(memavail_noprotected);
+	WRITE_ONCE(last_low, low);
+	smp_store_release(&last_jiffies, now ? now : 1UL);
+	return low;
 }
 
 static void vh_page_referenced_check_bypass(void *unused, struct folio *folio,
@@ -381,7 +393,7 @@ static void vh_update_page_mapcount(void *unused, struct page *page,
 			*first_mapping = (mapcount < 0);
 	}
 
-	if (!atomic_read(&mapcount_protect_ready))
+	if (lru_gen_enabled() || !atomic_read(&mapcount_protect_ready))
 		return;
 
 	thr = READ_ONCE(mapcount_threshold);
@@ -507,8 +519,41 @@ static void vh_filemap_fault_folio_activate(void *unused, struct folio *folio)
 	atomic64_inc(&mglru_activate_ok);
 }
 
+static inline bool oplus_mglru_inc_refs_lockless(struct folio *folio)
+{
+#ifdef CONFIG_LRU_GEN
+	unsigned long new_flags, old_flags = READ_ONCE(folio->flags);
+
+	if (folio_test_unevictable(folio) || !(old_flags & BIT(PG_lru)))
+		return false;
+	if (!(old_flags & BIT(PG_referenced))) {
+		folio_set_referenced(folio);
+		return true;
+	}
+	if (!(old_flags & BIT(PG_workingset))) {
+		folio_set_workingset(folio);
+		return true;
+	}
+	do {
+		if (!(old_flags & BIT(PG_lru)))
+			return false;
+		new_flags = old_flags & LRU_REFS_MASK;
+		if (new_flags == LRU_REFS_MASK)
+			return false;
+		new_flags += BIT(LRU_REFS_PGOFF);
+		new_flags |= old_flags & ~LRU_REFS_MASK;
+	} while (!try_cmpxchg(&folio->flags, &old_flags, new_flags));
+	return true;
+#else
+	(void)folio;
+	return false;
+#endif
+}
+
 static void vh_filemap_folio_mapped_lockless(void *unused, struct folio *folio)
 {
+	unsigned int thr;
+
 	if (!READ_ONCE(mglru_opt_enable) || !lru_gen_enabled() || !folio)
 		return;
 	if (!lru_gen_in_fault() || (current->flags & PF_MEMALLOC))
@@ -517,10 +562,27 @@ static void vh_filemap_folio_mapped_lockless(void *unused, struct folio *folio)
 		atomic64_inc(&mglru_activate_skip);
 		return;
 	}
-	/* Under vmf->ptl + rcu_read_lock: only touch local fbatch, never lru_lock. */
+	/*
+	 * Under vmf->ptl + rcu_read_lock: NEVER call folio_activate() or
+	 * folio_mark_accessed() (which could enter folio_activate() if
+	 * lru_gen_enabled() flips 1->0 concurrently). Open-coded lockless
+	 * oplus_mglru_inc_refs_lockless() touches only folio->flags so MGLRU
+	 * sort_folio() grants +1 gen tier protection while cold libraries age.
+	 */
 	if (!folio_test_lru(folio)) {
 		__lru_cache_activate_folio(folio);
 		atomic64_inc(&mglru_activate_ok);
+		return;
+	}
+	if (!READ_ONCE(mapped_protect_enable) || mem_available_low())
+		return;
+	thr = READ_ONCE(mapcount_threshold);
+	if (thr && folio_mapcount(folio) >= (int)thr) {
+		if (oplus_mglru_inc_refs_lockless(folio))
+			atomic64_inc(&multi_protected_hits);
+	} else if (current_is_fg_or_ux()) {
+		if (oplus_mglru_inc_refs_lockless(folio))
+			atomic64_inc(&fg_protected_hits);
 	}
 }
 

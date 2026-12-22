@@ -170,7 +170,9 @@ static void routerboost_mark_game_skb(struct sk_buff *skb, bool is_v6)
 		return;
 
 	if (READ_ONCE(rb_prio_enable))
-		skb->priority = TC_PRIO_INTERACTIVE;
+		skb->priority = (sk->sk_protocol == IPPROTO_UDP &&
+				 skb->len <= 512U && !skb_is_gso(skb)) ?
+				TC_PRIO_CONTROL : TC_PRIO_INTERACTIVE;
 
 	if (!READ_ONCE(rb_dscp_enable))
 		return;

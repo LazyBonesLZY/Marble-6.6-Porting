@@ -90,9 +90,7 @@ static bool sb_async_grant(struct task_struct *task, u8 prio, u8 depth)
 	unsigned long flags;
 	int i;
 
-	rcu_read_lock();
-	tpid = get_pid(task_pid(task));
-	rcu_read_unlock();
+	tpid = get_task_pid(task, PIDTYPE_PID);
 	if (!tpid)
 		return false;
 	bucket = sb_async_tbl[hash_ptr(tpid, SB_ASYNC_BITS)];
@@ -164,7 +162,7 @@ static void sb_async_release(struct task_struct *task, bool drain_all)
 	int i;
 
 	rcu_read_lock();
-	tpid = task_pid(task);
+	tpid = rcu_dereference(task->thread_pid);
 	if (!tpid) {
 		rcu_read_unlock();
 		return;
