@@ -121,8 +121,18 @@ static void marble_test_overload(struct task_struct *p)
 
 static bool marble_skip_fbt_cpu(struct task_struct *p, int src_cpu, int dst_cpu)
 {
+	const struct walt_task_struct *wts;
+
+	(void)src_cpu;
 	if (!READ_ONCE(skip_goplus_enabled) || dst_cpu != OV_PRIME_CPU || !p)
 		return false;
+	wts = marble_sa_wts(p);
+	if (marble_sa_current(wts) &&
+	    (READ_ONCE(wts->sa_im) & MSA_IM_COMPRESS_THREAD) &&
+	    (READ_ONCE(marble_sa.scene) &
+	     (MSA_LAUNCH | MSA_SLIDE | MSA_ANIM_START | MSA_ANIM |
+	      MSA_INPUT | MSA_LAUNCHER_SI)))
+		return true;
 	if (!(marble_sa_abnormal_flags(p) & MSA_ABNORMAL_OVERLOAD))
 		return false;
 	return !ov_is_top_or_exempt(p);

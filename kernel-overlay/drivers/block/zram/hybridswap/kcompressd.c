@@ -44,9 +44,9 @@ struct kcomp_worker {
 	atomic_t active;
 };
 
-static bool g_kcomp_enable;
+static bool g_kcomp_enable = true;
 module_param_named(kcompressd_enable, g_kcomp_enable, bool, 0644);
-static unsigned int nr_kcompressd = 1;
+static unsigned int nr_kcompressd = 2;
 module_param(nr_kcompressd, uint, 0444);
 static unsigned int queue_size_per_kcompressd = KCOMP_DEFAULT_QUEUE_SIZE;
 module_param(queue_size_per_kcompressd, uint, 0444);
@@ -206,6 +206,18 @@ int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb)
 
 	if (!bio || !cb)
 		return -EINVAL;
+	/*
+	 * Match OPlus upstream kcompressd: only queue async kswapd swap-out BIOs
+	 * for non-shmem folios; sync BIOs (submit_bio_wait) execute inline.
+	 */
+	if (!current_is_kswapd() || op_is_sync(bio->bi_opf) || !bio_has_data(bio))
+		return -EAGAIN;
+	{
+		struct bio_vec bv = bio_iter_iovec(bio, bio->bi_iter);
+
+		if (!bv.bv_page || !page_folio(bv.bv_page)->mapping)
+			return -EAGAIN;
+	}
 
 	atomic_inc(&kcomp_inflight);
 	smp_mb__after_atomic();
@@ -249,10 +261,15 @@ EXPORT_SYMBOL_GPL(schedule_bio_write);
 static void vh_swap_writepage(void *unused, unsigned long *sis_flags,
 			      struct page *page)
 {
-	if (!kcompressd_enabled() || !sis_flags)
+	(void)unused;
+	if (!kcompressd_enabled() || !sis_flags || !page)
 		return;
-	/* Keep synchronous write semantics when direct swap is urgent. */
-	if (current->flags & PF_MEMALLOC)
+	/*
+	 * kswapd carries PF_MEMALLOC | PF_KSWAPD: allow kswapd non-shmem anon
+	 * swap-out to take swap_writepage_bdev_async() into kcompressd while
+	 * keeping direct reclaim (!PF_KSWAPD) and shmem synchronous.
+	 */
+	if (!current_is_kswapd() || !page_folio(page)->mapping)
 		return;
 	*sis_flags &= ~SWP_SYNCHRONOUS_IO;
 }

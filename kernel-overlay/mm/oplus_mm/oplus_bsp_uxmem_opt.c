@@ -103,7 +103,10 @@ static bool current_is_key_task(void)
 	if (marble_osvelte_test_scene(MM_SCENE_CAMERA))
 		return true;
 	wts = marble_sa_wts(current);
-	if (marble_sa_current(wts) && (READ_ONCE(wts->sa_im) & (BIT(1) | BIT(5) | MSA_AUDIO)))
+	if (marble_sa_current(wts) &&
+	    (READ_ONCE(wts->sa_im) &
+	     (MSA_IM_SF | MSA_IM_RENDERENGINE | MSA_IM_CAMERA_HAL |
+	      MSA_IM_AUDIO | MSA_IM_LAUNCHER | MSA_IM_RENDER_THREAD)))
 		return true;
 	rcu_read_lock();
 	top = rcu_dereference(marble_sa.top);

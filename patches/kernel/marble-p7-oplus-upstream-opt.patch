@@ -1,0 +1,103 @@
+diff --git a/drivers/iommu/dma-iommu.c b/drivers/iommu/dma-iommu.c
+index 6d0121a..b3e203a 100644
+--- a/drivers/iommu/dma-iommu.c
++++ b/drivers/iommu/dma-iommu.c
+@@ -800,8 +800,7 @@ static bool oplus_skip_dma_reclaim(unsigned long mask, unsigned int order,
+ 	    !preemptible() || (current->flags & restricted))
+ 		return false;
+ 
+-	return !trace_android_vh_adjust_alloc_flags_enabled() &&
+-	       !trace_android_vh_customize_alloc_gfp_enabled();
++	return !trace_android_vh_adjust_alloc_flags_enabled();
+ }
+ 
+ static struct page **__iommu_dma_alloc_pages(struct device *dev,
+diff --git a/kernel/sched/walt/cpufreq_walt.c b/kernel/sched/walt/cpufreq_walt.c
+index ce73bc4..8c76db1 100644
+--- a/kernel/sched/walt/cpufreq_walt.c
++++ b/kernel/sched/walt/cpufreq_walt.c
+@@ -612,6 +612,8 @@ static unsigned int waltgov_next_freq_shared(struct waltgov_cpu *wg_cpu, u64 tim
+ #ifdef CONFIG_MARBLE_SA_CORE
+ 	{
+ 		const struct marble_fbg_ops *fbg_ops;
++		const struct marble_stune_ops *stune_ops;
++		unsigned long fbg_floor = 0;
+ 
+ 		rcu_read_lock();
+ 		fbg_ops = rcu_dereference(walt_fbg_ops);
+@@ -649,6 +651,24 @@ static unsigned int waltgov_next_freq_shared(struct waltgov_cpu *wg_cpu, u64 tim
+ 				unsigned long therm_cap = max > tp ? max - tp : 0;
+ 
+ 				util = max(util, min(boost_util, therm_cap));
++				fbg_floor = util;
++			}
++		}
++		stune_ops = rcu_dereference(walt_stune_ops);
++		if (stune_ops && stune_ops->apply_util) {
++			unsigned long stune_u = util;
++			int stune_cpu = cpumask_test_cpu(wg_policy->driving_cpu, policy->cpus) ?
++					wg_policy->driving_cpu : wg_cpu->cpu;
++
++			if (stune_ops->apply_util(stune_cpu, &stune_u)) {
++				if (stune_u > util) {
++					unsigned long tp = arch_scale_thermal_pressure(wg_cpu->cpu);
++					unsigned long therm_cap = max > tp ? max - tp : 0;
++
++					util = max(util, min(stune_u, therm_cap));
++				} else {
++					util = max(stune_u, fbg_floor);
++				}
+ 			}
+ 		}
+ 		rcu_read_unlock();
+diff --git a/kernel/sched/walt/walt.h b/kernel/sched/walt/walt.h
+index e24894b..9f8615c 100644
+--- a/kernel/sched/walt/walt.h
++++ b/kernel/sched/walt/walt.h
+@@ -21,6 +21,7 @@ extern const struct marble_overload_ops __rcu *walt_overload_ops;
+ extern const struct marble_ddl_ops __rcu *walt_ddl_ops;
+ extern const struct marble_yield_ops __rcu *walt_yield_ops;
+ extern const struct marble_eas_ops __rcu *walt_eas_ops;
++extern const struct marble_stune_ops __rcu *walt_stune_ops;
+ void marble_p1_walt_init(void);
+ void marble_p1_ddl_enqueue(struct rq *rq, struct task_struct *p);
+ void marble_p1_ddl_dequeue(struct rq *rq, struct task_struct *p);
+diff --git a/mm/readahead.c b/mm/readahead.c
+index 07382a6..456f82e 100644
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -209,7 +209,7 @@ static void read_pages(struct readahead_control *rac)
+  * prefetched neighbours. Carry the requested index only within this call
+  * chain; filesystem readahead_control and its ABI are left unchanged.
+  */
+-static bool marble_mglru_demand_readaround __read_mostly;
++static bool marble_mglru_demand_readaround __read_mostly = true;
+ core_param(marble_mglru_demand_readaround, marble_mglru_demand_readaround, bool, 0644);
+ 
+ static inline bool readaround_auxiliary(pgoff_t index, unsigned long nr,
+diff --git a/mm/swap_state.c b/mm/swap_state.c
+index 6e3998f..4c79ad6 100644
+--- a/mm/swap_state.c
++++ b/mm/swap_state.c
+@@ -311,7 +311,7 @@ void free_page_and_swap_cache(struct page *page)
+  * and we need neither a vendor hook nor an action inside the PTE lock.
+  */
+ #ifdef CONFIG_LRU_GEN
+-static bool marble_mglru_cool_unmap __read_mostly;
++static bool marble_mglru_cool_unmap __read_mostly = true;
+ core_param(marble_mglru_cool_unmap, marble_mglru_cool_unmap, bool, 0644);
+ 
+ static inline bool marble_mglru_cooling_enabled(void)
+diff --git a/mm/util.c b/mm/util.c
+index 2a23b8f..3d76e62 100644
+--- a/mm/util.c
++++ b/mm/util.c
+@@ -603,7 +603,7 @@ unsigned long vm_mmap(struct file *file, unsigned long addr,
+ EXPORT_SYMBOL(vm_mmap);
+ 
+ static int sysctl_marble_kvmalloc_probe_nowake __read_mostly;
+-bool oplus_alloc_adjust __read_mostly;
++bool oplus_alloc_adjust __read_mostly = true;
+ 
+ #if defined(CONFIG_SYSCTL) && defined(CONFIG_MMU)
+ static struct ctl_table vm_marble_kvmalloc_table[] = {

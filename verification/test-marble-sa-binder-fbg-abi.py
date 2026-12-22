@@ -123,6 +123,49 @@ def check_static_invariants() -> None:
     assert 'sscanf(buf + AWRW_HDR_LEN + 1 + i * 5, "0x%02x", &temp_data) != 1' in sec_p
     assert "gpio_is_valid(aw882xx->irq_gpio)" in sec_p
 
+    # Vetted & fixed Opt18 invariants
+    p7 = (REPO / "patches/kernel/marble-p7-oplus-upstream-opt.patch").read_text()
+    assert "static bool marble_mglru_cool_unmap __read_mostly = true;" in p7
+    assert "static bool marble_mglru_demand_readaround __read_mostly = true;" in p7
+    assert "bool oplus_alloc_adjust __read_mostly = true;" in p7
+    assert "EXPORT_SYMBOL_GPL(oplus_alloc_adjust);" not in p7
+    assert "fbg_floor" in p7
+    assert "cpumask_test_cpu(wg_policy->driving_cpu, policy->cpus)" in p7
+    assert "marble-p7-oplus-upstream-opt.patch" in SOURCES_SH.read_text()
+
+    assert "MSA_IM_HIT_SYSTEMSERVER," in sa_h
+    assert "bool (*apply_util)(int cpu, unsigned long *util);" in sa_h
+    assert "marble_register_mm_rvh_ops" not in sa_h
+    assert "if (im & MSA_IM_COMPRESS_THREAD)" in sa_walt
+    assert "if ((im & MSA_IM_SYSTEMSERVER) &&" in sa_walt
+    assert ".skip_migration = fbg_skip_migration," in fbg_c
+    assert "BIT(SF_FRAME_GROUP_ID) |" not in fbg_c
+    assert ".apply_util = stune_apply_util," in stune_c
+
+    kcomp_c = (REPO / "kernel-overlay/drivers/block/zram/hybridswap/kcompressd.c").read_text()
+    assert "static bool g_kcomp_enable = true;" in kcomp_c
+    assert "static unsigned int nr_kcompressd = 2;" in kcomp_c
+    assert "bio_iter_iovec(bio, bio->bi_iter)" in kcomp_c
+
+    gf_c = (REPO / "kernel-overlay/net/oplus_net/oplus_game_first.c").read_text()
+    assert "register_trace_net_dev_queue(" in gf_c
+    assert "marble_register_net_rvh_ops(" in gf_c
+
+    for cfg in ("rootless.config", "nova.config", "marble-cos.fragment"):
+        cfg_txt = (REPO / "config/kernels" / cfg).read_text()
+        assert 'CONFIG_DEFAULT_TCP_CONG="bbr"' in cfg_txt
+        assert "CONFIG_DEFAULT_BBR=y" in cfg_txt
+
+    # Explicit regression guards: rejected Opt18 hunks must stay out
+    kopt_c = (REPO / "kernel-overlay/mm/oplus_mm_p5/kswapd_opt/oplus_bsp_kswapd_opt.c").read_text()
+    assert "vh_adjust_alloc_flags" not in kopt_c
+    memload_c = (REPO / "kernel-overlay/mm/oplus_mm_ext/oplus_bsp_memload_opt.c").read_text()
+    assert "vh_mglru_shrink_folio_list" not in memload_c
+    lk_c = (REPO / "kernel-overlay/kernel/sched/oplus_cpu_p5/synchronize/locking_main.c").read_text()
+    assert "unsigned int g_opt_enable;" in lk_c
+    reclaim_c = (REPO / "kernel-overlay/mm/oplus_mm_ext/oplus_bsp_mm_reclaim_ext.c").read_text()
+    assert "marble_balance_anon_file_reclaim" not in reclaim_c
+
 
 def run_host_c_tests() -> None:
     sa_h = SA_H.read_text()
@@ -134,6 +177,9 @@ def run_host_c_tests() -> None:
     update_im = extract_func(sa_abi, "static int msa_update_im(")
     apply_stune = extract_func(fbg_c, "int fbg_freq_apply_stune(")
     init_defaults = extract_func(fbg_c, "static void fbg_init_group_defaults(")
+    eff_period = extract_func(fbg_c, "static u64 fbg_effective_period(")
+    resolve_ed = extract_func(fbg_c, "static u64 fbg_resolve_ed_duration_ns(")
+    ed_boost_u = extract_func(fbg_c, "static unsigned long fbg_ed_boost_util(")
     enum_boost = re.search(r"enum fbg_boost_type \{.*?\};", fbg_h, re.S).group(0)
     struct_stune = re.search(r"struct ofb_stune_data \{.*?\};", fbg_h, re.S).group(0)
 
@@ -167,7 +213,12 @@ enum {{
 }};
 {enum_boost}
 {struct_stune}
+typedef uint64_t u64;
+#define NSEC_PER_SEC 1000000000ULL
+#define mult_frac(x, numer, denom) (((x) * (numer)) / (denom))
+#define div_u64(x, y) ((x) / (y))
 struct fbg_group_rt {{
+    u64 period;
     int stune[BOOST_MAX_TYPE];
     int vutil_margin;
 }};
@@ -176,6 +227,9 @@ static struct fbg_group_rt fbg_rt[MAX_NUM_FBG_ID];
 
 {init_defaults}
 {apply_stune}
+{eff_period}
+{resolve_ed}
+{ed_boost_u}
 
 int main(void) {{
     unsigned int cmd = _IOC(_IOC_WRITE, 'i', 0, 'z');
@@ -266,7 +320,27 @@ int main(void) {{
     assert(fbg_rt[id].stune[BOOST_ED_TASK_MAX_DURATION] == FBG_ED_DURATION_MAX_NS);
     assert(fbg_rt[id].stune[BOOST_ED_TASK_TIME_OUT_DURATION] == FBG_ED_DURATION_MAX_NS);
 
-    puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost, stune sentinels, KGSL patch");
+    /* Verify dual-unit (% and ns) 2-tier ED boost util + timeout cutoff + frame rate period */
+    fbg_init_group_defaults(id);
+    fbg_rt[id].period = 16666667ULL;
+    fbg_rt[id].stune[BOOST_UTIL_FRAME_RATE] = 120;
+    u64 p120 = fbg_effective_period(&fbg_rt[id]);
+    assert(p120 == 8333333ULL);
+    assert(fbg_ed_boost_util(&fbg_rt[id], p120, 5000000ULL) == 0);
+    assert(fbg_ed_boost_util(&fbg_rt[id], p120, 6500000ULL) == 300UL);
+    assert(fbg_ed_boost_util(&fbg_rt[id], p120, 9000000ULL) == 600UL);
+    assert(fbg_ed_boost_util(&fbg_rt[id], p120, 20000000ULL) == 0);
+
+    /* Percentage unit (OPlus SM8635 style: 60%, 80%, 200% of 8.33ms @ 120Hz) */
+    fbg_rt[id].stune[BOOST_ED_TASK_MID_DURATION] = 60;
+    fbg_rt[id].stune[BOOST_ED_TASK_MAX_DURATION] = 80;
+    fbg_rt[id].stune[BOOST_ED_TASK_TIME_OUT_DURATION] = 200;
+    assert(fbg_ed_boost_util(&fbg_rt[id], p120, 4900000ULL) == 0);
+    assert(fbg_ed_boost_util(&fbg_rt[id], p120, 5100000ULL) == 300UL);
+    assert(fbg_ed_boost_util(&fbg_rt[id], p120, 6700000ULL) == 600UL);
+    assert(fbg_ed_boost_util(&fbg_rt[id], p120, 16700000ULL) == 0);
+
+    puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost 2-tier ED, stune sentinels, KGSL & vetted Opt18");
     return 0;
 }}
 """

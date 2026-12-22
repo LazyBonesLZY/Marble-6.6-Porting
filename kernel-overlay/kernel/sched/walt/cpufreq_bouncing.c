@@ -33,10 +33,11 @@ struct cb_cluster {
 	unsigned int up_speed;
 	unsigned int cur_idx;
 	unsigned int limit_idx;
+	unsigned int min_limit_idx;
 };
 
 static struct cb_cluster cb_clusters[CB_MAX_CLUSTERS];
-static bool cb_global_enable;
+static bool cb_global_enable = true;
 static bool cb_debug;
 static atomic_t cb_free_ceiling = ATOMIC_INIT(0);
 
@@ -90,6 +91,7 @@ static void marble_cb_stuff_init(struct cpufreq_policy *policy)
 	}
 	c->cur_idx = cb_find_idx(c, policy->cur);
 	c->limit_idx = c->nr_freqs ? c->nr_freqs - 1 : 0;
+	c->min_limit_idx = 0;
 	c->last_ts = ktime_get_ns();
 	c->bound = c->nr_freqs > 1;
 	memset(c->resident_ns, 0, sizeof(c->resident_ns));
@@ -127,7 +129,8 @@ static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
 	c->resident_ns[idx] += delta;
 	top_idx = c->nr_freqs - 1;
 
-	if (atomic_read(&cb_free_ceiling) > 0) {
+	if (atomic_read(&cb_free_ceiling) > 0 ||
+	    (READ_ONCE(marble_sa.scene) & (MSA_LAUNCH | MSA_ANIM_START))) {
 		c->limit_idx = top_idx;
 		c->limit_since = 0;
 		goto out;
@@ -143,7 +146,7 @@ static void marble_cb_update(struct cpufreq_policy *policy, u64 now)
 	} else if (idx == top_idx && c->resident_ns[top_idx] >= c->limit_thres_ns) {
 		unsigned int step = c->down_speed ?: 1;
 
-		c->limit_idx = top_idx > step ? top_idx - step : 0;
+		c->limit_idx = max(c->min_limit_idx, top_idx > step ? top_idx - step : 0U);
 		c->limit_since = now;
 		c->resident_ns[top_idx] = 0;
 		if (READ_ONCE(cb_debug))
@@ -161,7 +164,8 @@ static unsigned int marble_cb_cap(struct cpufreq_policy *policy, unsigned int fr
 	unsigned int cap = freq;
 	int cid;
 
-	if (!READ_ONCE(cb_global_enable) || atomic_read(&cb_free_ceiling) > 0 || !policy)
+	if (!READ_ONCE(cb_global_enable) || atomic_read(&cb_free_ceiling) > 0 ||
+	    (READ_ONCE(marble_sa.scene) & (MSA_LAUNCH | MSA_ANIM_START)) || !policy)
 		return freq;
 	cid = cb_cluster_id(policy->cpu);
 	if (cid <= 0)
@@ -230,8 +234,44 @@ module_param_named(debug, cb_debug, bool, 0644);
 static int param_config_set(const char *val, const struct kernel_param *kp)
 {
 	unsigned int cid, down_ms, up_ms, thres_ms, down_spd, up_spd;
+	int clus, en, limit_lvl, d_spd, u_spd;
+	u64 l_thres_ms;
+	s64 d_lim_ms, u_lim_ms;
 	unsigned long flags;
 	struct cb_cluster *c;
+
+	(void)kp;
+	/*
+	 * Support ColorOS 17 / OnePlus SM8635 8-field comma-separated ABI:
+	 *   clus,enable,limit_level,limit_thres_ms,down_speed,down_limit_ms,up_speed,up_limit_ms
+	 * as well as the 6-field space-separated format.
+	 */
+	if (sscanf(val, "%d,%d,%d,%llu,%d,%lld,%d,%lld",
+		   &clus, &en, &limit_lvl, &l_thres_ms,
+		   &d_spd, &d_lim_ms, &u_spd, &u_lim_ms) == 8) {
+		if (clus < 0 || clus >= CB_MAX_CLUSTERS || limit_lvl < 0 ||
+		    d_spd < 0 || u_spd < 0 || d_lim_ms < 0 || u_lim_ms < 0 ||
+		    l_thres_ms > 60000ULL || d_lim_ms > 60000LL || u_lim_ms > 60000LL)
+			return -EINVAL;
+		c = &cb_clusters[clus];
+		raw_spin_lock_irqsave(&c->lock, flags);
+		WRITE_ONCE(c->enable, false);
+		memset(c->resident_ns, 0, sizeof(c->resident_ns));
+		c->last_ts = 0;
+		c->limit_since = 0;
+		c->min_limit_idx = c->nr_freqs ?
+				   min_t(unsigned int, (unsigned int)limit_lvl, c->nr_freqs - 1) : 0U;
+		c->limit_idx = c->nr_freqs ? c->nr_freqs - 1 : 0U;
+		c->limit_thres_ns = l_thres_ms * NSEC_PER_MSEC;
+		c->down_speed = min_t(unsigned int, (unsigned int)d_spd, CB_MAX_FREQS);
+		c->down_limit_ns = (u64)d_lim_ms * NSEC_PER_MSEC;
+		c->up_speed = min_t(unsigned int, (unsigned int)u_spd, CB_MAX_FREQS);
+		c->up_limit_ns = (u64)u_lim_ms * NSEC_PER_MSEC;
+		if (clus > 0)
+			WRITE_ONCE(c->enable, !!en);
+		raw_spin_unlock_irqrestore(&c->lock, flags);
+		return 0;
+	}
 
 	if (sscanf(val, "%u %u %u %u %u %u", &cid, &down_ms, &up_ms, &thres_ms,
 		   &down_spd, &up_spd) != 6)
@@ -245,6 +285,8 @@ static int param_config_set(const char *val, const struct kernel_param *kp)
 	c->limit_thres_ns = (u64)thres_ms * NSEC_PER_MSEC;
 	c->down_speed = min(down_spd, 8U);
 	c->up_speed = min(up_spd, 8U);
+	if (cid > 0)
+		WRITE_ONCE(c->enable, down_spd > 0);
 	raw_spin_unlock_irqrestore(&c->lock, flags);
 	return 0;
 }

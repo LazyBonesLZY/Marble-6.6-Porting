@@ -13,6 +13,7 @@
 #include <linux/proc_fs.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/sched/topology.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
@@ -100,6 +101,48 @@ static unsigned long fbg_apply_margin(unsigned long u, int pct)
 	return u - mult_frac(u, pct, 100);
 }
 
+static u64 fbg_effective_period(const struct fbg_group_rt *g)
+{
+	int fps = g->stune[BOOST_UTIL_FRAME_RATE];
+
+	if (fps > 0 && (!g->period || g->period == 16666667ULL))
+		return div_u64(NSEC_PER_SEC, (u32)fps);
+	return g->period;
+}
+
+/*
+ * ColorOS OplusUIFirstManager writes ED durations either as percentage of the
+ * frame window (0..200, matching OnePlus SM8635 frame_group.c) or directly in
+ * nanoseconds (matching Marble's 6ms/8ms/20ms defaults). Support both cleanly.
+ */
+static u64 fbg_resolve_ed_duration_ns(u64 period_ns, int raw_val)
+{
+	if (raw_val <= 0)
+		return 0;
+	if (raw_val <= 1000)
+		return mult_frac(period_ns ?: 16666667ULL, (u64)raw_val, 100ULL);
+	return (u64)raw_val;
+}
+
+static unsigned long fbg_ed_boost_util(const struct fbg_group_rt *g, u64 period_ns,
+				       u64 exec_ns)
+{
+	u64 mid_ns = fbg_resolve_ed_duration_ns(period_ns,
+						g->stune[BOOST_ED_TASK_MID_DURATION]);
+	u64 max_ns = fbg_resolve_ed_duration_ns(period_ns,
+						g->stune[BOOST_ED_TASK_MAX_DURATION]);
+	u64 to_ns = fbg_resolve_ed_duration_ns(period_ns,
+					       g->stune[BOOST_ED_TASK_TIME_OUT_DURATION]);
+
+	if (to_ns && exec_ns >= to_ns)
+		return 0;
+	if (max_ns && exec_ns >= max_ns && g->stune[BOOST_ED_TASK_MAX_UTIL] > 0)
+		return (unsigned long)g->stune[BOOST_ED_TASK_MAX_UTIL];
+	if (mid_ns && exec_ns >= mid_ns && g->stune[BOOST_ED_TASK_MID_UTIL] > 0)
+		return (unsigned long)g->stune[BOOST_ED_TASK_MID_UTIL];
+	return 0;
+}
+
 static bool fbg_freq_policy_util(unsigned int policy_flags,
 				 const struct cpumask *query_cpus,
 				 unsigned long *util)
@@ -138,10 +181,11 @@ static bool fbg_freq_policy_util(unsigned int policy_flags,
 
 		gu = max(g->curr_util, g->prev_util);
 
-		/* Progressive virtual utilization ramp inside active frame window */
+		/* Progressive virtual utilization ramp + 2-tier ED util floors inside frame window */
 		if (g->start && now > g->start) {
 			u64 elapsed = now - g->start;
-			u64 target = g->period;
+			u64 eff_period = fbg_effective_period(g);
+			u64 target = eff_period;
 
 			if (g->vutil_margin && g->vutil_margin < 50)
 				target = mult_frac(target, 100 - g->vutil_margin, 100);
@@ -150,6 +194,10 @@ static bool fbg_freq_policy_util(unsigned int policy_flags,
 					      div64_u64(elapsed << SCHED_CAPACITY_SHIFT,
 							max_t(u64, target, 1)));
 			}
+			if ((slide || input ||
+			     (READ_ONCE(marble_sa.scene) & (MSA_LAUNCH | MSA_ANIM_START | MSA_ANIM))) &&
+			    i >= MULTI_FBG_ID)
+				vutil = max(vutil, fbg_ed_boost_util(g, eff_period, elapsed));
 		}
 
 		gu = max(gu, vutil);
@@ -190,25 +238,95 @@ static bool fbg_is_ed_task(struct task_struct *tsk, u64 wall_clock)
 {
 	struct marble_p1_task_ext *ext;
 	u32 st;
-	u64 wake_ts, dur;
-	int id;
+	u64 wake_ts, exec_ns, period_ns, mid_ns, max_ns, to_ns;
+	int id, raw_mid, raw_max, raw_to, fps;
 
 	if (!tsk || !fbg_sysctl_enabled())
 		return false;
 	ext = marble_p1_ext(tsk);
 	st = READ_ONCE(ext->fbg_state);
+	/* Keep SF and app frame groups eligible across cold launches; exclude GAME and IME. */
+	st &= ~((u32)(BIT(GAME_FRAME_GROUP_ID) | BIT(INPUTMETHOD_FRAME_GROUP_ID)));
 	if (!st)
 		return false;
 	wake_ts = READ_ONCE(ext->fbg_wake_ts);
 	if (!wake_ts || wall_clock <= wake_ts)
 		return false;
 	id = __ffs(st);
-	if (id < SF_FRAME_GROUP_ID || id >= MAX_NUM_FBG_ID)
+	if (id != SF_FRAME_GROUP_ID && (id < MULTI_FBG_ID || id >= MAX_NUM_FBG_ID))
 		return false;
-	dur = READ_ONCE(fbg_rt[id].stune[BOOST_ED_TASK_MID_DURATION]);
-	if (!dur)
+
+	period_ns = READ_ONCE(fbg_rt[id].period);
+	fps = READ_ONCE(fbg_rt[id].stune[BOOST_UTIL_FRAME_RATE]);
+	if (fps > 0 && (!period_ns || period_ns == 16666667ULL))
+		period_ns = div_u64(NSEC_PER_SEC, (u32)fps);
+
+	raw_mid = READ_ONCE(fbg_rt[id].stune[BOOST_ED_TASK_MID_DURATION]);
+	raw_max = READ_ONCE(fbg_rt[id].stune[BOOST_ED_TASK_MAX_DURATION]);
+	raw_to = READ_ONCE(fbg_rt[id].stune[BOOST_ED_TASK_TIME_OUT_DURATION]);
+	mid_ns = fbg_resolve_ed_duration_ns(period_ns, raw_mid);
+	max_ns = fbg_resolve_ed_duration_ns(period_ns, raw_max);
+	to_ns = fbg_resolve_ed_duration_ns(period_ns, raw_to);
+
+	exec_ns = wall_clock - wake_ts;
+	if (to_ns && exec_ns >= to_ns)
 		return false;
-	return (wall_clock - wake_ts) >= dur;
+	if (max_ns && exec_ns >= max_ns)
+		return true;
+	if (mid_ns && exec_ns >= mid_ns)
+		return true;
+	return false;
+}
+
+static bool fbg_skip_migration(struct task_struct *p, int src_cpu, int dst_cpu)
+{
+	unsigned long src_cap, dst_cap, flags, raw_u, req_cap = 0;
+	u32 st, active_mask;
+	u64 now;
+	int id;
+
+	if (!p || !fbg_sysctl_enabled() || src_cpu < 0 || dst_cpu < 0 ||
+	    src_cpu == dst_cpu || src_cpu >= nr_cpu_ids || dst_cpu >= nr_cpu_ids)
+		return false;
+	active_mask = READ_ONCE(fbg_active_mask);
+	if (!active_mask)
+		return false;
+
+	src_cap = arch_scale_cpu_capacity(src_cpu);
+	dst_cap = arch_scale_cpu_capacity(dst_cpu);
+	/* Only guard against down-migration onto a lower-capacity cluster (e.g. Silver). */
+	if (dst_cap >= src_cap)
+		return false;
+
+	st = READ_ONCE(marble_p1_ext(p)->fbg_state) & active_mask;
+	if (!st)
+		return false;
+	id = __ffs(st);
+	if (id != SF_FRAME_GROUP_ID && (id < MULTI_FBG_ID || id >= MAX_NUM_FBG_ID))
+		return false;
+
+	now = ktime_get_ns();
+	raw_spin_lock_irqsave(&fbg_rt_lock, flags);
+	{
+		const struct fbg_group_rt *g = &fbg_rt[id];
+		int migr = 0;
+
+		if (g->active && g->period && (!g->until || now <= g->until)) {
+			raw_u = max(g->curr_util, g->prev_util);
+			if (id == SF_FRAME_GROUP_ID) {
+				migr = g->stune[BOOST_SF_IN_GPU] ?
+				       g->stune[BOOST_SF_MIGR_GPU] :
+				       g->stune[BOOST_SF_MIGR_NONGPU];
+			} else if (raw_u > (unsigned long)max(0, g->stune[BOOST_UTIL_MIN_THRESHOLD])) {
+				migr = g->stune[BOOST_DEF_MIGR];
+			}
+			req_cap = min_t(unsigned long, SCHED_CAPACITY_SCALE,
+					fbg_apply_margin(raw_u, migr));
+		}
+	}
+	raw_spin_unlock_irqrestore(&fbg_rt_lock, flags);
+
+	return req_cap > 0 && dst_cap < req_cap;
 }
 
 static void fbg_game_ed_sig_work_fn(struct work_struct *work)
@@ -292,6 +410,7 @@ static const struct marble_fbg_ops fbg_walt_ops = {
 	.freq_policy_util = fbg_freq_policy_util,
 	.is_ed_task = fbg_is_ed_task,
 	.game_ed_tick = fbg_game_ed_tick,
+	.skip_migration = fbg_skip_migration,
 };
 
 void fbg_freq_update_group(int id, bool active, bool rescue, bool obtain_view,

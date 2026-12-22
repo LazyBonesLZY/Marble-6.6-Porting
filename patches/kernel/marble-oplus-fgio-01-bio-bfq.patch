@@ -162,7 +162,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..d537a43f1bcac42dc2d2bd533b12d20dfef9c98d
 --- /dev/null
 +++ b/block/oplus_wq_dynamic_priority.c
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,80 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Marble: carry foreground intent to dispatch and verification, not to workers. */
 +#include <linux/blk-cgroup.h>
@@ -199,6 +199,15 @@ index 0000000000000000000000000000000000000000..d537a43f1bcac42dc2d2bd533b12d20d
 +		return !strcmp(name, "foreground");
 +#ifdef CONFIG_MARBLE_SA_CORE
 +	ux = marble_sa_task_ux(current);
++	if (!ux && READ_ONCE(marble_sa.enabled)) {
++		const struct walt_task_struct *wts = marble_sa_wts(current);
++
++		ux = (marble_sa_current(wts) &&
++		      (READ_ONCE(wts->sa_im) &
++		       (MSA_IM_SF | MSA_IM_RENDERENGINE |
++			MSA_IM_LAUNCHER | MSA_IM_RENDER_THREAD))) ||
++		     READ_ONCE(marble_p1_ext(current)->fbg_state) != 0;
++	}
 +#endif
 +	return ux && (!group->level || !strcmp(name, "foreground") ||
 +		      !strcmp(name, "system") || !strcmp(name, "systemui"));

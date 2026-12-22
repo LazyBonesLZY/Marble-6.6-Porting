@@ -15,6 +15,7 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/kernel.h>
+#include <linux/marble_sa.h>
 #include <linux/module.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
@@ -22,6 +23,8 @@
 #include <linux/preempt.h>
 #include <linux/skbuff.h>
 #include <linux/sysctl.h>
+#include <linux/tracepoint.h>
+#include <trace/events/net.h>
 #include <linux/tcp.h>
 #include <linux/types.h>
 #include <linux/version.h>
@@ -268,6 +271,65 @@ static bool oplus_game_first_match_sock(struct sock *sk)
 	return false;
 }
 
+static void oplus_game_first_report_rx_task(struct sock *sk)
+{
+	struct game_thread_info_st info_msg;
+
+	if (unlikely(READ_ONCE(s_test_mode))) {
+		int uid = READ_ONCE(s_game_uid);
+		int tgid = READ_ONCE(s_test_tgid);
+		int pid = READ_ONCE(s_test_pid);
+
+		if (uid && tgid && pid) {
+			info_msg.uid = (u32)uid;
+			info_msg.tgid = (u32)tgid;
+			info_msg.pid = (u32)pid;
+			oplus_game_first_send_netlink_msg(
+				OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
+				&info_msg, sizeof(info_msg));
+		}
+		return;
+	}
+
+	if (!READ_ONCE(s_battle_flag) || !READ_ONCE(s_game_alive) ||
+	    !READ_ONCE(s_rx_first) || !in_task())
+		return;
+	if (!sk || !oplus_game_first_match_sock(sk))
+		return;
+
+	if (!READ_ONCE(s_last_tgid) && !READ_ONCE(s_last_pid)) {
+		if (cmpxchg(&s_last_tgid, 0, current->tgid) == 0) {
+			WRITE_ONCE(s_last_pid, current->pid);
+			info_msg.uid = (u32)READ_ONCE(s_game_uid);
+			info_msg.tgid = (u32)current->tgid;
+			info_msg.pid = (u32)current->pid;
+			oplus_game_first_send_netlink_msg(
+				OPLUS_GAME_FIRST_MSG_REPORT_THREAD_INFO,
+				&info_msg, sizeof(info_msg));
+		}
+	} else if (READ_ONCE(s_last_tgid) != current->tgid ||
+		   READ_ONCE(s_last_pid) != current->pid) {
+		WRITE_ONCE(s_last_tgid, current->tgid);
+		WRITE_ONCE(s_last_pid, current->pid);
+	}
+}
+
+static const struct marble_net_rvh_ops oplus_game_first_rvh_ops = {
+	.udp_recvmsg = oplus_game_first_report_rx_task,
+};
+
+static void oplus_game_first_net_dev_queue(void *unused, struct sk_buff *skb)
+{
+	struct sock *sk;
+
+	(void)unused;
+	if (!READ_ONCE(s_tx_first) || !skb)
+		return;
+	sk = skb_to_full_sk(skb);
+	if (sk && oplus_game_first_match_sock(sk))
+		skb->priority = GAME_SKB_PRIORITY;
+}
+
 static unsigned int oplus_tx_class_postrouting_hook(void *priv, struct sk_buff *skb,
 						    const struct nf_hook_state *state)
 {
@@ -376,11 +438,20 @@ static int __init oplus_game_first_init(void)
 		goto err_nf;
 	}
 
-	ret = genl_register_family(&oplus_game_first_genl_family);
+	ret = register_trace_net_dev_queue(oplus_game_first_net_dev_queue, NULL);
 	if (ret)
 		goto err_ctl;
+
+	ret = genl_register_family(&oplus_game_first_genl_family);
+	if (ret)
+		goto err_tp;
+
+	(void)marble_register_net_rvh_ops(&oplus_game_first_rvh_ops);
 	return 0;
 
+err_tp:
+	unregister_trace_net_dev_queue(oplus_game_first_net_dev_queue, NULL);
+	tracepoint_synchronize_unregister();
 err_ctl:
 	unregister_net_sysctl_table(oplus_game_first_ctl_header);
 	oplus_game_first_ctl_header = NULL;
@@ -393,6 +464,9 @@ err_nf:
 
 static void __exit oplus_game_first_exit(void)
 {
+	marble_unregister_net_rvh_ops(&oplus_game_first_rvh_ops);
+	unregister_trace_net_dev_queue(oplus_game_first_net_dev_queue, NULL);
+	tracepoint_synchronize_unregister();
 	genl_unregister_family(&oplus_game_first_genl_family);
 	if (oplus_game_first_ctl_header) {
 		unregister_net_sysctl_table(oplus_game_first_ctl_header);

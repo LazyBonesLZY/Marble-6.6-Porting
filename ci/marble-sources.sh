@@ -233,6 +233,7 @@ git -C src apply "$repo/patches/kernel/marble-mi-thermal-log.patch"
 git -C src apply "$repo/patches/kernel/marble-intree-driver-hardening.patch"
 git -C src apply "$repo/patches/kernel/marble-p6-dmabuf-fence-ux.patch"
 git -C src apply "$repo/patches/kernel/marble-p6-safe-ux-io-freeze.patch"
+git -C src apply "$repo/patches/kernel/marble-p7-oplus-upstream-opt.patch"
 cp "$repo/config/kernels/abi_symbollist.raw" src/
 cat "$repo/config/kernels/marble-devinfo-providers.symbols" >> src/abi_symbollist.raw
 mkdir out

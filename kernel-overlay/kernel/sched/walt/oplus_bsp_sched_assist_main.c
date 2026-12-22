@@ -14,7 +14,9 @@
 #include <linux/proc_fs.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/tracepoint.h>
 #include <linux/uaccess.h>
+#include <trace/hooks/sched.h>
 #include "marble_sa_abi.h"
 #include "sa_internal.h"
 
@@ -417,6 +419,7 @@ static ssize_t msa_tl_read(enum msa_entry e, char __user *buf, size_t count, lof
 	static const char * const im_names[MSA_IM_HIT_MAX] = {
 		"camera", "input", "animation", "audio",
 		"hwbinder", "camera_suppressed", "app_ux", "ss_lock_owner",
+		"systemserver",
 	};
 	struct marble_ux_tl_snap snap;
 	char *out;
@@ -663,6 +666,36 @@ static const struct proc_ops msa_ops = {
 	MSA_IOCTL_OPS MSA_COMPAT_OPS
 };
 
+/*
+ * Match OPlus upstream sa_common.c: honor IM_FLAG_FORBID_SET_CPU_AFFINITY by
+ * preventing unprivileged app threads from overriding ColorOS UIFirst/TPD CPU
+ * placement, while allowing IM_FLAG_TPD_SET_CPU_AFFINITY and privileged callers.
+ */
+static void msa_vh_sched_setaffinity_early(void *unused, struct task_struct *p,
+					   const struct cpumask *new_mask,
+					   bool *skip)
+{
+	const struct walt_task_struct *wts;
+	unsigned int uid;
+	u32 im;
+
+	(void)unused;
+	(void)new_mask;
+	if (!p || !skip || *skip || !READ_ONCE(msa_live) ||
+	    !READ_ONCE(marble_sa.enabled))
+		return;
+	wts = marble_sa_wts(p);
+	if (!marble_sa_current(wts))
+		return;
+	im = READ_ONCE(wts->sa_im);
+	if (!(im & MSA_IM_FORBID_SET_CPU_AFFINITY) ||
+	    (im & MSA_IM_TPD_SET_CPU_AFFINITY))
+		return;
+	uid = __kuid_val(current_uid()) % 100000U;
+	if (uid >= 10000U && uid <= 19999U && !capable(CAP_SYS_NICE))
+		*skip = true;
+}
+
 static int __init msa_init(void)
 {
 	struct proc_dir_entry *dir, *audio;
@@ -708,10 +741,16 @@ static int __init msa_init(void)
 	ret = sa_locking_init();
 	if (ret)
 		goto fail_binder;
+	ret = register_trace_android_vh_sched_setaffinity_early(
+		msa_vh_sched_setaffinity_early, NULL);
+	if (ret)
+		goto fail_locking;
 
 	WRITE_ONCE(msa_live, true);
 	return 0;
 
+fail_locking:
+	sa_locking_exit();
 fail_binder:
 	sa_binder_async_exit();
 fail_afs:
@@ -730,6 +769,9 @@ static void __exit msa_exit(void)
 	struct msa_slot empty[MSA_SLOTS] = {};
 
 	WRITE_ONCE(msa_live, false);
+	unregister_trace_android_vh_sched_setaffinity_early(
+		msa_vh_sched_setaffinity_early, NULL);
+	tracepoint_synchronize_unregister();
 	sa_locking_exit();
 	sa_binder_async_exit();
 	afs_config_exit();

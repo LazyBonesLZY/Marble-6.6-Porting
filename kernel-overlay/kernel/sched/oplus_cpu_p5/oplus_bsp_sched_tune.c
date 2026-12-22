@@ -59,12 +59,29 @@ static void stune_on_dequeue(struct task_struct *p, int cpu)
 	WRITE_ONCE(st->dequeues, READ_ONCE(st->dequeues) + 1);
 }
 
+unsigned long stune_util(int cpu, unsigned long util);
+
+static bool stune_apply_util(int cpu, unsigned long *util)
+{
+	unsigned long next;
+
+	if (!util || !READ_ONCE(stune_enable) || cpu < 0 || cpu >= nr_cpu_ids)
+		return false;
+	if (!READ_ONCE(stune_global_boost) ||
+	    READ_ONCE(per_cpu(stune_cpu, cpu).runnable_cnt) <= 0)
+		return false;
+	next = stune_util(cpu, *util);
+	if (next == *util)
+		return false;
+	*util = next;
+	return true;
+}
+
 static const struct marble_stune_ops marble_stune_hooks = {
 	.on_enqueue = stune_on_enqueue,
 	.on_dequeue = stune_on_dequeue,
+	.apply_util = stune_apply_util,
 };
-
-unsigned long stune_util(int cpu, unsigned long util);
 
 unsigned long stune_util(int cpu, unsigned long util)
 {

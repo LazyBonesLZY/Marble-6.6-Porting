@@ -51,6 +51,14 @@ struct sa_inh_slot {
 static DEFINE_RAW_SPINLOCK(sa_inh_lock);
 static struct sa_inh_slot sa_inh_tbl[1U << SA_INH_BITS][SA_INH_WAYS];
 
+static inline bool sa_skip_compress_thread(struct task_struct *p)
+{
+	const struct walt_task_struct *wts = marble_sa_wts(p);
+
+	return marble_sa_current(wts) &&
+	       (READ_ONCE(wts->sa_im) & MSA_IM_COMPRESS_THREAD);
+}
+
 static inline struct task_struct *lock_owner_task(unsigned long raw)
 {
 	return (struct task_struct *)(raw & ~MARBLE_OWNER_FLAG_MASK);
@@ -165,7 +173,7 @@ static void sa_mutex_wait_start(void *unused, struct mutex *lock)
 	int prio;
 	u8 depth;
 
-	if (!lock || !READ_ONCE(marble_sa.enabled))
+	if (!lock || !READ_ONCE(marble_sa.enabled) || sa_skip_compress_thread(current))
 		return;
 	prio = marble_sa_ux_prio(current);
 	if (prio < 0)
@@ -201,7 +209,7 @@ static void sa_alter_rwsem_list_add(void *unused, struct rwsem_waiter *waiter,
 	int wprio;
 
 	if (!waiter || !sem || !waiter->task || *already_on_list ||
-	    !READ_ONCE(marble_sa.enabled))
+	    !READ_ONCE(marble_sa.enabled) || sa_skip_compress_thread(waiter->task))
 		return;
 	wprio = marble_sa_ux_prio(waiter->task);
 	if (wprio < 0)
@@ -235,7 +243,7 @@ static void sa_rwsem_wait_inherit(struct rw_semaphore *sem)
 	int prio;
 	u8 depth;
 
-	if (!sem || !READ_ONCE(marble_sa.enabled))
+	if (!sem || !READ_ONCE(marble_sa.enabled) || sa_skip_compress_thread(current))
 		return;
 	prio = marble_sa_ux_prio(current);
 	if (prio < 0)
@@ -281,7 +289,8 @@ static void sa_alter_futex_plist_add(void *unused, struct plist_node *node,
 {
 	int prio;
 
-	if (!node || !head || *already_on_hb || !READ_ONCE(marble_sa.enabled))
+	if (!node || !head || *already_on_hb || !READ_ONCE(marble_sa.enabled) ||
+	    sa_skip_compress_thread(current))
 		return;
 	/* Never reorder real RT waiters (0..MAX_RT_PRIO-1); order CFS into UX > normal. */
 	if (current->prio < MAX_RT_PRIO)

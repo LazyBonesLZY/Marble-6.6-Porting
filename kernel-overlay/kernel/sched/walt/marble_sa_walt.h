@@ -24,6 +24,8 @@ static bool msa_wake_idle(struct task_struct *p)
 	if (!marble_sa_current(wts))
 		return marble_sa_timed_ux(wts) != 0;
 	im = READ_ONCE(wts->sa_im);
+	if (im & MSA_IM_COMPRESS_THREAD)
+		return false;
 	ux = marble_sa_system_ux(wts);
 	if (!ux && !im && !READ_ONCE(wts->sa_app_ux) && !READ_ONCE(wts->sa_app_im))
 		return false;
@@ -68,6 +70,12 @@ static bool msa_wake_idle(struct task_struct *p)
 	}
 	if ((scene & MSA_INPUT) && (im & (MSA_IM_WEBVIEW | MSA_IM_RENDER_THREAD))) {
 		marble_sa_im_hit(MSA_IM_HIT_INPUT);
+		return true;
+	}
+	if ((im & MSA_IM_SYSTEMSERVER) &&
+	    (scene & (MSA_LAUNCH | MSA_ANIM_START | MSA_INPUT)) &&
+	    (ux & (MSA_LIGHT | MSA_HEAVY | MSA_ANIMATOR))) {
+		marble_sa_im_hit(MSA_IM_HIT_SYSTEMSERVER);
 		return true;
 	}
 	return (ux & (MSA_LIGHT | MSA_ANIMATOR)) ||

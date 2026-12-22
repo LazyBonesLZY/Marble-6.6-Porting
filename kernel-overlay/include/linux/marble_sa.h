@@ -13,6 +13,7 @@ struct cpufreq_policy;
 struct cpumask;
 struct proc_dir_entry;
 struct rq;
+struct sock;
 
 /* Values exchanged with ColorOS. Not the native WALT low_latency bits. */
 #define MSA_LIGHT	BIT(0)
@@ -301,6 +302,11 @@ struct marble_eas_ops {
 struct marble_stune_ops {
 	void (*on_enqueue)(struct task_struct *p, int cpu);
 	void (*on_dequeue)(struct task_struct *p, int cpu);
+	bool (*apply_util)(int cpu, unsigned long *util);
+};
+
+struct marble_net_rvh_ops {
+	void (*udp_recvmsg)(struct sock *sk);
 };
 
 bool marble_walt_sa_ready(void);
@@ -337,6 +343,7 @@ enum msa_im_hit_cat {
 	MSA_IM_HIT_CAM_SUPPRESSED,
 	MSA_IM_HIT_APP_UX,
 	MSA_IM_HIT_SS_LOCK,
+	MSA_IM_HIT_SYSTEMSERVER,
 	MSA_IM_HIT_MAX,
 };
 
@@ -355,6 +362,8 @@ void marble_sa_reset_ux_tl(void);
 void marble_sa_set_ux_tl_enabled(bool en);
 bool marble_sa_ux_tl_enabled(void);
 void marble_sa_im_hit(enum msa_im_hit_cat cat);
+int marble_register_net_rvh_ops(const struct marble_net_rvh_ops *ops);
+void marble_unregister_net_rvh_ops(const struct marble_net_rvh_ops *ops);
 
 /* Integration exports between oplus_bsp_frame_boost.ko and oplus_bsp_uad.ko */
 int fbg_ua_get_util_info(unsigned long *prev, unsigned long *curr);

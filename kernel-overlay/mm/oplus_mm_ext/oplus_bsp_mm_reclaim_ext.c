@@ -711,6 +711,7 @@ static bool free_swap_is_ok(void)
 
 static void vh_tune_swappiness(void *unused, int *swappiness)
 {
+	(void)unused;
 	if (!swappiness)
 		return;
 	if (!free_swap_is_ok()) {
@@ -721,12 +722,17 @@ static void vh_tune_swappiness(void *unused, int *swappiness)
 	if (current_is_kswapd()) {
 		int base = READ_ONCE(sysctl_marble_kswapd_swappiness);
 
+		if (base <= 0)
+			base = *swappiness;
 		if (base > 0)
 			*swappiness = oplus_kswapd_swappiness(base);
 	} else {
 		int direct = READ_ONCE(oplus_direct_swappiness);
+		unsigned long nr_file = global_node_page_state(NR_ACTIVE_FILE) +
+					global_node_page_state(NR_INACTIVE_FILE);
 
-		if (direct > 0)
+		/* Match OPlus upstream zram_opt.c: preserve swappiness when file cache <= 512 MiB. */
+		if (direct > 0 && nr_file > (SZ_512M >> PAGE_SHIFT))
 			*swappiness = direct;
 	}
 }
