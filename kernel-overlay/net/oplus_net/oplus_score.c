@@ -954,8 +954,10 @@ static int oplus_score_netlink_rcv_msg(struct sk_buff *skb, struct genl_info *in
 	case OPLUS_SCORE_MSG_CONFIG:
 		if (nla_len(nla) < sizeof(struct score_param_st))
 			return -EINVAL;
+		spin_lock_bh(&uplink_score_lock);
 		oplus_score_param_info = *(const struct score_param_st *)nla_data(nla);
 		WRITE_ONCE(oplus_score_debug, (int)oplus_score_param_info.score_debug);
+		spin_unlock_bh(&uplink_score_lock);
 		return 0;
 	default:
 		return -EINVAL;

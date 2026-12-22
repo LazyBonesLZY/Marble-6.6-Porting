@@ -544,9 +544,7 @@ static bool obs_inh_grant(struct task_struct *task, u8 prio, u8 depth)
 	if (depth >= MSA_INH_DEPTH_MAX || marble_sa_is_inherited(task))
 		return false;
 
-	rcu_read_lock();
-	pid_ref = get_pid(task_pid(task));
-	rcu_read_unlock();
+	pid_ref = get_task_pid(task, PIDTYPE_PID);
 	if (!pid_ref)
 		return false;
 

@@ -203,6 +203,23 @@ def check_static_invariants() -> None:
     assert "if (!READ_ONCE(stune_enable) || !p" not in stune_c
     fgio_p = (REPO / "patches/kernel/marble-oplus-fgio-01-bio-bfq.patch").read_text()
     assert 'if (!cpu && !strcmp(name, "foreground"))' in fgio_p
+    # Fix20 post-48422ea adversarial review invariants
+    bs_c = BINDER_SCHED_C.read_text()
+    sam_c = (REPO / "kernel-overlay/kernel/sched/walt/oplus_bsp_sched_assist_main.c").read_text()
+    assert "get_pid(task_pid(" not in bs_c
+    assert "pid_ref = get_task_pid(task, PIDTYPE_PID);" in bs_c
+    assert "fail_binder:\n\tsa_binder_async_exit();\n\tmarble_sa_clear_all_inherit();" in sam_c
+    assert "rcu_access_pointer(p->thread_pid)" in ti_c
+    assert memload_c.count("lru_gen_enabled() || !atomic_read(&mapcount_protect_ready)") == 3
+    aiz_s = (REPO / "kernel-overlay/mm/oplus_mm_p5/aizerofs/aizerofs_shrink.c").read_text()
+    assert "alloc_pages > done_pages" in aiz_s
+    assert aiz_s.count("dmabuf_cache_destroy(dbuf_cache);") >= 3
+    hybs_c = (REPO / "kernel-overlay/drivers/block/zram/hybridswap/hybridswap_core.c").read_text()
+    assert hybs_c.count("hybs_drain_xa();") == 2 and hybs_c.count("xa_for_each(&hybs_xa") == 1
+    rb_c = (REPO / "kernel-overlay/net/oplus_net/oplus_routerboost_game_monitor.c").read_text()
+    assert "if (!READ_ONCE(rb_dscp_enable) || !is_fast_udp)" in rb_c
+    assert "pskb_may_pull(skb, nh_off + sizeof(struct iphdr))" in rb_c
+    assert "pskb_may_pull(skb, nh_off + sizeof(struct iphdr))" in gf_c
 
 
 def run_host_c_tests() -> None:

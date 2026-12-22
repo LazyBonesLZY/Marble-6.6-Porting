@@ -277,6 +277,26 @@ static void hybs_remove_by_id(unsigned int id)
 	hybs_put(h);
 }
 
+static void hybs_drain_xa(void)
+{
+	unsigned long idx = 0;
+
+	rcu_read_lock();
+	while (xa_find(&hybs_xa, &idx, ULONG_MAX, XA_PRESENT)) {
+		unsigned int id = (unsigned int)idx;
+
+		rcu_read_unlock();
+		hybs_remove_by_id(id);
+		if (idx == ULONG_MAX) {
+			rcu_read_lock();
+			break;
+		}
+		idx++;
+		rcu_read_lock();
+	}
+	rcu_read_unlock();
+}
+
 static void vh_memcg_online(void *unused, struct cgroup_subsys_state *css,
 			    struct mem_cgroup *memcg)
 {
@@ -1164,15 +1184,9 @@ err_h1:
 		kthread_stop(hybs_nodes[0].tsk);
 		hybs_nodes[0].tsk = NULL;
 	}
-	{
-		unsigned long idx;
-		struct memcg_hybs *h;
-
-		xa_for_each(&hybs_xa, idx, h)
-			hybs_remove_by_id((unsigned int)idx);
-		xa_destroy(&hybs_xa);
-		rcu_barrier();
-	}
+	hybs_drain_xa();
+	xa_destroy(&hybs_xa);
+	rcu_barrier();
 err_kth:
 	if (hybs_nodes[0].tsk) {
 		kthread_stop(hybs_nodes[0].tsk);
@@ -1190,9 +1204,6 @@ err_cache:
 
 void hybridswap_exit(void)
 {
-	unsigned long idx;
-	struct memcg_hybs *h;
-
 	if (!READ_ONCE(hybs_initialized))
 		return;
 	WRITE_ONCE(hybs_initialized, false);
@@ -1227,8 +1238,7 @@ void hybridswap_exit(void)
 		hybs_nodes[0].tsk = NULL;
 	}
 
-	xa_for_each(&hybs_xa, idx, h)
-		hybs_remove_by_id((unsigned int)idx);
+	hybs_drain_xa();
 	xa_destroy(&hybs_xa);
 
 	rcu_barrier();

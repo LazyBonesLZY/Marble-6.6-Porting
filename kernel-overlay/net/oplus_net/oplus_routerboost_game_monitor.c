@@ -169,23 +169,37 @@ static void routerboost_mark_game_skb(struct sk_buff *skb, bool is_v6)
 	if (!dst || !dst->dev || !is_game_monitor_interface(dst->dev->name))
 		return;
 
-	if (READ_ONCE(rb_prio_enable))
-		skb->priority = (sk->sk_protocol == IPPROTO_UDP &&
-				 skb->len <= 512U && !skb_is_gso(skb)) ?
-				TC_PRIO_CONTROL : TC_PRIO_INTERACTIVE;
+	{
+		bool is_fast_udp = (sk->sk_protocol == IPPROTO_UDP &&
+				    skb->len <= 512U && !skb_is_gso(skb));
 
-	if (!READ_ONCE(rb_dscp_enable))
-		return;
+		if (READ_ONCE(rb_prio_enable))
+			skb->priority = is_fast_udp ?
+					TC_PRIO_CONTROL : TC_PRIO_INTERACTIVE;
+
+		/*
+		 * Only stamp DSCP EF (AC_VO) on unmarked interactive small UDP
+		 * frames so bulk TCP downloads do not starve Wi-Fi AC_VO airtime,
+		 * and check DSCP == 0 before skb_ensure_writable() to avoid
+		 * unnecessary pskb_expand_head() copies on cloned packets.
+		 */
+		if (!READ_ONCE(rb_dscp_enable) || !is_fast_udp)
+			return;
+	}
 
 	nh_off = skb_network_offset(skb);
 	if (nh_off < 0)
 		return;
 	if (!is_v6) {
-		if (!skb_ensure_writable(skb, nh_off + sizeof(struct iphdr)))
+		if (pskb_may_pull(skb, nh_off + sizeof(struct iphdr)) &&
+		    (ip_hdr(skb)->tos & ~INET_ECN_MASK) == 0 &&
+		    !skb_ensure_writable(skb, nh_off + sizeof(struct iphdr)))
 			ipv4_change_dsfield(ip_hdr(skb), INET_ECN_MASK,
 					    RB_GAME_DSCP_EF);
 	} else {
-		if (!skb_ensure_writable(skb, nh_off + sizeof(struct ipv6hdr)))
+		if (pskb_may_pull(skb, nh_off + sizeof(struct ipv6hdr)) &&
+		    (ipv6_get_dsfield(ipv6_hdr(skb)) & ~INET_ECN_MASK) == 0 &&
+		    !skb_ensure_writable(skb, nh_off + sizeof(struct ipv6hdr)))
 			ipv6_change_dsfield(ipv6_hdr(skb), INET_ECN_MASK,
 					    RB_GAME_DSCP_EF);
 	}

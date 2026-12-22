@@ -419,13 +419,15 @@ static void oplus_game_first_mark_wlan_dscp(struct sk_buff *skb,
 	if (nh_off < 0)
 		return;
 	if (state->pf == NFPROTO_IPV4) {
-		if (!skb_ensure_writable(skb, nh_off + sizeof(struct iphdr)) &&
-		    (ip_hdr(skb)->tos & ~INET_ECN_MASK) == 0)
+		if (pskb_may_pull(skb, nh_off + sizeof(struct iphdr)) &&
+		    (ip_hdr(skb)->tos & ~INET_ECN_MASK) == 0 &&
+		    !skb_ensure_writable(skb, nh_off + sizeof(struct iphdr)))
 			ipv4_change_dsfield(ip_hdr(skb), INET_ECN_MASK,
 					    GAME_WLAN_DSCP_EF);
 	} else if (state->pf == NFPROTO_IPV6) {
-		if (!skb_ensure_writable(skb, nh_off + sizeof(struct ipv6hdr)) &&
-		    (ipv6_get_dsfield(ipv6_hdr(skb)) & ~INET_ECN_MASK) == 0)
+		if (pskb_may_pull(skb, nh_off + sizeof(struct ipv6hdr)) &&
+		    (ipv6_get_dsfield(ipv6_hdr(skb)) & ~INET_ECN_MASK) == 0 &&
+		    !skb_ensure_writable(skb, nh_off + sizeof(struct ipv6hdr)))
 			ipv6_change_dsfield(ipv6_hdr(skb), INET_ECN_MASK,
 					    GAME_WLAN_DSCP_EF);
 	}

@@ -753,6 +753,7 @@ fail_locking:
 	sa_locking_exit();
 fail_binder:
 	sa_binder_async_exit();
+	marble_sa_clear_all_inherit();
 fail_afs:
 	afs_config_exit();
 fail_ddl:

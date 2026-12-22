@@ -926,48 +926,59 @@ static void io_work(struct work_struct *work)
 		dbuf_cache->total_pages, dbuf_cache->allocated_pages);
 
 	while (1) {
-		if (dbuf_cache->allocated_pages >= dbuf_cache->remained_pages &&
-		    dbuf_cache->allocated_pages  - (pos - offs) >= BATCH_IO) {
+		unsigned long alloc_pages = READ_ONCE(dbuf_cache->allocated_pages);
+		unsigned long rem_pages = READ_ONCE(dbuf_cache->remained_pages);
+		unsigned long tot_pages = READ_ONCE(dbuf_cache->total_pages);
+		unsigned long done_pages = pos - offs;
+
+		if (READ_ONCE(dbuf_cache->stop_io_worker) || done_pages >= tot_pages) {
+			pr_info("%s end async read, remained_pages:%ld read_pages:%ld total_pages:%ld\n",
+				__func__, READ_ONCE(dbuf_cache->remained_pages),
+				READ_ONCE(dbuf_cache->read_pages), tot_pages);
+			break;
+		}
+		if (alloc_pages >= rem_pages && alloc_pages > done_pages &&
+		    alloc_pages - done_pages >= BATCH_IO) {
 			struct aizerofs_io io = {
 				.filp = bin_file,
 				.pos = pos * PAGE_SIZE,
 				.len = BATCH_SIZE,
 				.pages = dbuf_cache->pages,
 			};
-			pr_debug("%s allocated:%lx pos:%lx len:%lx nr:%d\n", __func__, dbuf_cache->allocated_pages, pos, io.len, BATCH_IO);
+			pr_debug("%s allocated:%lx pos:%lx len:%lx nr:%d\n", __func__, alloc_pages, pos, io.len, BATCH_IO);
 			ret = aizerofs_do_batch_io(&io, dbuf_cache);
 			if (ret) {
 				pr_err("%s failed to read pos:%lx len:%lx\n", __func__, pos, io.len);
 				break;
 			}
 			pos += BATCH_IO;
-			dbuf_cache->read_pages += BATCH_IO;
-		} else if (dbuf_cache->allocated_pages == dbuf_cache->total_pages &&
-			   (pos - offs) < dbuf_cache->total_pages) {
-			int nr = dbuf_cache->total_pages - (pos - offs);
+			WRITE_ONCE(dbuf_cache->read_pages, dbuf_cache->read_pages + BATCH_IO);
+		} else if (alloc_pages == tot_pages && done_pages < tot_pages) {
+			int nr = (int)min_t(unsigned long, tot_pages - done_pages, BATCH_IO);
 			struct aizerofs_io io = {
 				.filp = bin_file,
 				.pos = pos * PAGE_SIZE,
-				.len = nr * PAGE_SIZE,
+				.len = (unsigned long)nr * PAGE_SIZE,
 				.pages = dbuf_cache->pages,
 			};
-			pr_debug("%s allocated:%lx pos:%lx len:%lx nr:%d\n", __func__, dbuf_cache->allocated_pages, pos, io.len, nr);
+			pr_debug("%s allocated:%lx pos:%lx len:%lx nr:%d\n", __func__, alloc_pages, pos, io.len, nr);
 			ret = aizerofs_do_batch_io(&io, dbuf_cache);
 			if (ret) {
 				pr_err("%s failed to read pos:%lx len:%lx\n", __func__, pos, io.len);
 				break;
 			}
 			pos += nr;
-			dbuf_cache->read_pages += nr;
+			WRITE_ONCE(dbuf_cache->read_pages, dbuf_cache->read_pages + nr);
 		} else {
 			schedule_timeout_uninterruptible(2);
 		}
 
-		if (dbuf_cache->total_pages - (pos - offs) == 0 ||
-		    dbuf_cache->stop_io_worker) {
+		if ((pos - offs) >= READ_ONCE(dbuf_cache->total_pages) ||
+		    READ_ONCE(dbuf_cache->stop_io_worker)) {
 			pr_info("%s end async read, remained_pages:%ld read_pages:%ld total_pages:%ld\n",
-				__func__, dbuf_cache->remained_pages, dbuf_cache->read_pages,
-				dbuf_cache->total_pages);
+				__func__, READ_ONCE(dbuf_cache->remained_pages),
+				READ_ONCE(dbuf_cache->read_pages),
+				READ_ONCE(dbuf_cache->total_pages));
 			break;
 		}
 	}
@@ -1179,7 +1190,10 @@ bool handle_dbuf_cache_release(struct dma_buf *dmabuf)
 		struct system_heap_buffer *buffer = dmabuf->priv;
 		struct sg_table *table;
 		struct scatterlist *sg;
+		bool do_destroy = false;
 
+		if (dbuf_cache->flags & DBUF_CACHE_DEFERRED_DESTROY)
+			dbuf_cache->is_destroying = DESTROY_STAGE1;
 		dbuf_cache->dbuf = NULL;
 		/* We must wait for async io to complete! */
 		dbuf_cache->stop_io_worker = 1;
@@ -1194,12 +1208,18 @@ bool handle_dbuf_cache_release(struct dma_buf *dmabuf)
 		}
 
 		spin_lock(&dbuf_cache->lock);
+		if (dbuf_cache->flags & DBUF_CACHE_DEFERRED_DESTROY) {
+			dbuf_cache->is_destroying = DESTROY_STAGE1;
+			do_destroy = true;
+		}
 		dbuf_cache->read_pages = 0;
 		dbuf_cache->allocated_pages = 0;
 		dbuf_cache->remained_pages = 0;
 		memset(dbuf_cache->pages, 0, dbuf_cache->total_pages * sizeof(struct page *));
 		/* for drop metadata */
-		dbuf_cache->flags &= ~DBUF_CACHE_DISABLE_SHRINK;
+		dbuf_cache->flags &= ~(DBUF_CACHE_THREAD_IO_ERR |
+				       DBUF_CACHE_DISABLE_SHRINK |
+				       DBUF_CACHE_DEFERRED_DESTROY);
 
 		pr_info("%s:%d(non-stopped-io) for %s remained_pages:%ld total_pages:%ld allocated_pages:%ld read_pages:%ld stop_io_worker:%d\n",
 				__func__, __LINE__, dbuf_cache->bin_path, dbuf_cache->remained_pages, dbuf_cache->total_pages,
@@ -1207,6 +1227,14 @@ bool handle_dbuf_cache_release(struct dma_buf *dmabuf)
 		spin_unlock(&dbuf_cache->lock);
 
 		atomic64_inc(&aizerofs_perf_stat.kill_stat[AIZEROFS_RELEASE_HIT_KILL_WITH_AIO]);
+		if (do_destroy) {
+			put_dmabuf_cache(dbuf_cache);
+			mutex_lock(&dbuf_cache_fsnotify_mutex);
+			dmabuf_cache_destroy(dbuf_cache);
+			mutex_unlock(&dbuf_cache_fsnotify_mutex);
+			put_dmabuf_cache(dbuf_cache);
+			return true;
+		}
 	} else {
 		if (dbuf_cache->flags & (DBUF_CACHE_THREAD_IO_ERR | DBUF_CACHE_DEFERRED_DESTROY)) {
 			int i;

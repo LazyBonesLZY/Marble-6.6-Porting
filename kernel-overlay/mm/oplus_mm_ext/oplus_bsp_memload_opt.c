@@ -421,7 +421,7 @@ static void vh_add_page_to_lrulist(void *unused, struct folio *folio,
 	int file;
 	long v;
 
-	if (!atomic_read(&mapcount_protect_ready) || !folio ||
+	if (lru_gen_enabled() || !atomic_read(&mapcount_protect_ready) || !folio ||
 	    lru == LRU_UNEVICTABLE)
 		return;
 	thr = READ_ONCE(mapcount_threshold);
@@ -438,7 +438,7 @@ static void vh_del_page_from_lrulist(void *unused, struct folio *folio,
 	unsigned int thr;
 	int file;
 
-	if (!atomic_read(&mapcount_protect_ready) || !folio ||
+	if (lru_gen_enabled() || !atomic_read(&mapcount_protect_ready) || !folio ||
 	    lru == LRU_UNEVICTABLE)
 		return;
 	thr = READ_ONCE(mapcount_threshold);
@@ -535,7 +535,9 @@ static inline bool oplus_mglru_inc_refs_lockless(struct folio *folio)
 		return true;
 	}
 	do {
-		if (!(old_flags & BIT(PG_lru)))
+		if (!(old_flags & BIT(PG_lru)) ||
+		    (old_flags & BIT(PG_unevictable)) ||
+		    !(old_flags & BIT(PG_workingset)))
 			return false;
 		new_flags = old_flags & LRU_REFS_MASK;
 		if (new_flags == LRU_REFS_MASK)

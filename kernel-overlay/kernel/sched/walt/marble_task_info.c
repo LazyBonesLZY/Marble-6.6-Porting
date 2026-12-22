@@ -347,7 +347,7 @@ static struct ti_track *ti_track_task(struct task_struct *p)
 		}
 	if (slot == TI_PIDS) {
 		for (i = 0; i < ti_ntid; i++)
-			if (ti_tids[i] == task_pid(p))
+			if (ti_tids[i] == rcu_access_pointer(p->thread_pid))
 				break;
 		if (i == ti_ntid)
 			return NULL;

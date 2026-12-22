@@ -13,6 +13,7 @@
 #include <linux/mmzone.h>
 #include <linux/module.h>
 #include <linux/proc_fs.h>
+#include <linux/sched/task.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
 #include <trace/hooks/compaction.h>
@@ -158,14 +159,17 @@ static const struct proc_ops frag_ops = {
 static void apply_kcompactd_affinity(bool restore_all)
 {
 	pg_data_t *pgdat = NODE_DATA(0);
+	struct task_struct *kcompactd = pgdat ? READ_ONCE(pgdat->kcompactd) : NULL;
 	struct cpumask mask;
 	unsigned int cpu, min_max_freq = UINT_MAX;
 	bool found_policy = false;
 
-	if (!pgdat || !pgdat->kcompactd)
+	if (!kcompactd)
 		return;
+	get_task_struct(kcompactd);
 	if (restore_all || !READ_ONCE(kcompactd_little_pin)) {
-		set_cpus_allowed_ptr(pgdat->kcompactd, cpumask_of_node(pgdat->node_id));
+		set_cpus_allowed_ptr(kcompactd, cpumask_of_node(pgdat->node_id));
+		put_task_struct(kcompactd);
 		return;
 	}
 	for_each_possible_cpu(cpu) {
@@ -199,7 +203,8 @@ static void apply_kcompactd_affinity(bool restore_all)
 		}
 	}
 	if (!cpumask_empty(&mask))
-		set_cpus_allowed_ptr(pgdat->kcompactd, &mask);
+		set_cpus_allowed_ptr(kcompactd, &mask);
+	put_task_struct(kcompactd);
 }
 
 static int __init marble_proactive_init(void)
