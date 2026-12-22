@@ -12,6 +12,11 @@
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/preempt.h>
+#ifdef CONFIG_ARM64
+#include <asm/sysreg.h>
+#include <clocksource/arm_arch_timer.h>
+#endif
 #include <linux/rwsem.h>
 #include <linux/sched/signal.h>
 #include <linux/string.h>
@@ -27,10 +32,30 @@ static bool is_32bit(void)
 
 static void set_32bit(bool val)
 {
+#ifdef CONFIG_ARM64
+	unsigned long tls;
+
+	preempt_disable();
+	tls = read_sysreg(tpidr_el0);
+	if (val) {
+		current->thread.uw.tp_value = tls;
+		current->thread.uw.tp2_value = tls;
+		set_thread_flag(TIF_32BIT);
+	} else {
+		clear_thread_flag(TIF_32BIT);
+		current->thread.uw.tp_value = tls;
+		write_sysreg(0, tpidrro_el0);
+		if (IS_ENABLED(CONFIG_ARM64_ERRATUM_1418040))
+			sysreg_clear_set(cntkctl_el1, 0,
+					 ARCH_TIMER_USR_VCT_ACCESS_EN);
+	}
+	preempt_enable();
+#else
 	if (val)
 		set_thread_flag(TIF_32BIT);
 	else
 		clear_thread_flag(TIF_32BIT);
+#endif
 }
 
 static long tango32_get_version(struct tango32_abi_version __user *argp)

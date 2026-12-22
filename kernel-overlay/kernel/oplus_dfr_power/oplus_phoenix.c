@@ -322,9 +322,9 @@ int dfr_phoenix_init(void)
 	if (!phx_curr_info)
 		return -ENOMEM;
 
-	p_phoenix = proc_create("phoenix", 0664, NULL, &phoenix_fops);
-	p_opbootfrom = proc_create("opbootfrom", 0664, NULL, &opbootfrom_fops);
-	p_bootprof = proc_create("bootprof", 0664, NULL, &bootprof_fops);
+	p_phoenix = proc_create("phoenix", 0660, NULL, &phoenix_fops);
+	p_opbootfrom = proc_create("opbootfrom", 0660, NULL, &opbootfrom_fops);
+	p_bootprof = proc_create("bootprof", 0660, NULL, &bootprof_fops);
 	if (p_phoenix)
 		proc_set_user(p_phoenix, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	if (p_opbootfrom)

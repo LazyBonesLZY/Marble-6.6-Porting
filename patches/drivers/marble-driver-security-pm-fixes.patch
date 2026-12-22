@@ -1,3 +1,16 @@
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
+index 2cbecba..c097af3 100755
+--- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
+@@ -2047,6 +2047,8 @@ static int aw882xx_awrw_write(struct aw882xx *aw882xx, const char *buf, size_t c
+ 			packet->reg_addr, packet->reg_num);
+ 
+ 	data_len = AWRW_DATA_BYTES * packet->reg_num;
++	if (count <= AWRW_HDR_LEN || data_len <= 0)
++		return -EINVAL;
+ 
+ 	str_len = count - AWRW_HDR_LEN - 1;
+ 
 diff --git a/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c b/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
 index 20e2a09..8af3c43 100644
 --- a/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
@@ -11,11 +24,329 @@ index 20e2a09..8af3c43 100644
  				    mbhc_debugfs_dir, NULL,
  				    &mbhc_headset_status_fops);
  	}
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_actuator/cam_actuator_core.c b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_actuator/cam_actuator_core.c
+index 049fd5a..c8ba233 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_actuator/cam_actuator_core.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_actuator/cam_actuator_core.c
+@@ -889,8 +889,9 @@ int32_t cam_actuator_driver_cmd(struct cam_actuator_ctrl_t *a_ctrl,
+ 		rc = copy_from_user(&actuator_acq_dev,
+ 			u64_to_user_ptr(cmd->handle),
+ 			sizeof(actuator_acq_dev));
+-		if (rc < 0) {
++		if (rc) {
+ 			CAM_ERR(CAM_ACTUATOR, "Failed Copying from user\n");
++			rc = -EFAULT;
+ 			goto release_mutex;
+ 		}
+ 
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_csiphy/cam_csiphy_core.c b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_csiphy/cam_csiphy_core.c
+index 4f2ce98..a3448e3 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_csiphy/cam_csiphy_core.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_csiphy/cam_csiphy_core.c
+@@ -2033,8 +2033,9 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
+ 		rc = copy_from_user(&csiphy_acq_dev,
+ 			u64_to_user_ptr(cmd->handle),
+ 			sizeof(csiphy_acq_dev));
+-		if (rc < 0) {
++		if (rc) {
+ 			CAM_ERR(CAM_CSIPHY, "Failed copying from User");
++			rc = -EFAULT;
+ 			goto release_mutex;
+ 		}
+ 
+@@ -2045,6 +2046,7 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
+ 			sizeof(csiphy_acq_params))) {
+ 			CAM_ERR(CAM_CSIPHY,
+ 				"Failed copying from User");
++			rc = -EFAULT;
+ 			goto release_mutex;
+ 		}
+ 
+@@ -2166,8 +2168,9 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
+ 
+ 		rc = copy_from_user(&config, (void __user *)cmd->handle,
+ 					sizeof(config));
+-		if (rc < 0) {
++		if (rc) {
+ 			CAM_ERR(CAM_CSIPHY, "Failed copying from User");
++			rc = -EFAULT;
+ 			goto release_mutex;
+ 		}
+ 
+@@ -2348,8 +2351,9 @@ int32_t cam_csiphy_core_cfg(void *phy_dev,
+ 		CAM_DBG(CAM_CSIPHY, "START_DEV Called");
+ 		rc = copy_from_user(&config, (void __user *)cmd->handle,
+ 			sizeof(config));
+-		if (rc < 0) {
++		if (rc) {
+ 			CAM_ERR(CAM_CSIPHY, "Failed copying from User");
++			rc = -EFAULT;
+ 			goto release_mutex;
+ 		}
+ 
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_ispv3/cam_ispv3_core.c b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_ispv3/cam_ispv3_core.c
+index fb56ea2..3ed90ed 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_ispv3/cam_ispv3_core.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_ispv3/cam_ispv3_core.c
+@@ -167,8 +167,9 @@ int32_t cam_ispv3_driver_cmd(struct cam_ispv3_ctrl_t *s_ctrl,
+ 		ret = copy_from_user(&sensor_acq_dev,
+ 			u64_to_user_ptr(cmd->handle),
+ 			sizeof(sensor_acq_dev));
+-		if (ret < 0) {
++		if (ret) {
+ 			CAM_ERR(CAM_ISPV3, "Failed Copying from user");
++			ret = -EFAULT;
+ 			goto release_mutex;
+ 		}
+ 
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_ispv3/cam_ispv3_dev.c b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_ispv3/cam_ispv3_dev.c
+index ca52d40..74e0293 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_ispv3/cam_ispv3_dev.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_ispv3/cam_ispv3_dev.c
+@@ -618,15 +618,17 @@ int cam_ispv3_read(struct ispv3_image_device *priv,
+ 
+ 	ret = copy_from_user(&user_setting, (void __user *)(cmd->handle),
+ 			    sizeof(user_setting));
+-	if (ret < 0) {
++	if (ret) {
+ 		CAM_ERR(CAM_ISPV3, "Copy data from user space failed\n");
+-		return ret;
++		return -EFAULT;
+ 	}
++	if (!user_setting.data_num || user_setting.data_num > 65536)
++		return -EINVAL;
+ 
+ 	switch (user_setting.access_mode) {
+ 	case ISP_SINGLECPY:
+-		reg_setting = kzalloc(sizeof(struct ispv3_reg_array) *
+-				      user_setting.data_num,
++		reg_setting = kcalloc(user_setting.data_num,
++				      sizeof(struct ispv3_reg_array),
+ 				      GFP_KERNEL);
+ 		if (!reg_setting)
+ 			return -ENOMEM;
+@@ -635,9 +637,9 @@ int cam_ispv3_read(struct ispv3_image_device *priv,
+ 				    (void __user *)(user_setting.reg_array_buf),
+ 				    sizeof(struct ispv3_reg_array) *
+ 				    user_setting.data_num);
+-		if (ret < 0) {
++		if (ret) {
+ 			kfree(reg_setting);
+-			return ret;
++			return -EFAULT;
+ 		}
+ 		ret = cam_ispv3_single_read(priv, reg_setting,
+ 					    user_setting.data_num,
+@@ -696,15 +698,18 @@ int cam_ispv3_write(struct ispv3_image_device *priv,
+ 
+ 	ret = copy_from_user(&user_setting, (void __user *)(cmd->handle),
+ 			    sizeof(user_setting));
+-	if (ret < 0) {
++	if (ret) {
+ 		CAM_ERR(CAM_ISPV3, "get user cmd setting failed!\n");
+-		return ret;
++		return -EFAULT;
+ 	}
++	if (user_setting.access_mode != ISP_BURSTSET &&
++	    (!user_setting.data_num || user_setting.data_num > 65536))
++		return -EINVAL;
+ 
+ 	switch (user_setting.access_mode) {
+ 	case ISP_SINGLECPY:
+-		reg_setting = kzalloc(sizeof(struct ispv3_reg_array) *
+-				      user_setting.data_num, GFP_KERNEL);
++		reg_setting = kcalloc(user_setting.data_num,
++				      sizeof(struct ispv3_reg_array), GFP_KERNEL);
+ 		if (!reg_setting)
+ 			return -ENOMEM;
+ 
+@@ -712,10 +717,10 @@ int cam_ispv3_write(struct ispv3_image_device *priv,
+ 			     (void __user *)(user_setting.reg_array_buf),
+ 			     sizeof(struct ispv3_reg_array) *
+ 			     user_setting.data_num);
+-		if (ret < 0) {
++		if (ret) {
+ 			CAM_ERR(CAM_ISPV3, "Copy cmd setting from user space failed!\n");
+ 			kfree(reg_setting);
+-			return ret;
++			return -EFAULT;
+ 		}
+ 		user_setting.reg_array_buf = reg_setting;
+ 
+@@ -737,11 +742,11 @@ int cam_ispv3_write(struct ispv3_image_device *priv,
+ 		ret = copy_from_user(databuf,
+ 		      (void __user *)(user_setting.reg_burst_setting.data_buf),
+ 		      sizeof(uint32_t) * user_setting.data_num);
+-		if (ret < 0) {
++		if (ret) {
+ 			CAM_ERR(CAM_ISPV3,
+ 				"Copy cmd setting from user space failed\n");
+-			kfree(databuf);
+-			return ret;
++			vfree(databuf);
++			return -EFAULT;
+ 		}
+ 		ret = cam_ispv3_burst_write(priv,
+ 					    user_setting.reg_burst_setting.reg_addr,
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
+index 300c46b..f20336b 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
+@@ -1079,8 +1079,9 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
+ 			rc = copy_from_user(&sensor_acq_dev,
+ 				u64_to_user_ptr(cmd->handle),
+ 				sizeof(sensor_acq_dev));
+-			if (rc < 0) {
++			if (rc) {
+ 				CAM_ERR(CAM_SENSOR, "[XM_CC]-Failed Copying from user");
++				rc = -EFAULT;
+ 				goto release_mutex;
+ 			}
+ 
+@@ -1125,8 +1126,9 @@ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
+ 		rc = copy_from_user(&sensor_acq_dev,
+ 			u64_to_user_ptr(cmd->handle),
+ 			sizeof(sensor_acq_dev));
+-		if (rc < 0) {
++		if (rc) {
+ 			CAM_ERR(CAM_SENSOR, "Failed Copying from user");
++			rc = -EFAULT;
+ 			goto release_mutex;
+ 		}
+ 
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/ecm_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/ecm_ipa.c
+index feaa6da..db55f3e 100644
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/ecm_ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/ecm_ipa.c
+@@ -1379,7 +1379,7 @@ static ssize_t ecm_ipa_debugfs_atomic_read
+ 
+ static void ecm_ipa_debugfs_init(struct ecm_ipa_dev *ecm_ipa_ctx)
+ {
+-	const mode_t flags_read_write = 0666;
++	const mode_t flags_read_write = 0600;
+ 	const mode_t flags_read_only = 0444;
+ 	struct dentry *file;
+ 
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/rndis_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/rndis_ipa.c
+index c7538f2..d9e48be 100644
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/rndis_ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/rndis_ipa.c
+@@ -2352,9 +2352,9 @@ static void rndis_ipa_dump_skb(struct sk_buff *skb)
+  */
+ static void rndis_ipa_debugfs_init(struct rndis_ipa_dev *rndis_ipa_ctx)
+ {
+-	const mode_t flags_read_write = 0666;
++	const mode_t flags_read_write = 0600;
+ 	const mode_t flags_read_only = 0444;
+-	const mode_t  flags_write_only = 0222;
++	const mode_t  flags_write_only = 0200;
+ 	struct dentry *file;
+ 	struct dentry *aggr_directory;
+ 
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dma.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dma.c
+index ccc3813..93733df 100644
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dma.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dma.c
+@@ -1222,7 +1222,7 @@ const struct file_operations ipa3_ipadma_stats_ops = {
+ 
+ static void ipa3_dma_debugfs_init(void)
+ {
+-	const mode_t read_write_mode = 0666;
++	const mode_t read_write_mode = 0600;
+ 
+ 	dent = debugfs_create_dir("ipa_dma", 0);
+ 	if (IS_ERR(dent)) {
+diff --git a/qcom/opensource/dsp-kernel/dsp/fastrpc.c b/qcom/opensource/dsp-kernel/dsp/fastrpc.c
+index a9186c1..9302a0b 100644
+--- a/qcom/opensource/dsp-kernel/dsp/fastrpc.c
++++ b/qcom/opensource/dsp-kernel/dsp/fastrpc.c
+@@ -1563,9 +1563,10 @@ static int fastrpc_get_buffer_offset(struct fastrpc_invoke_ctx *ctx, int index,
+ 		 *    fall within the VMA address range
+ 		 */
+ 		if ((ctx->maps[index]->buf->file != vma_file) ||
+-			(addr < vm_start || addr + ctx->args[index].length > vm_end ||
+-			(addr - vm_start) + ctx->args[index].length >
+-				ctx->maps[index]->size)) {
++			(addr < vm_start || addr > vm_end ||
++			ctx->args[index].length > vm_end - addr ||
++			ctx->args[index].length > ctx->maps[index]->size ||
++			(addr - vm_start) > ctx->maps[index]->size - ctx->args[index].length)) {
+ 			err = -EFAULT;
+ 			goto bail;
+ 		}
+@@ -4944,10 +4945,14 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
+ 			 * unmap in progress only if there is no other ongoing unmap.
+ 			 */
+ 			if (atomic_cmpxchg(&iter->state, FD_DSP_MAP_COMPLETE,
+-				FD_DSP_UNMAP_IN_PROGRESS) != FD_DSP_MAP_COMPLETE)
++				FD_DSP_UNMAP_IN_PROGRESS) != FD_DSP_MAP_COMPLETE) {
+ 				err = -EALREADY;
+-			else
++			} else if (fastrpc_map_get(iter)) {
++				atomic_set(&iter->state, FD_DSP_MAP_COMPLETE);
++				err = -ENOENT;
++			} else {
+ 				map = iter;
++			}
+ 			break;
+ 		}
+ 	}
+@@ -4976,12 +4981,16 @@ static int fastrpc_req_mem_unmap_impl(struct fastrpc_user *fl, struct fastrpc_me
+ 		dev_err(dev, "Unmap on DSP failed for fd:%d, addr:0x%09llx\n",  map->fd, map->raddr);
+ 		/* Revert the map state to map complete */
+ 		atomic_set(&map->state, FD_DSP_MAP_COMPLETE);
++		mutex_lock(&fl->map_mutex);
++		fastrpc_map_put(map);
++		mutex_unlock(&fl->map_mutex);
+ 		return err;
+ 	}
+ 	/* Set the map state to default on successful unmapping */
+ 	atomic_set(&map->state, FD_MAP_DEFAULT);
+ 	mutex_lock(&fl->map_mutex);
+ 	fastrpc_map_put(map);
++	fastrpc_map_put(map);
+ 	mutex_unlock(&fl->map_mutex);
+ 	return 0;
+ }
 diff --git a/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c b/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
-index 6c1bdea..1f2eb08 100644
+index 6c1bdea..9f25495 100644
 --- a/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
 +++ b/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
-@@ -2478,11 +2478,13 @@ static int marshal_out_tzcb_req(const struct smcinvoke_accept *user_req,
+@@ -2266,10 +2266,11 @@ static int smcinvoke_arg_to_user(u64 addr, const union smcinvoke_arg *arg, bool
+ 	return copy_to_user(u64_to_user_ptr(addr), &old, sizeof(old)) ? -EFAULT : 0;
+ }
+ 
+-static bool legacy_callback_bounds(const struct smcinvoke_accept *req, u32 counts)
++static bool smcinvoke_callback_bounds(const struct smcinvoke_accept *req,
++				      u32 counts, size_t stride)
+ {
+ 	return req->buf_addr <= U64_MAX - req->buf_len &&
+-		OBJECT_COUNTS_TOTAL(counts) * sizeof(union smcinvoke_legacy_arg) <= req->buf_len;
++		OBJECT_COUNTS_TOTAL(counts) * stride <= req->buf_len;
+ }
+ 
+ static int legacy_invoke_args(const struct smcinvoke_cmd_req *req,
+@@ -2311,7 +2312,7 @@ static int marshal_in_tzcb_req(const struct smcinvoke_cb_txn *cb_txn,
+ 	size_t user_req_buf_offset = stride * OBJECT_COUNTS_TOTAL(tzcb_req->hdr.counts);
+ 
+ 	if (tz_buf_offset > tzcb_req_len ||
+-	    (legacy && !legacy_callback_bounds(user_req, tzcb_req->hdr.counts))) {
++	    !smcinvoke_callback_bounds(user_req, tzcb_req->hdr.counts, stride)) {
+ 		ret = -EINVAL;
+ 		goto out;
+ 	}
+@@ -2433,8 +2434,8 @@ static int marshal_out_tzcb_req(const struct smcinvoke_accept *user_req,
+ 		release_tzhandles(&cb_txn->cb_req->hdr.tzhandle, 1);
+ 
+ 	tzcb_req->result = user_req->result;
+-	if (legacy && !tzcb_req->result &&
+-	    !legacy_callback_bounds(user_req, tzcb_req->hdr.counts))
++	if (!tzcb_req->result &&
++	    !smcinvoke_callback_bounds(user_req, tzcb_req->hdr.counts, stride))
+ 		goto out;
+         /* Return without marshaling user args if destination callback invocation was
+            unsuccessful. */
+@@ -2478,11 +2479,13 @@ static int marshal_out_tzcb_req(const struct smcinvoke_accept *user_req,
  
  	FOR_ARGS(i, tzcb_req->hdr.counts, OO) {
  		union smcinvoke_arg tmp_arg;
@@ -33,10 +364,54 @@ index 6c1bdea..1f2eb08 100644
  
  		if (smcinvoke_arg_from_user(&tmp_arg, user_req->buf_addr + i * stride,
  					   false, legacy)) {
+diff --git a/qcom/opensource/spu-kernel/drivers/spss_utils.c b/qcom/opensource/spu-kernel/drivers/spss_utils.c
+index e1abd54..ad25d4b 100644
+--- a/qcom/opensource/spu-kernel/drivers/spss_utils.c
++++ b/qcom/opensource/spu-kernel/drivers/spss_utils.c
+@@ -489,7 +489,7 @@ static int spss_handle_set_fw_and_apps_cmac(struct spss_ioc_set_fw_and_apps_cmac
+ 
+ 	/* copy the saved cmacs from user buffer to loacl variable */
+ 	ret = copy_from_user(fw_and_apps_cmacs, cmac_buf_ptr, cmac_buf_size);
+-	if (ret < 0) {
++	if (ret) {
+ 		pr_err("copy_from_user() from cmac_buf_ptr failed.\n");
+ 		return -EFAULT;
+ 	}
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
+index c275075..f2b3b54 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
+@@ -58,6 +58,8 @@ static int goodix_spi_read_bra(struct device *dev, unsigned int addr,
+ 	if (!rx_buf || !tx_buf) {
+ 		ts_err("alloc tx/rx_buf failed, size:%d",
+ 			SPI_READ_PREFIX_LEN + len);
++		kfree(rx_buf);
++		kfree(tx_buf);
+ 		return -ENOMEM;
+ 	}
+ 
+@@ -108,6 +110,8 @@ static int goodix_spi_read(struct device *dev, unsigned int addr,
+ 	if (!rx_buf || !tx_buf) {
+ 		ts_err("alloc tx/rx_buf failed, size:%d",
+ 			SPI_READ_PREFIX_LEN - 1 + len);
++		kfree(rx_buf);
++		kfree(tx_buf);
+ 		return -ENOMEM;
+ 	}
+ 
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
-index 86eefba..9a800bb 100644
+index 86eefba..0b343cf 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -1777,7 +1777,7 @@ static void goodix_ts_procfs_init(struct goodix_ts_core *core_data)
+ 	if (!proc_mkdir("goodix_ts", NULL))
+ 		return;
+ 	proc_entry = proc_create_data("goodix_ts/tp_capacitance_data",
+-			0664, NULL, &rawdata_proc_fops, core_data);
++			0444, NULL, &rawdata_proc_fops, core_data);
+ 	if (!proc_entry)
+ 		ts_err("failed to create proc entry");
+ }
 @@ -2596,7 +2596,7 @@ static void goodix_ts_esd_work(struct work_struct *work)
  		usleep_range(5000, 5100);
  		ret = goodix_ts_power_on(cd);
@@ -74,3 +449,71 @@ index aa13c80..ccbc8ba 100644
  	bool updating;
  };
  
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
+index 0807cb9..782ba21 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
+@@ -93,8 +93,8 @@ static int async_read(struct goodix_tools_dev *dev, void __user *arg)
+ 			+ (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
+ 	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
+ 			+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+-	if (length > MAX_BUF_LENGTH) {
+-		ts_err("buffer too long:%d > %d", length, MAX_BUF_LENGTH);
++	if (!length || length > MAX_BUF_LENGTH) {
++		ts_err("invalid buffer length:%u (max %d)", length, MAX_BUF_LENGTH);
+ 		return -EINVAL;
+ 	}
+ 	databuf = kzalloc(length, GFP_KERNEL);
+@@ -138,8 +138,8 @@ static int read_config_data(struct goodix_ts_core *ts_core, void __user *arg)
+ 	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
+ 		 + (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+ 	ts_info("read config,reg_addr=0x%x, length=%d", reg_addr, length);
+-	if (length > MAX_BUF_LENGTH) {
+-		ts_err("buffer too long:%d > %d", length, MAX_BUF_LENGTH);
++	if (!length || length > MAX_BUF_LENGTH) {
++		ts_err("invalid buffer length:%u (max %d)", length, MAX_BUF_LENGTH);
+ 		return -EINVAL;
+ 	}
+ 	tmp_buf = kzalloc(length, GFP_KERNEL);
+@@ -192,8 +192,8 @@ static int async_write(struct goodix_tools_dev *dev, void __user *arg)
+ 			+ (i2c_msg_head[2] << 16) + (i2c_msg_head[3] << 24);
+ 	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
+ 			+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+-	if (length > MAX_BUF_LENGTH) {
+-		ts_err("buffer too long:%d > %d", length, MAX_BUF_LENGTH);
++	if (!length || length > MAX_BUF_LENGTH) {
++		ts_err("invalid buffer length:%u (max %d)", length, MAX_BUF_LENGTH);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -235,7 +235,7 @@ static int init_cfg_data(struct goodix_ic_config *cfg, void __user *arg)
+ 
+ 	length = i2c_msg_head[4] + (i2c_msg_head[5] << 8)
+ 			+ (i2c_msg_head[6] << 16) + (i2c_msg_head[7] << 24);
+-	if (length > GOODIX_CFG_MAX_SIZE) {
++	if (!length || length > GOODIX_CFG_MAX_SIZE) {
+ 		ts_err("buffer too long:%d > %d", length, MAX_BUF_LENGTH);
+ 		return -EINVAL;
+ 	}
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c
+index 0246add..67d7a79 100644
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c
+@@ -171,6 +171,8 @@ static ssize_t ath_procfs_diag_write_legacy(struct file *file,
+ 	struct hif_target_info *tgt_info;
+ 
+ 	hif_hdl = get_hif_hdl_from_file(file);
++	if (!hif_hdl || count < sizeof(uint32_t) || count > PAGE_SIZE)
++		return -EINVAL;
+ 	scn = HIF_GET_SOFTC(hif_hdl);
+ 
+ 	write_buffer = qdf_mem_malloc(count);
+@@ -400,7 +402,7 @@ static ssize_t ath_procfs_diag_write_ext(struct file *file,
+ 	struct hif_softc *scn;
+ 	struct hif_target_info *tgt_info;
+ 
+-	if (!hif_hdl)
++	if (!hif_hdl || !count || count > PAGE_SIZE)
+ 		return -EINVAL;
+ 
+ 	scn = HIF_GET_SOFTC(hif_hdl);

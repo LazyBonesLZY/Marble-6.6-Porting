@@ -150,6 +150,8 @@ static long uad_get_util(void __user *uarg, bool compat)
 	unsigned long prev = 0, curr = 0;
 	int ret;
 
+	if (!uad_set_privileged())
+		return -EPERM;
 	if (get_user(info.status, (int __user *)uarg))
 		return -EFAULT;
 	ret = fbg_ua_get_util_info(&prev, &curr);

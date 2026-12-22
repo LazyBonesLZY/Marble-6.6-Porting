@@ -229,6 +229,7 @@ git -C src apply "$repo/patches/kernel/clk-debugfs.patch"
 git -C src apply "$repo/patches/kernel/marble-erofs-nowarn.patch"
 git -C src apply "$repo/patches/kernel/marble-dwc3-probe-debugfs.patch"
 git -C src apply "$repo/patches/kernel/marble-mi-thermal-log.patch"
+git -C src apply "$repo/patches/kernel/marble-intree-driver-hardening.patch"
 git -C src apply "$repo/patches/kernel/marble-p6-dmabuf-fence-ux.patch"
 git -C src apply "$repo/patches/kernel/marble-p6-safe-ux-io-freeze.patch"
 cp "$repo/config/kernels/abi_symbollist.raw" src/

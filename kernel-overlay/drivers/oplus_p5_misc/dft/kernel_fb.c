@@ -585,7 +585,7 @@ static int __init kernel_fb_init(void)
 	else
 		pr_warn("failed to create /proc/kern_fb\n");
 
-	fb_top_crash_cause = proc_create("crash_cause", 0660, NULL,
+	fb_top_crash_cause = proc_create("crash_cause", 0440, NULL,
 					 &crash_cause_fops);
 	if (fb_top_crash_cause)
 		proc_set_user(fb_top_crash_cause, GLOBAL_ROOT_UID,
@@ -599,7 +599,7 @@ static int __init kernel_fb_init(void)
 		if (de)
 			proc_set_user(de, GLOBAL_ROOT_UID,
 				      FB_ANDROID_SYSTEM_GID);
-		de = proc_create("crash_cause", 0660, fb_proc_dir,
+		de = proc_create("crash_cause", 0440, fb_proc_dir,
 				 &crash_cause_fops);
 		if (de)
 			proc_set_user(de, GLOBAL_ROOT_UID,

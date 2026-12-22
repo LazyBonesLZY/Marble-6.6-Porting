@@ -6,6 +6,8 @@
 #define pr_fmt(fmt) "oplus_alarmtimer_hook: " fmt
 
 #include <linux/alarmtimer.h>
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/kallsyms.h>
 #include <linux/ktime.h>
 #include <linux/proc_fs.h>
@@ -263,6 +265,12 @@ static int alarm_hook_on_open(struct inode *inode, struct file *file)
 	return single_open(file, alarm_hook_on_show, NULL);
 }
 
+static bool pm_lpm_write_privileged(void)
+{
+	return capable(CAP_SYS_ADMIN) ||
+	       uid_eq(current_uid(), KUIDT_INIT(1000));
+}
+
 static ssize_t alarm_hook_on_write(struct file *file, const char __user *buff,
 				   size_t len, loff_t *data)
 {
@@ -270,6 +278,8 @@ static ssize_t alarm_hook_on_write(struct file *file, const char __user *buff,
 	unsigned int val = 0;
 	int ret;
 
+	if (!pm_lpm_write_privileged())
+		return -EPERM;
 	if (len == 0 || len >= sizeof(buf))
 		return -EINVAL;
 	if (copy_from_user(buf, buff, len))
@@ -332,6 +342,8 @@ static ssize_t timer_stats_write(struct file *file, const char __user *buff,
 	unsigned long flags;
 	int ret;
 
+	if (!pm_lpm_write_privileged())
+		return -EPERM;
 	if (len == 0 || len >= sizeof(buf))
 		return -EINVAL;
 	if (copy_from_user(buf, buff, len))
@@ -375,10 +387,16 @@ int pm_alarmtimer_hook_init(void)
 	}
 
 	if (dir) {
-		alarm_on_proc = proc_create("oplus_alarmtimer_hook_on", 0664,
+		alarm_on_proc = proc_create("oplus_alarmtimer_hook_on", 0660,
 					    dir, &alarm_hook_on_fops);
-		timer_stats_proc = proc_create("oplus_timer_stats", 0664,
+		if (alarm_on_proc)
+			proc_set_user(alarm_on_proc, GLOBAL_ROOT_UID,
+				      KGIDT_INIT(1000));
+		timer_stats_proc = proc_create("oplus_timer_stats", 0660,
 					       dir, &timer_stats_fops);
+		if (timer_stats_proc)
+			proc_set_user(timer_stats_proc, GLOBAL_ROOT_UID,
+				      KGIDT_INIT(1000));
 	}
 	return 0;
 }

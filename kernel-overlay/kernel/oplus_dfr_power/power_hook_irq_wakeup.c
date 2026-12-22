@@ -5,6 +5,8 @@
  */
 #define pr_fmt(fmt) "oplus_irq_wakeup_hook: " fmt
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/irqdesc.h>
@@ -84,6 +86,8 @@ static ssize_t irq_hook_write(struct file *file, const char __user *buff,
 	unsigned int val = 0;
 	int ret;
 
+	if (!capable(CAP_SYS_ADMIN) && !uid_eq(current_uid(), KUIDT_INIT(1000)))
+		return -EPERM;
 	if (len == 0 || len >= sizeof(buf))
 		return -EINVAL;
 	if (copy_from_user(buf, buff, len))
@@ -127,8 +131,11 @@ int pm_irq_wakeup_hook_init(void)
 		irq_hook_on = false;
 	}
 
-	if (dir)
-		irq_hook_proc = proc_create("oplus_irq_hook_on", 0664, dir, &irq_hook_fops);
+	if (dir) {
+		irq_hook_proc = proc_create("oplus_irq_hook_on", 0660, dir, &irq_hook_fops);
+		if (irq_hook_proc)
+			proc_set_user(irq_hook_proc, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	}
 	return 0;
 }
 

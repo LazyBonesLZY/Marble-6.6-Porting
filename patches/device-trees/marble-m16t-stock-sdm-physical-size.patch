@@ -1,7 +1,21 @@
 diff --git a/qcom/display/display/marble-sde-display-mtp.dtsi b/qcom/display/display/marble-sde-display-mtp.dtsi
+index 9c68450..01f44f9 100644
 --- a/qcom/display/display/marble-sde-display-mtp.dtsi
 +++ b/qcom/display/display/marble-sde-display-mtp.dtsi
-@@ -120,3 +120,7 @@
+@@ -107,6 +107,10 @@
+ };
+ 
+ &dsi_m16t_36_02_0a_dsc_vid {
++	/* Stock-compatible SDM consumes these values in 0.1 mm units. */
++	qcom,mdss-pan-physical-width-dimension = <695>;
++	qcom,mdss-pan-physical-height-dimension = <1545>;
++
+ 	qcom,panel-supply-entries = <&dsi_panel_pwr_supply_m16t>;
+ 	qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_dcs";
+ 	qcom,mdss-dsi-bl-min-level = <8>;
+@@ -118,6 +122,10 @@
+ };
+ 
  &dsi_m16t_36_0d_0b_dsc_vid {
 +	/* Stock-compatible SDM consumes these values in 0.1 mm units. */
 +	qcom,mdss-pan-physical-width-dimension = <695>;
@@ -9,3 +23,4 @@ diff --git a/qcom/display/display/marble-sde-display-mtp.dtsi b/qcom/display/dis
 +
  	qcom,panel-supply-entries = <&dsi_panel_pwr_supply_0b_m16t>;
  	qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_dcs";
+ 	qcom,mdss-dsi-bl-min-level = <8>;

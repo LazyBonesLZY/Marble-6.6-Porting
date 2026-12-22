@@ -5,6 +5,8 @@
  */
 #define pr_fmt(fmt) "oplus_netlink_hook: " fmt
 
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/atomic.h>
 #include <linux/hardirq.h>
 #include <linux/ktime.h>
@@ -92,6 +94,8 @@ static ssize_t nl_hook_write(struct file *file, const char __user *buff,
 	unsigned int val = 0;
 	int ret;
 
+	if (!capable(CAP_SYS_ADMIN) && !uid_eq(current_uid(), KUIDT_INIT(1000)))
+		return -EPERM;
 	if (len == 0 || len >= sizeof(buf))
 		return -EINVAL;
 	if (copy_from_user(buf, buff, len))
@@ -129,8 +133,11 @@ int pm_netlink_hook_init(void)
 	struct proc_dir_entry *dir = pm_get_oplus_lpm_dir();
 
 	tp_ws_activate = oplus_find_tracepoint("wakeup_source_activate");
-	if (dir)
-		nl_hook_proc = proc_create("oplus_netlink_hook_on", 0664, dir, &nl_hook_fops);
+	if (dir) {
+		nl_hook_proc = proc_create("oplus_netlink_hook_on", 0660, dir, &nl_hook_fops);
+		if (nl_hook_proc)
+			proc_set_user(nl_hook_proc, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	}
 	return 0;
 }
 

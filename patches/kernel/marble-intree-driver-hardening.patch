@@ -1,0 +1,414 @@
+diff --git a/drivers/input/touchscreen/fts_spi/fts_proc.c b/drivers/input/touchscreen/fts_spi/fts_proc.c
+index c8ec722..35d4c6b 100644
+--- a/drivers/input/touchscreen/fts_spi/fts_proc.c
++++ b/drivers/input/touchscreen/fts_spi/fts_proc.c
+@@ -2471,13 +2471,13 @@ int fts_proc_init(void)
+ 
+ 	int retval = 0;
+ 
+-	fts_dir = proc_mkdir_data(FTS_TS_DRV_NAME, 0777, NULL, NULL);
++	fts_dir = proc_mkdir_data(FTS_TS_DRV_NAME, 0550, NULL, NULL);
+ 	if (fts_dir == NULL) {
+ 		retval = -ENOMEM;
+ 		goto out;
+ 	}
+ 
+-	entry = proc_create(DRIVER_TEST_FILE_NODE, 0644, fts_dir,
++	entry = proc_create(DRIVER_TEST_FILE_NODE, 0600, fts_dir,
+ 			    &fts_driver_test_ops);
+ 
+ 	if (entry) {
+diff --git a/drivers/input/touchscreen/xiaomi/xiaomi_touch.c b/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
+index 6f65882..0df8d7f 100644
+--- a/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
++++ b/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
+@@ -598,9 +598,12 @@ static bool touch_register_panel_event_notifier(
+ {
+ 	int count, i;
+ 	struct device_node *node;
+-	struct drm_panel *panel;
++	struct drm_panel *panel = ERR_PTR(-ENODEV);
+ 
+-	if (*cookie)
++	if (!IS_ERR_OR_NULL(*cookie))
++		return true;
++	*cookie = NULL;
++	if (!np)
+ 		return true;
+ 	count = of_count_phandle_with_args(np, property_name, NULL);
+ 	if (count <= 0)
+@@ -617,8 +620,12 @@ static bool touch_register_panel_event_notifier(
+ 
+ 	*cookie = panel_event_notifier_register(
+ 		tag, client, panel, touch_panel_event_callback, NULL);
++	if (IS_ERR(*cookie)) {
++		*cookie = NULL;
++		return false;
++	}
+ 
+-	return !IS_ERR(*cookie);
++	return true;
+ }
+ 
+ static void *panel_cookie_primary, *panel_cookie_secondary;
+@@ -637,6 +644,7 @@ static void register_panel_handler(struct work_struct *work)
+ 		node, "panel-secondary", PANEL_EVENT_NOTIFICATION_SECONDARY,
+ 		PANEL_EVENT_NOTIFIER_CLIENT_XIAOMI_TOUCH_SECONDARY,
+ 		&panel_cookie_secondary);
++	of_node_put(node);
+ 	if (!primary || !secondary) {
+ 		pr_info("Failed to register panel event notifier, trying again in 5 seconds!\n");
+ 		queue_delayed_work(register_panel_wq, &register_panel_work,
+@@ -660,8 +668,9 @@ static int __init xiaomi_touch_init(void)
+ 
+ 	oneshot_sensor_enable_wq =
+ 		create_singlethread_workqueue("oneshot_sensor_enable_wq");
+-	if (IS_ERR(oneshot_sensor_enable_wq)) {
++	if (!oneshot_sensor_enable_wq) {
+ 		pr_err("failed to create workqueue for oneshot sensor enabling\n");
++		ret = -ENOMEM;
+ 		goto create_oneshot_workqueue_err;
+ 	}
+ 	INIT_DELAYED_WORK(&oneshot_sensor_enable_work,
+@@ -676,6 +685,7 @@ static int __init xiaomi_touch_init(void)
+ 	touch_class = class_create("touch");
+ 	if (IS_ERR(touch_class)) {
+ 		pr_err("failed to create class\n");
++		ret = PTR_ERR(touch_class);
+ 		goto class_create_err;
+ 	}
+ 
+@@ -684,13 +694,15 @@ static int __init xiaomi_touch_init(void)
+ 					  touch_attr_groups, "touch_dev");
+ 	if (IS_ERR(touch_dev)) {
+ 		pr_err("failed to create device with sysfs group\n");
++		ret = PTR_ERR(touch_dev);
+ 		goto device_create_err;
+ 	}
+ 
+ 	register_panel_wq =
+ 		create_singlethread_workqueue("touch_register_panel_wq");
+-	if (IS_ERR(register_panel_wq)) {
++	if (!register_panel_wq) {
+ 		pr_err("failed to create workqueue for panel work\n");
++		ret = -ENOMEM;
+ 		goto create_workqueue_err;
+ 	}
+ 	INIT_DELAYED_WORK(&register_panel_work, register_panel_handler);
+@@ -714,9 +726,9 @@ static void __exit xiaomi_touch_exit(void)
+ {
+ 	cancel_delayed_work_sync(&register_panel_work);
+ 	destroy_workqueue(register_panel_wq);
+-	if (!IS_ERR(panel_cookie_primary))
++	if (!IS_ERR_OR_NULL(panel_cookie_primary))
+ 		panel_event_notifier_unregister(panel_cookie_primary);
+-	if (!IS_ERR(panel_cookie_secondary))
++	if (!IS_ERR_OR_NULL(panel_cookie_secondary))
+ 		panel_event_notifier_unregister(panel_cookie_secondary);
+ 	device_unregister(touch_dev);
+ 	class_destroy(touch_class);
+diff --git a/drivers/thermal/mi_thermal_interface.c b/drivers/thermal/mi_thermal_interface.c
+index 6a43ca8..dcbdd85 100644
+--- a/drivers/thermal/mi_thermal_interface.c
++++ b/drivers/thermal/mi_thermal_interface.c
+@@ -93,6 +93,7 @@ static char board_sensor_charge_temp[128];
+ #endif
+ static LIST_HEAD(cpufreq_dev_list);
+ static DEFINE_MUTEX(cpufreq_list_lock);
++static DEFINE_MUTEX(thermal_str_lock);
+ static DEFINE_PER_CPU(struct freq_qos_request, qos_req);
+ 
+ static struct workqueue_struct *screen_state_wq;
+@@ -146,9 +147,11 @@ static unsigned int find_next_max(struct cpufreq_frequency_table *table,
+ 	return max;
+ }
+ 
++static void destory_thermal_cpu(void);
++
+ static int cpu_thermal_init(void)
+ {
+-	int cpu, ret;
++	int cpu, ret = 0;
+ 	struct cpufreq_policy *policy;
+ 	struct freq_qos_request *req;
+ 
+@@ -162,23 +165,33 @@ static int cpu_thermal_init(void)
+ 		if (!policy) {
+ 			pr_err("%s: cpufreq policy not found for cpu%d\n",
+ 			       __func__, cpu);
+-			return -ESRCH;
++			ret = -ESRCH;
++			goto err_unwind;
++		}
++		if (cpu != policy->cpu) {
++			cpufreq_cpu_put(policy);
++			continue;
+ 		}
+-		printk(KERN_ERR "%s cpu=%d\n", __func__, cpu);
++		pr_debug("%s cpu=%d\n", __func__, cpu);
+ 
+ 		i = cpufreq_table_count_valid_entries(policy);
+ 		if (!i) {
+ 			pr_debug(
+ 				"%s: CPUFreq table not found or has no valid entries\n",
+ 				__func__);
+-			return -ENODEV;
++			cpufreq_cpu_put(policy);
++			ret = -ENODEV;
++			goto err_unwind;
+ 		}
+ 
+ 		cpufreq_dev = kzalloc(sizeof(*cpufreq_dev), GFP_KERNEL);
+-		if (!cpufreq_dev)
+-			return -ENOMEM;
++		if (!cpufreq_dev) {
++			cpufreq_cpu_put(policy);
++			ret = -ENOMEM;
++			goto err_unwind;
++		}
+ 
+-		cpufreq_dev->policy = policy;
++		cpufreq_dev->policy = NULL;
+ 		cpufreq_dev->qos_req = req;
+ 		/* max_level is an index, not a counter */
+ 		cpufreq_dev->max_level = i - 1;
+@@ -186,8 +199,12 @@ static int cpu_thermal_init(void)
+ 
+ 		cpufreq_dev->freq_table = kmalloc_array(
+ 			i, sizeof(*cpufreq_dev->freq_table), GFP_KERNEL);
+-		if (!cpufreq_dev->freq_table)
+-			return -ENOMEM;
++		if (!cpufreq_dev->freq_table) {
++			kfree(cpufreq_dev);
++			cpufreq_cpu_put(policy);
++			ret = -ENOMEM;
++			goto err_unwind;
++		}
+ 
+ 		/* Fill freq-table in descending order of frequencies */
+ 		for (i = 0, freq = -1; i <= cpufreq_dev->max_level; i++) {
+@@ -205,16 +222,24 @@ static int cpu_thermal_init(void)
+ 		ret = freq_qos_add_request(
+ 			&policy->constraints, cpufreq_dev->qos_req,
+ 			FREQ_QOS_MAX, cpufreq_dev->freq_table[0].frequency);
++		cpufreq_cpu_put(policy);
+ 		if (ret < 0) {
+ 			pr_err("%s: Failed to add freq constraint (%d)\n",
+ 			       __func__, ret);
+-			return ret;
++			kfree(cpufreq_dev->freq_table);
++			kfree(cpufreq_dev);
++			goto err_unwind;
+ 		}
+ 		mutex_lock(&cpufreq_list_lock);
+ 		list_add(&cpufreq_dev->node, &cpufreq_dev_list);
+ 		mutex_unlock(&cpufreq_list_lock);
++		ret = 0;
+ 	}
+ 	return ret;
++
++err_unwind:
++	destory_thermal_cpu();
++	return ret;
+ }
+ 
+ static void destory_thermal_cpu(void)
+@@ -281,7 +306,7 @@ static ssize_t thermal_screen_state_show(struct device *dev,
+ 	return snprintf(buf, PAGE_SIZE, "%d\n", screen_state);
+ }
+ 
+-static DEVICE_ATTR(screen_state, 0664, thermal_screen_state_show, NULL);
++static DEVICE_ATTR(screen_state, 0444, thermal_screen_state_show, NULL);
+ 
+ static ssize_t thermal_sconfig_show(struct device *dev,
+ 				    struct device_attribute *attr, char *buf)
+@@ -305,14 +330,21 @@ static ssize_t thermal_sconfig_store(struct device *dev,
+ static ssize_t thermal_boost_show(struct device *dev,
+ 				  struct device_attribute *attr, char *buf)
+ {
+-	return snprintf(buf, PAGE_SIZE, "%s", boost_buf);
++	ssize_t n;
++
++	mutex_lock(&thermal_str_lock);
++	n = scnprintf(buf, PAGE_SIZE, "%s", boost_buf);
++	mutex_unlock(&thermal_str_lock);
++	return n;
+ }
+ 
+ static ssize_t thermal_boost_store(struct device *dev,
+ 				   struct device_attribute *attr,
+ 				   const char *buf, size_t len)
+ {
+-	snprintf(boost_buf, BOOST_BUFFER_SIZE, "%s", buf);
++	mutex_lock(&thermal_str_lock);
++	strscpy(boost_buf, buf, BOOST_BUFFER_SIZE);
++	mutex_unlock(&thermal_str_lock);
+ 	return len;
+ }
+ 
+@@ -378,20 +410,27 @@ static ssize_t thermal_board_sensor_show(struct device *dev,
+ 	return snprintf(buf, PAGE_SIZE, "%s", board_sensor);
+ }
+ 
+-static DEVICE_ATTR(board_sensor, 0664, thermal_board_sensor_show, NULL);
++static DEVICE_ATTR(board_sensor, 0444, thermal_board_sensor_show, NULL);
+ 
+ static ssize_t thermal_board_sensor_temp_show(struct device *dev,
+ 					      struct device_attribute *attr,
+ 					      char *buf)
+ {
+-	return snprintf(buf, PAGE_SIZE, "%s", board_sensor_temp);
++	ssize_t n;
++
++	mutex_lock(&thermal_str_lock);
++	n = scnprintf(buf, PAGE_SIZE, "%s", board_sensor_temp);
++	mutex_unlock(&thermal_str_lock);
++	return n;
+ }
+ 
+ static ssize_t thermal_board_sensor_temp_store(struct device *dev,
+ 					       struct device_attribute *attr,
+ 					       const char *buf, size_t len)
+ {
+-	snprintf(board_sensor_temp, BOARD__BUFFER_SIZE, "%s", buf);
++	mutex_lock(&thermal_str_lock);
++	strscpy(board_sensor_temp, buf, BOARD__BUFFER_SIZE);
++	mutex_unlock(&thermal_str_lock);
+ 
+ 	return len;
+ }
+@@ -441,7 +480,12 @@ static ssize_t
+ thermal_board_sensor_second_temp_show(struct device *dev,
+ 				      struct device_attribute *attr, char *buf)
+ {
+-	return snprintf(buf, PAGE_SIZE, "%s", board_sensor_second_temp);
++	ssize_t n;
++
++	mutex_lock(&thermal_str_lock);
++	n = scnprintf(buf, PAGE_SIZE, "%s", board_sensor_second_temp);
++	mutex_unlock(&thermal_str_lock);
++	return n;
+ }
+ 
+ static ssize_t
+@@ -449,7 +493,9 @@ thermal_board_sensor_second_temp_store(struct device *dev,
+ 				       struct device_attribute *attr,
+ 				       const char *buf, size_t len)
+ {
+-	snprintf(board_sensor_second_temp, BOARD__BUFFER_SIZE, "%s", buf);
++	mutex_lock(&thermal_str_lock);
++	strscpy(board_sensor_second_temp, buf, BOARD__BUFFER_SIZE);
++	mutex_unlock(&thermal_str_lock);
+ 
+ 	return len;
+ }
+@@ -462,7 +508,12 @@ static ssize_t
+ thermal_board_sensor_other_temp_show(struct device *dev,
+ 				     struct device_attribute *attr, char *buf)
+ {
+-	return snprintf(buf, PAGE_SIZE, "%s", board_sensor_other_temp);
++	ssize_t n;
++
++	mutex_lock(&thermal_str_lock);
++	n = scnprintf(buf, PAGE_SIZE, "%s", board_sensor_other_temp);
++	mutex_unlock(&thermal_str_lock);
++	return n;
+ }
+ 
+ static ssize_t
+@@ -470,7 +521,9 @@ thermal_board_sensor_other_temp_store(struct device *dev,
+ 				      struct device_attribute *attr,
+ 				      const char *buf, size_t len)
+ {
+-	snprintf(board_sensor_other_temp, BOARD__BUFFER_SIZE, "%s", buf);
++	mutex_lock(&thermal_str_lock);
++	strscpy(board_sensor_other_temp, buf, BOARD__BUFFER_SIZE);
++	mutex_unlock(&thermal_str_lock);
+ 
+ 	return len;
+ }
+@@ -486,19 +539,26 @@ static ssize_t thermal_ambient_sensor_show(struct device *dev,
+ 	return snprintf(buf, PAGE_SIZE, "%s", "ABT-SENSOR");
+ }
+ 
+-static DEVICE_ATTR(ambient_sensor, 0664, thermal_ambient_sensor_show, NULL);
++static DEVICE_ATTR(ambient_sensor, 0444, thermal_ambient_sensor_show, NULL);
+ static ssize_t thermal_ambient_sensor_temp_show(struct device *dev,
+ 						struct device_attribute *attr,
+ 						char *buf)
+ {
+-	return snprintf(buf, PAGE_SIZE, "%s", ambient_sensor_temp);
++	ssize_t n;
++
++	mutex_lock(&thermal_str_lock);
++	n = scnprintf(buf, PAGE_SIZE, "%s", ambient_sensor_temp);
++	mutex_unlock(&thermal_str_lock);
++	return n;
+ }
+ 
+ static ssize_t thermal_ambient_sensor_temp_store(struct device *dev,
+ 						 struct device_attribute *attr,
+ 						 const char *buf, size_t len)
+ {
+-	snprintf(ambient_sensor_temp, BOARD__BUFFER_SIZE, "%s", buf);
++	mutex_lock(&thermal_str_lock);
++	strscpy(ambient_sensor_temp, buf, BOARD__BUFFER_SIZE);
++	mutex_unlock(&thermal_str_lock);
+ 
+ 	return len;
+ }
+@@ -691,7 +751,7 @@ static ssize_t thermal_usb_online_show(struct device *dev,
+ 	return snprintf(buf, PAGE_SIZE, "%d\n", usb_state.usb_online);
+ }
+ 
+-static DEVICE_ATTR(usb_online, 0664, thermal_usb_online_show, NULL);
++static DEVICE_ATTR(usb_online, 0444, thermal_usb_online_show, NULL);
+ 
+ static int usb_online_callback(struct notifier_block *nb, unsigned long val,
+ 			       void *data)
+@@ -965,13 +1025,19 @@ static void create_thermal_message_node(void)
+ 			}
+ 		}
+ 	}
++	if (thermal_sd)
++		kernfs_put(thermal_sd);
++	if (class_sd)
++		kernfs_put(class_sd);
+ 	if (!mi_thermal_dev.class && cls) {
+ 		mi_thermal_dev.class = cls;
+ 		mi_thermal_dev.dev =
+ 			device_create(mi_thermal_dev.class, NULL, 'H', NULL,
+ 				      "thermal_message");
+-		if (!mi_thermal_dev.dev) {
++		if (IS_ERR_OR_NULL(mi_thermal_dev.dev)) {
+ 			pr_err("%s create device dev err\n", __func__);
++			mi_thermal_dev.dev = NULL;
++			mi_thermal_dev.class = NULL;
+ 			return;
+ 		}
+ 		mi_thermal_dev.attrs.attrs = mi_thermal_dev_attr_group;
+@@ -980,6 +1046,9 @@ static void create_thermal_message_node(void)
+ 		if (ret) {
+ 			pr_err("%s ERROR: Cannot create sysfs structure!:%d\n",
+ 			       __func__, ret);
++			device_destroy(mi_thermal_dev.class, 'H');
++			mi_thermal_dev.dev = NULL;
++			mi_thermal_dev.class = NULL;
+ 			return;
+ 		}
+ 	}
+@@ -987,8 +1056,12 @@ static void create_thermal_message_node(void)
+ 
+ static void destroy_thermal_message_node(void)
+ {
+-	printk(KERN_ERR "%s:destroy_thermal_message_node", __func__);
+-	sysfs_remove_group(&mi_thermal_dev.dev->kobj, &mi_thermal_dev.attrs);
++	pr_debug("%s:destroy_thermal_message_node\n", __func__);
++	if (!IS_ERR_OR_NULL(mi_thermal_dev.dev)) {
++		sysfs_remove_group(&mi_thermal_dev.dev->kobj,
++				   &mi_thermal_dev.attrs);
++		mi_thermal_dev.dev = NULL;
++	}
+ 	if (NULL != mi_thermal_dev.class) {
+ 		device_destroy(mi_thermal_dev.class, 'H');
+ 		mi_thermal_dev.class = NULL;

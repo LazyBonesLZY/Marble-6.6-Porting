@@ -293,7 +293,7 @@ int dfr_shutdown_detect_init(void)
 {
 	int ret;
 
-	shd_proc = proc_create("shutdown_detect", 0664, NULL, &shd_proc_fops);
+	shd_proc = proc_create("shutdown_detect", 0660, NULL, &shd_proc_fops);
 	if (!shd_proc)
 		return -ENOMEM;
 	proc_set_user(shd_proc, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
