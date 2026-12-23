@@ -1,0 +1,333 @@
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -1224,6 +1224,15 @@
+ 	return 0;
+ }
+ 
++/* Prevent a power-supply read from queueing work after remove starts. */
++static void battery_chg_queue_debug(struct battery_chg_dev *bcdev)
++{
++	down_read(&bcdev->state_sem);
++	if (bcdev->initialized && !READ_ONCE(bcdev->debug_work_en))
++		schedule_delayed_work(&bcdev->charger_debug_info_print_work, 5 * HZ);
++	up_read(&bcdev->state_sem);
++}
++
+ int wls_psy_get_prop(struct power_supply *psy,
+ 		enum power_supply_property prop,
+ 		union power_supply_propval *pval)
+@@ -1252,8 +1261,8 @@
+ 	if (prop == POWER_SUPPLY_PROP_ONLINE) {
+ 		if (pval->intval == 1 && bcdev->report_power_absent)
+ 			pval->intval = 0;
+-		if (bcdev->debug_work_en == 0 && pval->intval == 1)
+-			schedule_delayed_work(&bcdev->charger_debug_info_print_work, 5 * HZ);
++		if (pval->intval == 1)
++			battery_chg_queue_debug(bcdev);
+ 	}
+ 
+ 	return 0;
+@@ -1423,8 +1432,8 @@
+ 		if (bcdev->report_connector_temp)
+ 			pval->intval = 0;
+ #endif
+-		if (bcdev->debug_work_en == 0 && pval->intval == 1)
+-			schedule_delayed_work(&bcdev->charger_debug_info_print_work, 5 * HZ);
++		if (pval->intval == 1)
++			battery_chg_queue_debug(bcdev);
+ 	}
+ 
+ 	return 0;
+@@ -4287,6 +4296,7 @@
+ 	}
+ 
+ 	error = charge_check_panel(node);
++	of_node_put(node);
+ 	if (error == -EPROBE_DEFER)
+ 		pr_err("%s ERROR: Cannot fine panel of node!", __func__);
+ 
+@@ -4346,6 +4356,7 @@
+ 	}
+ 
+ 	error = charge_check_panel_sec(node);
++	of_node_put(node);
+ 	if (error == -EPROBE_DEFER)
+ 		pr_err("%s ERROR: Cannot fine panel of node!", __func__);
+ 
+@@ -4439,6 +4450,40 @@
+ 	.set_cur_state = battery_chg_set_cur_charge_cntl_limit,
+ };
+ 
++/* Shared by remove and failure after GLINK registration. */
++static void battery_chg_stop(struct battery_chg_dev *bcdev)
++{
++	down_write(&bcdev->state_sem);
++	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
++	bcdev->initialized = false;
++	up_write(&bcdev->state_sem);
++
++	if (bcdev->notifier_cookie)
++		panel_event_notifier_unregister_sync(bcdev->notifier_cookie);
++	unregister_reboot_notifier(&bcdev->reboot_notifier);
++	unregister_reboot_notifier(&bcdev->shutdown_notifier);
++
++	/* Wake transfers that passed their state check before stopping. */
++	complete(&bcdev->ack);
++	complete(&bcdev->fw_buf_ack);
++	complete(&bcdev->fw_update_ack);
++
++	/* Drain any transfer that passed its state check before freeing client. */
++	mutex_lock(&bcdev->rw_lock);
++	mutex_unlock(&bcdev->rw_lock);
++	pmic_glink_unregister_client(bcdev->client);
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++	cancel_delayed_work_sync(&bcdev->oplus_wired_work);
++#endif
++	cancel_work_sync(&bcdev->subsys_up_work);
++	cancel_work_sync(&bcdev->usb_type_work);
++	cancel_work_sync(&bcdev->battery_check_work);
++	cancel_work_sync(&bcdev->pen_notifier_work);
++	cancel_work_sync(&bcdev->current_battery_level_notifier_work);
++	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
++	cancel_delayed_work_sync(&bcdev->charger_debug_info_print_work);
++}
++
+ static int battery_chg_probe(struct platform_device *pdev)
+ {
+ 	struct battery_chg_dev *bcdev;
+@@ -4519,16 +4564,15 @@
+ 	INIT_WORK(&bcdev->current_battery_level_notifier_work, current_battery_level_notifier_work);
+ 	INIT_DELAYED_WORK(&bcdev->xm_prop_change_work, generate_xm_charge_uvent);
+ 	INIT_DELAYED_WORK(&bcdev->charger_debug_info_print_work, xm_charger_debug_info_print_work);
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++	INIT_DELAYED_WORK(&bcdev->oplus_wired_work, oplus_wired_work);
++#endif
+ #if defined(CONFIG_BQ_FG_UPDATE)
+ 	INIT_DELAYED_WORK(&bcdev->batt_update_work, xm_batt_update_work);
+ #endif
+ 	atomic_set(&bcdev->state, PMIC_GLINK_STATE_UP);
+ 	bcdev->dev = dev;
+ 
+-	rc = battery_chg_register_panel_notifier(bcdev);
+-	if (rc < 0)
+-		return rc;
+-
+ 	client_data.id = MSG_OWNER_BC;
+ 	client_data.name = "battery_charger";
+ 	client_data.msg_cb = battery_chg_callback;
+@@ -4541,7 +4585,7 @@
+ 		if (rc != -EPROBE_DEFER)
+ 			dev_err(dev, "Error in registering with pmic_glink %d\n",
+ 				rc);
+-		goto reg_error;
++		return rc;
+ 	}
+ 
+ 	down_write(&bcdev->state_sem);
+@@ -4601,7 +4645,6 @@
+ 
+ #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+ 	/* All native supplies are live, past the last probe failure path. */
+-	INIT_DELAYED_WORK(&bcdev->oplus_wired_work, oplus_wired_work);
+ 	{
+ 		unsigned long flags;
+ 
+@@ -4655,22 +4698,7 @@
+ #endif
+ 	return 0;
+ error:
+-	down_write(&bcdev->state_sem);
+-	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
+-	bcdev->initialized = false;
+-	up_write(&bcdev->state_sem);
+-
+-	pmic_glink_unregister_client(bcdev->client);
+-	cancel_work_sync(&bcdev->usb_type_work);
+-	cancel_work_sync(&bcdev->subsys_up_work);
+-	cancel_work_sync(&bcdev->battery_check_work);
+-	complete(&bcdev->ack);
+-	unregister_reboot_notifier(&bcdev->reboot_notifier);
+-	unregister_reboot_notifier(&bcdev->shutdown_notifier);
+-reg_error:
+-	if (bcdev->notifier_cookie)
+-		panel_event_notifier_unregister(bcdev->notifier_cookie);
+-
++	battery_chg_stop(bcdev);
+ 	return rc;
+ }
+ 
+@@ -4682,42 +4710,29 @@
+ 	marble_devinfo_unregister(bcdev->model_entry);
+ #endif
+ 	oplus_battery_unregister(bcdev);
+-	down_write(&bcdev->state_sem);
+-	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
+-	bcdev->initialized = false;
+-	up_write(&bcdev->state_sem);
+-#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
+-	cancel_delayed_work_sync(&bcdev->oplus_wired_work);
++#ifndef CONFIG_MI_CHARGER_M81
++	if (bcdev->chg_nb.notifier_call)
++		charger_unreg_notifier(&bcdev->chg_nb);
+ #endif
+-
+-	if (bcdev->notifier_cookie)
+-		panel_event_notifier_unregister(bcdev->notifier_cookie);
+-
+-	device_init_wakeup(bcdev->dev, false);
+-	debugfs_remove_recursive(bcdev->debugfs_dir);
+-	class_unregister(&bcdev->battery_class);
+-	pmic_glink_unregister_client(bcdev->client);
+-	cancel_work_sync(&bcdev->subsys_up_work);
+-	cancel_work_sync(&bcdev->usb_type_work);
+-	cancel_work_sync(&bcdev->battery_check_work);
+-	unregister_reboot_notifier(&bcdev->reboot_notifier);
+-	unregister_reboot_notifier(&bcdev->shutdown_notifier);
+-
+ #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
+-	if (active_panel && !IS_ERR(cookie)) {
+-		panel_event_notifier_unregister(cookie);
+-	} else {
+-		printk(KERN_ERR "%s:main panel_event_notifier_unregister falt\n", __func__);
+-	}
+-	if(bcdev->support_dual_panel) {
+-		if(active_panel_sec && !IS_ERR(cookie1)) {
+-			panel_event_notifier_unregister(cookie1);
+-		} else {
+-			printk(KERN_ERR "%s:flip panel_event_notifier_unregister falt\n", __func__);
+-		}
+-	}
++	cancel_delayed_work_sync(&bcdev->panel_notify_register_work);
++	if (bcdev->support_dual_panel)
++		cancel_delayed_work_sync(&bcdev->panel_sec_notify_register_work);
++	if (!IS_ERR_OR_NULL(cookie))
++		panel_event_notifier_unregister_sync(cookie);
++	if (bcdev->support_dual_panel && !IS_ERR_OR_NULL(cookie1))
++		panel_event_notifier_unregister_sync(cookie1);
++	cookie = NULL;
++	cookie1 = NULL;
++	cancel_work_sync(&bcdev->notify_blankstate_work);
+ #endif
+-
++#ifdef CONFIG_BQ_FG_UPDATE
++	cancel_delayed_work_sync(&bcdev->batt_update_work);
++#endif
++	debugfs_remove_recursive(bcdev->debugfs_dir);
++	class_unregister(&bcdev->battery_class);
++	battery_chg_stop(bcdev);
++	device_init_wakeup(bcdev->dev, false);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/power/supply/qti_battery_charger_xiaomi.c b/drivers/power/supply/qti_battery_charger_xiaomi.c
+--- a/drivers/power/supply/qti_battery_charger_xiaomi.c
++++ b/drivers/power/supply/qti_battery_charger_xiaomi.c
+@@ -5331,9 +5331,9 @@
+ 
+ 		interval = CHARGING_PERIOD_S;
+ 		schedule_delayed_work(&bcdev->charger_debug_info_print_work, interval * HZ);
+-		bcdev->debug_work_en = 1;
++		WRITE_ONCE(bcdev->debug_work_en, 1);
+ 	} else {
+-		bcdev->debug_work_en = 0;
++		WRITE_ONCE(bcdev->debug_work_en, 0);
+ 	}
+ 
+ }
+diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink.c
+--- a/drivers/soc/qcom/qti_pmic_glink.c
++++ b/drivers/soc/qcom/qti_pmic_glink.c
+@@ -387,6 +387,11 @@
+ 	idr_remove(&client->pgdev->client_idr, client->id);
+ 	mutex_unlock(&client->pgdev->client_lock);
+ 
++	/* RX drops client_lock after lookup. Drain callbacks that already
++	 * found this client before freeing its private data. */
++	if (current_work() != &client->pgdev->rx_work)
++		flush_work(&client->pgdev->rx_work);
++
+ 	pmic_glink_dbg(client->pgdev, "Unregistered client %s\n", client->name);
+ 	kfree(client->name);
+ 	kfree(client);
+diff --git a/drivers/soc/qcom/panel_event_notifier.c b/drivers/soc/qcom/panel_event_notifier.c
+--- a/drivers/soc/qcom/panel_event_notifier.c
++++ b/drivers/soc/qcom/panel_event_notifier.c
+@@ -7,6 +7,7 @@
+ #include <linux/list.h>
+ #include <linux/mutex.h>
+ #include <linux/module.h>
++#include <linux/srcu.h>
+ #include <linux/soc/qcom/panel_event_notifier.h>
+ 
+ struct panel_event_notifier_entry {
+@@ -17,6 +18,7 @@
+ };
+ 
+ static DEFINE_MUTEX(panel_event_notifier_entries_lock);
++DEFINE_STATIC_SRCU(panel_event_srcu);
+ static struct panel_event_notifier_entry
+ 		panel_event_notifier_entries[PANEL_EVENT_NOTIFIER_CLIENT_MAX];
+ 
+@@ -109,6 +111,13 @@
+ }
+ EXPORT_SYMBOL(panel_event_notifier_unregister);
+ 
++void panel_event_notifier_unregister_sync(void *cookie)
++{
++	panel_event_notifier_unregister(cookie);
++	synchronize_srcu(&panel_event_srcu);
++}
++EXPORT_SYMBOL_GPL(panel_event_notifier_unregister_sync);
++
+ /**
+  * panel_event_notifion_trigger: responsible for triggering notifications.
+  *                               Contains tag which notifies the panel
+@@ -129,7 +138,7 @@
+ 	struct panel_event_notifier_entry *entry;
+ 	panel_event_notifier_handler handler = NULL;
+ 	void *pvt_data;
+-	int i;
++	int i, idx;
+ 
+ 	if (!panel_event_notifier_tag_valid(tag)) {
+ 		pr_err("Invalid panel notifier tag\n");
+@@ -152,6 +161,7 @@
+ 			continue;
+ 		}
+ 
++		idx = srcu_read_lock(&panel_event_srcu);
+ 		handler = entry->handler;
+ 		pvt_data = entry->pvt_data;
+ 		mutex_unlock(&panel_event_notifier_entries_lock);
+@@ -161,7 +171,7 @@
+ 
+ 		if (handler)
+ 			handler(tag, notification, pvt_data);
+-
++		srcu_read_unlock(&panel_event_srcu, idx);
+ 	}
+ }
+ EXPORT_SYMBOL(panel_event_notification_trigger);
+diff --git a/include/linux/soc/qcom/panel_event_notifier.h b/include/linux/soc/qcom/panel_event_notifier.h
+--- a/include/linux/soc/qcom/panel_event_notifier.h
++++ b/include/linux/soc/qcom/panel_event_notifier.h
+@@ -66,6 +66,8 @@
+ 		struct drm_panel *panel,
+ 		panel_event_notifier_handler notif_handler, void *pvt_data);
+ void panel_event_notifier_unregister(void *cookie);
++/* Wait for an in-flight notification before freeing the callback owner. */
++void panel_event_notifier_unregister_sync(void *cookie);
+ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
+ 		 struct panel_event_notification *notification);
+ 
+@@ -81,6 +83,9 @@
+ static inline void panel_event_notifier_unregister(void *cookie)
+ {
+ }
++static inline void panel_event_notifier_unregister_sync(void *cookie)
++{
++}
+ static inline void panel_event_notification_trigger(
+ 		enum panel_event_notifier_tag tag,
+ 		struct panel_event_notification *notification)

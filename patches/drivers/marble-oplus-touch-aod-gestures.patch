@@ -63,7 +63,7 @@ index c7812af..f58bd2b 100644
  static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf,
  				       size_t count, loff_t *pos)
  {
-@@ -696,26 +750,43 @@ static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf
+@@ -696,26 +750,45 @@ static ssize_t goodix_double_tap_write(struct file *file, const char __user *buf
  		return -EINVAL;
  
  	mutex_lock(&cd->game.lock);
@@ -72,6 +72,7 @@ index c7812af..f58bd2b 100644
 +		mutex_unlock(&cd->game.lock);
 +		return -EBUSY;
 +	}
++	cd->game.master_configured = true;
  	cd->game.double_tap_enable = val;
 -	/* ColorOS semantics: 0=off, 1=DT, 2=nonui/pocket suppress, 3=DT+ST */
 +	/*
@@ -113,12 +114,13 @@ index c7812af..f58bd2b 100644
 -		goodix_set_cur_value(cd, TOUCH_MODE_NONUI_MODE, 0);
 -		goodix_set_cur_value(cd, TOUCH_MODE_DOUBLETAP_GESTURE, 1);
 -		goodix_set_cur_value(cd, TOUCH_MODE_SINGLETAP_GESTURE, 1);
-+		cd->game.gesture_bitmap = BIT(1) | BIT(16);
++		if (!cd->game.indep_configured)
++			cd->game.gesture_bitmap = BIT(1) | BIT(16);
 +		goodix_apply_oplus_gestures_locked(cd, false, true, true);
  		break;
  	}
  	mutex_unlock(&cd->game.lock);
-@@ -728,6 +799,84 @@ static const struct proc_ops goodix_double_tap_ops = {
+@@ -728,6 +801,92 @@ static const struct proc_ops goodix_double_tap_ops = {
  	.proc_lseek = default_llseek,
  };
  
@@ -140,6 +142,7 @@ index c7812af..f58bd2b 100644
 +{
 +	struct goodix_ts_core *cd = pde_data(file_inode(file));
 +	char text[24];
++	char *mask;
 +	u32 bitmap;
 +	bool dt, st, nonui;
 +
@@ -152,7 +155,9 @@ index c7812af..f58bd2b 100644
 +	if (memchr(text, '\0', count))
 +		return -EINVAL;
 +	text[count] = '\0';
-+	if (kstrtou32(strim(text), 0, &bitmap))
++	/* OPlus writes decimal masks; keep leading zeroes decimal too. */
++	mask = strim(text);
++	if (kstrtou32(mask, 10, &bitmap))
 +		return -EINVAL;
 +
 +	/* Accept full OPlus gesture bitmasks; hardware supports DT BIT(1) & ST BIT(16). */
@@ -168,8 +173,13 @@ index c7812af..f58bd2b 100644
 +	nonui = READ_ONCE(cd->nonui_enabled) || cd->game.double_tap_enable == 2;
 +	cd->game.indep_configured = true;
 +	cd->game.gesture_bitmap = bitmap;
-+	cd->game.double_tap_enable = (!dt && !st) ? 0 : (nonui ? 2 : 1);
-+	goodix_apply_oplus_gestures_locked(cd, nonui, dt, st);
++	/* Bitmap-only clients use implicit enable. Once the master is written,
++	 * store new bits during off, pocket and DT+ST override for the next 1.
++	 */
++	if (!cd->game.master_configured)
++		cd->game.double_tap_enable = (!dt && !st) ? 0 : (nonui ? 2 : 1);
++	if (!cd->game.master_configured || cd->game.double_tap_enable == 1)
++		goodix_apply_oplus_gestures_locked(cd, nonui, dt, st);
 +	mutex_unlock(&cd->game.lock);
 +	return count;
 +}
@@ -203,7 +213,7 @@ index c7812af..f58bd2b 100644
  static ssize_t goodix_fp_read(struct file *file, char __user *buf,
  			      size_t count, loff_t *pos)
  {
-@@ -1210,6 +1358,8 @@ static void goodix_game_init(struct goodix_ts_core *cd)
+@@ -1210,6 +1369,8 @@ static void goodix_game_init(struct goodix_ts_core *cd)
  			{ "game_mode", 0660, &goodix_game_ops, true },
  			{ "oplus_tp_direction", 0660, &goodix_direction_ops, true },
  			{ "double_tap_enable", 0660, &goodix_double_tap_ops, true },
@@ -212,7 +222,7 @@ index c7812af..f58bd2b 100644
  			{ "fp_enable", 0660, &goodix_fp_ops, true },
  			{ "edge_limit", 0660, &goodix_edge_limit_ops, true },
  			{ "oplus_tp_limit_enable", 0660, &goodix_limit_en_ops, true },
-@@ -2976,13 +3126,19 @@ static void goodix_set_gesture_work(struct work_struct *work)
+@@ -2976,13 +3137,19 @@ static void goodix_set_gesture_work(struct work_struct *work)
  
  	pm_stay_awake(core_data->bus->dev);
  
@@ -235,7 +245,7 @@ index c7812af..f58bd2b 100644
  		goto exit;
  	}
  
-@@ -2992,7 +3148,8 @@ static void goodix_set_gesture_work(struct work_struct *work)
+@@ -2992,7 +3159,8 @@ static void goodix_set_gesture_work(struct work_struct *work)
  		goto exit;
  	}
  
@@ -249,17 +259,18 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
 index ccbc8ba..f2d4edb 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
-@@ -517,6 +517,9 @@ struct goodix_game_state {
+@@ -517,6 +517,10 @@ struct goodix_game_state {
  	int level;
  	int direction;
  	int double_tap_enable;
 +	u32 gesture_bitmap;
++	bool master_configured;
 +	bool indep_configured;
 +	char coordinate[96];
  	int fp_enable;
  	int edge_limit;
  	int limit_enable;
-@@ -625,6 +628,19 @@ static inline void goodix_ts_set_irq_wake(struct goodix_ts_core *cd,
+@@ -625,6 +629,19 @@ static inline void goodix_ts_set_irq_wake(struct goodix_ts_core *cd,
  		cd->irq_wake_enabled = enable;
  }
  

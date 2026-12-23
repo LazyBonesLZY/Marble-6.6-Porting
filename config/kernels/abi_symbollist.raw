@@ -3223,6 +3223,7 @@ page_reporting_unregister
 panel_event_notification_trigger
 panel_event_notifier_register
 panel_event_notifier_unregister
+panel_event_notifier_unregister_sync
 panic
 panic_notifier_list
 panic_timeout
