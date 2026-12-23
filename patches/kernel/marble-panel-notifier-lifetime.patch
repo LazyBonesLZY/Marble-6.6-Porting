@@ -1,15 +1,3 @@
-diff --git a/kernel/oplus_dfr_power/theia_main.c b/kernel/oplus_dfr_power/theia_main.c
---- a/kernel/oplus_dfr_power/theia_main.c
-+++ b/kernel/oplus_dfr_power/theia_main.c
-@@ -1047,7 +1047,7 @@
- 
- 	cancel_delayed_work_sync(&g_panel_work);
- 	if (g_panel_cookie) {
--		panel_event_notifier_unregister(g_panel_cookie);
-+		panel_event_notifier_unregister_sync(g_panel_cookie);
- 		g_panel_cookie = NULL;
- 	}
- 	g_active_panel = NULL;
 diff --git a/drivers/hwmon/qti_amoled_ecm.c b/drivers/hwmon/qti_amoled_ecm.c
 --- a/drivers/hwmon/qti_amoled_ecm.c
 +++ b/drivers/hwmon/qti_amoled_ecm.c

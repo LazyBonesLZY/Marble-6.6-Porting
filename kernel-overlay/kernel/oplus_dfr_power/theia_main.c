@@ -1047,7 +1047,7 @@ static void __exit oplus_theia_exit(void)
 
 	cancel_delayed_work_sync(&g_panel_work);
 	if (g_panel_cookie) {
-		panel_event_notifier_unregister(g_panel_cookie);
+		panel_event_notifier_unregister_sync(g_panel_cookie);
 		g_panel_cookie = NULL;
 	}
 	g_active_panel = NULL;
