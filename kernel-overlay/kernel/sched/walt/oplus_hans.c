@@ -734,8 +734,8 @@ static int hans_receive(struct sk_buff *skb, struct genl_info *info)
 	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
 	    !capable(CAP_NET_ADMIN))
 		return -EPERM;
-	if (!attr || (nla_len(attr) != offsetof(struct hans_message, persistent) &&
-		      nla_len(attr) != sizeof(req)))
+	if (!attr || nla_len(attr) < offsetof(struct hans_message, persistent) ||
+	    nla_len(attr) > sizeof(req) + 1)
 		return -EINVAL;
 	nla_memcpy(&req, attr, sizeof(req));
 
@@ -759,7 +759,7 @@ static int hans_receive(struct sk_buff *skb, struct genl_info *info)
 }
 
 static const struct nla_policy hans_policy[] = {
-	[HANS_ATTR_MSG_GENL] = { .type = NLA_BINARY, .len = sizeof(struct hans_message) },
+	[HANS_ATTR_MSG_GENL] = { .type = NLA_BINARY, .len = sizeof(struct hans_message) + 1 },
 };
 
 static const struct genl_ops hans_ops[] = {

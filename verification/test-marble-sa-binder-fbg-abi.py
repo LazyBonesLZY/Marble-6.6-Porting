@@ -251,6 +251,8 @@ def check_static_invariants() -> None:
     assert "marble_walt_sa_refresh_deferred(p);" in saddl_c
     hans_c = (REPO / "kernel-overlay/kernel/sched/walt/oplus_hans.c").read_text()
     assert "IPPROTO_UDP" in hans_c and "ipv6_find_hdr(" in hans_c
+    assert ".len = sizeof(struct hans_message) + 1" in hans_c
+    assert "nla_len(attr) > sizeof(req) + 1" in hans_c
     assert "BOOST_CLIENT_COMPOSITION" in fbm and "CMD_ID_SF_COMPOSE_HINT" in fbm
     assert "afs_config_get_scene(" in fbg_c
     grt_c = (REPO / "kernel-overlay/kernel/sched/walt/game_rt_task.c").read_text()
