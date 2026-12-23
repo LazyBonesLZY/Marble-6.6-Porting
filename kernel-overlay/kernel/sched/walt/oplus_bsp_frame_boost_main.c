@@ -1547,9 +1547,11 @@ static int fb_show(struct seq_file *m, void *unused)
 		seq_printf(m, "cfbt_select_opt_enable=%d\n", cfbt.select_opt);
 		break;
 	case CFBT_CX_OPT:
+		mutex_lock(&cfbt_cx_lock);
 		seq_printf(m, "cfbt_cx_opt_enable=%d running=%d starts=%u stops=%u\n",
 			   cfbt.cx_opt_enable, cfbt.cx_voting_running,
 			   cfbt.cx_vote_starts, cfbt.cx_vote_stops);
+		mutex_unlock(&cfbt_cx_lock);
 		break;
 	default:
 		break;
