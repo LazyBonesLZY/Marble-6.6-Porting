@@ -1001,9 +1001,15 @@ static inline int register_fsnotify_for_parent_dir(
 	struct fsnotify_inode_data *inode_data;
 
 	mutex_lock(&dir_inode_mutex);
-	parent_dentry = path->dentry->d_parent;
-	parent_inode = parent_dentry->d_inode;
+	parent_dentry = dget_parent(path->dentry);
+	parent_inode = d_inode(parent_dentry);
+	if (!parent_inode) {
+		dput(parent_dentry);
+		mutex_unlock(&dir_inode_mutex);
+		return -ENOENT;
+	}
 	ihold(parent_inode);
+	dput(parent_dentry);
 	/* First we check if anyone has registered mark to parent_inode */
 	if (!list_empty(&dir_inode_list)) {
 		list_for_each_entry(inode_data, &dir_inode_list, list) {
