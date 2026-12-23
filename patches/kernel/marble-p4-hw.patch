@@ -25,7 +25,7 @@ diff --git a/drivers/input/misc/aw8622x_haptic/aw8622x.c b/drivers/input/misc/aw
 index 33716e0..cc13c81 100644
 --- a/drivers/input/misc/aw8622x_haptic/aw8622x.c
 +++ b/drivers/input/misc/aw8622x_haptic/aw8622x.c
-@@ -4306,3 +4306,107 @@ void aw8622x_haptics_set_gain(struct input_dev *dev, u16 gain)
+@@ -4306,3 +4306,115 @@ void aw8622x_haptics_set_gain(struct input_dev *dev, u16 gain)
  	aw8622x->new_gain = gain;
  	queue_work(aw8622x->work_queue, &aw8622x->set_gain_work);
  }
@@ -43,10 +43,18 @@ index 33716e0..cc13c81 100644
 +	case MARBLE_HAPTIC_VMAX:
 +		*val = aw8622x->vmax;
 +		return 0;
-+	case MARBLE_HAPTIC_GAIN:
-+		aw8622x_i2c_read(aw8622x, AW8622X_REG_PLAYCFG2, &reg);
-+		*val = reg;
-+		return 0;
++	case MARBLE_HAPTIC_GAIN: {
++		int rc;
++
++		mutex_lock(&aw8622x->lock);
++		rc = aw8622x_i2c_read(aw8622x, AW8622X_REG_PLAYCFG2, &reg);
++		if (rc >= 0) {
++			*val = reg;
++			rc = 0;
++		}
++		mutex_unlock(&aw8622x->lock);
++		return rc;
++	}
 +	case MARBLE_HAPTIC_F0:
 +		/* Return cached f0; never mutate regs or buzz motor on 0444 read. */
 +		mutex_lock(&aw8622x->lock);
