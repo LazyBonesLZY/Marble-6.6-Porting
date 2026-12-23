@@ -13,5 +13,5 @@ obj-$(CONFIG_OPLUS_FEATURE_SCHEDINFO) += oplus_bsp_schedinfo.o
 
 obj-$(CONFIG_OPLUS_FEATURE_GEAS) += oplus_bsp_geas.o
 
-oplus_bsp_midas-y := oplus_bsp_midas_main.o midas_cpu.o midas_mem.o
+oplus_bsp_midas-y := oplus_bsp_midas_main.o midas_cpu.o midas_mem.o midas_binder_stats.o
 obj-$(CONFIG_OPLUS_FEATURE_MIDAS) += oplus_bsp_midas.o

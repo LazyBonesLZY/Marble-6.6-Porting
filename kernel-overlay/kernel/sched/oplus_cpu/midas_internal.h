@@ -95,4 +95,8 @@ int midas_ioctl_get_och(void *kdata, struct midas_priv_info *info);
 int midas_ioctl_get_meminfo(void *kdata, struct midas_priv_info *info);
 int midas_ioctl_get_totalmem(void *kdata, struct midas_priv_info *info);
 
+/* midas_binder_stats.c */
+int binder_stats_dev_init(void);
+void binder_stats_dev_exit(void);
+
 #endif /* _MARBLE_MIDAS_INTERNAL_H */

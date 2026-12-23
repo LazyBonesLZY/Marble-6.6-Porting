@@ -249,6 +249,7 @@ static int midas_ver_show(struct seq_file *m, void *unused)
 
 static void midas_cleanup(void)
 {
+	binder_stats_dev_exit();
 	midas_cpu_exit();
 	proc_remove(midas_ver_entry);
 	midas_ver_entry = NULL;
@@ -313,6 +314,9 @@ static int __init midas_init(void)
 	proc_set_user(midas_ver_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
 	ret = midas_cpu_init(midas_proc_dir);
+	if (ret)
+		goto fail;
+	ret = binder_stats_dev_init();
 	if (ret)
 		goto fail;
 	return 0;

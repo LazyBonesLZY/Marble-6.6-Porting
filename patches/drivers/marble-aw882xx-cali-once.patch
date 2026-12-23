@@ -1,0 +1,61 @@
+From: Marble 6.6 ColorOS Port
+Subject: [PATCH] ASoC: aw882xx: probe missing aw_cali.bin at most once
+
+Marble does not ship aw_cali.bin in /vendor/firmware (the speaker PA
+uses the default Re from aw882xx_acf.bin). Because aw882xx_dev_init_cali_re()
+leaves cali_re == AW_ERRO_CALI_VALUE on miss, every playback start on both
+channels re-invoked request_firmware("aw_cali.bin"), spamming ueventd and
+dmesg dozens of times per hour.
+
+Use firmware_request_nowarn() and cache the missing state after the first
+failed lookup so devices with aw_cali.bin still load it while Marble falls
+back cleanly to the ACF default Re with zero repeated ueventd spam.
+---
+ qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_calib.c  | 12 +++++++++---
+ qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_device.c |  2 +-
+ 2 files changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_calib.c b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_calib.c
+index 0000000..1111111 100644
+--- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_calib.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_calib.c
+@@ -65,15 +65,21 @@ static int aw_cali_write_cali_re_to_file(int32_t cali_re, int channel)
+ 	 return 0;
+ }
+ 
++static bool g_cali_file_missing;
++
+ static int aw_cali_get_read_cali_re(struct aw_device *aw_dev, int32_t *cali_re,
+ 				    int channel)
+ {
+ 	const struct firmware *fw = NULL;
+ 	loff_t pos = 0;
+ 
+-	if (request_firmware(&fw, AWINIC_CALI_FILE, aw_dev->dev)) {
+-		pr_err("%s:channel:%d open %s failed!\n",
+-			__func__, channel, AWINIC_CALI_FILE);
++	if (READ_ONCE(g_cali_file_missing))
++		return -EINVAL;
++
++	if (firmware_request_nowarn(&fw, AWINIC_CALI_FILE, aw_dev->dev)) {
++		WRITE_ONCE(g_cali_file_missing, true);
++		pr_info_once("%s: %s not present, using default Re\n",
++			     __func__, AWINIC_CALI_FILE);
+ 		return -EINVAL;
+ 	}
+ 
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_device.c b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_device.c
+index 0000000..1111111 100644
+--- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_device.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_device.c
+@@ -676,7 +676,7 @@ int aw882xx_dev_init_cali_re(struct aw_device *aw_dev)
+ 			ret = aw882xx_cali_read_re_from_nvram(
+ 				aw_dev, &cali_desc->cali_re, aw_dev->channel);
+ 			if (ret) {
+-				aw_dev_info(aw_dev->dev, "read nvram cali failed, use default Re");
++				aw_dev_dbg(aw_dev->dev, "read nvram cali failed, use default Re");
+ 				cali_desc->cali_re = AW_ERRO_CALI_VALUE;
+ 				cali_desc->cali_result = CALI_RESULT_NONE;
+ 				return 0;
+-- 
+2.43.0

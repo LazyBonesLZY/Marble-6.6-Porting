@@ -1,0 +1,242 @@
+From: Marble 6.6 ColorOS Port
+Subject: [PATCH] msm: kgsl: port OPlus GPU minidump snapshot_control & snapshot_hashid nodes
+
+Port the OnePlusOSS SM8850 CONFIG_OPLUS_GPU_MINIDUMP sysfs interface
+(/sys/class/kgsl/kgsl-3d0/snapshot/{snapshot_control,snapshot_hashid})
+into Marble's Adreno 725 KGSL driver so ColorOS atlasservice
+(OplusGpuMinidump) reads snapshot_control without spinning in a 1 Hz
+open-error loop and receives <pid>@<comm>@<reason> on real GPU faults.
+
+Differences from raw OnePlusOSS upstream:
+- Uses per-device READ_ONCE/WRITE_ONCE(device->snapshot_control) instead
+  of an unsynchronized file-global snapshot_control_on boolean.
+- Uses standard kstrtobool() in snapshot_control_store().
+- Exposes snapshot_hashid as 0444 read-only (no write-without-store
+  sysfs warning) and locks device->mutex in snapshot_hashid_show().
+- Handles NULL context / proc_priv safely on GMU faults ("0@unknown@...").
+- Populates device->snapshotfault in both adreno_dispatch.c and
+  adreno_hwsched.c (SM7475 gen7 uses hwsched).
+---
+ qcom/opensource/graphics-kernel/adreno_dispatch.c |  2 +
+ qcom/opensource/graphics-kernel/adreno_hwsched.c  |  4 +
+ qcom/opensource/graphics-kernel/kgsl_device.h     |  3 +
+ qcom/opensource/graphics-kernel/kgsl_snapshot.c   | 92 +++++++++++++++++++++++
+ 4 files changed, 101 insertions(+)
+
+diff --git a/qcom/opensource/graphics-kernel/adreno_dispatch.c b/qcom/opensource/graphics-kernel/adreno_dispatch.c
+index 0000000..1111111 100644
+--- a/qcom/opensource/graphics-kernel/adreno_dispatch.c
++++ b/qcom/opensource/graphics-kernel/adreno_dispatch.c
+@@ -1861,6 +1861,8 @@ static void do_header_and_snapshot(struct kgsl_device *device, int fault,
+ {
+ 	struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
+ 
++	device->snapshotfault = fault;
++
+ 	/* Always dump the snapshot on a non-drawobj failure */
+ 	if (cmdobj == NULL) {
+ 		adreno_fault_header(device, rb, NULL, fault);
+diff --git a/qcom/opensource/graphics-kernel/adreno_hwsched.c b/qcom/opensource/graphics-kernel/adreno_hwsched.c
+index 0000000..1111111 100644
+--- a/qcom/opensource/graphics-kernel/adreno_hwsched.c
++++ b/qcom/opensource/graphics-kernel/adreno_hwsched.c
+@@ -1720,6 +1720,8 @@
+ 	if (drawobj && drawobj->context)
+ 		set_bit(ADRENO_CONTEXT_FAULT, &drawobj->context->priv);
+ 
++	device->snapshotfault = fault;
++
+ 	adreno_gpufault_stats(adreno_dev, drawobj, NULL, fault);
+ 
+ 	if (!drawobj) {
+@@ -1808,6 +1810,8 @@
+ 	if (drawobj && drawobj->context)
+ 		set_bit(ADRENO_CONTEXT_FAULT, &drawobj->context->priv);
+ 
++	device->snapshotfault = fault;
++
+ 	do_fault_header(adreno_dev, drawobj, fault);
+ 
+ 	if (!obj_lpac && (fault & ADRENO_IOMMU_STALL_ON_PAGE_FAULT))
+diff --git a/qcom/opensource/graphics-kernel/kgsl_device.h b/qcom/opensource/graphics-kernel/kgsl_device.h
+index 0000000..1111111 100644
+--- a/qcom/opensource/graphics-kernel/kgsl_device.h
++++ b/qcom/opensource/graphics-kernel/kgsl_device.h
+@@ -271,6 +271,8 @@ struct kgsl_device {
+ 	bool snapshot_crashdumper;
+ 	/* Use HOST side register reads to get GPU snapshot*/
+ 	bool snapshot_legacy;
++	bool snapshot_control;
++	int snapshotfault;
+ 	/* Use to dump the context record in bytes */
+ 	u64 snapshot_ctxt_record_size;
+ 
+@@ -625,6 +627,7 @@ struct kgsl_snapshot {
+ 	bool first_read;
+ 	bool recovered;
+ 	struct kgsl_device *device;
++	char snapshot_hashid[96];
+ };
+ 
+ /**
+diff --git a/qcom/opensource/graphics-kernel/kgsl_snapshot.c b/qcom/opensource/graphics-kernel/kgsl_snapshot.c
+index 0000000..1111111 100644
+--- a/qcom/opensource/graphics-kernel/kgsl_snapshot.c
++++ b/qcom/opensource/graphics-kernel/kgsl_snapshot.c
+@@ -7,6 +7,7 @@
+ #include <linux/of.h>
+ #include <linux/panic_notifier.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ #include <linux/utsname.h>
+ 
+ #include "adreno_cp_parser.h"
+@@ -17,6 +18,33 @@
+ #include "kgsl_util.h"
+ 
+ static void kgsl_snapshot_save_frozen_objs(struct work_struct *work);
++
++static const char *kgsl_get_reason(int faulttype, bool gmu_fault)
++{
++	if (gmu_fault)
++		return "GMUFAULT";
++
++	switch (faulttype) {
++	case BIT(0):
++		return "SOFTFAULT";
++	case BIT(1):
++		return "HANGFAULT";
++	case BIT(2):
++		return "TIMEOUTFAULT";
++	case BIT(3):
++		return "IOMMUPAGEFAULT";
++	case BIT(4):
++		return "PREEMPTFAULT";
++	case BIT(5):
++		return "GMUFAULT";
++	case BIT(6):
++		return "CTXDETATCHFAULT";
++	case BIT(7):
++		return "GMUSKIPFAULT";
++	default:
++		return "UNKNOW";
++	}
++}
+ 
+ /* Placeholder for list of ib objects that contain all objects in that IB */
+ 
+@@ -716,6 +744,24 @@ void kgsl_device_snapshot(struct kgsl_device *device,
+ 	kgsl_add_to_minidump("GPU_SNAPSHOT", (u64) device->snapshot_memory.ptr,
+ 			snapshot_phy_addr(device), device->snapshot_memory.size);
+ 
++	{
++		const char *reason = kgsl_get_reason(device->snapshotfault, gmu_fault);
++
++		if (context && context->proc_priv) {
++			dev_err(device->dev, "fault=%s, pid=%d, processname=%s\n",
++				reason, pid_nr(context->proc_priv->pid),
++				context->proc_priv->comm);
++			scnprintf(snapshot->snapshot_hashid,
++				sizeof(snapshot->snapshot_hashid), "%d@%s@%s",
++				pid_nr(context->proc_priv->pid),
++				context->proc_priv->comm, reason);
++		} else {
++			scnprintf(snapshot->snapshot_hashid,
++				sizeof(snapshot->snapshot_hashid), "0@unknown@%s",
++				reason);
++		}
++	}
++
+ 	if (device->skip_ib_capture)
+ 		BUG_ON(device->force_panic);
+ 
+@@ -809,6 +855,12 @@ static ssize_t snapshot_show(struct file *filep, struct kobject *kobj,
+ 	struct snapshot_obj_itr itr;
+ 	int ret = 0;
+ 
++	if (READ_ONCE(device->snapshot_control)) {
++		dev_err_ratelimited(device->dev,
++			"snapshot: snapshot_control is enabled, skip snapshot\n");
++		return 0;
++	}
++
+ 	mutex_lock(&device->mutex);
+ 	snapshot = device->snapshot;
+ 	if (snapshot != NULL) {
+@@ -1003,6 +1055,38 @@ static ssize_t snapshot_legacy_store(struct kgsl_device *device,
+ 	return ret ? ret : count;
+ }
+ 
++static ssize_t snapshot_control_show(struct kgsl_device *device, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(device->snapshot_control));
++}
++
++static ssize_t snapshot_control_store(struct kgsl_device *device,
++		const char *buf, size_t count)
++{
++	bool val;
++	int ret;
++
++	ret = kstrtobool(buf, &val);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(device->snapshot_control, val);
++	return count;
++}
++
++static ssize_t snapshot_hashid_show(struct kgsl_device *device, char *buf)
++{
++	ssize_t ret = 0;
++
++	mutex_lock(&device->mutex);
++	if (device->snapshot)
++		ret = scnprintf(buf, PAGE_SIZE, "%s",
++			device->snapshot->snapshot_hashid);
++	mutex_unlock(&device->mutex);
++
++	return ret;
++}
++
+ static struct bin_attribute snapshot_attr = {
+ 	.attr.name = "dump",
+ 	.attr.mode = 0444,
+@@ -1028,6 +1112,9 @@ static SNAPSHOT_ATTR(snapshot_legacy, 0644, snapshot_legacy_show,
+ 	snapshot_legacy_store);
+ static SNAPSHOT_ATTR(skip_ib_capture, 0644, skip_ib_capture_show,
+ 		skip_ib_capture_store);
++static SNAPSHOT_ATTR(snapshot_control, 0644, snapshot_control_show,
++		snapshot_control_store);
++static SNAPSHOT_ATTR(snapshot_hashid, 0444, snapshot_hashid_show, NULL);
+ 
+ static ssize_t snapshot_sysfs_show(struct kobject *kobj,
+ 	struct attribute *attr, char *buf)
+@@ -1074,6 +1161,8 @@ static const struct attribute *snapshot_attrs[] = {
+ 	&attr_snapshot_crashdumper.attr,
+ 	&attr_snapshot_legacy.attr,
+ 	&attr_skip_ib_capture.attr,
++	&attr_snapshot_control.attr,
++	&attr_snapshot_hashid.attr,
+ 	NULL,
+ };
+ 
+@@ -1118,6 +1207,8 @@ void kgsl_device_snapshot_probe(struct kgsl_device *device, u32 size)
+ 	device->force_panic = false;
+ 	device->snapshot_crashdumper = true;
+ 	device->snapshot_legacy = false;
++	device->snapshot_control = false;
++	device->snapshotfault = 0;
+ 
+ 	device->snapshot_atomic = false;
+ 	device->panic_nb.notifier_call = kgsl_panic_notifier_callback;
+@@ -1163,6 +1254,7 @@ void kgsl_device_snapshot_close(struct kgsl_device *device)
+ 	sysfs_remove_files(&device->snapshot_kobj, snapshot_attrs);
+ 
+ 	kobject_put(&device->snapshot_kobj);
++	device->snapshot_control = false;
+ 
+ 	if (device->snapshot_memory.dma_handle)
+ 		dma_free_coherent(&device->pdev->dev, device->snapshot_memory.size,
+-- 
+2.43.0
