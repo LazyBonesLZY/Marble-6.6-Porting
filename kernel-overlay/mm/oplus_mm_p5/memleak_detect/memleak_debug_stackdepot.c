@@ -80,6 +80,8 @@ static bool ml_init_stack_slab(void **prealloc)
 	if (ml_stack_slabs[ml_depot_index] == NULL) {
 		ml_stack_slabs[ml_depot_index] = *prealloc;
 	} else {
+		if (unlikely(ml_depot_index + 1 >= STACK_ALLOC_MAX_SLABS))
+			return false;
 		ml_stack_slabs[ml_depot_index + 1] = *prealloc;
 		/*
 		 * This smp_store_release pairs with smp_load_acquire() from
@@ -379,7 +381,7 @@ ml_depot_stack_handle_t ml_depot_save_stack(unsigned long *entries,
 			 * We didn't need to store this stack trace, but let's keep
 			 * the preallocated memory for the future.
 			 */
-			WARN_ON(!ml_init_stack_slab(&prealloc));
+			WARN_ON_ONCE(!ml_init_stack_slab(&prealloc));
 		}
 		if (found)
 			retval = found->handle.handle;
