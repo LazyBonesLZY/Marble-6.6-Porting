@@ -349,13 +349,19 @@ def _elf_percpu_info(path: Path) -> tuple[int, int]:
     e_shoff, _, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<QIHHHHHH", data, 40)
     if not e_shoff or e_shentsize < 64 or e_shstrndx >= e_shnum:
         return 0, 1
+    if e_shoff + e_shnum * e_shentsize > len(data):
+        raise RuntimeError(f"Truncated ELF section table in {path.name}")
     str_off, str_sz = struct.unpack_from("<QQ", data, e_shoff + e_shstrndx * e_shentsize + 24)
+    if str_off + str_sz > len(data):
+        raise RuntimeError(f"Truncated ELF string table in {path.name}")
     shstr = data[str_off:str_off + str_sz]
     for idx in range(e_shnum):
         off = e_shoff + idx * e_shentsize
         sh_name, _, _, _, _, sh_size, _, _, sh_align, _ = struct.unpack_from("<IIQQQQIIQQ", data, off)
+        if sh_name >= len(shstr):
+            continue
         end = shstr.find(b"\x00", sh_name)
-        if shstr[sh_name:end] == b".data..percpu":
+        if end != -1 and shstr[sh_name:end] == b".data..percpu":
             return int(sh_size), max(1, int(sh_align))
     return 0, 1
 
