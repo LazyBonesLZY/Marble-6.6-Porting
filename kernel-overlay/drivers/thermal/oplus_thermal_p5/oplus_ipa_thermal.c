@@ -358,7 +358,8 @@ static u32 pid_controller(struct oplus_thermal_data *data,
 	if (err < int_to_frac(params->integral_cutoff)) {
 		s64 i_next = i_term + mul_frac(params->k_i, err);
 
-		if (abs(i_next) <= i_limit) {
+		if (i_limit >= 0 &&
+		    (i_next < 0 ? -(u64)i_next : (u64)i_next) <= (u64)i_limit) {
 			i_term = i_next;
 			params->err_integral += err;
 		}
