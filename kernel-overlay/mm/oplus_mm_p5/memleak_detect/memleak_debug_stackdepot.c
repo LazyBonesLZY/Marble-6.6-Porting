@@ -448,6 +448,8 @@ static void *stack_hash_start(struct seq_file *m, loff_t *pos)
 		return s;
 	}
 
+	if (*pos < 0)
+		return NULL;
 	while (*pos < STACK_HASH_SIZE) {
 		s = smp_load_acquire(&tbl[*pos]);
 		if (s)
@@ -471,6 +473,8 @@ static void *stack_hash_next(struct seq_file *m, void *p, loff_t *pos)
 		return s;
 
 	++*pos;
+	if (*pos < 0)
+		return NULL;
 	while (*pos < STACK_HASH_SIZE) {
 		s = smp_load_acquire(&tbl[*pos]);
 		if (s)
