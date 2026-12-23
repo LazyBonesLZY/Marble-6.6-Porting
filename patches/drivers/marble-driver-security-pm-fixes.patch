@@ -963,6 +963,15 @@ index 86eefba3..c7812af5 100644
  	if (cd->board_data.support_thp_fw) {
  		cd->hw_ops->set_coor_mode(cd);
  	}
+@@ -3826,7 +3893,7 @@ static int goodix_ts_remove(struct platform_device *pdev)
+ 
+ 	#if defined(CONFIG_DRM)
+ 		if (core_data->notifier_cookie)
+-			panel_event_notifier_unregister(core_data->notifier_cookie);
++			panel_event_notifier_unregister_sync(core_data->notifier_cookie);
+ 	#elif IS_ENABLED(CONFIG_FB)
+ 		fb_unregister_client(&core_data->fb_notifier);
+ 	#endif
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
 index aa13c80..ccbc8ba 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h

@@ -30,4 +30,9 @@ expected = (
 for rel in expected:
     text = (root / rel).read_text()
     assert "panel_event_notifier_unregister_sync(" in text, rel
+goodix = root.parent / "modules/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c"
+if goodix.is_file():
+    text = goodix.read_text(errors="ignore")
+    assert "panel_event_notifier_unregister(" not in text, str(goodix)
+    assert "panel_event_notifier_unregister_sync(" in text, str(goodix)
 print("PASS: all panel notifier teardown callsites use synchronous unregister")
