@@ -2225,6 +2225,8 @@ static void *kmo_start(struct seq_file *m, loff_t *pos)
 {
 	struct kmem_cache *s = NULL;
 
+	if (*pos < 0)
+		return NULL;
 	while (*pos <= ALL_KMALLOC_HIGH) {
 		s = kmalloc_caches[CACHE_TYPE(*pos)][CACHE_INDEX(*pos)];
 		if (s && (s->flags & SLAB_STORE_USER))
@@ -2240,6 +2242,8 @@ static void *kmo_next(struct seq_file *m, void *p, loff_t *pos)
 	struct kmem_cache *s = NULL;
 
 	++*pos;
+	if (*pos < 0)
+		return NULL;
 	while (*pos <= ALL_KMALLOC_HIGH) {
 		s = kmalloc_caches[CACHE_TYPE(*pos)][CACHE_INDEX(*pos)];
 		if (s && (s->flags & SLAB_STORE_USER))
@@ -2254,6 +2258,8 @@ static void *kmd_start(struct seq_file *m, loff_t *pos)
 {
 	struct kmem_cache *s = NULL;
 
+	if (*pos < 0)
+		return NULL;
 	while (*pos <= ALL_KMALLOC_HIGH) {
 		s = (struct kmem_cache *)atomic64_read(&kmalloc_debug_caches[CACHE_TYPE(*pos)][CACHE_INDEX(*pos)]);
 		if (s && (s->flags & SLAB_STORE_USER))
@@ -2269,6 +2275,8 @@ static void *kmd_next(struct seq_file *m, void *p, loff_t *pos)
 	struct kmem_cache *s = NULL;
 
 	++*pos;
+	if (*pos < 0)
+		return NULL;
 	while (*pos <= ALL_KMALLOC_HIGH) {
 		s = (struct kmem_cache *)atomic64_read(&kmalloc_debug_caches[CACHE_TYPE(*pos)][CACHE_INDEX(*pos)]);
 		if (s && (s->flags & SLAB_STORE_USER))
