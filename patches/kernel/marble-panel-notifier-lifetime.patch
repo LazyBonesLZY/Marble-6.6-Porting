@@ -1,0 +1,174 @@
+diff --git a/kernel/oplus_dfr_power/theia_main.c b/kernel/oplus_dfr_power/theia_main.c
+--- a/kernel/oplus_dfr_power/theia_main.c
++++ b/kernel/oplus_dfr_power/theia_main.c
+@@ -1047,7 +1047,7 @@
+ 
+ 	cancel_delayed_work_sync(&g_panel_work);
+ 	if (g_panel_cookie) {
+-		panel_event_notifier_unregister(g_panel_cookie);
++		panel_event_notifier_unregister_sync(g_panel_cookie);
+ 		g_panel_cookie = NULL;
+ 	}
+ 	g_active_panel = NULL;
+diff --git a/drivers/hwmon/qti_amoled_ecm.c b/drivers/hwmon/qti_amoled_ecm.c
+--- a/drivers/hwmon/qti_amoled_ecm.c
++++ b/drivers/hwmon/qti_amoled_ecm.c
+@@ -945,7 +945,7 @@
+ static int qti_amoled_unregister_panel_notifier(struct amoled_ecm *ecm)
+ {
+ 	if (ecm->notifier_cookie)
+-		panel_event_notifier_unregister(ecm->notifier_cookie);
++		panel_event_notifier_unregister_sync(ecm->notifier_cookie);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/thermal/mi_thermal_interface.c b/drivers/thermal/mi_thermal_interface.c
+--- a/drivers/thermal/mi_thermal_interface.c
++++ b/drivers/thermal/mi_thermal_interface.c
+@@ -1197,7 +1197,7 @@
+ 	}
+ 
+ 	if (prim_panel && !IS_ERR_OR_NULL(cookie)) {
+-		panel_event_notifier_unregister(cookie);
++		panel_event_notifier_unregister_sync(cookie);
+ 		cookie = NULL;
+ 	} else {
+ 		printk(KERN_ERR
+@@ -1206,7 +1206,7 @@
+ 	}
+ #if IS_ENABLED(CONFIG_HAVE_MULTI_SCREEN)
+ 	if (sec_panel && !IS_ERR_OR_NULL(cookie_sec)) {
+-		panel_event_notifier_unregister(cookie_sec);
++		panel_event_notifier_unregister_sync(cookie_sec);
+ 		cookie_sec = NULL;
+ 	} else {
+ 		printk(KERN_ERR "%s:sec_panel_event_notifier_unregister falt\n",
+diff --git a/drivers/input/fingerprint/goodix_tee/gf_spi.c b/drivers/input/fingerprint/goodix_tee/gf_spi.c
+--- a/drivers/input/fingerprint/goodix_tee/gf_spi.c
++++ b/drivers/input/fingerprint/goodix_tee/gf_spi.c
+@@ -720,7 +720,7 @@
+ 		if (gf_dev->screen_state_wq)
+ 			cancel_delayed_work_sync(&gf_dev->screen_state_dw);
+ 		if (!IS_ERR_OR_NULL(cookie)) {
+-			panel_event_notifier_unregister(cookie);
++			panel_event_notifier_unregister_sync(cookie);
+ 			cookie = NULL;
+ 			active_panel = NULL;
+ 		}
+@@ -1064,7 +1064,7 @@
+ 	}
+ 
+ 	if (active_panel && !IS_ERR_OR_NULL(cookie)) {
+-		panel_event_notifier_unregister(cookie);
++		panel_event_notifier_unregister_sync(cookie);
+ 		cookie = NULL;
+ 		active_panel = NULL;
+ 	}
+diff --git a/drivers/input/fingerprint/fpc_1540/fpc1020_tee.c b/drivers/input/fingerprint/fpc_1540/fpc1020_tee.c
+--- a/drivers/input/fingerprint/fpc_1540/fpc1020_tee.c
++++ b/drivers/input/fingerprint/fpc_1540/fpc1020_tee.c
+@@ -729,7 +729,7 @@
+ 			pr_info("%s:cancel_delayed_work_sync\n", __func__);
+ 		}
+ 		if (!IS_ERR_OR_NULL(cookie)) {
+-			panel_event_notifier_unregister(cookie);
++			panel_event_notifier_unregister_sync(cookie);
+ 			cookie = NULL;
+ 			active_panel = NULL;
+ 			pr_info("%s:panel_event_notifier_unregister\n", __func__);
+@@ -1334,7 +1334,7 @@
+ 	}
+ 
+ 	if (!IS_ERR_OR_NULL(cookie)) {
+-		panel_event_notifier_unregister(cookie);
++		panel_event_notifier_unregister_sync(cookie);
+ 		cookie = NULL;
+ 		active_panel = NULL;
+ 		pr_info("%s:panel_event_notifier_unregister\n", __func__);
+diff --git a/drivers/input/touchscreen/fts_spi/fts.c b/drivers/input/touchscreen/fts_spi/fts.c
+--- a/drivers/input/touchscreen/fts_spi/fts.c
++++ b/drivers/input/touchscreen/fts_spi/fts.c
+@@ -1286,7 +1286,7 @@
+ 		}
+ #if defined(CONFIG_DRM)
+ 		if (active_panel && info->notifier_cookie) {
+-			panel_event_notifier_unregister(info->notifier_cookie);
++			panel_event_notifier_unregister_sync(info->notifier_cookie);
+ 			info->notifier_cookie = NULL;
+ 		}
+ #endif
+@@ -7670,7 +7670,7 @@
+ #if defined(CONFIG_DRM)
+ 	cancel_delayed_work_sync(&info->panel_notifier_register_work);
+ 	if (active_panel && info->notifier_cookie)
+-		panel_event_notifier_unregister(info->notifier_cookie);
++		panel_event_notifier_unregister_sync(info->notifier_cookie);
+ #endif
+ 	input_unregister_device(info->input_dev);
+ #ifdef CONFIG_FTS_POWERSUPPLY_CB
+@@ -7747,7 +7747,7 @@
+ #endif
+ #if defined(CONFIG_DRM)
+ 	if (active_panel && info->notifier_cookie)
+-		panel_event_notifier_unregister(info->notifier_cookie);
++		panel_event_notifier_unregister_sync(info->notifier_cookie);
+ #endif
+ 	/* unregister the device */
+ 	input_unregister_device(info->input_dev);
+diff --git a/drivers/input/touchscreen/fst2/fts.c b/drivers/input/touchscreen/fst2/fts.c
+--- a/drivers/input/touchscreen/fst2/fts.c
++++ b/drivers/input/touchscreen/fst2/fts.c
+@@ -1481,7 +1481,7 @@
+ #if defined(CONFIG_DRM)
+ 	cancel_delayed_work_sync(&info->panel_notifier_register_work);
+ 	if (active_panel && info->notifier_cookie)
+-		panel_event_notifier_unregister(info->notifier_cookie);
++		panel_event_notifier_unregister_sync(info->notifier_cookie);
+ #endif
+ 
+ 	if (info->ts_pinctrl)
+@@ -1513,7 +1513,7 @@
+ 	fts_interrupt_uninstall(info);
+ #if defined(CONFIG_DRM)
+ 	if (active_panel && info->notifier_cookie)
+-		panel_event_notifier_unregister(info->notifier_cookie);
++		panel_event_notifier_unregister_sync(info->notifier_cookie);
+ #endif
+ 	input_unregister_device(info->input_dev);
+ 	destroy_workqueue(info->event_wq);
+diff --git a/drivers/input/touchscreen/synaptics_s3907/synaptics_tcm_core.c b/drivers/input/touchscreen/synaptics_s3907/synaptics_tcm_core.c
+--- a/drivers/input/touchscreen/synaptics_s3907/synaptics_tcm_core.c
++++ b/drivers/input/touchscreen/synaptics_s3907/synaptics_tcm_core.c
+@@ -4929,7 +4929,7 @@
+ #if defined(CONFIG_DRM)
+ 	cancel_delayed_work_sync(&tcm_hcd->panel_notifier_register_work);
+ 	if (active_panel && tcm_hcd->notifier_cookie)
+-		panel_event_notifier_unregister(tcm_hcd->notifier_cookie);
++		panel_event_notifier_unregister_sync(tcm_hcd->notifier_cookie);
+ #endif
+ 
+ err_pm_event_wq:
+@@ -5080,7 +5080,7 @@
+ #if defined(CONFIG_DRM)
+ 	cancel_delayed_work_sync(&tcm_hcd->panel_notifier_register_work);
+ 	if (active_panel && tcm_hcd->notifier_cookie)
+-		panel_event_notifier_unregister(tcm_hcd->notifier_cookie);
++		panel_event_notifier_unregister_sync(tcm_hcd->notifier_cookie);
+ #endif
+ 
+ 	cancel_work_sync(&tcm_hcd->helper.work);
+diff --git a/drivers/input/touchscreen/xiaomi/xiaomi_touch.c b/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
+--- a/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
++++ b/drivers/input/touchscreen/xiaomi/xiaomi_touch.c
+@@ -727,9 +727,9 @@
+ 	cancel_delayed_work_sync(&register_panel_work);
+ 	destroy_workqueue(register_panel_wq);
+ 	if (!IS_ERR_OR_NULL(panel_cookie_primary))
+-		panel_event_notifier_unregister(panel_cookie_primary);
++		panel_event_notifier_unregister_sync(panel_cookie_primary);
+ 	if (!IS_ERR_OR_NULL(panel_cookie_secondary))
+-		panel_event_notifier_unregister(panel_cookie_secondary);
++		panel_event_notifier_unregister_sync(panel_cookie_secondary);
+ 	device_unregister(touch_dev);
+ 	class_destroy(touch_class);
+ 	misc_deregister(&misc_dev);

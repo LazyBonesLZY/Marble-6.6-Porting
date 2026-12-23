@@ -105,6 +105,7 @@ jobs:
           python3 verification/test-coloros-oplus-display-dsi.py "$RUNNER_TEMP/marble/modules"
           python3 verification/test-marble-touch-port.py --applied "$RUNNER_TEMP/marble/modules"
           python3 verification/test-marble-touch-gestures.py "$RUNNER_TEMP/marble/modules"
+          python3 verification/test-panel-notifier-lifetime.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-marble-net-port.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-marble-gki-release.py
           python3 verification/test-marble-early-archive.py ci config/module-layout-reference.json
