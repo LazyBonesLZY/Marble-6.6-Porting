@@ -98,7 +98,8 @@ index b5dd415..41116a6 100644
 +		if (!err && host->parent_vreg && !hba->auto_bkops_enabled) {
 +			bool was_enabled = host->parent_vreg->enabled;
 +
- 			ufs_qcom_disable_vreg(hba->dev, host->parent_vreg);
+-			ufs_qcom_disable_vreg(hba->dev, host->parent_vreg);
++			err = ufs_qcom_disable_vreg(hba->dev, host->parent_vreg);
 +			if (was_enabled && !host->parent_vreg->enabled)
 +				parent_vreg_disabled = true;
 +		}
