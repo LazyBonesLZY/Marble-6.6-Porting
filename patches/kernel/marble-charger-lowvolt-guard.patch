@@ -1,0 +1,64 @@
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -1022,6 +1022,7 @@
+ 
+ 	if (usb_pst->prop[USB_ONLINE] == 0 && wireless_pst->prop[WLS_ONLINE] == 0) {
+ 		pr_debug("usb and wireless is not online\n");
++		bcdev->report_power_absent = false;
+ 		return;
+ 	}
+ 
+@@ -1037,13 +1038,14 @@
+ 	if (DIV_ROUND_CLOSEST(pst->prop[BATT_CAPACITY], 100) > 0) {
+ #endif
+ 		pr_debug("Battery SOC is > 0\n");
++		bcdev->report_power_absent = false;
+ 		return;
+ 	}
+ 
+ 	/*
+-	 * If we are here, then battery is not charging and SOC is 0.
+-	 * Check the battery voltage and if it's lower than shutdown voltage,
+-	 * then initiate an emergency shutdown.
++	 * Check the battery voltage and if it's lower than shutdown voltage
++	 * while net discharging at SOC 0, then report power absent so user
++	 * space can shut down cleanly before PMIC UVLO.
+ 	 */
+ 
+ 	rc = read_property_id(bcdev, pst, BATT_VOLT_NOW);
+@@ -1055,11 +1057,33 @@
+ 	if (pst->prop[BATT_VOLT_NOW] / 1000 > bcdev->shutdown_volt_mv) {
+ 		pr_debug("Battery voltage is > %d mV\n",
+ 			bcdev->shutdown_volt_mv);
++		if (bcdev->report_power_absent &&
++		    pst->prop[BATT_VOLT_NOW] / 1000 > bcdev->shutdown_volt_mv + 100)
++			bcdev->report_power_absent = false;
+ 		return;
+ 	}
+ 
+-	pr_emerg("Initiating a shutdown in 100 ms\n");
++	/*
++	 * Do not falsely report charger absent when net charging current is
++	 * flowing into the battery (BATT_CURR_NOW < 0 on QTI PMIC Glink), e.g.
++	 * during 0% depleted-battery recovery in off-mode charging.
++	 */
++	rc = read_property_id(bcdev, pst, BATT_CURR_NOW);
++	if (!rc && (int)pst->prop[BATT_CURR_NOW] < 0) {
++		pr_debug("Battery is net charging (%d uA), skip power_absent\n",
++			(int)pst->prop[BATT_CURR_NOW]);
++		return;
++	}
++
++	pr_emerg("Initiating a shutdown in 100 ms (vbat=%u mV <= %u mV)\n",
++		pst->prop[BATT_VOLT_NOW] / 1000, bcdev->shutdown_volt_mv);
+ 	msleep(100);
++	rc = read_property_id(bcdev, pst, BATT_VOLT_NOW);
++	if (!rc && pst->prop[BATT_VOLT_NOW] / 1000 > bcdev->shutdown_volt_mv)
++		return;
++	rc = read_property_id(bcdev, pst, BATT_CURR_NOW);
++	if (!rc && (int)pst->prop[BATT_CURR_NOW] < 0)
++		return;
+ 	bcdev->report_power_absent = true;
+ 	/* pr_emerg("Attempting kernel_power_off: Battery voltage low\n");
+ 	kernel_power_off();*/
