@@ -13,6 +13,7 @@ bool fqm_privileged(void);
 /* freqqos_arbiter.c */
 int freqqos_arbiter_init(void);
 void freqqos_arbiter_exit(void);
+void freqqos_arbiter_remove_policy(struct cpufreq_policy *p);
 int oplus_add_freq_qos_request(struct freq_constraints *qos,
 			       struct freq_qos_request *req,
 			       enum freq_qos_req_type type, s32 value);

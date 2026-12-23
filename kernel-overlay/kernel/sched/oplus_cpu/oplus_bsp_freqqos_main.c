@@ -95,6 +95,9 @@ static int mfqm_policy(struct notifier_block *nb, unsigned long event, void *dat
 	cpu = cpumask_first(p->related_cpus);
 	if (cpu >= nr_cpu_ids)
 		return NOTIFY_DONE;
+	/* Removing a vote invokes the monitor hooks: never hold mfqm_lock here. */
+	if (event == CPUFREQ_REMOVE_POLICY)
+		freqqos_arbiter_remove_policy(p);
 	domain = &mfqm_domains[cpu];
 	raw_spin_lock_irqsave(&mfqm_lock, flags);
 	if (event == CPUFREQ_CREATE_POLICY) {
