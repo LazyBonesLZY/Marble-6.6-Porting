@@ -16,8 +16,8 @@ static bool msa_group(struct task_struct *p, struct pid __rcu **slot)
 static bool msa_wake_idle(struct task_struct *p)
 {
 	struct walt_task_struct *wts = marble_sa_wts(p);
-	u32 scene, ux, im;
-	bool top;
+	u32 scene, ux, im, app_im;
+	bool top, app_rt;
 
 	if (!READ_ONCE(marble_sa.enabled) || !marble_sa_normal(p))
 		return false;
@@ -27,14 +27,16 @@ static bool msa_wake_idle(struct task_struct *p)
 	if (im & MSA_IM_COMPRESS_THREAD)
 		return false;
 	ux = marble_sa_system_ux(wts);
-	if (!ux && !im && !READ_ONCE(wts->sa_app_ux) && !READ_ONCE(wts->sa_app_im))
+	app_im = READ_ONCE(wts->sa_app_im);
+	if (!ux && !im && !READ_ONCE(wts->sa_app_ux) && !app_im)
 		return false;
 	scene = READ_ONCE(marble_sa.scene);
 	top = task_in_related_thread_group(p) || msa_group(p, &marble_sa.top);
+	app_rt = top && (app_im & MSA_IM_RENDER_THREAD);
 	/* App hints are local to foreground/audio groups and never create MVP. */
 	if (READ_ONCE(marble_sa.audio_enable) &&
 	    task_util(p) <= READ_ONCE(marble_sa.audio_threshold) &&
-	    ((im & MSA_IM_AUDIO) || ((READ_ONCE(wts->sa_app_im) & MSA_IM_AUDIO) &&
+	    ((im & MSA_IM_AUDIO) || ((app_im & MSA_IM_AUDIO) &&
 	     (top || msa_group(p, &marble_sa.audio))))) {
 		marble_sa_im_hit(MSA_IM_HIT_AUDIO);
 		return true;
@@ -58,12 +60,12 @@ static bool msa_wake_idle(struct task_struct *p)
 	}
 	if ((scene & (MSA_ANIM | MSA_ANIM_START | MSA_SLIDE | MSA_LAUNCHER_SI)) &&
 	    ((im & (MSA_IM_SF | MSA_IM_RENDERENGINE | MSA_IM_LAUNCHER | MSA_IM_RENDER_THREAD)) ||
-	     (top && (im & MSA_IM_HWBINDER)))) {
+	     app_rt || (top && (im & MSA_IM_HWBINDER)))) {
 		marble_sa_im_hit((im & MSA_IM_HWBINDER) ? MSA_IM_HIT_HWBINDER : MSA_IM_HIT_ANIM);
 		return true;
 	}
 	if (top && (scene & (MSA_LAUNCH | MSA_INPUT)) &&
-	    ((ux & (MSA_HEAVY | MSA_ANIMATOR)) ||
+	    ((ux & (MSA_HEAVY | MSA_ANIMATOR)) || app_rt ||
 	     (im & (MSA_IM_WEBVIEW | MSA_IM_RENDER_THREAD | MSA_IM_SF | MSA_IM_RENDERENGINE)))) {
 		marble_sa_im_hit(MSA_IM_HIT_INPUT);
 		return true;

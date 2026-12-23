@@ -20,3 +20,37 @@ diff --git a/drivers/input/fingerprint/Makefile b/drivers/input/fingerprint/Make
  obj-$(CONFIG_FINGERPRINT_FPC_1540)       += fpc_1540/
  obj-$(CONFIG_FINGERPRINT_GOODIX_TEE)         += goodix_tee/
 +obj-$(CONFIG_FINGERPRINT_XIAOMI_FP)         += xiaomi_fingerprint.o
+diff --git a/drivers/input/fingerprint/goodix_tee/gf_spi.c b/drivers/input/fingerprint/goodix_tee/gf_spi.c
+--- a/drivers/input/fingerprint/goodix_tee/gf_spi.c
++++ b/drivers/input/fingerprint/goodix_tee/gf_spi.c
+@@ -495,6 +495,11 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 
+ 		nav_event_input(gf_dev, nav_event);
+ 		break;
++#else
++	case GF_IOC_INPUT_KEY_EVENT:
++		/* Under-display optical FP HAL sends key events; no-op without nav keys. */
++		pr_debug("%s ignoring GF_IOC_INPUT_KEY_EVENT\n", __func__);
++		break;
+ #endif
+ 
+ 	case GF_IOC_ENABLE_SPI_CLK:
+diff --git a/drivers/input/fingerprint/goodix_tee/gf_spi.h b/drivers/input/fingerprint/goodix_tee/gf_spi.h
+--- a/drivers/input/fingerprint/goodix_tee/gf_spi.h
++++ b/drivers/input/fingerprint/goodix_tee/gf_spi.h
+@@ -52,6 +52,7 @@ typedef enum gf_nav_event {
+ 	GF_NAV_LONG_PRESS,
+ 	GF_NAV_DOUBLE_CLICK,
+ } gf_nav_event_t;
++#endif
+ 
+ typedef enum gf_key_event {
+ 	GF_KEY_NONE = 0,
+@@ -71,7 +72,6 @@ struct gf_key_map {
+ 	unsigned int type;
+ 	unsigned int code;
+ };
+-#endif
+ 
+ struct gf_ioc_chip_info {
+ 	unsigned char vendor_id;

@@ -25,16 +25,17 @@ index 4dbf634..3459b12 100644
  
  	kgsl_device_snapshot(device, NULL, NULL, false);
  }
-@@ -1439,9 +1440,14 @@ static void gen7_err_callback(struct adreno_device *adreno_dev, int bit)
+@@ -1439,9 +1440,15 @@ static void gen7_err_callback(struct adreno_device *adreno_dev, int bit)
  
  		kgsl_regread(device, GEN7_CP_RL_ERROR_DETAILS_0, &err_details_0);
  		kgsl_regread(device, GEN7_CP_RL_ERROR_DETAILS_1, &err_details_1);
 -		dev_crit_ratelimited(dev,
 -			"CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
 -			err_details_0, err_details_1);
-+		if (adreno_is_gen7_4_0(adreno_dev) && err_details_0 == 0x10008e07)
++		if (adreno_is_gen7_4_0(adreno_dev) &&
++		    (err_details_0 == 0x10008e06 || err_details_0 == 0x10008e07))
 +			dev_warn_once(dev,
-+				"CP: AHB bus error (benign gen7_4_0 0x8e07 suppressed), CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
++				"CP: AHB bus error (benign gen7_4_0 0x8e06/0x8e07 suppressed), CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
 +				err_details_0, err_details_1);
 +		else
 +			dev_crit_ratelimited(dev,
@@ -111,16 +112,17 @@ index 60b3f6a..833305c 100644
  		MSG_HDR_GET_ID(ack->sent_hdr), MSG_HDR_GET_SEQNUM(ack->sent_hdr), start, end);
  	gmu_core_fault_snapshot(KGSL_DEVICE(adreno_dev), GMU_FAULT_WAIT_ACK_COMPLETION);
  	return -ETIMEDOUT;
-@@ -2489,9 +2489,14 @@ bool adreno_hwsched_log_nonfatal_gpu_fault(struct adreno_device *adreno_dev,
+@@ -2489,9 +2489,15 @@ bool adreno_hwsched_log_nonfatal_gpu_fault(struct adreno_device *adreno_dev,
  
  		adreno_hwsched_lookup_key_value(adreno_dev, PAYLOAD_FAULT_REGS,
  						KEY_CP_AHB_ERROR, err_details, 2);
 -		dev_crit_ratelimited(dev,
 -			"CP: AHB bus error, CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
 -			err_details[0], err_details[1]);
-+		if (adreno_is_gen7_4_0(adreno_dev) && err_details[0] == 0x10008e07)
++		if (adreno_is_gen7_4_0(adreno_dev) &&
++		    (err_details[0] == 0x10008e06 || err_details[0] == 0x10008e07))
 +			dev_warn_once(dev,
-+				"CP: AHB bus error (benign gen7_4_0 0x8e07 suppressed), CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
++				"CP: AHB bus error (benign gen7_4_0 0x8e06/0x8e07 suppressed), CP_RL_ERROR_DETAILS_0:0x%x CP_RL_ERROR_DETAILS_1:0x%x\n",
 +				err_details[0], err_details[1]);
 +		else
 +			dev_crit_ratelimited(dev,

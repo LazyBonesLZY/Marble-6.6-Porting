@@ -53,7 +53,7 @@ static int msa_update_im(u32 old, int value, bool app, u32 *next)
 
 	if (bit <= 0 || bit > 18 || !(allowed & BIT(bit)))
 		return -EOPNOTSUPP;
-	if (app && BIT(bit) != MSA_AUDIO)
+	if (app && !(BIT(bit) & (MSA_AUDIO | MSA_IM_RENDER_THREAD)))
 		return -EPERM;
 	*next = value > 64 ? old & ~BIT(bit) : old | BIT(bit);
 	return 0;

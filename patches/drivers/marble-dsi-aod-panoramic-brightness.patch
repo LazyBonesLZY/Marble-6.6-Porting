@@ -20,6 +20,14 @@ index df102bc..512f19b 100644
  		break;
  	case SDE_MODE_DPMS_OFF:
  		mutex_lock(&display->panel->panel_lock);
+@@ -8724,6 +8732,7 @@ int dsi_display_enable(struct dsi_display *display)
+ 		}
+ 
+ 		display->panel->panel_initialized = true;
++		display->panel->power_mode = SDE_MODE_DPMS_ON;
+ 		DSI_DEBUG("cont splash enabled, display enable not required\n");
+ 		dsi_display_panel_id_notification(display);
+ 
 diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
 index e8167ae..cf84769 100644
 --- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
@@ -82,6 +90,14 @@ index 7ab3d2e..2675a88 100644
  exit:
  	mutex_unlock(&panel->panel_lock);
  	return rc;
+@@ -4981,6 +4986,7 @@ int dsi_panel_enable(struct dsi_panel *panel)
+ 		}
+ 	}
+ 	panel->panel_initialized = true;
++	panel->power_mode = SDE_MODE_DPMS_ON;
+ 
+ error:
+ 	mutex_unlock(&panel->panel_lock);
 diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
 index eab5edc..3083960 100644
 --- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c

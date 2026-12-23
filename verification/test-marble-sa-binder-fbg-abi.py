@@ -96,8 +96,8 @@ def check_static_invariants() -> None:
 
     assert KGSL_PATCH.is_file()
     kp = KGSL_PATCH.read_text()
-    assert "adreno_is_gen7_4_0(adreno_dev) && err_details_0 == 0x10008e07" in kp
-    assert "adreno_is_gen7_4_0(adreno_dev) && err_details[0] == 0x10008e07" in kp
+    assert "(err_details_0 == 0x10008e06 || err_details_0 == 0x10008e07)" in kp
+    assert "(err_details[0] == 0x10008e06 || err_details[0] == 0x10008e07)" in kp
     assert "dev_warn_once(" in kp
     assert "marble-kgsl-a725-ahb-nowarn.patch" in SOURCES_SH.read_text()
     assert "DEFINE_PER_CPU(char[36], gen7_fault_block_str)" in kp
@@ -568,6 +568,8 @@ int main(void) {{
     assert(msa_update_im(0, 11, true, &next) == -EPERM);
     assert(msa_update_im(0, 16, true, &next) == -EPERM);
     assert(msa_update_im(0, 17, true, &next) == -EPERM);
+    assert(msa_update_im(0, 18, true, &next) == 0 && next == MSA_IM_RENDER_THREAD);
+    assert(msa_update_im(next, 82, true, &next) == 0 && next == 0);
     assert(msa_update_im(0, 6, true, &next) == 0 && next == MSA_AUDIO);
     assert(msa_update_im(0, 0, false, &next) == -EOPNOTSUPP);
     assert(msa_update_im(0, 19, false, &next) == -EOPNOTSUPP);
