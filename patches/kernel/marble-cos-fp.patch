@@ -29,7 +29,7 @@ diff --git a/drivers/input/fingerprint/goodix_tee/gf_spi.c b/drivers/input/finge
  		break;
 +#else
 +	case GF_IOC_INPUT_KEY_EVENT:
-+		/* Under-display optical FP HAL sends key events; no-op without nav keys. */
++		/* Side capacitive FP HAL sends GF_KEY_HOME; no-op while SUPPORT_NAV_EVENT is off. */
 +		pr_debug("%s ignoring GF_IOC_INPUT_KEY_EVENT\n", __func__);
 +		break;
  #endif
