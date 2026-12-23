@@ -44,11 +44,16 @@ fetch_pinned() {
        git -C "$cache_dir" cat-file -e "${rev}^{commit}" 2>/dev/null; then
         git clone -q --no-hardlinks --no-checkout "$cache_dir" "$dir"
     else
+        local fetched=0
         git init -q "$dir"
-        for delay in 2 8 16; do
-            git -C "$dir" fetch -q --depth=1 --no-tags "$url" "$rev" && break
-            sleep "$delay"
+        for delay in 2 8 0; do
+            if git -C "$dir" fetch -q --depth=1 --no-tags "$url" "$rev"; then
+                fetched=1
+                break
+            fi
+            (( delay > 0 )) && sleep "$delay"
         done
+        (( fetched )) || fail "cannot fetch $url $rev"
     fi
     git -C "$dir" checkout -q --detach "$rev"
     test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
