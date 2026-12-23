@@ -2415,10 +2415,11 @@ static ssize_t kmalloc_used_read(struct file *file,
 						slab_size >> 10);
 
 			if (len >= KMALLOC_USED_LEN - 1)
-				break;
+				goto out_buf;
 		}
 	}
 
+out_buf:
 	if (len > 0 && len < KMALLOC_USED_LEN - 1 && kbuf[len - 1] != '\n')
 		kbuf[len++] = '\n';
 
