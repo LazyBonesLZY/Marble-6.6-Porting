@@ -1,0 +1,56 @@
+From: Marble 6.6 Porting <marble66@local>
+Subject: [PATCH] msm: dsi: allow ALS event ioctls on /dev/mi_display/disp_feature and notify ON on cont-splash
+
+Stock Marble userspace (citsensorservice@2.0-impl.so, displayfeature.default.so,
+libmiBrightness.so, libMiDispDevManager.so, libfpsmonitor.so, mfp-daemon) opens
+/dev/mi_display/disp_feature (minor 1) rather than /dev/mi_display/light_events
+(minor 0) and calls MI_DISP_IOCTL_REGISTER_EVENT (LEGACY_ALS_REGISTER, 'D' 0x07)
+and MI_DISP_IOCTL_UNREGISTER_EVENT (LEGACY_ALS_DEREGISTER, 'D' 0x08).
+
+Previously, als_ioctl() routed every ioctl on minor 1 unconditionally into
+doze_ioctl(), which only handles MI_SET_DOZE ('D' 0x02) and MI_GET_DOZE
+('D' 0x03) and returned -ENOTTY for event registration. Because citsensorservice
+does not check the registration ioctl return value, its displayInfoManager and
+Displayinfo2SlpiNotifier threads blocked forever in poll() with zero
+subscriptions, preventing SLPI (tcs3701 under-display ALS) from receiving
+SDE_MODE_DPMS_OFF on screen-off and blinding als-algo to DBV/clone/power events.
+
+Scope the minor-1 doze_ioctl() dispatch to MI_SET_DOZE/MI_GET_DOZE so minor 1
+serves both doze brightness ioctls and legacy ALS event subscriptions, and emit
+DSI_DISPLAY_MI_POWER = SDE_MODE_DPMS_ON in the cont-splash early return path of
+dsi_display_enable() so newly subscribed clients see ON immediately after boot.
+
+---
+ .../msm/dsi/dsi_display.c                     | 2 ++
+ .../msm/dsi/dsi_display_legacy_als.c          | 3 ++-
+ 2 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+index 512f19b..d7a2c44 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+@@ -8735,6 +8735,8 @@ int dsi_display_enable(struct dsi_display *display)
+ 		display->panel->power_mode = SDE_MODE_DPMS_ON;
+ 		DSI_DEBUG("cont splash enabled, display enable not required\n");
+ 		dsi_display_panel_id_notification(display);
++		dsi_display_mi_notify(display, DSI_DISPLAY_MI_POWER,
++				      SDE_MODE_DPMS_ON);
+ 
+ 		return 0;
+ 	}
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display_legacy_als.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display_legacy_als.c
+index 1d44df5..e98a61c 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_legacy_als.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_legacy_als.c
+@@ -127,7 +127,8 @@ static long als_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	unsigned long flags;
+ 	long ret = 0;
+ 
+-	if (iminor(file_inode(file)) == 1)
++	if (iminor(file_inode(file)) == 1 &&
++	    (cmd == MI_SET_DOZE || cmd == MI_GET_DOZE))
+ 		return doze_ioctl(client, cmd, (void __user *)arg);
+ 	if (cmd != LEGACY_ALS_REGISTER && cmd != LEGACY_ALS_DEREGISTER)
+ 		return -ENOTTY;
+-- 
+2.43.0
