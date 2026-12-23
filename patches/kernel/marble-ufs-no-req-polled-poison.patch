@@ -1,0 +1,39 @@
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -7930,10 +7930,14 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
+ 	hba->req_abort_count++;
+ 
+ 	if (!is_mcq_enabled(hba) && !(reg & (1 << tag))) {
++		unsigned long completed_reqs;
++
+ 		/* only execute this code in single doorbell mode */
+ 		dev_err(hba->dev,
+ 		"%s: cmd was completed, but without a notifying intr, tag = %d",
+ 		__func__, tag);
+-		__ufshcd_transfer_req_compl(hba, 1UL << tag);
++		completed_reqs = ufshcd_clear_outstanding_reqs(hba, 1UL << tag);
++		if (completed_reqs)
++			__ufshcd_transfer_req_compl(hba, completed_reqs);
+ 		goto release;
+ 	}
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -6254,9 +6254,13 @@ static void ufs_qcom_hook_compl_command(void *param, struct ufs_hba *hba,
+ 							REG_UTP_TRANSFER_REQ_DOOR_BELL),
+ 						sz);
+ 
+-			if ((host->irq_affinity_support) && atomic_read(&host->hi_pri_en) && rq)
+-				rq->cmd_flags |= REQ_POLLED;
+-
++			/*
++			 * Do NOT set REQ_POLLED here: on Linux 6.6, ufshcd_clear_polled()
++			 * skips completing REQ_POLLED requests from IRQ context. If a
++			 * SCSI command is retried (e.g. UNIT ATTENTION after UFS reset)
++			 * or reused by scsi_eh_prep_cmnd(), a stale REQ_POLLED bit
++			 * blinds ufshcd_intr() forever until scsi_eh offlines the disk.
++			 */
+ 			return;
+ 		}
+ 
