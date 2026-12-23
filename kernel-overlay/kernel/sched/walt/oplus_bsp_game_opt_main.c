@@ -328,6 +328,22 @@ static const struct proc_ops game_ops = {
 	.proc_lseek = seq_lseek, .proc_release = single_release,
 };
 
+/* GEAS depends on game_opt, not vice versa. Its module reference pins
+ * the parent until geas_cleanup has removed and drained this child.
+ */
+struct proc_dir_entry *marble_game_create_geas(const struct proc_ops *ops)
+{
+	struct proc_dir_entry *entry;
+
+	if (!root)
+		return NULL;
+	entry = proc_create("geas_assist", 0660, root, ops);
+	if (entry)
+		proc_set_user(entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	return entry;
+}
+EXPORT_SYMBOL_GPL(marble_game_create_geas);
+
 static void game_remove_root(void)
 {
 	if (root) {

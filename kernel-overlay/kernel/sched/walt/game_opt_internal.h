@@ -5,6 +5,7 @@
 #include <linux/cred.h>
 #include <linux/proc_fs.h>
 
+struct proc_dir_entry *marble_game_create_geas(const struct proc_ops *ops);
 bool game_opt_privileged(void);
 pid_t game_opt_current_tgid(void);
 unsigned int game_opt_target_fps(void);

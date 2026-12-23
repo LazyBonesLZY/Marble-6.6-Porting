@@ -3,8 +3,10 @@
  * Marble Game Energy-Aware Scheduling (oplus_bsp_geas.ko).
  * Adapted dynamically to Marble SM7475 4+3+1 (0-3 Silver / 4-6 Gold / 7 Prime)
  * using real cpufreq_policy OPP tables, dev_pm_opp voltages, and Linux 6.6
- * Energy Model tables (em_perf_table under RCU). Zero SM8850 constants.
+ * Energy Model tables (em_perf_table under RCU). Only the wire ABI uses
+ * SM8850 array sizes, never its OPP, voltage or power data.
  */
+#include <linux/compat.h>
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/cred.h>
@@ -13,10 +15,13 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pid.h>
 #include <linux/pm_opp.h>
 #include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
+#include <linux/sched/task.h>
 #include <linux/sched/topology.h>
+#include <linux/sched/walt.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/sysctl.h>
@@ -25,6 +30,9 @@
 
 #define GEAS_CLUSTER_NR		3U
 #define GEAS_MAX_PIPELINE_TASKS	16U
+
+#include "../walt/game_opt_internal.h"
+#include "geas_assist.h"
 
 struct geas_cluster_state {
 	bool valid;
@@ -44,7 +52,7 @@ static unsigned int geas_cpu_enable = 1;
 static unsigned int geas_targetload[GEAS_CLUSTER_NR] = { 85, 80, 75 };
 static unsigned int geas_pipeline_pids[GEAS_MAX_PIPELINE_TASKS];
 static unsigned int geas_debug_mask;
-static u64 geas_frame_cnt;
+static u64 geas_frame_cnt, geas_recommendations, geas_fallbacks;
 static u64 geas_last_frame_ns;
 static struct geas_cluster_state geas_clusters[GEAS_CLUSTER_NR];
 static unsigned int geas_nr_clusters;
@@ -95,80 +103,261 @@ static void geas_probe_clusters_locked(void)
 		cpumask_copy(&c->cpus, pol->related_cpus);
 		c->cap_orig = arch_scale_cpu_capacity(c->first_cpu);
 		c->min_khz = pol->cpuinfo.min_freq;
-		c->max_khz = pol->max;
+		c->max_khz = READ_ONCE(pol->max);
 		pd = em_cpu_get(c->first_cpu);
 		c->nr_opps = pd ? (unsigned int)pd->nr_perf_states : 0;
 		cpufreq_cpu_put(pol);
 		geas_nr_clusters++;
 	}
-	WRITE_ONCE(geas_cpu_inited, geas_nr_clusters > 0 ? 1 : 0);
+	WRITE_ONCE(geas_cpu_inited, geas_nr_clusters == GEAS_CLUSTER_NR);
+}
+
+/* Called with geas_lock and the CPU hotplug read lock. Keep cluster indices
+ * stable even if the first CPU in a shared policy is offline.
+ */
+static bool geas_limits(unsigned int idx, struct geas_domain *d, u32 lo, u32 hi)
+{
+	struct geas_cluster_state *c = &geas_clusters[idx];
+	unsigned int cpu = cpumask_first_and(&c->cpus, cpu_active_mask);
+	struct cpufreq_policy *p;
+	unsigned long pressure, capacity;
+
+	if (!c->valid || cpu >= nr_cpu_ids)
+		return false;
+	p = cpufreq_cpu_get(cpu);
+	if (!p)
+		return false;
+	down_read(&p->rwsem);
+	d->min = max(p->min, lo);
+	d->max = min(p->max, hi ?: U32_MAX);
+	/* Catch a cooling request before the asynchronous policy update runs. */
+	d->max = min_t(u32, d->max, READ_ONCE(p->constraints.max_freq.target_value));
+	capacity = arch_scale_cpu_capacity(cpu);
+	pressure = min_t(unsigned long, capacity, arch_scale_thermal_pressure(cpu));
+	if (capacity && pressure) {
+		u32 limit = div_u64((u64)p->cpuinfo.max_freq * (capacity - pressure), capacity);
+
+		d->max = min(d->max, max(p->cpuinfo.min_freq, limit));
+	}
+	c->max_khz = p->max;
+	up_read(&p->rwsem);
+	cpufreq_cpu_put(p);
+	d->targetload = clamp_t(u32, READ_ONCE(geas_targetload[idx]), 20, 100);
+	return d->min <= d->max;
+}
+
+/* No EM pointer survives rcu_read_unlock(). */
+static bool geas_states(unsigned int idx, struct geas_domain *d)
+{
+	struct em_perf_domain *pd = em_cpu_get(geas_clusters[idx].first_cpu);
+	struct em_perf_table *tbl;
+	int first, last;
+
+	if (!pd || !cpumask_equal(em_span_cpus(pd), &geas_clusters[idx].cpus))
+		return false;
+	tbl = rcu_dereference(pd->em_table);
+	first = READ_ONCE(pd->min_ps);
+	last = READ_ONCE(pd->max_ps);
+	if (!tbl || first < 0 || last < first || last >= pd->nr_perf_states)
+		return false;
+	d->states = &tbl->state[first];
+	d->nr = last - first + 1;
+	return true;
 }
 
 unsigned int oplus_geas_get_target_freq(int cluster, unsigned long util);
 
 unsigned int oplus_geas_get_target_freq(int cluster, unsigned long util)
 {
-	struct geas_cluster_state *c;
-	struct cpufreq_policy *pol;
-	struct em_perf_domain *pd;
-	struct em_perf_table *tbl;
-	unsigned long cap_orig, therm, avail_cap, req_util, power = 0;
-	unsigned int target_khz = 0, tload, i;
+	struct geas_domain domain;
+	const struct em_perf_state *ps = NULL;
+	unsigned int target = 0;
 
-	if (!READ_ONCE(geas_cpu_enable) || cluster < 0 ||
-	    (unsigned int)cluster >= GEAS_CLUSTER_NR)
+	if (!READ_ONCE(geas_cpu_enable) || cluster < 0 || cluster >= GEAS_CLUSTER_NR ||
+	    util > SCHED_CAPACITY_SCALE)
 		return 0;
-
+	cpus_read_lock();
 	mutex_lock(&geas_lock);
-	if (!geas_nr_clusters)
+	if (geas_nr_clusters != GEAS_CLUSTER_NR)
 		geas_probe_clusters_locked();
-	if ((unsigned int)cluster >= geas_nr_clusters || !geas_clusters[cluster].valid) {
-		mutex_unlock(&geas_lock);
-		return 0;
-	}
-	c = &geas_clusters[cluster];
-	pol = cpufreq_cpu_get(c->first_cpu);
-	if (!pol) {
-		mutex_unlock(&geas_lock);
-		return 0;
-	}
-	cap_orig = c->cap_orig ?: SCHED_CAPACITY_SCALE;
-	therm = arch_scale_thermal_pressure(c->first_cpu);
-	avail_cap = therm < cap_orig ? cap_orig - therm : 0;
-	tload = clamp_t(unsigned int, READ_ONCE(geas_targetload[cluster]), 20U, 100U);
-	req_util = div_u64(util * 100ULL, tload);
-	req_util = min(req_util, avail_cap);
-
-	pd = em_cpu_get(c->first_cpu);
-	if (pd) {
+	if (geas_nr_clusters == GEAS_CLUSTER_NR && geas_limits(cluster, &domain, 0, 0)) {
 		rcu_read_lock();
-		tbl = rcu_dereference(pd->em_table);
-		if (tbl) {
-			for (i = 0; i < (unsigned int)pd->nr_perf_states; i++) {
-				target_khz = (unsigned int)tbl->state[i].frequency;
-				power = tbl->state[i].power;
-				if (tbl->state[i].performance >= req_util)
-					break;
-			}
-		}
+		if (geas_states(cluster, &domain))
+			ps = geas_pick_state(&domain, util);
+		if (ps)
+			target = ps->frequency;
+		geas_clusters[cluster].last_dyn_power_uw = ps ? ps->power : 0;
 		rcu_read_unlock();
 	}
-	if (!target_khz)
-		target_khz = (unsigned int)div_u64((u64)pol->cpuinfo.max_freq * req_util,
-						   cap_orig);
-	/* Always clamp to policy->max and thermal headroom. */
-	target_khz = clamp_t(unsigned int, target_khz, pol->cpuinfo.min_freq, pol->max);
-	c->max_khz = pol->max;
-	c->last_target_khz = target_khz;
-	c->last_dyn_power_uw = power;
-	if (READ_ONCE(geas_debug_mask) & BIT(cluster))
-		pr_info_ratelimited("geas: c%d util=%lu req=%lu target=%u max=%u power=%lu\n",
-				    cluster, util, req_util, target_khz, pol->max, power);
-	cpufreq_cpu_put(pol);
+	geas_clusters[cluster].last_target_khz = target;
 	mutex_unlock(&geas_lock);
-	return target_khz;
+	cpus_read_unlock();
+	return target;
 }
 EXPORT_SYMBOL_GPL(oplus_geas_get_target_freq);
+
+#if IS_REACHABLE(CONFIG_OPLUS_FEATURE_SCHED_ASSIST)
+static struct proc_dir_entry *geas_assist_entry;
+static struct geas_pipeline geas_pipe;
+
+static void geas_drop_pipeline(struct geas_pipeline *pipe)
+{
+	unsigned int i;
+
+	for (i = 0; i < GEAS_TASKS; i++)
+		put_pid(pipe->pid[i]);
+	memset(pipe, 0, sizeof(*pipe));
+}
+
+static int geas_set_base(const struct geas_base __user *base)
+{
+	struct geas_pipeline next = {};
+	s32 tid[GEAS_TASKS];
+	unsigned int i, j;
+
+	if (get_user(next.threads, &base->threads) || get_user(next.mask, &base->map_mask) ||
+	    copy_from_user(tid, base->tid, sizeof(tid)) ||
+	    copy_from_user(&next.maps, &base->maps, sizeof(next.maps)))
+		return -EFAULT;
+	if (!next.threads || next.threads > GEAS_TASKS || next.maps.count > GEAS_MAPS)
+		return -EINVAL;
+	if (!next.maps.count)
+		next.maps = geas_default_maps[next.threads - 1];
+	next.mask = next.mask ?: 0x3;
+	if (!(next.mask & (BIT(next.maps.count) - 1)))
+		return -EINVAL;
+	for (i = 0; i < next.threads; i++) {
+		if (tid[i] <= 0)
+			return -EINVAL;
+		for (j = 0; j < i; j++)
+			if (tid[i] == tid[j])
+				return -EINVAL;
+	}
+	for (i = 0; i < next.threads; i++) {
+		next.pid[i] = find_get_pid(tid[i]);
+		if (!next.pid[i]) {
+			geas_drop_pipeline(&next);
+			return -ESRCH;
+		}
+	}
+	mutex_lock(&geas_lock);
+	geas_drop_pipeline(&geas_pipe);
+	geas_pipe = next;
+	mutex_unlock(&geas_lock);
+	return 0;
+}
+
+static bool geas_recommend(struct geas_load *load)
+{
+	struct geas_domain domains[GEAS_CLUSTER_NR];
+	cpumask_t halted = walt_get_halted_cpus();
+	u8 allowed[GEAS_TASKS] = {}, online = 0;
+	unsigned int i, cpu;
+	bool ok;
+
+	if (!READ_ONCE(geas_cpu_enable) || !geas_pipe.threads)
+		return false;
+	if (geas_nr_clusters != GEAS_CLUSTER_NR)
+		geas_probe_clusters_locked();
+	if (geas_nr_clusters != GEAS_CLUSTER_NR || num_possible_cpus() != GEAS_CPUS)
+		return false;
+	for (cpu = 0; cpu < GEAS_CPUS; cpu++) {
+		if (!cpumask_test_cpu(cpu, &geas_clusters[geas_cluster(cpu)].cpus))
+			return false;
+		if (cpu_active(cpu) && !cpumask_test_cpu(cpu, &halted))
+			online |= BIT(cpu);
+	}
+	for (i = 0; i < geas_pipe.threads; i++) {
+		struct task_struct *p = get_pid_task(geas_pipe.pid[i], PIDTYPE_PID);
+
+		if (!p)
+			return false;
+		if (!(READ_ONCE(p->flags) & (PF_KTHREAD | PF_EXITING))) {
+			bool compat = is_compat_thread(task_thread_info(p));
+
+			for (cpu = 0; cpu < GEAS_CPUS; cpu++) {
+				if (!cpumask_test_cpu(cpu, &p->cpus_mask))
+					continue;
+				if (!compat || cpumask_test_cpu(cpu, system_32bit_el0_cpumask()))
+					allowed[i] |= BIT(cpu);
+			}
+		}
+		put_task_struct(p);
+		if (!(allowed[i] & online))
+			return false;
+	}
+	for (i = 0; i < GEAS_CLUSTER_NR; i++)
+		if (!geas_limits(i, &domains[i], load->soft_min[i], load->soft_max[i]))
+			return false;
+	rcu_read_lock();
+	for (i = 0; i < GEAS_CLUSTER_NR; i++)
+		if (!geas_states(i, &domains[i]))
+			break;
+	ok = i == GEAS_CLUSTER_NR && geas_choose(&geas_pipe, load, domains, allowed, online);
+	if (ok) {
+		for (i = 0; i < GEAS_CLUSTER_NR; i++) {
+			const struct geas_domain *d = &domains[i];
+			int j;
+
+			geas_clusters[i].last_target_khz = load->out.khz[i];
+			for (j = 0; j < d->nr; j++)
+				if (d->states[j].frequency == load->out.khz[i]) {
+					geas_clusters[i].last_dyn_power_uw = d->states[j].power;
+					break;
+				}
+		}
+		geas_frame_cnt++;
+		geas_last_frame_ns = ktime_get_ns();
+	}
+	rcu_read_unlock();
+	return ok;
+}
+
+static long geas_assist_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct geas_msg __user *msg = (void __user *)arg;
+	struct geas_load load;
+	bool ok;
+
+	if (!geas_privileged())
+		return -EPERM;
+	if (cmd != GEAS_SET_BASE && cmd != GEAS_UPDATE_LOAD)
+		return -ENOTTY;
+	if (!access_ok(msg, sizeof(*msg)))
+		return -EFAULT;
+	if (cmd == GEAS_SET_BASE)
+		return geas_set_base(&msg->base);
+	if (copy_from_user(&load, &msg->load, offsetof(struct geas_load, out)))
+		return -EFAULT;
+	cpus_read_lock();
+	mutex_lock(&geas_lock);
+	ok = geas_recommend(&load);
+	if (ok)
+		geas_recommendations++;
+	else
+		geas_fallbacks++;
+	mutex_unlock(&geas_lock);
+	cpus_read_unlock();
+	/* Donor: zero requests userspace fallback, one supplies a fresh result. */
+	if (!ok)
+		return 0;
+	return copy_to_user(&msg->load.out, &load.out, sizeof(load.out)) ? -EFAULT : 1;
+}
+
+#ifdef CONFIG_COMPAT
+static long geas_assist_compat(struct file *f, unsigned int cmd, unsigned long arg)
+{
+	return geas_assist_ioctl(f, cmd, (unsigned long)compat_ptr(arg));
+}
+#endif
+
+static const struct proc_ops geas_assist_ops = {
+	.proc_ioctl = geas_assist_ioctl,
+#ifdef CONFIG_COMPAT
+	.proc_compat_ioctl = geas_assist_compat,
+#endif
+};
+#endif
 
 static int geas_show(struct seq_file *m, void *unused)
 {
@@ -177,8 +366,9 @@ static int geas_show(struct seq_file *m, void *unused)
 
 	if (!geas_privileged())
 		return -EPERM;
+	cpus_read_lock();
 	mutex_lock(&geas_lock);
-	if (!geas_nr_clusters)
+	if (geas_nr_clusters != GEAS_CLUSTER_NR)
 		geas_probe_clusters_locked();
 	switch (node) {
 	case GEAS_FRAME_ARRIVE:
@@ -188,6 +378,7 @@ static int geas_show(struct seq_file *m, void *unused)
 		seq_printf(m, "inited=%d enable=%u clusters=%u frames=%llu debug=0x%x\n",
 			   geas_cpu_inited, geas_cpu_enable, geas_nr_clusters,
 			   geas_frame_cnt, geas_debug_mask);
+		seq_printf(m, "assist=%llu fallback=%llu\n", geas_recommendations, geas_fallbacks);
 		for (i = 0; i < geas_nr_clusters; i++) {
 			const struct geas_cluster_state *c = &geas_clusters[i];
 
@@ -200,13 +391,15 @@ static int geas_show(struct seq_file *m, void *unused)
 	case GEAS_OPP_TABLE:
 		for (i = 0; i < geas_nr_clusters; i++) {
 			const struct geas_cluster_state *c = &geas_clusters[i];
-			struct cpufreq_policy *pol = cpufreq_cpu_get(c->first_cpu);
+			unsigned int cpu = cpumask_first_and(&c->cpus, cpu_active_mask);
+			struct cpufreq_policy *pol = cpu < nr_cpu_ids ? cpufreq_cpu_get(cpu) : NULL;
 			struct device *cpu_dev = get_cpu_device(c->first_cpu);
 			const struct cpufreq_frequency_table *pos;
 
 			if (!pol)
 				continue;
 			seq_printf(m, "cluster=%u cpus=%*pbl\n", i, cpumask_pr_args(&c->cpus));
+			down_read(&pol->rwsem);
 			if (pol->freq_table) {
 				cpufreq_for_each_valid_entry(pos, pol->freq_table) {
 					unsigned long mv = 0;
@@ -224,6 +417,7 @@ static int geas_show(struct seq_file *m, void *unused)
 					seq_printf(m, "  khz=%u mv=%lu\n", pos->frequency, mv);
 				}
 			}
+			up_read(&pol->rwsem);
 			cpufreq_cpu_put(pol);
 		}
 		break;
@@ -264,6 +458,7 @@ static int geas_show(struct seq_file *m, void *unused)
 		break;
 	}
 	mutex_unlock(&geas_lock);
+	cpus_read_unlock();
 	return 0;
 }
 
@@ -358,6 +553,11 @@ static void geas_cleanup(void)
 {
 	int i;
 
+#if IS_REACHABLE(CONFIG_OPLUS_FEATURE_SCHED_ASSIST)
+	proc_remove(geas_assist_entry);
+	geas_assist_entry = NULL;
+	geas_drop_pipeline(&geas_pipe);
+#endif
 	if (geas_sysctl_hdr) {
 		unregister_sysctl_table(geas_sysctl_hdr);
 		geas_sysctl_hdr = NULL;
@@ -380,9 +580,11 @@ static int __init geas_init(void)
 	};
 	unsigned long i;
 
+	cpus_read_lock();
 	mutex_lock(&geas_lock);
 	geas_probe_clusters_locked();
 	mutex_unlock(&geas_lock);
+	cpus_read_unlock();
 
 	geas_dir = proc_mkdir("geas", NULL);
 	if (!geas_dir)
@@ -398,6 +600,11 @@ static int __init geas_init(void)
 	geas_sysctl_hdr = register_sysctl("geas/cpu", geas_sysctl_table);
 	if (!geas_sysctl_hdr)
 		goto fail;
+#if IS_REACHABLE(CONFIG_OPLUS_FEATURE_SCHED_ASSIST)
+	geas_assist_entry = marble_game_create_geas(&geas_assist_ops);
+	if (!geas_assist_entry)
+		goto fail;
+#endif
 	return 0;
 fail:
 	geas_cleanup();

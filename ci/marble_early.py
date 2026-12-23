@@ -216,6 +216,7 @@ def create_early_archive(workspace, output, paths, verified, release, system_map
         ("sched-walt.ko", "oplus_bsp_freqqos.ko"),
         ("sched-walt.ko", "oplus_bsp_schedinfo.ko"),
         ("sched-walt.ko", "oplus_bsp_geas.ko"),
+        ("oplus_bsp_game_opt.ko", "oplus_bsp_geas.ko"),
         ("sched-walt.ko", "oplus_bsp_midas.ko"),
         ("smem.ko", "marble_ddr_devinfo.ko"),
         ("smem.ko", "oplus_bsp_power_monitor.ko"),
