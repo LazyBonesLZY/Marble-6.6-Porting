@@ -1,0 +1,271 @@
+diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/platform/cnss2/main.c
+index 6053839..f51b536 100644
+--- a/qcom/opensource/wlan/platform/cnss2/main.c
++++ b/qcom/opensource/wlan/platform/cnss2/main.c
+@@ -3624,11 +3624,36 @@ void cnss_recovery_handler(struct cnss_plat_data *plat_priv)
+ 		return;
+ 	}
+ 
+-	msleep(POWER_RESET_MIN_DELAY_MS);
++	{
++		int attempt;
++
++		ret = -EIO;
++		for (attempt = 0; attempt < 3; attempt++) {
++			if (test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state) ||
++			    !test_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state) ||
++			    !test_bit(CNSS_DRIVER_REGISTERED, &plat_priv->driver_state)) {
++				cnss_pr_dbg("Aborting recovery powerup (state=0x%lx)\n",
++					    plat_priv->driver_state);
++				ret = -EINVAL;
++				break;
++			}
+ 
+-	ret = cnss_bus_dev_powerup(plat_priv);
++			msleep(POWER_RESET_MIN_DELAY_MS * (attempt + 1));
++
++			ret = cnss_bus_dev_powerup(plat_priv);
++			if (!ret) {
++				plat_priv->power_up_error = 0;
++				break;
++			}
++
++			cnss_pr_err("Recovery powerup failed (attempt %d/3), err = %d\n",
++				    attempt + 1, ret);
++		}
++	}
+ 	if (ret) {
++		plat_priv->power_up_error = ret;
+ 		__pm_relax(plat_priv->recovery_ws);
++		clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
+ 		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
+ 	}
+ 
+@@ -3874,6 +3899,17 @@ out:
+ int cnss_self_recovery(struct device *dev,
+ 		       enum cnss_recovery_reason reason)
+ {
++	struct cnss_plat_data *plat_priv = cnss_bus_dev_to_plat_priv(dev);
++
++	if (!plat_priv)
++		return -ENODEV;
++
++	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state) &&
++	    reason != CNSS_REASON_LINK_DOWN) {
++		cnss_pr_dbg("Recovery already in progress, ignore self recovery\n");
++		return -EBUSY;
++	}
++
+ 	cnss_schedule_recovery(dev, reason);
+ 	return 0;
+ }
+@@ -3886,6 +3922,11 @@ void cnss_schedule_recovery(struct device *dev,
+ 	struct cnss_recovery_data *data;
+ 	int gfp = GFP_KERNEL;
+ 
++	if (!plat_priv) {
++		cnss_pr_err("plat_priv is NULL, ignore schedule recovery\n");
++		return;
++	}
++
+ 	if (!test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state))
+ 		cnss_bus_update_status(plat_priv, CNSS_FW_DOWN);
+ 
+@@ -8202,6 +8243,101 @@ static void cnss_shutdown(struct platform_device *plat_dev)
+ }
+ #endif
+ 
++static unsigned int cnss_pci_reset_val;
++
++static int cnss_pci_reset_set(const char *val, const struct kernel_param *kp)
++{
++	struct cnss_plat_data *plat_priv;
++	struct cnss_recovery_data *data;
++	unsigned int mode = 0;
++	int ret;
++
++	ret = kstrtouint(val, 0, &mode);
++	if (ret)
++		return ret;
++
++	cnss_pci_reset_val = mode;
++	if (!mode)
++		return 0;
++
++	plat_priv = cnss_get_first_plat_priv();
++	if (!plat_priv)
++		return -ENODEV;
++
++	if (test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state) ||
++	    test_bit(CNSS_IN_PANIC, &plat_priv->driver_state) ||
++	    test_bit(CNSS_DRIVER_UNLOADING, &plat_priv->driver_state) ||
++	    test_bit(CNSS_DRIVER_IDLE_SHUTDOWN, &plat_priv->driver_state) ||
++	    test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
++		cnss_pr_dbg("Skip pci_reset=%u in driver_state=0x%lx\n",
++			    mode, plat_priv->driver_state);
++		return -EBUSY;
++	}
++
++	if (!test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state))
++		cnss_bus_update_status(plat_priv, CNSS_FW_DOWN);
++
++	data = kzalloc(sizeof(*data), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	cnss_pr_info("Triggering CNSS recovery via pci_reset=%u\n", mode);
++	data->reason = CNSS_REASON_DEFAULT;
++	ret = cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_RECOVERY,
++				     0, data);
++	if (ret)
++		kfree(data);
++
++	return ret;
++}
++
++static const struct kernel_param_ops cnss_pci_reset_ops = {
++	.set = cnss_pci_reset_set,
++	.get = param_get_uint,
++};
++module_param_cb(pci_reset, &cnss_pci_reset_ops, &cnss_pci_reset_val, 0644);
++MODULE_PARM_DESC(pci_reset, "Trigger CNSS PCIe cold recovery (non-zero)");
++
++static ssize_t device_id_show(struct device_driver *drv, char *buf)
++{
++	struct cnss_plat_data *plat_priv = cnss_get_first_plat_priv();
++
++	if (!plat_priv || !plat_priv->device_id)
++		return sysfs_emit(buf, "0x0\n");
++
++	return sysfs_emit(buf, "0x%lx\n", plat_priv->device_id);
++}
++static DRIVER_ATTR_RO(device_id);
++
++static ssize_t firmware_ready_show(struct device_driver *drv, char *buf)
++{
++	struct cnss_plat_data *plat_priv = cnss_get_first_plat_priv();
++
++	if (!plat_priv)
++		return sysfs_emit(buf, "platenv_fail\n");
++
++	if (!test_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state))
++		return sysfs_emit(buf, "driver_bad pcie_enumerate_fail\n");
++
++	if (cnss_bus_is_device_down(plat_priv) > 0)
++		return sysfs_emit(buf, "driver_bad pcie_link_down\n");
++
++	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state) ||
++	    test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state) ||
++	    plat_priv->power_up_error)
++		return sysfs_emit(buf, "driver_bad\n");
++
++	return sysfs_emit(buf, "driver_good\n");
++}
++static DRIVER_ATTR_RO(firmware_ready);
++
++static struct attribute *cnss_drv_attrs[] = {
++	&driver_attr_device_id.attr,
++	&driver_attr_firmware_ready.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(cnss_drv);
++
+ static struct platform_driver cnss_platform_driver = {
+ 	.probe  = cnss_probe,
+ 	.remove = cnss_remove,
+@@ -8209,6 +8345,7 @@ static struct platform_driver cnss_platform_driver = {
+ 	.driver = {
+ 		.name = "cnss2",
+ 		.of_match_table = cnss_of_match_table,
++		.groups = cnss_drv_groups,
+ #ifdef CONFIG_CNSS_ASYNC
+ 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ #endif
+diff --git a/qcom/opensource/wlan/platform/cnss2/pci.c b/qcom/opensource/wlan/platform/cnss2/pci.c
+index 868b689..7750c57 100644
+--- a/qcom/opensource/wlan/platform/cnss2/pci.c
++++ b/qcom/opensource/wlan/platform/cnss2/pci.c
+@@ -4964,6 +4964,9 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
+ 	if (ret) {
+ 		cnss_pr_err("Failed to enable PCI device, err = %d\n",
+ 			    ret);
++		if (pci_priv->plat_priv &&
++		    !test_bit(CNSS_IN_PANIC, &pci_priv->plat_priv->driver_state))
++			cnss_pci_link_down(&pci_dev->dev);
+ 		goto out;
+ 	}
+ 
+@@ -4973,8 +4976,13 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
+ 	pci_set_master(pci_dev);
+ 
+ skip_enable_pci:
+-	if (cnss_pci_set_mhi_state(pci_priv, CNSS_MHI_RESUME))
++	if (cnss_pci_set_mhi_state(pci_priv, CNSS_MHI_RESUME)) {
++		cnss_fatal_err("Failed to resume MHI from suspend\n");
++		if (pci_priv->plat_priv &&
++		    !test_bit(CNSS_IN_PANIC, &pci_priv->plat_priv->driver_state))
++			cnss_pci_link_down(&pci_dev->dev);
+ 		ret = -EAGAIN;
++	}
+ out:
+ 	return ret;
+ }
+@@ -5083,7 +5091,7 @@ static int cnss_pci_resume(struct device *dev)
+ 	int ret = 0;
+ 	struct pci_dev *pci_dev = to_pci_dev(dev);
+ 	struct cnss_pci_data *pci_priv = cnss_get_pci_priv(pci_dev);
+-	struct cnss_plat_data *plat_priv;
++	struct cnss_plat_data *plat_priv = NULL;
+ 
+ 	if (!pci_priv)
+ 		goto out;
+@@ -5114,10 +5122,11 @@ static int cnss_pci_resume(struct device *dev)
+ 
+ 	ret = cnss_pci_resume_driver(pci_priv);
+ 
+-	pci_priv->drv_connected_last = 0;
+-	clear_bit(CNSS_IN_SUSPEND_RESUME, &plat_priv->driver_state);
+-
+ out:
++	if (plat_priv) {
++		pci_priv->drv_connected_last = 0;
++		clear_bit(CNSS_IN_SUSPEND_RESUME, &plat_priv->driver_state);
++	}
+ 	return ret;
+ }
+ 
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+index 5ca1e0b..f7dd542 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+@@ -17881,11 +17881,30 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
+ 	hdd_info("is_driver_loaded %d is_driver_recovering %d",
+ 		 cds_is_driver_loaded(), cds_is_driver_recovering());
+ 
++	if (turning_on && cds_is_driver_in_bad_state()) {
++		hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
++		if (hdd_ctx && hdd_ctx->parent_dev) {
++			pr_err("WLAN driver in bad state on ON, triggering PLD recovery\n");
++			hdd_init_start_completion();
++			pld_device_self_recovery(hdd_ctx->parent_dev,
++						 PLD_REASON_DEFAULT);
++		}
++	}
++
+ 	if (!cds_is_driver_loaded() || cds_is_driver_recovering()) {
+ 		rc = wait_for_completion_timeout(&wlan_start_comp,
+ 				msecs_to_jiffies(HDD_WLAN_START_WAIT_TIME));
+ 		if (!rc) {
+ 			pr_err("Timed-out!!");
++			if (turning_on && cds_is_driver_recovering()) {
++				hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
++				if (hdd_ctx && hdd_ctx->parent_dev) {
++					pr_err("Stuck in recovery on ON, retrying PLD recovery\n");
++					pld_device_self_recovery(
++						hdd_ctx->parent_dev,
++						PLD_REASON_DEFAULT);
++				}
++			}
+ 			ret = -EINVAL;
+ 			return ret;
+ 		}
