@@ -1,0 +1,16 @@
+diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/platform/cnss2/main.c
+--- a/qcom/opensource/wlan/platform/cnss2/main.c
++++ b/qcom/opensource/wlan/platform/cnss2/main.c
+@@ -4063,9 +4063,9 @@ void cnss_schedule_recovery(struct device *dev,
+ 		return;
+ 
+ 	data->reason = reason;
+-	cnss_driver_event_post(plat_priv,
+-			       CNSS_DRIVER_EVENT_RECOVERY,
+-			       0, data);
++	if (cnss_driver_event_post(plat_priv, CNSS_DRIVER_EVENT_RECOVERY,
++				   0, data))
++		kfree(data);
+ }
+ EXPORT_SYMBOL(cnss_schedule_recovery);
+ 
