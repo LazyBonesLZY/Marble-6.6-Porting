@@ -194,6 +194,7 @@ def verify_contracts_and_static() -> None:
         '    git -C modules apply "$repo/patches/drivers/marble-upstream-qpr2-driver-bugfixes.patch"\n'
         '    git -C modules apply "$repo/patches/drivers/marble-goodix-gesture-reset-irq-clear.patch"\n'
         '    git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/marble-wlan-recovery-enqueue.patch"\n'
+        '    git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/marble-wlan-rx-flush.patch"\n'
         "fi\n",
         'git -C src apply "$repo/patches/kernel/marble-optfix29-fr-intree.patch"\n'
         'git -C src apply "$repo/patches/kernel/marble-optfix29-3-intree.patch"\n'

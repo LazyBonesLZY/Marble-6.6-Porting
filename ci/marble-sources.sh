@@ -168,6 +168,7 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/marble-upstream-qpr2-driver-bugfixes.patch"
     git -C modules apply "$repo/patches/drivers/marble-goodix-gesture-reset-irq-clear.patch"
     git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/marble-wlan-recovery-enqueue.patch"
+    git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/marble-wlan-rx-flush.patch"
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"
