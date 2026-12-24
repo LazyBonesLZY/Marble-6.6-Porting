@@ -1,0 +1,559 @@
+From: Marble 6.6 Porting <marble66@local>
+Subject: [PATCH] display-drivers: enable 30 Hz HFP AOD and video-trim control on M16T 36_02_0a
+
+Stock Marble libsdmcore.so (HWDeviceDRM::changeFpsinPoweMode) hardcodes mode
+index 3 (30 Hz) on ro.vendor.hw.name=marble when entering DOZE. In the pinned
+signed DTBO, CSOT 36_0d_0b defines qcom,dsi-supported-dfps-list = <60 120 90 30>
+(4 modes, index 3 = 30 Hz), whereas Tianma 36_02_0a only defines <60 120 90>
+(3 modes, indices 0..2). On OFF -> DOZE (used by ColorOS AOD), SDM wrote
+current_mode_index_ = 3 out of bounds and immediately passed garbage heap
+memory from modes_[3] to CRTC_SET_MODE in HWDeviceDRM::Doze(), causing the
+atomic commit to fail with -EINVAL and leaving AOD blank on 36_02_0a.
+
+Align 36_02_0a with stock OS3 / upstream 16ae421ae8 + 2619fe8282 while
+keeping the pinned signed DTBO and full-color continuous ColorOS AOD intact:
+- Append 30 Hz to dfps_list in dsi_panel_parse_dfps_caps() for M16T panels
+  when omitted by DT, exposing mode index 3 (30 Hz HFP) on 36_02_0a.
+- Default mi->dfps_hfp_fps to 30 on M16T panels and support mixed VFP/HFP
+  seamless DFPS validation in dsi_display.c (upstream 16ae421ae8).
+- Strip DSI_MODE_FLAG_VRR alongside DSI_MODE_FLAG_DMS when
+  crtc_state->active_changed is set so DOZE <-> OFF transitions at 30 Hz
+  perform a full modeset instead of failing with -EINVAL (upstream 2619fe8282).
+- Populate 36_02_0a stock HS video-trim disable (0xEA=0x11) / enable
+  (0xEA=0x91) command sets when omitted by the pinned DTBO, disable trim
+  pre-kickoff on 30 Hz VRR and on direct OFF -> DOZE at 30 Hz, and re-enable
+  trim post-kickoff after returning to 60/90/120 Hz DPMS_ON without entering
+  8-color 0x39 idle mode.
+- Check dsi_panel_mi_fps_gamma_post_kickoff() under panel_lock and keep
+  30 Hz video-trim disable pre-kickoff while deferring 60/90/120 Hz 0x2F
+  gamma post-kickoff.
+
+---
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_defs.h b/qcom/opensource/display-drivers/msm/dsi/dsi_defs.h
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_defs.h
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_defs.h
+@@ -318,6 +318,8 @@
+ 	DSI_CMD_SET_MI_FPS_60_GAMMA,
+ 	DSI_CMD_SET_MI_FPS_90_GAMMA,
+ 	DSI_CMD_SET_MI_FPS_120_GAMMA,
++	DSI_CMD_SET_MI_AOD_ENABLE_VIDEO_TRIM,
++	DSI_CMD_SET_MI_AOD_DISABLE_VIDEO_TRIM,
+ 	DSI_CMD_SET_MAX
+ };
+ 
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+@@ -4421,6 +4421,7 @@
+ 		const enum dsi_dfps_type dfps_type)
+ {
+ 	struct dsi_display_mode *cur;
++	bool mixed_hfp;
+ 
+ 	if (!display || !tgt || !display->panel) {
+ 		DSI_ERR("Invalid params\n");
+@@ -4428,6 +4429,10 @@
+ 	}
+ 
+ 	cur = display->panel->cur_mode;
++	mixed_hfp = dsi_panel_mi_is_dfps_hfp(display->panel,
++			cur->timing.refresh_rate) ||
++		    dsi_panel_mi_is_dfps_hfp(display->panel,
++			tgt->timing.refresh_rate);
+ 
+ 	if (cur->timing.h_active != tgt->timing.h_active) {
+ 		DSI_DEBUG("timing.h_active differs %d %d\n",
+@@ -4453,7 +4458,7 @@
+ 		DSI_DEBUG("timing.h_front_porch differs %d %d\n",
+ 				cur->timing.h_front_porch,
+ 				tgt->timing.h_front_porch);
+-		if (dfps_type != DSI_DFPS_IMMEDIATE_HFP)
++		if (dfps_type != DSI_DFPS_IMMEDIATE_HFP && !mixed_hfp)
+ 			return false;
+ 	}
+ 
+@@ -4491,7 +4496,7 @@
+ 		DSI_DEBUG("timing.v_front_porch differs %d %d\n",
+ 				cur->timing.v_front_porch,
+ 				tgt->timing.v_front_porch);
+-		if (dfps_type != DSI_DFPS_IMMEDIATE_VFP)
++		if (dfps_type != DSI_DFPS_IMMEDIATE_VFP && !mixed_hfp)
+ 			return false;
+ 	}
+ 
+@@ -5035,7 +5040,7 @@
+ 	struct dsi_display_mode per_ctrl_mode;
+ 	struct dsi_mode_info *timing;
+ 	struct dsi_ctrl *m_ctrl;
+-	bool from_mode_table = curr_refresh_rate != 0;
++	enum dsi_dfps_type dfps_type;
+ 
+ 	int rc = 0;
+ 
+@@ -5051,12 +5056,16 @@
+ 		return -EINVAL;
+ 	}
+ 
++	dfps_type = dsi_panel_mi_is_dfps_hfp(display->panel,
++			adj_mode->timing.refresh_rate) ?
++			DSI_DFPS_IMMEDIATE_HFP : dfps_caps.type;
++
+ 	per_ctrl_mode = *adj_mode;
+ 	adjust_timing_by_ctrl_count(display, &per_ctrl_mode);
+ 
+ 	if (!curr_refresh_rate) {
+ 		if (!dsi_display_is_seamless_dfps_possible(display,
+-				&per_ctrl_mode, dfps_caps.type)) {
++				&per_ctrl_mode, dfps_type)) {
+ 			DSI_ERR("seamless dynamic fps not supported for mode\n");
+ 			return -EINVAL;
+ 		}
+@@ -5071,13 +5080,7 @@
+ 	/* TODO: Remove this direct reference to the dsi_ctrl */
+ 	timing = &per_ctrl_mode.timing;
+ 
+-	/* M16T keeps the vertical scan at its base timing in 30 Hz AOD. */
+-	if (from_mode_table && timing->refresh_rate == 30 &&
+-	    dfps_caps.type == DSI_DFPS_IMMEDIATE_VFP &&
+-	    dsi_panel_mi_is_m16t(display->panel))
+-		dfps_caps.type = DSI_DFPS_IMMEDIATE_HFP;
+-
+-	switch (dfps_caps.type) {
++	switch (dfps_type) {
+ 	case DSI_DFPS_IMMEDIATE_VFP:
+ 		rc = dsi_display_dfps_calc_front_porch(
+ 				curr_refresh_rate,
+@@ -8616,6 +8619,8 @@
+ 	if (display->misr_enable)
+ 		_dsi_display_setup_misr(display);
+ 
++	dsi_panel_mi_pre_aod_in_video(display->panel);
++
+ 	/* dynamic DSI clock setting */
+ 	if (atomic_read(&display->clkrate_change_pending) && force_update_dsi_clocks) {
+ 		mutex_lock(&display->display_lock);
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_drm.c b/qcom/opensource/display-drivers/msm/dsi/dsi_drm.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_drm.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_drm.c
+@@ -433,12 +433,13 @@
+ 	}
+ 
+ 	/*
+-	 * DMS Flag if set during active changed condition cannot be
+-	 * treated as seamless. Hence, removing DMS flag in such cases.
++	 * DMS/VRR flags if set during active changed condition cannot be
++	 * treated as seamless. Removing them lets power transitions such as
++	 * DOZE <-> OFF perform a full modeset instead of failing with -EINVAL.
+ 	 */
+-	if ((adj_mode->dsi_mode_flags & DSI_MODE_FLAG_DMS) &&
+-			crtc_state->active_changed)
+-		adj_mode->dsi_mode_flags &= ~DSI_MODE_FLAG_DMS;
++	if (crtc_state->active_changed)
++		adj_mode->dsi_mode_flags &= ~(DSI_MODE_FLAG_DMS |
++					      DSI_MODE_FLAG_VRR);
+ 
+ 	/* No DMS/VRR when drm pipeline is changing */
+ 	if (!dsi_display_mode_match(&cur_dsi_mode, adj_mode,
+@@ -1382,6 +1383,7 @@
+ 			dsi_ctrl_setup_avr(display->ctrl[i].ctrl, enable);
+ 	}
+ 
++	dsi_panel_mi_post_aod_in_video(display->panel);
+ 	dsi_panel_mi_sync_doze_dbv(display->panel);
+ 
+ 	return 0;
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c b/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c
+@@ -1607,7 +1607,8 @@
+ 		goto error;
+ 	}
+ 
+-	dfps_caps->dfps_list = kcalloc(dfps_caps->dfps_list_len, sizeof(u32),
++	dfps_caps->dfps_list = kcalloc(dfps_caps->dfps_list_len +
++			(dsi_panel_mi_is_m16t(panel) ? 1 : 0), sizeof(u32),
+ 			GFP_KERNEL);
+ 	if (!dfps_caps->dfps_list) {
+ 		rc = -ENOMEM;
+@@ -1623,6 +1624,20 @@
+ 		rc = -EINVAL;
+ 		goto error;
+ 	}
++	if (dsi_panel_mi_is_m16t(panel)) {
++		bool has_30 = false;
++
++		for (i = 0; i < dfps_caps->dfps_list_len; i++) {
++			if (dfps_caps->dfps_list[i] == 30) {
++				has_30 = true;
++				break;
++			}
++		}
++		if (!has_30) {
++			dfps_caps->dfps_list[dfps_caps->dfps_list_len++] = 30;
++			DSI_INFO("[%s] appended 30 Hz AOD DFPS mode\n", name);
++		}
++	}
+ 	dfps_caps->dfps_support = true;
+ 
+ 	/* calculate max and min fps */
+@@ -1935,6 +1950,8 @@
+ 	"mi,mdss-dsi-fps-60-gamma-command",
+ 	"mi,mdss-dsi-fps-90-gamma-command",
+ 	"mi,mdss-dsi-fps-120-gamma-command",
++	"mi,mdss-dsi-aod-enable-video-trim-command",
++	"mi,mdss-dsi-aod-disable-video-trim-command",
+ };
+ 
+ const char *cmd_set_state_map[DSI_CMD_SET_MAX] = {
+@@ -1984,6 +2001,8 @@
+ 	"mi,mdss-dsi-fps-60-gamma-command-state",
+ 	"mi,mdss-dsi-fps-90-gamma-command-state",
+ 	"mi,mdss-dsi-fps-120-gamma-command-state",
++	"mi,mdss-dsi-aod-enable-video-trim-command-state",
++	"mi,mdss-dsi-aod-disable-video-trim-command-state",
+ };
+ 
+ int dsi_panel_get_cmd_pkt_count(const char *data, u32 length, u32 *cnt)
+@@ -2154,6 +2173,82 @@
+ 
+ }
+ 
++static int dsi_panel_parse_cmd_set_raw(struct dsi_panel_cmd_set *cmd,
++				       const u8 *data, u32 length,
++				       enum dsi_cmd_set_state state)
++{
++	u32 packet_count = 0;
++	int rc;
++
++	rc = dsi_panel_get_cmd_pkt_count((const char *)data, length,
++			&packet_count);
++	if (rc)
++		return rc;
++
++	rc = dsi_panel_alloc_cmd_packets(cmd, packet_count);
++	if (rc)
++		return rc;
++
++	rc = dsi_panel_create_cmd_packets((const char *)data, length,
++			packet_count, cmd->cmds);
++	if (rc) {
++		kfree(cmd->cmds);
++		cmd->cmds = NULL;
++		cmd->count = 0;
++		return rc;
++	}
++
++	cmd->state = state;
++	return 0;
++}
++
++static void dsi_panel_mi_populate_default_cmd_sets(struct dsi_panel *panel,
++		struct dsi_display_mode_priv_info *priv_info)
++{
++	/*
++	 * Tianma M16T 36_02_0a disables video trim (0xEA=0x11) at 30 Hz HFP
++	 * and restores it (0xEA=0x91) at 60/90/120 Hz. Provide stock OS3
++	 * fallback sequences when the pinned DTBO omits these properties.
++	 */
++	static const u8 m16t_36_02_0a_disable_video_trim[] = {
++		0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x06,
++			0xF0, 0x55, 0xAA, 0x52, 0x08, 0x01,
++		0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02,
++			0xEA, 0x11,
++		0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,
++			0xF0, 0x55, 0xAA, 0x52, 0x00, 0x00,
++	};
++	static const u8 m16t_36_02_0a_enable_video_trim[] = {
++		0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x06,
++			0xF0, 0x55, 0xAA, 0x52, 0x08, 0x01,
++		0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02,
++			0xEA, 0x91,
++		0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,
++			0xF0, 0x55, 0xAA, 0x52, 0x00, 0x00,
++	};
++	struct dsi_panel_cmd_set *set;
++
++	if (!panel || !panel->name ||
++	    strcmp(panel->name, "xiaomi 36 02 0a video mode dsc dsi panel"))
++		return;
++
++	set = &priv_info->cmd_sets[DSI_CMD_SET_MI_AOD_DISABLE_VIDEO_TRIM];
++	if (!set->count && dsi_panel_parse_cmd_set_raw(set,
++			m16t_36_02_0a_disable_video_trim,
++			sizeof(m16t_36_02_0a_disable_video_trim),
++			DSI_CMD_SET_STATE_HS))
++		DSI_ERR("[%s] failed to init default aod disable video trim\n",
++				panel->name);
++
++	set = &priv_info->cmd_sets[DSI_CMD_SET_MI_AOD_ENABLE_VIDEO_TRIM];
++	if (!set->count && dsi_panel_parse_cmd_set_raw(set,
++			m16t_36_02_0a_enable_video_trim,
++			sizeof(m16t_36_02_0a_enable_video_trim),
++			DSI_CMD_SET_STATE_HS))
++		DSI_ERR("[%s] failed to init default aod enable video trim\n",
++				panel->name);
++}
++
+ static int dsi_panel_parse_cmd_sets(
+ 		struct dsi_display_mode_priv_info *priv_info,
+ 		struct dsi_parser_utils *utils)
+@@ -4387,6 +4482,7 @@
+ 			DSI_ERR("failed to parse command sets, rc=%d\n", rc);
+ 			goto parse_fail;
+ 		}
++		dsi_panel_mi_populate_default_cmd_sets(panel, prv_info);
+ 
+ 		rc = dsi_panel_parse_jitter_config(mode, utils);
+ 		if (rc)
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+@@ -273,6 +273,9 @@
+ 	    utils->read_u32_array(utils->data, "mi,dfps-vfp", mi->dfps_vfp,
+ 			mi->dfps_vfp_count))
+ 		mi->dfps_vfp_count = 0;
++	utils->read_u32(utils->data, "mi,dfps-hfp-fps", &mi->dfps_hfp_fps);
++	if (!mi->dfps_hfp_fps && dsi_panel_mi_is_m16t(panel))
++		mi->dfps_hfp_fps = 30;
+ 	mi->fps_gamma_post_kickoff = utils->read_bool(utils->data,
+ 			"mi,fps-gamma-post-kickoff") ||
+ 		(panel->name &&
+@@ -483,16 +486,42 @@
+ 	panel->mi.gamma_updated = false;
+ 	panel->mi.gamma_pending = false;
+ 	panel->mi.bl_on = false;
++	panel->mi.video_trim_disabled = false;
++	panel->mi.need_enable_video_trim = false;
+ 	if (panel->cur_mode)
+ 		panel->mi.last_fps = panel->cur_mode->timing.refresh_rate;
+ }
+ 
+-bool dsi_panel_mi_has_doze(struct dsi_panel *panel)
++static bool dsi_panel_mi_has_cmd(struct dsi_panel *panel,
++		enum dsi_cmd_set_type type)
+ {
+-	if (!panel->cur_mode || !panel->cur_mode->priv_info)
++	if (!panel->cur_mode || !panel->cur_mode->priv_info ||
++	    type >= DSI_CMD_SET_MAX)
+ 		return false;
+ 
+-	return panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_DOZE_LBM].count;
++	return panel->cur_mode->priv_info->cmd_sets[type].count > 0;
++}
++
++static void dsi_panel_mi_disable_video_trim(struct dsi_panel *panel)
++{
++	struct dsi_panel_mi *mi = &panel->mi;
++
++	if (mi->video_trim_disabled ||
++	    !dsi_panel_mi_has_cmd(panel, DSI_CMD_SET_MI_AOD_DISABLE_VIDEO_TRIM))
++		return;
++
++	if (dsi_panel_tx_cmd_set(panel, DSI_CMD_SET_MI_AOD_DISABLE_VIDEO_TRIM)) {
++		DSI_ERR("[%s] failed to disable aod video trim\n", panel->name);
++		return;
++	}
++
++	mi->video_trim_disabled = true;
++	mi->need_enable_video_trim = false;
++}
++
++bool dsi_panel_mi_has_doze(struct dsi_panel *panel)
++{
++	return dsi_panel_mi_has_cmd(panel, DSI_CMD_SET_MI_DOZE_LBM);
+ }
+ 
+ bool dsi_panel_mi_is_m16t(struct dsi_panel *panel)
+@@ -739,11 +768,22 @@
+ 	if (!doze) {
+ 		mi->doze_request = 0;
+ 		mi->doze_continuous_bl = false;
++		if (mi->video_trim_disabled &&
++		    dsi_panel_mi_has_cmd(panel,
++				DSI_CMD_SET_MI_AOD_ENABLE_VIDEO_TRIM)) {
++			mi->need_enable_video_trim = true;
++			mi->video_trim_disabled = false;
++		}
+ 	}
+ 	/* Applied when local HBM is turned off */
+ 	if (mi->lhbm_nits)
+ 		return 0;
+ 
++	/* Direct OFF -> DOZE at 30 Hz bypasses seamless VRR fps gamma hooks. */
++	if (doze && panel->cur_mode &&
++	    panel->cur_mode->timing.refresh_rate == 30)
++		dsi_panel_mi_disable_video_trim(panel);
++
+ 	if (doze && dsi_panel_mi_track_doze_dbv(panel) &&
+ 	    (mi->doze_continuous_bl ||
+ 	     (!mi->doze_request && mi->last_bl_lvl > panel->bl_config.bl_min_level))) {
+@@ -1207,6 +1247,10 @@
+ 	if (!panel->cur_mode || !panel->cur_mode->priv_info)
+ 		return false;
+ 
++	if (panel->cur_mode->timing.refresh_rate == 30)
++		return dsi_panel_mi_has_cmd(panel,
++				DSI_CMD_SET_MI_AOD_DISABLE_VIDEO_TRIM);
++
+ 	type = dsi_panel_mi_fps_gamma_type(panel);
+ 
+ 	return type != DSI_CMD_SET_MAX &&
+@@ -1215,17 +1259,93 @@
+ 
+ bool dsi_panel_mi_fps_gamma_post_kickoff(struct dsi_panel *panel)
+ {
+-	return panel && panel->mi.fps_gamma_post_kickoff;
++	if (!panel || !panel->mi.fps_gamma_post_kickoff || !panel->cur_mode)
++		return false;
++
++	/* Keep 30 Hz AOD trim disable pre-kickoff; only defer 60/90/120 Hz gamma */
++	return panel->cur_mode->timing.refresh_rate != 30;
+ }
+ 
+ /* Called with panel_lock held, after switching the video mode refresh rate */
+ void dsi_panel_mi_fps_gamma(struct dsi_panel *panel)
+ {
+-	if (!panel->panel_initialized || !dsi_panel_mi_has_fps_gamma(panel))
++	struct dsi_panel_mi *mi = &panel->mi;
++	u32 fps;
++
++	if (!panel->panel_initialized || !panel->cur_mode ||
++	    !panel->cur_mode->priv_info)
+ 		return;
+ 
+-	if (dsi_panel_tx_cmd_set(panel, dsi_panel_mi_fps_gamma_type(panel)))
++	fps = panel->cur_mode->timing.refresh_rate;
++	if (fps == 30) {
++		dsi_panel_mi_disable_video_trim(panel);
++		mi->last_fps = fps;
++		return;
++	}
++
++	if (dsi_panel_mi_has_fps_gamma(panel) &&
++	    dsi_panel_tx_cmd_set(panel, dsi_panel_mi_fps_gamma_type(panel)))
+ 		DSI_ERR("[%s] failed to switch fps gamma\n", panel->name);
++
++	mi->last_fps = fps;
++}
++
++void dsi_panel_mi_pre_aod_in_video(struct dsi_panel *panel)
++{
++	struct dsi_panel_mi *mi;
++
++	if (!panel)
++		return;
++
++	mi = &panel->mi;
++	mutex_lock(&panel->panel_lock);
++	if (!panel->panel_initialized || !panel->cur_mode ||
++	    !panel->cur_mode->priv_info)
++		goto unlock;
++
++	if (panel->cur_mode->timing.refresh_rate != 30 &&
++	    mi->video_trim_disabled) {
++		if (dsi_panel_mi_has_cmd(panel,
++				DSI_CMD_SET_MI_AOD_ENABLE_VIDEO_TRIM)) {
++			mi->need_enable_video_trim = true;
++			mi->video_trim_disabled = false;
++		}
++	}
++unlock:
++	mutex_unlock(&panel->panel_lock);
++}
++
++void dsi_panel_mi_post_aod_in_video(struct dsi_panel *panel)
++{
++	struct dsi_panel_mi *mi;
++
++	if (!panel)
++		return;
++
++	mi = &panel->mi;
++	mutex_lock(&panel->panel_lock);
++	if (!panel->panel_initialized || !panel->cur_mode ||
++	    !panel->cur_mode->priv_info)
++		goto unlock;
++
++	if (panel->cur_mode->timing.refresh_rate == 30 &&
++	    !mi->video_trim_disabled &&
++	    (panel->power_mode == SDE_MODE_DPMS_LP1 ||
++	     panel->power_mode == SDE_MODE_DPMS_LP2)) {
++		dsi_panel_mi_disable_video_trim(panel);
++	} else if (mi->need_enable_video_trim &&
++		   panel->cur_mode->timing.refresh_rate != 30 &&
++		   panel->power_mode == SDE_MODE_DPMS_ON) {
++		if (dsi_panel_mi_has_cmd(panel,
++				DSI_CMD_SET_MI_AOD_ENABLE_VIDEO_TRIM) &&
++		    dsi_panel_tx_cmd_set(panel,
++				DSI_CMD_SET_MI_AOD_ENABLE_VIDEO_TRIM))
++			DSI_ERR("[%s] failed to enable aod video trim\n",
++					panel->name);
++		mi->need_enable_video_trim = false;
++	}
++unlock:
++	mutex_unlock(&panel->panel_lock);
+ }
+ 
+ void dsi_panel_mi_override_dfps_vfp(struct dsi_panel *panel,
+@@ -1238,3 +1358,8 @@
+ 		if (mode->timing.refresh_rate == mi->dfps_vfp[i])
+ 			mode->timing.v_front_porch = mi->dfps_vfp[i + 1];
+ }
++
++bool dsi_panel_mi_is_dfps_hfp(struct dsi_panel *panel, u32 fps)
++{
++	return panel && panel->mi.dfps_hfp_fps && fps == panel->mi.dfps_hfp_fps;
++}
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h
+@@ -151,7 +151,10 @@
+ 	bool underflow_black;
+ 	u32 dfps_vfp[8];
+ 	int dfps_vfp_count;
++	u32 dfps_hfp_fps;
+ 	bool fps_gamma_post_kickoff;
++	bool video_trim_disabled;
++	bool need_enable_video_trim;
+ };
+ 
+ int dsi_panel_mi_flat_status(struct dsi_panel *panel, bool *enabled);
+@@ -202,7 +205,13 @@
+ 
+ void dsi_panel_mi_fps_gamma(struct dsi_panel *panel);
+ 
++void dsi_panel_mi_pre_aod_in_video(struct dsi_panel *panel);
++
++void dsi_panel_mi_post_aod_in_video(struct dsi_panel *panel);
++
+ void dsi_panel_mi_override_dfps_vfp(struct dsi_panel *panel,
+ 		struct dsi_display_mode *mode);
+ 
++bool dsi_panel_mi_is_dfps_hfp(struct dsi_panel *panel, u32 fps);
++
+ #endif /* _DSI_PANEL_MI_H_ */
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_encoder.c b/qcom/opensource/display-drivers/msm/sde/sde_encoder.c
+--- a/qcom/opensource/display-drivers/msm/sde/sde_encoder.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_encoder.c
+@@ -5205,6 +5205,7 @@
+ 	struct dsi_bridge *c_bridge;
+ 	struct dsi_panel *panel;
+ 	bool has_gamma;
++	bool post_kickoff;
+ 
+ 	if (sde_enc->disp_info.intf_type != DRM_MODE_CONNECTOR_DSI ||
+ 	    !sde_encoder_check_curr_mode(&sde_enc->base, MSM_DISPLAY_VIDEO_MODE))
+@@ -5222,11 +5223,12 @@
+ 	panel = c_bridge->display->panel;
+ 	mutex_lock(&panel->panel_lock);
+ 	has_gamma = dsi_panel_mi_has_fps_gamma(panel);
++	post_kickoff = has_gamma && dsi_panel_mi_fps_gamma_post_kickoff(panel);
+ 	mutex_unlock(&panel->panel_lock);
+ 	if (!has_gamma)
+ 		return NULL;
+ 
+-	if (dsi_panel_mi_fps_gamma_post_kickoff(panel)) {
++	if (post_kickoff) {
+ 		_sde_encoder_vid_wait_for_active(sde_enc);
+ 		return panel;
+ 	}

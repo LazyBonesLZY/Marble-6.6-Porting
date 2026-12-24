@@ -344,6 +344,8 @@ dsi_dir = modules / "qcom/opensource/display-drivers/msm/dsi"
 sde_dir = modules / "qcom/opensource/display-drivers/msm/sde"
 mi_h = (dsi_dir / "dsi_panel_mi.h").read_text()
 mi_c = (dsi_dir / "dsi_panel_mi.c").read_text()
+defs_h = (dsi_dir / "dsi_defs.h").read_text()
+drm_c = (dsi_dir / "dsi_drm.c").read_text()
 panel_c = (dsi_dir / "dsi_panel.c").read_text()
 disp_c = (dsi_dir / "dsi_display.c").read_text()
 enc_c = (sde_dir / "sde_encoder.c").read_text()
@@ -354,11 +356,22 @@ for needle, label in [
     ("bool doze_continuous_bl;", "dsi_panel_mi.h doze_continuous_bl"),
     ("bool doze_hw_active;", "dsi_panel_mi.h doze_hw_active"),
     ("bool aod_als_applying;", "dsi_panel_mi.h aod_als_applying"),
+    ("u32 dfps_hfp_fps;", "dsi_panel_mi.h dfps_hfp_fps"),
     ("bool fps_gamma_post_kickoff;", "dsi_panel_mi.h fps_gamma_post_kickoff"),
+    ("bool video_trim_disabled;", "dsi_panel_mi.h video_trim_disabled"),
+    ("bool need_enable_video_trim;", "dsi_panel_mi.h need_enable_video_trim"),
     ("bool dsi_panel_mi_is_m16t(struct dsi_panel *panel);", "dsi_panel_mi.h is_m16t decl"),
     ("bool dsi_panel_mi_fps_gamma_post_kickoff(struct dsi_panel *panel);", "dsi_panel_mi.h fps_gamma_post_kickoff decl"),
+    ("void dsi_panel_mi_pre_aod_in_video(struct dsi_panel *panel);", "dsi_panel_mi.h pre_aod_in_video decl"),
+    ("void dsi_panel_mi_post_aod_in_video(struct dsi_panel *panel);", "dsi_panel_mi.h post_aod_in_video decl"),
+    ("bool dsi_panel_mi_is_dfps_hfp(struct dsi_panel *panel, u32 fps);", "dsi_panel_mi.h is_dfps_hfp decl"),
 ]:
     assert needle in mi_h, f"missing {label}"
+for needle, label in [
+    ("DSI_CMD_SET_MI_AOD_ENABLE_VIDEO_TRIM,", "dsi_defs.h enable video trim enum"),
+    ("DSI_CMD_SET_MI_AOD_DISABLE_VIDEO_TRIM,", "dsi_defs.h disable video trim enum"),
+]:
+    assert needle in defs_h, f"missing {label}"
 for needle, label in [
     ("static int dsi_panel_mi_exit_hw_doze(struct dsi_panel *panel)", "exit_hw_doze helper"),
     ("mi->doze_continuous_bl = true;", "continuous panoramic doze mode"),
@@ -380,12 +393,22 @@ for needle, label in [
     ("bool dsi_panel_mi_is_m16t(struct dsi_panel *panel)", "dsi_panel_mi_is_m16t helper"),
     ("(!mi->doze_cmd_fps ||", "doze_cmd_fps == 0 support for 36_02_0a"),
     ("bool dsi_panel_mi_fps_gamma_post_kickoff(struct dsi_panel *panel)", "post-kickoff fps gamma helper"),
+    ("static void dsi_panel_mi_disable_video_trim(struct dsi_panel *panel)", "36_02_0a disable video trim helper"),
+    ("void dsi_panel_mi_pre_aod_in_video(struct dsi_panel *panel)", "pre_aod_in_video hook"),
+    ("void dsi_panel_mi_post_aod_in_video(struct dsi_panel *panel)", "post_aod_in_video hook"),
+    ("bool dsi_panel_mi_is_dfps_hfp(struct dsi_panel *panel, u32 fps)", "is_dfps_hfp helper"),
 ]:
     assert needle in mi_c, f"missing {label}"
 assert "panel->mi.last_normal_bl_lvl ?" in panel_c, "missing dsi_panel_set_nolp normal BL restore"
 assert "dsi_panel_mi_esd_irq_ctrl(panel, true);" in panel_c, "missing NOLP ESD IRQ re-enable"
+assert "appended 30 Hz AOD DFPS mode" in panel_c, "missing 36_02_0a 30 Hz DFPS append"
+assert "dsi_panel_mi_populate_default_cmd_sets(panel, prv_info);" in panel_c, "missing 36_02_0a video-trim fallback cmd sets"
+assert "DSI_MODE_FLAG_VRR" in drm_c and "adj_mode->dsi_mode_flags &= ~(DSI_MODE_FLAG_DMS |" in drm_c, "missing active_changed VRR flag strip in dsi_drm.c"
+assert "dsi_panel_mi_post_aod_in_video(display->panel);" in drm_c, "missing post_aod_in_video call in dsi_drm.c"
 assert "dsi_display_mi_notify(display, DSI_DISPLAY_MI_DBV," in disp_c, "missing NOLP DBV ALS notify"
 assert "dsi_panel_mi_is_m16t(display->panel)" in disp_c, "missing M16T check in dsi_display.c"
+assert "mixed_hfp = dsi_panel_mi_is_dfps_hfp(" in disp_c, "missing mixed_hfp seamless DFPS check"
+assert "dsi_panel_mi_pre_aod_in_video(display->panel);" in disp_c, "missing pre_aod_in_video call in dsi_display.c"
 assert "((const u8 *)msg->tx_buf)[0] == MIPI_DCS_SET_DISPLAY_BRIGHTNESS" in disp_c, "missing M16T 0x51 async wait"
 vid_dis_idx = disp_c.index("static int dsi_display_vid_engine_disable(")
 assert "flush_workqueue(display->post_cmd_tx_workq);" in disp_c[vid_dis_idx:disp_c.index("static int dsi_display_phy_enable(", vid_dis_idx)], "missing vid_engine_disable post_cmd_tx_workq flush"
@@ -419,6 +442,7 @@ with TemporaryDirectory(prefix="marble-oplus-display-host-") as work:
     track_fn = extract_fn(mi_c, "static bool dsi_panel_mi_track_doze_dbv(")
     aod_als_fn = extract_fn(mi_c, "bool dsi_panel_mi_aod_als_supported(")
     fps_post_fn = extract_fn(mi_c, "bool dsi_panel_mi_fps_gamma_post_kickoff(")
+    hfp_fn = extract_fn(mi_c, "bool dsi_panel_mi_is_dfps_hfp(")
     clamp_test = f"""
 #define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
 #define U16_MAX 65535U
@@ -429,6 +453,7 @@ with TemporaryDirectory(prefix="marble-oplus-display-host-") as work:
 {track_fn}
 {aod_als_fn}
 {fps_post_fn}
+{hfp_fn}
 {clamp_fn}
 static void test_continuous_doze_clamp(void)
 {{
@@ -451,19 +476,24 @@ static void test_continuous_doze_clamp(void)
 }}
 static void test_m16t_dual_panel_support(void)
 {{
+    struct dsi_display_mode mode_120 = {{ .timing = {{ .refresh_rate = 120 }} }};
+    struct dsi_display_mode mode_30 = {{ .timing = {{ .refresh_rate = 30 }} }};
     struct dsi_panel pa = {{
         .name = "xiaomi 36 02 0a video mode dsc dsi panel",
         .panel_mode = DSI_OP_VIDEO_MODE,
-        .mi = {{ .doze_lbm_dbv = 20, .doze_hbm_dbv = 245, .doze_cmd_fps = 0, .fps_gamma_post_kickoff = true }},
+        .cur_mode = &mode_120,
+        .mi = {{ .doze_lbm_dbv = 20, .doze_hbm_dbv = 245, .doze_cmd_fps = 0, .dfps_hfp_fps = 30, .fps_gamma_post_kickoff = true }},
     }};
     struct dsi_panel pb = {{
         .name = "xiaomi 36 0d 0b video mode dsc dsi panel",
         .panel_mode = DSI_OP_VIDEO_MODE,
-        .mi = {{ .doze_lbm_dbv = 20, .doze_hbm_dbv = 245, .doze_cmd_fps = 30, .fps_gamma_post_kickoff = false }},
+        .cur_mode = &mode_120,
+        .mi = {{ .doze_lbm_dbv = 20, .doze_hbm_dbv = 245, .doze_cmd_fps = 30, .dfps_hfp_fps = 30, .fps_gamma_post_kickoff = false }},
     }};
     struct dsi_panel other = {{
         .name = "visionox r66451 fhd plus video",
         .panel_mode = DSI_OP_VIDEO_MODE,
+        .cur_mode = &mode_120,
         .mi = {{ .doze_lbm_dbv = 20, .doze_hbm_dbv = 245 }},
     }};
     struct dsi_panel cmd_pa = pa;
@@ -481,8 +511,17 @@ static void test_m16t_dual_panel_support(void)
     assert(dsi_panel_mi_aod_als_supported(&pb));
     assert(!dsi_panel_mi_aod_als_supported(&other));
     assert(dsi_panel_mi_fps_gamma_post_kickoff(&pa));
+    pa.cur_mode = &mode_30;
+    assert(!dsi_panel_mi_fps_gamma_post_kickoff(&pa));
+    pa.cur_mode = NULL;
+    assert(!dsi_panel_mi_fps_gamma_post_kickoff(&pa));
     assert(!dsi_panel_mi_fps_gamma_post_kickoff(&pb));
     assert(!dsi_panel_mi_fps_gamma_post_kickoff(NULL));
+    assert(dsi_panel_mi_is_dfps_hfp(&pa, 30));
+    assert(!dsi_panel_mi_is_dfps_hfp(&pa, 60));
+    assert(dsi_panel_mi_is_dfps_hfp(&pb, 30));
+    assert(!dsi_panel_mi_is_dfps_hfp(&other, 30));
+    assert(!dsi_panel_mi_is_dfps_hfp(NULL, 30));
 }}
 """
     shim_ext = shim.replace(
@@ -490,7 +529,7 @@ static void test_m16t_dual_panel_support(void)
         "const char *name;\n    int panel_mode;\n    struct { u32 brightness, bl_min_level, bl_max_level; } bl_config;",
     ).replace(
         "u32 lhbm_nits, last_bl_lvl, doze_request;",
-        "u32 lhbm_nits, last_bl_lvl, doze_request, aod_als_ceiling, doze_lbm_dbv, doze_hbm_dbv, doze_cmd_fps;\n    bool fps_gamma_post_kickoff;",
+        "u32 lhbm_nits, last_bl_lvl, doze_request, aod_als_ceiling, doze_lbm_dbv, doze_hbm_dbv, doze_cmd_fps, dfps_hfp_fps;\n    bool fps_gamma_post_kickoff;",
     )
     run_ext = run.replace(
         "    puts(\"PASS:",
