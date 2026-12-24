@@ -23,6 +23,8 @@
 #define OEM_QMI_SERVICE_VERSION		1
 #define OEM_COMMON_REQ_MAX_LEN_V01	1024
 #define QMI_OEM_COMMON_REQ_V01		0x000B
+#define QMI_OEM_COMMON_REQ_MAX_MSG_LEN	(3 + sizeof(u32) + sizeof(u16) + \
+					 OEM_COMMON_REQ_MAX_LEN_V01)
 #define QMI_OEM_TLV_TYPE1		0x01
 #define QMI_OEM_TLV_TYPE2		0x02
 #define QMI_OEM_OPT_TLV_TYPE1		0x10
@@ -32,6 +34,8 @@
 #define UIM_QMI_SERVICE_VERSION		1
 #define QMI_UIM_POWER_DOWN_REQ_V01	0x0030
 #define QMI_UIM_POWER_UP_REQ_V01	0x0031
+#define UIM_POWER_UP_REQ_MAX_MSG_LEN	12
+#define UIM_POWER_DOWN_REQ_MAX_MSG_LEN	4
 
 struct qmi_oem_common_msg_v01 {
 	u32 cmd_type;
@@ -323,7 +327,8 @@ int uim_qmi_power_up_req(u8 slot_id)
 	if (ret < 0)
 		goto out;
 	ret = qmi_send_request(&ctrl->uim_qmi, NULL, &txn,
-			       QMI_UIM_POWER_UP_REQ_V01, sizeof(*req),
+			       QMI_UIM_POWER_UP_REQ_V01,
+			       UIM_POWER_UP_REQ_MAX_MSG_LEN,
 			       (struct qmi_elem_info *)uim_power_up_req_ei,
 			       req);
 	if (ret < 0) {
@@ -378,7 +383,8 @@ int uim_qmi_power_down_req(u8 slot_id)
 	if (ret < 0)
 		goto out;
 	ret = qmi_send_request(&ctrl->uim_qmi, NULL, &txn,
-			       QMI_UIM_POWER_DOWN_REQ_V01, sizeof(*req),
+			       QMI_UIM_POWER_DOWN_REQ_V01,
+			       UIM_POWER_DOWN_REQ_MAX_MSG_LEN,
 			       (struct qmi_elem_info *)uim_power_down_req_ei,
 			       req);
 	if (ret < 0) {
@@ -443,7 +449,8 @@ int oem_qmi_common_req(u32 cmd_type, const char *req_data, u32 req_len,
 	if (ret < 0)
 		goto out;
 	ret = qmi_send_request(&ctrl->oem_qmi, NULL, &txn,
-			       QMI_OEM_COMMON_REQ_V01, sizeof(*req),
+			       QMI_OEM_COMMON_REQ_V01,
+			       QMI_OEM_COMMON_REQ_MAX_MSG_LEN,
 			       (struct qmi_elem_info *)qmi_oem_common_req_ei,
 			       req);
 	if (ret < 0) {
@@ -632,13 +639,6 @@ static int oem_qmi_remove(struct platform_device *pdev)
 	WRITE_ONCE(ctrl->oem_connected, false);
 	WRITE_ONCE(ctrl->uim_connected, false);
 
-	mutex_lock(&ctrl->dbg_lock);
-	debugfs_remove_recursive(ctrl->de_oem_dir);
-	debugfs_remove_recursive(ctrl->de_uim_dir);
-	ctrl->de_oem_dir = NULL;
-	ctrl->de_uim_dir = NULL;
-	mutex_unlock(&ctrl->dbg_lock);
-
 	down_write(&ctrl->req_rwsem);
 	if (ctrl->oem_inited) {
 		qmi_handle_release(&ctrl->oem_qmi);
@@ -649,6 +649,13 @@ static int oem_qmi_remove(struct platform_device *pdev)
 		ctrl->uim_inited = false;
 	}
 	up_write(&ctrl->req_rwsem);
+
+	mutex_lock(&ctrl->dbg_lock);
+	debugfs_remove_recursive(ctrl->de_oem_dir);
+	debugfs_remove_recursive(ctrl->de_uim_dir);
+	ctrl->de_oem_dir = NULL;
+	ctrl->de_uim_dir = NULL;
+	mutex_unlock(&ctrl->dbg_lock);
 	return 0;
 }
 

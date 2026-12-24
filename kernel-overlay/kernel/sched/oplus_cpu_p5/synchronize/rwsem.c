@@ -41,13 +41,36 @@ struct lk_rwsem_trylock_cpu {
 	u64 ot_fail;
 };
 
-static DEFINE_PER_CPU(struct lk_rwsem_osq_state, rwsem_osq_cpu);
-static DEFINE_PER_CPU(struct lk_rwsem_trylock_cpu, rwsem_trylock_cpu);
+static struct lk_rwsem_osq_state __percpu *rwsem_osq_cpu;
+static struct lk_rwsem_trylock_cpu __percpu *rwsem_trylock_cpu;
+
+int rwsem_osq_alloc(void)
+{
+	rwsem_osq_cpu = alloc_percpu(struct lk_rwsem_osq_state);
+	if (!rwsem_osq_cpu)
+		return -ENOMEM;
+
+	rwsem_trylock_cpu = alloc_percpu(struct lk_rwsem_trylock_cpu);
+	if (!rwsem_trylock_cpu) {
+		free_percpu(rwsem_osq_cpu);
+		rwsem_osq_cpu = NULL;
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+void rwsem_osq_free(void)
+{
+	free_percpu(rwsem_trylock_cpu);
+	rwsem_trylock_cpu = NULL;
+	free_percpu(rwsem_osq_cpu);
+	rwsem_osq_cpu = NULL;
+}
 
 static void lk_rwsem_opt_spin_start(void *unused, struct rw_semaphore *sem,
 				    bool *time_out, int *cnt, bool chk_only)
 {
-	struct lk_rwsem_osq_state *s = this_cpu_ptr(&rwsem_osq_cpu);
+	struct lk_rwsem_osq_state *s;
 	unsigned int budget;
 	u64 now;
 
@@ -56,8 +79,11 @@ static void lk_rwsem_opt_spin_start(void *unused, struct rw_semaphore *sem,
 
 	if (!time_out || *time_out)
 		return;
-	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE))
+	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE) ||
+	    unlikely(!rwsem_osq_cpu))
 		return;
+
+	s = this_cpu_ptr(rwsem_osq_cpu);
 
 	if (!s->budget_ns) {
 		if (chk_only)
@@ -94,11 +120,15 @@ static void lk_rwsem_opt_spin_start(void *unused, struct rw_semaphore *sem,
 static void lk_rwsem_opt_spin_finish(void *unused, struct rw_semaphore *sem,
 				     bool taken)
 {
-	struct lk_rwsem_osq_state *s = this_cpu_ptr(&rwsem_osq_cpu);
+	struct lk_rwsem_osq_state *s;
 	u64 now, delta;
 
 	(void)sem;
 
+	if (unlikely(!rwsem_osq_cpu))
+		return;
+
+	s = this_cpu_ptr(rwsem_osq_cpu);
 	if (!s->budget_ns)
 		return;
 
@@ -118,13 +148,14 @@ static void lk_rwsem_can_spin_on_owner(void *unused, struct rw_semaphore *sem,
 {
 	if (!sem || !ret || !*ret)
 		return;
-	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE))
+	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE) ||
+	    unlikely(!rwsem_osq_cpu))
 		return;
 	if (rt_task(current) || marble_sa_task_ux(current))
 		return;
 
 	if (lk_osq_veto_non_ux() || lk_has_ux_waiter(sem)) {
-		this_cpu_inc(rwsem_osq_cpu.deferred);
+		this_cpu_inc(rwsem_osq_cpu->deferred);
 		*ret = false;
 	}
 }
@@ -137,15 +168,16 @@ static void lk_rwsem_read_trylock_failed(void *unused, struct rw_semaphore *sem,
 	(void)ret;
 
 	if (!locking_opt_ready() ||
-	    !locking_opt_enable(LK_MONITOR_ENABLE | LK_RWSEM_ENABLE))
+	    !locking_opt_enable(LK_MONITOR_ENABLE | LK_RWSEM_ENABLE) ||
+	    unlikely(!rwsem_trylock_cpu))
 		return;
 
 	if (rt_task(current))
-		this_cpu_inc(rwsem_trylock_cpu.rt_fail);
+		this_cpu_inc(rwsem_trylock_cpu->rt_fail);
 	else if (marble_sa_task_ux(current))
-		this_cpu_inc(rwsem_trylock_cpu.ux_fail);
+		this_cpu_inc(rwsem_trylock_cpu->ux_fail);
 	else
-		this_cpu_inc(rwsem_trylock_cpu.ot_fail);
+		this_cpu_inc(rwsem_trylock_cpu->ot_fail);
 }
 
 void rwsem_osq_get_stats(u64 *attempts, u64 *taken, u64 *timeouts,
@@ -154,13 +186,16 @@ void rwsem_osq_get_stats(u64 *attempts, u64 *taken, u64 *timeouts,
 	u64 a = 0, t = 0, to = 0, d = 0;
 	int cpu;
 
-	for_each_possible_cpu(cpu) {
-		struct lk_rwsem_osq_state *s = &per_cpu(rwsem_osq_cpu, cpu);
+	if (likely(rwsem_osq_cpu)) {
+		for_each_possible_cpu(cpu) {
+			struct lk_rwsem_osq_state *s =
+				per_cpu_ptr(rwsem_osq_cpu, cpu);
 
-		a += READ_ONCE(s->attempts);
-		t += READ_ONCE(s->taken);
-		to += READ_ONCE(s->timeouts);
-		d += READ_ONCE(s->deferred);
+			a += READ_ONCE(s->attempts);
+			t += READ_ONCE(s->taken);
+			to += READ_ONCE(s->timeouts);
+			d += READ_ONCE(s->deferred);
+		}
 	}
 	*attempts = a;
 	*taken = t;
@@ -192,13 +227,15 @@ void rwsem_get_trylock_fail_stats(u64 *ux_fail, u64 *rt_fail, u64 *ot_fail)
 	u64 u = 0, r = 0, o = 0;
 	int cpu;
 
-	for_each_possible_cpu(cpu) {
-		struct lk_rwsem_trylock_cpu *s =
-			&per_cpu(rwsem_trylock_cpu, cpu);
+	if (likely(rwsem_trylock_cpu)) {
+		for_each_possible_cpu(cpu) {
+			struct lk_rwsem_trylock_cpu *s =
+				per_cpu_ptr(rwsem_trylock_cpu, cpu);
 
-		u += READ_ONCE(s->ux_fail);
-		r += READ_ONCE(s->rt_fail);
-		o += READ_ONCE(s->ot_fail);
+			u += READ_ONCE(s->ux_fail);
+			r += READ_ONCE(s->rt_fail);
+			o += READ_ONCE(s->ot_fail);
+		}
 	}
 	*ux_fail = u;
 	*rt_fail = r;

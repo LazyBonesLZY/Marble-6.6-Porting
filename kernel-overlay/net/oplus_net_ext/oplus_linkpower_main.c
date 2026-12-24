@@ -48,11 +48,11 @@ err_nl:
 
 static void __exit oplus_linkpower_exit(void)
 {
+	lp_netlink_fini();
 	lp_qrtr_hook_fini();
 	lp_hba_proxy_qcom_fini();
 	lp_data_wakeup_hook_fini();
 	lp_sk_pid_hook_fini();
-	lp_netlink_fini();
 	pr_info("oplus_linkpower: exited\n");
 }
 

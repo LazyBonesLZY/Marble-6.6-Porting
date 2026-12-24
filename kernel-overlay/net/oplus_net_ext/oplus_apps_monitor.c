@@ -11,6 +11,7 @@
 #include <linux/ipv6.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
@@ -571,7 +572,7 @@ static void power_update_app_info(struct sock *sk, const struct sk_buff *skb,
 	if (uid < 10000)
 		return;
 
-	now_sec = (u32)ktime_get_real_seconds();
+	now_sec = (u32)ktime_get_boottime_seconds();
 	bucket = uid & APP_HASH_MASK;
 
 	write_lock_bh(&s_power_lock);
@@ -630,25 +631,29 @@ static void power_update_app_info(struct sock *sk, const struct sk_buff *skb,
 			node->info.recv_bytes += skb->len;
 		}
 	}
-	if (!retrans && skb->len && node->info.last_active_time) {
+	if (!retrans && skb->len && node->info.last_active_time &&
+	    now_sec > node->info.last_active_time) {
 		gap = now_sec - node->info.last_active_time;
 		if (send && node->info.last_send_time &&
 		    gap >= PERIOD_CHECK_TIME && gap < REPORT_INTERVAL) {
 			u32 c = node->info.beat_count;
 
 			node->info.beat_period =
-				(node->info.beat_period * c + gap) / (c + 1);
+				(u32)div_u64((u64)node->info.beat_period * c + gap,
+					     c + 1);
 			if (!c)
 				node->info.beat_alarm_start_time = now_sec;
 			node->info.beat_count++;
 			if (node->info.beat_count % ALARM_DETECT_COUNT == 0) {
-				u32 tg = now_sec -
-					 node->info.beat_alarm_start_time;
-
 				if (node->info.beat_alarm_start_time &&
-				    tg < ALARM_DETECT_PERIOD) {
-					period = tg / ALARM_DETECT_COUNT;
-					emit_beat = true;
+				    now_sec >= node->info.beat_alarm_start_time) {
+					u32 tg = now_sec -
+						 node->info.beat_alarm_start_time;
+
+					if (tg < ALARM_DETECT_PERIOD) {
+						period = tg / ALARM_DETECT_COUNT;
+						emit_beat = true;
+					}
 				}
 				node->info.beat_alarm_start_time = now_sec;
 			}
@@ -657,18 +662,21 @@ static void power_update_app_info(struct sock *sk, const struct sk_buff *skb,
 			u32 c = node->info.push_count;
 
 			node->info.push_period =
-				(node->info.push_period * c + gap) / (c + 1);
+				(u32)div_u64((u64)node->info.push_period * c + gap,
+					     c + 1);
 			if (!c)
 				node->info.push_alarm_start_time = now_sec;
 			node->info.push_count++;
 			if (node->info.push_count % ALARM_DETECT_COUNT == 0) {
-				u32 tg = now_sec -
-					 node->info.push_alarm_start_time;
-
 				if (node->info.push_alarm_start_time &&
-				    tg < ALARM_DETECT_PERIOD) {
-					period = tg / ALARM_DETECT_COUNT;
-					emit_push = true;
+				    now_sec >= node->info.push_alarm_start_time) {
+					u32 tg = now_sec -
+						 node->info.push_alarm_start_time;
+
+					if (tg < ALARM_DETECT_PERIOD) {
+						period = tg / ALARM_DETECT_COUNT;
+						emit_push = true;
+					}
 				}
 				node->info.push_alarm_start_time = now_sec;
 			}
@@ -733,16 +741,21 @@ static bool extract_tcp_hdr(struct sk_buff *skb, bool is_v6,
 static unsigned int apps_nf_hook(struct sk_buff *skb, bool is_v6, bool is_out)
 {
 	struct tcphdr th_buf;
-	const struct tcphdr *th;
+	const struct tcphdr *th = NULL;
 	struct sock *sk;
 	struct tcp_sock *tp;
 	int retrans = 0;
 
-	if (!skb || (!READ_ONCE(s_apps_nl_pid) &&
-		     !READ_ONCE(s_app_monitor_enable)))
+	if (!skb)
 		return NF_ACCEPT;
-	if (!extract_tcp_hdr(skb, is_v6, &th_buf, &th))
-		return NF_ACCEPT;
+	if (is_out) {
+		if (!READ_ONCE(s_app_monitor_enable))
+			return NF_ACCEPT;
+	} else {
+		if (!READ_ONCE(s_apps_nl_pid) &&
+		    !READ_ONCE(s_app_monitor_enable))
+			return NF_ACCEPT;
+	}
 	sk = skb_to_full_sk(skb);
 	if (!sk || !sk_fullsock(sk) || sk->sk_type != SOCK_STREAM ||
 	    sk->sk_protocol != IPPROTO_TCP || sk->sk_state > TCP_SYN_SENT)
@@ -752,6 +765,8 @@ static unsigned int apps_nf_hook(struct sk_buff *skb, bool is_v6, bool is_out)
 	if (is_out) {
 		struct inet_connection_sock *icsk = inet_csk(sk);
 
+		if (!extract_tcp_hdr(skb, is_v6, &th_buf, &th))
+			return NF_ACCEPT;
 		if (icsk->icsk_ca_state >= TCP_CA_Recovery && tp->high_seq &&
 		    before(ntohl(th->seq), tp->high_seq))
 			retrans = 1;
@@ -760,7 +775,7 @@ static unsigned int apps_nf_hook(struct sk_buff *skb, bool is_v6, bool is_out)
 		int rtt = (int)((tp->srtt_us >> 3) / 1000U);
 
 		record_rtt(get_iface_index(skb), rtt, sk);
-		power_update_app_info(sk, skb, th, 0, 0);
+		power_update_app_info(sk, skb, NULL, 0, 0);
 	}
 	return NF_ACCEPT;
 }

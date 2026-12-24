@@ -34,12 +34,24 @@ module_param(mutex_ux_opt_spin_time_threshold, uint, 0660);
 MODULE_PARM_DESC(mutex_ux_opt_spin_time_threshold,
 		 "Opt-in UX mutex OSQ spin budget in ns (1000..5000000)");
 
-static DEFINE_PER_CPU(struct lk_mutex_osq_state, mutex_osq_cpu);
+static struct lk_mutex_osq_state __percpu *mutex_osq_cpu;
+
+int mutex_osq_alloc(void)
+{
+	mutex_osq_cpu = alloc_percpu(struct lk_mutex_osq_state);
+	return mutex_osq_cpu ? 0 : -ENOMEM;
+}
+
+void mutex_osq_free(void)
+{
+	free_percpu(mutex_osq_cpu);
+	mutex_osq_cpu = NULL;
+}
 
 static void lk_mutex_opt_spin_start(void *unused, struct mutex *lock,
 				    bool *time_out, int *cnt)
 {
-	struct lk_mutex_osq_state *s = this_cpu_ptr(&mutex_osq_cpu);
+	struct lk_mutex_osq_state *s;
 	unsigned int budget;
 	u64 now;
 
@@ -48,8 +60,11 @@ static void lk_mutex_opt_spin_start(void *unused, struct mutex *lock,
 
 	if (!time_out || *time_out)
 		return;
-	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE))
+	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE) ||
+	    unlikely(!mutex_osq_cpu))
 		return;
+
+	s = this_cpu_ptr(mutex_osq_cpu);
 
 	if (!s->budget_ns) {
 		budget = marble_sa_task_ux(current) ?
@@ -84,11 +99,15 @@ static void lk_mutex_opt_spin_start(void *unused, struct mutex *lock,
 static void lk_mutex_opt_spin_finish(void *unused, struct mutex *lock,
 				     bool taken)
 {
-	struct lk_mutex_osq_state *s = this_cpu_ptr(&mutex_osq_cpu);
+	struct lk_mutex_osq_state *s;
 	u64 now, delta;
 
 	(void)lock;
 
+	if (unlikely(!mutex_osq_cpu))
+		return;
+
+	s = this_cpu_ptr(mutex_osq_cpu);
 	if (!s->budget_ns)
 		return;
 
@@ -108,13 +127,14 @@ static void lk_mutex_can_spin_on_owner(void *unused, struct mutex *lock,
 {
 	if (!lock || !retval || !*retval)
 		return;
-	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE))
+	if (!locking_opt_ready() || !locking_opt_enable(LK_OSQ_ENABLE) ||
+	    unlikely(!mutex_osq_cpu))
 		return;
 	if (rt_task(current) || marble_sa_task_ux(current))
 		return;
 
 	if (lk_osq_veto_non_ux() || lk_has_ux_waiter(lock)) {
-		this_cpu_inc(mutex_osq_cpu.deferred);
+		this_cpu_inc(mutex_osq_cpu->deferred);
 		*retval = 0;
 	}
 }
@@ -125,13 +145,16 @@ void mutex_osq_get_stats(u64 *attempts, u64 *taken, u64 *timeouts,
 	u64 a = 0, t = 0, to = 0, d = 0;
 	int cpu;
 
-	for_each_possible_cpu(cpu) {
-		struct lk_mutex_osq_state *s = &per_cpu(mutex_osq_cpu, cpu);
+	if (likely(mutex_osq_cpu)) {
+		for_each_possible_cpu(cpu) {
+			struct lk_mutex_osq_state *s =
+				per_cpu_ptr(mutex_osq_cpu, cpu);
 
-		a += READ_ONCE(s->attempts);
-		t += READ_ONCE(s->taken);
-		to += READ_ONCE(s->timeouts);
-		d += READ_ONCE(s->deferred);
+			a += READ_ONCE(s->attempts);
+			t += READ_ONCE(s->taken);
+			to += READ_ONCE(s->timeouts);
+			d += READ_ONCE(s->deferred);
+		}
 	}
 	*attempts = a;
 	*taken = t;

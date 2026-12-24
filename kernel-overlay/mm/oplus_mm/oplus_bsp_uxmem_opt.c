@@ -347,7 +347,7 @@ static void vh_alloc_pages_reclaim_bypass(void *unused, gfp_t gfp_mask, int orde
 		unsigned int nr = 1U << order;
 		unsigned int i;
 
-		if (gfp_mask & __GFP_ZERO) {
+		if ((gfp_mask & __GFP_ZERO) && !want_init_on_alloc(0) && !want_init_on_free()) {
 			for (i = 0; i < nr; i++)
 				clear_highpage(page + i);
 		}
@@ -364,7 +364,7 @@ static void vh_free_unref_page_bypass(void *unused, struct page *page, int order
 	int idx;
 	long free_pages;
 
-	if (*bypass || !READ_ONCE(ux_pool_enabled) || fill_in_backoff() ||
+	if (*bypass || in_interrupt() || !READ_ONCE(ux_pool_enabled) || fill_in_backoff() ||
 	    migratetype < 0 || migratetype >= POOL_MT_SIZE)
 		return;
 	if (unlikely(PageHWPoison(page) || PageReserved(page) ||
@@ -441,9 +441,12 @@ static unsigned long ux_total_pool_pages(void)
 
 	if (!READ_ONCE(ux_pool_enabled))
 		return 0;
-	for (i = 0; i < NUM_ORDERS; i++)
+	for (i = 0; i < NUM_ORDERS; i++) {
+		if (!pools[i])
+			continue;
 		for (j = 0; j < POOL_MT_SIZE; j++)
 			total += (unsigned long)READ_ONCE(pools[i]->count[j]) << pool_orders[i];
+	}
 	return total;
 }
 
@@ -459,7 +462,7 @@ static unsigned long ux_shrink_count(struct shrinker *s,
 	unsigned long reclaimable = 0;
 	int i, j;
 
-	if (!READ_ONCE(ux_pool_enabled))
+	if (!READ_ONCE(ux_pool_enabled) || !ux_total_pool_pages())
 		return 0;
 	critical = ux_mem_pressure_critical();
 	for (i = 0; i < NUM_ORDERS; i++) {

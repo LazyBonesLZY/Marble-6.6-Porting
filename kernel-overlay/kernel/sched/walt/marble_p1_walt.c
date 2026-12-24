@@ -716,7 +716,7 @@ struct msa_ux_tl_cpu {
 	u64 im_hits[MSA_IM_HIT_MAX];
 };
 
-static DEFINE_PER_CPU(struct msa_ux_tl_cpu, msa_ux_tl);
+static struct msa_ux_tl_cpu __percpu *msa_ux_tl;
 static bool msa_ux_tl_en = true;
 
 static int msa_ux_tl_class(struct task_struct *p, int mvp_prio)
@@ -741,39 +741,52 @@ static int msa_ux_tl_class(struct task_struct *p, int mvp_prio)
 
 void marble_sa_im_hit(enum msa_im_hit_cat cat)
 {
+	struct msa_ux_tl_cpu __percpu *tl_pcpu;
+
 	if (unlikely(!READ_ONCE(msa_ux_tl_en) || (unsigned int)cat >= MSA_IM_HIT_MAX))
 		return;
-	this_cpu_inc(msa_ux_tl.im_hits[cat]);
+	tl_pcpu = smp_load_acquire(&msa_ux_tl);
+	if (unlikely(!tl_pcpu))
+		return;
+	this_cpu_inc(tl_pcpu->im_hits[cat]);
 }
 EXPORT_SYMBOL_GPL(marble_sa_im_hit);
 
 void marble_p1_ux_tl_enqueue(struct rq *rq, struct task_struct *p, int mvp_prio)
 {
+	struct msa_ux_tl_cpu __percpu *tl_pcpu;
 	struct msa_ux_tl_cpu *tl;
 	int cls;
 
 	if (unlikely(!READ_ONCE(msa_ux_tl_en)))
 		return;
+	tl_pcpu = smp_load_acquire(&msa_ux_tl);
+	if (unlikely(!tl_pcpu))
+		return;
 	cls = msa_ux_tl_class(p, mvp_prio);
 	if (cls < 0)
 		return;
-	tl = &per_cpu(msa_ux_tl, cpu_of(rq));
+	tl = per_cpu_ptr(tl_pcpu, cpu_of(rq));
 	WRITE_ONCE(tl->enqueues[cls], tl->enqueues[cls] + 1);
 }
 
 void marble_p1_ux_tl_dequeue(struct rq *rq, struct task_struct *p)
 {
 	struct walt_task_struct *wts = marble_sa_wts(p);
+	struct msa_ux_tl_cpu __percpu *tl_pcpu;
 	struct msa_ux_tl_cpu *tl;
 	u64 start, now, delta;
 	int cls;
 
 	if (unlikely(!READ_ONCE(msa_ux_tl_en)))
 		return;
+	tl_pcpu = smp_load_acquire(&msa_ux_tl);
+	if (unlikely(!tl_pcpu))
+		return;
 	cls = msa_ux_tl_class(p, wts->mvp_prio);
 	if (cls < 0)
 		return;
-	tl = &per_cpu(msa_ux_tl, cpu_of(rq));
+	tl = per_cpu_ptr(tl_pcpu, cpu_of(rq));
 	WRITE_ONCE(tl->dequeues[cls], tl->dequeues[cls] + 1);
 	start = wts->sum_exec_snapshot_for_total;
 	now = p->se.sum_exec_runtime;
@@ -793,28 +806,36 @@ void marble_p1_ux_tl_dequeue(struct rq *rq, struct task_struct *p)
 void marble_p1_ux_tl_tick(struct rq *rq, struct task_struct *p)
 {
 	struct walt_task_struct *wts = marble_sa_wts(p);
+	struct msa_ux_tl_cpu __percpu *tl_pcpu;
 	struct msa_ux_tl_cpu *tl;
 	int cls;
 
 	if (unlikely(!READ_ONCE(msa_ux_tl_en)))
 		return;
+	tl_pcpu = smp_load_acquire(&msa_ux_tl);
+	if (unlikely(!tl_pcpu))
+		return;
 	cls = msa_ux_tl_class(p, wts->mvp_prio);
 	if (cls < 0)
 		return;
-	tl = &per_cpu(msa_ux_tl, cpu_of(rq));
+	tl = per_cpu_ptr(tl_pcpu, cpu_of(rq));
 	WRITE_ONCE(tl->ticks[cls], tl->ticks[cls] + 1);
 }
 
 void marble_sa_read_ux_tl(struct marble_ux_tl_snap *out)
 {
+	struct msa_ux_tl_cpu __percpu *tl_pcpu;
 	int cpu, i;
 
 	if (!out)
 		return;
 	memset(out, 0, sizeof(*out));
 	out->enabled = READ_ONCE(msa_ux_tl_en);
+	tl_pcpu = smp_load_acquire(&msa_ux_tl);
+	if (unlikely(!tl_pcpu))
+		return;
 	for_each_possible_cpu(cpu) {
-		const struct msa_ux_tl_cpu *tl = &per_cpu(msa_ux_tl, cpu);
+		const struct msa_ux_tl_cpu *tl = per_cpu_ptr(tl_pcpu, cpu);
 
 		for (i = 0; i < MSA_TL_MAX; i++) {
 			out->enqueues[i] += READ_ONCE(tl->enqueues[i]);
@@ -831,10 +852,14 @@ EXPORT_SYMBOL_GPL(marble_sa_read_ux_tl);
 
 void marble_sa_reset_ux_tl(void)
 {
+	struct msa_ux_tl_cpu __percpu *tl_pcpu;
 	int cpu, i;
 
+	tl_pcpu = smp_load_acquire(&msa_ux_tl);
+	if (unlikely(!tl_pcpu))
+		return;
 	for_each_possible_cpu(cpu) {
-		struct msa_ux_tl_cpu *tl = &per_cpu(msa_ux_tl, cpu);
+		struct msa_ux_tl_cpu *tl = per_cpu_ptr(tl_pcpu, cpu);
 
 		for (i = 0; i < MSA_TL_MAX; i++) {
 			WRITE_ONCE(tl->enqueues[i], 0);
@@ -863,7 +888,14 @@ EXPORT_SYMBOL_GPL(marble_sa_ux_tl_enabled);
 
 void marble_p1_walt_init(void)
 {
+	struct msa_ux_tl_cpu __percpu *ux_tl;
 	int cpu;
+
+	ux_tl = alloc_percpu(struct msa_ux_tl_cpu);
+	if (ux_tl)
+		smp_store_release(&msa_ux_tl, ux_tl);
+	else
+		pr_err("marble_p1_walt: failed to allocate msa_ux_tl\n");
 
 	msa_refresh_q = alloc_percpu(struct msa_refresh_cpu);
 	for_each_possible_cpu(cpu) {
@@ -874,7 +906,6 @@ void marble_p1_walt_init(void)
 			init_irq_work(&q->work, msa_refresh_irq_fn);
 		}
 		INIT_LIST_HEAD(&per_cpu(msa_ddl_rq, cpu));
-		memset(&per_cpu(msa_ux_tl, cpu), 0, sizeof(struct msa_ux_tl_cpu));
 	}
 	if (msa_refresh_q)
 		cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,

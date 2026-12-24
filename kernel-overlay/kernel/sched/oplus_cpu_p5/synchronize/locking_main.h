@@ -115,6 +115,8 @@ void krn_reliab_record_wait(int wait_kind, u32 active_waiters);
 bool krn_reliab_enabled(void);
 
 /* Subsystem lifecycle (strict exit order in locking_main.c). */
+int mutex_osq_alloc(void);
+void mutex_osq_free(void);
 int register_mutex_vendor_hooks(void);
 void unregister_mutex_vendor_hooks(void);
 void mutex_osq_get_stats(u64 *attempts, u64 *taken, u64 *timeouts,
@@ -122,6 +124,8 @@ void mutex_osq_get_stats(u64 *attempts, u64 *taken, u64 *timeouts,
 void mutex_osq_get_cfg(unsigned int *non_ux_ns, unsigned int *ux_ns);
 int mutex_osq_set_cfg(unsigned int non_ux_ns, unsigned int ux_ns);
 
+int rwsem_osq_alloc(void);
+void rwsem_osq_free(void);
 int register_rwsem_vendor_hooks(void);
 void unregister_rwsem_vendor_hooks(void);
 void rwsem_osq_get_stats(u64 *attempts, u64 *taken, u64 *timeouts,
@@ -130,6 +134,8 @@ void rwsem_osq_get_cfg(unsigned int *non_ux_ns, unsigned int *ux_ns);
 int rwsem_osq_set_cfg(unsigned int non_ux_ns, unsigned int ux_ns);
 void rwsem_get_trylock_fail_stats(u64 *ux_fail, u64 *rt_fail, u64 *ot_fail);
 
+int futex_stats_alloc(void);
+void futex_stats_free(void);
 int register_futex_vendor_hooks(void);
 void unregister_futex_vendor_hooks(void);
 void futex_stats_show_seq(struct seq_file *m);
@@ -141,6 +147,8 @@ int kern_lstat_create_procs(void);
 void kern_lstat_remove_procs(void);
 void kern_lstat_free(void);
 
+int sched_assist_locking_alloc(void);
+void sched_assist_locking_free(void);
 int sched_assist_locking_init(void);
 void sched_assist_locking_exit(void);
 void sched_assist_locking_show_seq(struct seq_file *m);

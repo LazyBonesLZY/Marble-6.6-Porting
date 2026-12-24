@@ -65,9 +65,25 @@ static int __init locking_opt_init(void)
 	if (ret)
 		return ret;
 
-	ret = kern_lstat_register_hooks();
+	ret = mutex_osq_alloc();
 	if (ret)
 		goto err_lstat_free;
+
+	ret = rwsem_osq_alloc();
+	if (ret)
+		goto err_mutex_free;
+
+	ret = futex_stats_alloc();
+	if (ret)
+		goto err_rwsem_free;
+
+	ret = sched_assist_locking_alloc();
+	if (ret)
+		goto err_futex_free;
+
+	ret = kern_lstat_register_hooks();
+	if (ret)
+		goto err_sa_free;
 
 	ret = register_mutex_vendor_hooks();
 	if (ret)
@@ -116,6 +132,14 @@ err_mutex_hooks:
 err_lstat_hooks:
 	kern_lstat_unregister_hooks();
 	tracepoint_synchronize_unregister();
+err_sa_free:
+	sched_assist_locking_free();
+err_futex_free:
+	futex_stats_free();
+err_rwsem_free:
+	rwsem_osq_free();
+err_mutex_free:
+	mutex_osq_free();
 err_lstat_free:
 	kern_lstat_free();
 	return ret;
@@ -142,6 +166,10 @@ static void __exit locking_opt_exit(void)
 
 	/* 4. Final cleanup and free memory. */
 	krn_reliab_exit();
+	sched_assist_locking_free();
+	futex_stats_free();
+	rwsem_osq_free();
+	mutex_osq_free();
 	kern_lstat_free();
 }
 

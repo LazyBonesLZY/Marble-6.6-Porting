@@ -140,6 +140,7 @@ struct binder_stats_user_context {
 	struct list_head list_node;
 	int enable;
 	int max_item_cnt;
+	unsigned int alloc_item_cnt;
 	size_t buf_size;
 	struct binder_stats *binder_stats_buf_0;
 	struct binder_stats *binder_stats_buf_1;
@@ -333,7 +334,7 @@ static void store_binder_stats_to_kernel(const struct binder_notify *data)
 
 		if (find_item) {
 			find_item->call_count++;
-		} else if (kstats->valid_item_cnt < kstats->max_item_cnt) {
+		} else if (kstats->valid_item_cnt < ctx->alloc_item_cnt) {
 			unsigned int idx = kstats->valid_item_cnt;
 
 			find_item = &kstats->items[idx];
@@ -402,6 +403,7 @@ static void binder_stats_clear_user_context(struct binder_stats_user_context *ct
 	ctx->kernel_binder_stats = NULL;
 	ctx->user_binder_stats = NULL;
 	ctx->buf_size = 0;
+	ctx->alloc_item_cnt = 0;
 	ctx->enable = 0;
 }
 
@@ -449,6 +451,7 @@ static int user_enable_binder_stats(struct binder_stats_user_context *ctx, int e
 		ctx->binder_stats_buf_1->valid_item_cnt = 0;
 		ctx->user_binder_stats = ctx->binder_stats_buf_1;
 		ctx->buf_size = buf_size;
+		ctx->alloc_item_cnt = max_item_cnt;
 
 		spin_lock_irqsave(&g_binder_stats_driver.user_list_lock, flags);
 		list_add(&ctx->list_node, &g_binder_stats_driver.user_list_head);
@@ -468,6 +471,7 @@ fail:
 		ctx->kernel_binder_stats = NULL;
 		ctx->user_binder_stats = NULL;
 		ctx->buf_size = 0;
+		ctx->alloc_item_cnt = 0;
 		return -ENOMEM;
 	}
 
@@ -499,6 +503,7 @@ static int user_update_binder_stats(struct binder_stats_user_context *ctx)
 		ctx->kernel_binder_stats = ctx->user_binder_stats;
 		ctx->user_binder_stats = swap_tmp;
 
+		ctx->kernel_binder_stats->max_item_cnt = ctx->alloc_item_cnt;
 		ctx->kernel_binder_stats->valid_item_cnt = 0;
 		hash_for_each_safe(ctx->kernel_binder_stats_hash, bkt, tmp, ref_node, hentry)
 			hash_del(&ref_node->hentry);
@@ -819,6 +824,7 @@ static long binder_stats_driver_ioctl(struct file *filp, unsigned int cmd, unsig
 {
 	long ret = -EINVAL;
 	int val = 0;
+	unsigned int ver = 0;
 	struct binder_stats_filter_srv_name filter_srv_name;
 	struct binder_stats_filter_proc_comm filter_proc_comm;
 	struct binder_stats_filter_uid filter_uid;
@@ -828,27 +834,66 @@ static long binder_stats_driver_ioctl(struct file *filp, unsigned int cmd, unsig
 	if (!ctx)
 		return -EINVAL;
 
+	/*
+	 * Copy all userspace inputs BEFORE taking g_binder_stats_driver.lock
+	 * (and copy_to_user AFTER releasing it) to avoid ABBA deadlock with
+	 * mm->mmap_lock taken by mmap / vm_ops->{open,close}.
+	 */
+	switch (cmd) {
+	case BINDER_STATS_CTL_GET_VERSION:
+		if (!arg)
+			return -EINVAL;
+		break;
+
+	case BINDER_STATS_CTL_ENABLE:
+	case BINDER_STATS_CTL_CFG_MAX_ITEM:
+	case BINDER_STATS_CTL_CFG_ENABLE_BINDER_COMM:
+		if (copy_from_user(&val, (int __user *)arg, sizeof(val)))
+			return -EFAULT;
+		break;
+
+	case BINDER_STATS_CTL_CFG_SVR_FILTER_NAME:
+		if (copy_from_user(&filter_srv_name, (void __user *)arg,
+				   sizeof(filter_srv_name)))
+			return -EFAULT;
+		break;
+
+	case BINDER_STATS_CTL_CFG_SVR_FILTER_PROC_COMM:
+		if (copy_from_user(&filter_proc_comm, (void __user *)arg,
+				   sizeof(filter_proc_comm)))
+			return -EFAULT;
+		break;
+
+	case BINDER_STATS_CTL_CFG_SVR_FILTER_UID:
+		if (copy_from_user(&filter_uid, (void __user *)arg,
+				   sizeof(filter_uid)))
+			return -EFAULT;
+		break;
+
+	case BINDER_STATS_CTL_SRVMGR_SET_HANDLE_NAME:
+		if (copy_from_user(&handle_name, (void __user *)arg,
+				   sizeof(handle_name)))
+			return -EFAULT;
+		break;
+
+	case BINDER_STATS_CTL_UPDATE:
+	case BINDER_STATS_CTL_CFG_CLEAR:
+	case BINDER_STATS_CTL_SRVMGR_INT:
+		break;
+
+	default:
+		return -ENOTTY;
+	}
+
 	mutex_lock(&g_binder_stats_driver.lock);
 
 	switch (cmd) {
 	case BINDER_STATS_CTL_GET_VERSION:
-		if (!arg) {
-			ret = -EINVAL;
-			break;
-		}
-		if (copy_to_user((unsigned int __user *)arg,
-				 &g_binder_stats_driver.version_code,
-				 sizeof(unsigned int)))
-			ret = -EFAULT;
-		else
-			ret = 0;
+		ver = g_binder_stats_driver.version_code;
+		ret = 0;
 		break;
 
 	case BINDER_STATS_CTL_ENABLE:
-		if (copy_from_user(&val, (int __user *)arg, sizeof(val))) {
-			ret = -EFAULT;
-			break;
-		}
 		ret = user_enable_binder_stats(ctx, val);
 		break;
 
@@ -861,45 +906,22 @@ static long binder_stats_driver_ioctl(struct file *filp, unsigned int cmd, unsig
 		break;
 
 	case BINDER_STATS_CTL_CFG_MAX_ITEM:
-		if (copy_from_user(&val, (int __user *)arg, sizeof(val))) {
-			ret = -EFAULT;
-			break;
-		}
 		ret = user_binder_stats_cfg_set_max_item_cnt(ctx, val);
 		break;
 
 	case BINDER_STATS_CTL_CFG_ENABLE_BINDER_COMM:
-		if (copy_from_user(&val, (int __user *)arg, sizeof(val))) {
-			ret = -EFAULT;
-			break;
-		}
 		ret = user_binder_stats_cfg_set_enable_binder_comm(ctx, val);
 		break;
 
 	case BINDER_STATS_CTL_CFG_SVR_FILTER_NAME:
-		if (copy_from_user(&filter_srv_name, (void __user *)arg,
-				   sizeof(filter_srv_name))) {
-			ret = -EFAULT;
-			break;
-		}
 		ret = user_binder_stats_add_svr_name(ctx, &filter_srv_name);
 		break;
 
 	case BINDER_STATS_CTL_CFG_SVR_FILTER_PROC_COMM:
-		if (copy_from_user(&filter_proc_comm, (void __user *)arg,
-				   sizeof(filter_proc_comm))) {
-			ret = -EFAULT;
-			break;
-		}
 		ret = user_binder_stats_add_proc_comm(ctx, &filter_proc_comm);
 		break;
 
 	case BINDER_STATS_CTL_CFG_SVR_FILTER_UID:
-		if (copy_from_user(&filter_uid, (void __user *)arg,
-				   sizeof(filter_uid))) {
-			ret = -EFAULT;
-			break;
-		}
 		ret = user_binder_stats_add_uid(ctx, &filter_uid);
 		break;
 
@@ -908,11 +930,6 @@ static long binder_stats_driver_ioctl(struct file *filp, unsigned int cmd, unsig
 		break;
 
 	case BINDER_STATS_CTL_SRVMGR_SET_HANDLE_NAME:
-		if (copy_from_user(&handle_name, (void __user *)arg,
-				   sizeof(handle_name))) {
-			ret = -EFAULT;
-			break;
-		}
 		ret = set_driver_binder_stats_srvmgr_handle_name(&handle_name);
 		break;
 
@@ -922,6 +939,12 @@ static long binder_stats_driver_ioctl(struct file *filp, unsigned int cmd, unsig
 	}
 
 	mutex_unlock(&g_binder_stats_driver.lock);
+
+	if (cmd == BINDER_STATS_CTL_GET_VERSION && !ret) {
+		if (copy_to_user((unsigned int __user *)arg, &ver, sizeof(ver)))
+			ret = -EFAULT;
+	}
+
 	return ret;
 }
 
@@ -1204,6 +1227,7 @@ int __init binder_stats_dev_init(void)
 	if (err) {
 		unregister_trace_android_vh_binder_proc_transaction(
 			binder_proc_transaction_hook, NULL);
+		tracepoint_synchronize_unregister();
 		pr_err("register binder_new_ref hook failed: %d\n", err);
 		goto fail;
 	}
@@ -1212,6 +1236,7 @@ int __init binder_stats_dev_init(void)
 		unregister_trace_android_vh_binder_new_ref(binder_new_ref_hook, NULL);
 		unregister_trace_android_vh_binder_proc_transaction(
 			binder_proc_transaction_hook, NULL);
+		tracepoint_synchronize_unregister();
 		pr_err("register binder_del_ref hook failed: %d\n", err);
 		goto fail;
 	}

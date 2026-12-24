@@ -80,7 +80,7 @@ static unsigned int ufs_sig_count;
 static struct ufs_slow_rec ufs_slow_recs[UFS_SLOW_REC_MAX];
 static unsigned int ufs_slow_head;
 static unsigned int ufs_slow_count;
-static DEFINE_PER_CPU(struct ufs_dbg_pcpu, ufs_dbg_stats);
+static struct ufs_dbg_pcpu __percpu *ufs_dbg_stats;
 static atomic64_t ufs_max_lat_ns = ATOMIC64_INIT(0);
 static atomic64_t ufs_pa_err_cnt = ATOMIC64_INIT(0);
 static atomic64_t ufs_dl_err_cnt = ATOMIC64_INIT(0);
@@ -126,8 +126,11 @@ static u64 ufs_sum_total_lat_ns(void)
 	u64 total = 0;
 	int cpu;
 
+	if (!ufs_dbg_stats)
+		return 0;
+
 	for_each_possible_cpu(cpu)
-		total += READ_ONCE(per_cpu_ptr(&ufs_dbg_stats, cpu)->total_lat_ns);
+		total += READ_ONCE(per_cpu_ptr(ufs_dbg_stats, cpu)->total_lat_ns);
 	return total;
 }
 
@@ -198,7 +201,7 @@ static void ufs_record_slow_cmd(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
 static void ufs_dbg_send_cb(void *data, struct ufs_hba *hba,
 			    struct ufshcd_lrb *lrbp)
 {
-	this_cpu_inc(ufs_dbg_stats.send_cnt);
+	this_cpu_inc(ufs_dbg_stats->send_cnt);
 }
 
 static void ufs_dbg_compl_cb(void *data, struct ufs_hba *hba,
@@ -211,7 +214,7 @@ static void ufs_dbg_compl_cb(void *data, struct ufs_hba *hba,
 	bool is_slow = false;
 
 	local_irq_save(flags);
-	p = this_cpu_ptr(&ufs_dbg_stats);
+	p = this_cpu_ptr(ufs_dbg_stats);
 	p->compl_cnt++;
 	if (!lrbp) {
 		local_irq_restore(flags);
@@ -265,13 +268,13 @@ static void ufs_dbg_compl_cb(void *data, struct ufs_hba *hba,
 
 static void ufs_dbg_update_sdev_cb(void *data, struct scsi_device *sdev)
 {
-	this_cpu_inc(ufs_dbg_stats.sdev_cnt);
+	this_cpu_inc(ufs_dbg_stats->sdev_cnt);
 }
 
 static void ufs_dbg_check_int_err_cb(void *data, struct ufs_hba *hba,
 				     bool queue_eh_work)
 {
-	this_cpu_inc(ufs_dbg_stats.int_err_cnt);
+	this_cpu_inc(ufs_dbg_stats->int_err_cnt);
 	if (!hba)
 		return;
 	/*
@@ -293,13 +296,13 @@ static void ufs_dbg_check_int_err_cb(void *data, struct ufs_hba *hba,
 static void ufs_dbg_send_tm_cb(void *data, struct ufs_hba *hba, int tag,
 			       int str_t)
 {
-	this_cpu_inc(ufs_dbg_stats.tm_cmd_cnt);
+	this_cpu_inc(ufs_dbg_stats->tm_cmd_cnt);
 }
 
 static void ufs_dbg_send_uic_cb(void *data, struct ufs_hba *hba,
 				const struct uic_command *ucmd, int str_t)
 {
-	this_cpu_inc(ufs_dbg_stats.uic_cmd_cnt);
+	this_cpu_inc(ufs_dbg_stats->uic_cmd_cnt);
 }
 
 static int ufs_sig_record_show(struct seq_file *m, void *unused)
@@ -345,29 +348,31 @@ static int ufs_dbg_stat_show(struct seq_file *m, void *unused)
 	u64 int_err = 0, tm_cnt = 0, uic_cnt = 0;
 	int cpu, i;
 
-	for_each_possible_cpu(cpu) {
-		struct ufs_dbg_pcpu *p = per_cpu_ptr(&ufs_dbg_stats, cpu);
+	if (ufs_dbg_stats) {
+		for_each_possible_cpu(cpu) {
+			struct ufs_dbg_pcpu *p = per_cpu_ptr(ufs_dbg_stats, cpu);
 
-		send += READ_ONCE(p->send_cnt);
-		compl += READ_ONCE(p->compl_cnt);
-		scsi += READ_ONCE(p->scsi_cnt);
-		devcmd += READ_ONCE(p->devcmd_cnt);
-		sdev += READ_ONCE(p->sdev_cnt);
-		total_lat += READ_ONCE(p->total_lat_ns);
-		r_cnt += READ_ONCE(p->read_cnt);
-		r_sec += READ_ONCE(p->read_sectors);
-		r_lat += READ_ONCE(p->read_lat_ns);
-		w_cnt += READ_ONCE(p->write_cnt);
-		w_sec += READ_ONCE(p->write_sectors);
-		w_lat += READ_ONCE(p->write_lat_ns);
-		o_cnt += READ_ONCE(p->other_cnt);
-		o_sec += READ_ONCE(p->other_sectors);
-		o_lat += READ_ONCE(p->other_lat_ns);
-		for (i = 0; i < UFS_LAT_BUCKETS; i++)
-			hist[i] += READ_ONCE(p->lat_hist[i]);
-		int_err += READ_ONCE(p->int_err_cnt);
-		tm_cnt += READ_ONCE(p->tm_cmd_cnt);
-		uic_cnt += READ_ONCE(p->uic_cmd_cnt);
+			send += READ_ONCE(p->send_cnt);
+			compl += READ_ONCE(p->compl_cnt);
+			scsi += READ_ONCE(p->scsi_cnt);
+			devcmd += READ_ONCE(p->devcmd_cnt);
+			sdev += READ_ONCE(p->sdev_cnt);
+			total_lat += READ_ONCE(p->total_lat_ns);
+			r_cnt += READ_ONCE(p->read_cnt);
+			r_sec += READ_ONCE(p->read_sectors);
+			r_lat += READ_ONCE(p->read_lat_ns);
+			w_cnt += READ_ONCE(p->write_cnt);
+			w_sec += READ_ONCE(p->write_sectors);
+			w_lat += READ_ONCE(p->write_lat_ns);
+			o_cnt += READ_ONCE(p->other_cnt);
+			o_sec += READ_ONCE(p->other_sectors);
+			o_lat += READ_ONCE(p->other_lat_ns);
+			for (i = 0; i < UFS_LAT_BUCKETS; i++)
+				hist[i] += READ_ONCE(p->lat_hist[i]);
+			int_err += READ_ONCE(p->int_err_cnt);
+			tm_cnt += READ_ONCE(p->tm_cmd_cnt);
+			uic_cnt += READ_ONCE(p->uic_cmd_cnt);
+		}
 	}
 
 	seq_printf(m,
@@ -511,10 +516,14 @@ static int __init oplus_ufs_dbg_init(void)
 {
 	int ret;
 
+	ufs_dbg_stats = alloc_percpu(struct ufs_dbg_pcpu);
+	if (!ufs_dbg_stats)
+		return -ENOMEM;
+
 	ufs_start_ns = ktime_get_ns();
 	ret = register_trace_android_vh_ufs_send_command(ufs_dbg_send_cb, NULL);
 	if (ret)
-		return ret;
+		goto err_pcpu;
 	ret = register_trace_android_vh_ufs_compl_command(ufs_dbg_compl_cb,
 							  NULL);
 	if (ret)
@@ -601,6 +610,9 @@ err_send:
 	unregister_trace_android_vh_ufs_send_command(ufs_dbg_send_cb, NULL);
 	tracepoint_synchronize_unregister();
 	hooks_registered = false;
+err_pcpu:
+	free_percpu(ufs_dbg_stats);
+	ufs_dbg_stats = NULL;
 	return ret;
 }
 module_init(oplus_ufs_dbg_init);
@@ -632,6 +644,8 @@ static void __exit oplus_ufs_dbg_exit(void)
 		tracepoint_synchronize_unregister();
 		hooks_registered = false;
 	}
+	free_percpu(ufs_dbg_stats);
+	ufs_dbg_stats = NULL;
 }
 module_exit(oplus_ufs_dbg_exit);
 

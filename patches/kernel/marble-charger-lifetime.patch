@@ -1,7 +1,8 @@
 diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+index 2511ee3..acf372b 100644
 --- a/drivers/power/supply/qti_battery_charger.c
 +++ b/drivers/power/supply/qti_battery_charger.c
-@@ -1224,6 +1224,15 @@
+@@ -1224,6 +1224,15 @@ static int battery_chg_callback(void *priv, void *data, size_t len)
  	return 0;
  }
  
@@ -17,7 +18,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  int wls_psy_get_prop(struct power_supply *psy,
  		enum power_supply_property prop,
  		union power_supply_propval *pval)
-@@ -1252,8 +1261,8 @@
+@@ -1252,8 +1261,8 @@ int wls_psy_get_prop(struct power_supply *psy,
  	if (prop == POWER_SUPPLY_PROP_ONLINE) {
  		if (pval->intval == 1 && bcdev->report_power_absent)
  			pval->intval = 0;
@@ -28,7 +29,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  	}
  
  	return 0;
-@@ -1423,8 +1432,8 @@
+@@ -1423,8 +1432,8 @@ int usb_psy_get_prop(struct power_supply *psy,
  		if (bcdev->report_connector_temp)
  			pval->intval = 0;
  #endif
@@ -39,7 +40,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  	}
  
  	return 0;
-@@ -4287,6 +4296,7 @@
+@@ -4287,6 +4296,7 @@ static void qti_battery_register_panel_notifier_work(struct work_struct *work)
  	}
  
  	error = charge_check_panel(node);
@@ -47,7 +48,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  	if (error == -EPROBE_DEFER)
  		pr_err("%s ERROR: Cannot fine panel of node!", __func__);
  
-@@ -4346,6 +4356,7 @@
+@@ -4346,6 +4356,7 @@ static void qti_battery_register_panel_sec_notifier_work(struct work_struct *wor
  	}
  
  	error = charge_check_panel_sec(node);
@@ -55,7 +56,36 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  	if (error == -EPROBE_DEFER)
  		pr_err("%s ERROR: Cannot fine panel of node!", __func__);
  
-@@ -4439,6 +4450,40 @@
+@@ -4371,25 +4382,16 @@ static void qti_battery_register_panel_sec_notifier_work(struct work_struct *wor
+ static int charger_notifier_event(struct notifier_block *notifier,
+ 			unsigned long chg_event, void *val)
+ {
+-	struct battery_chg_dev *bcdev;
+-	struct power_supply	*batt_psy;
++	struct battery_chg_dev *bcdev =
++		container_of(notifier, struct battery_chg_dev, chg_nb);
+ 	int rc = 0;
+ 
+-	batt_psy = power_supply_get_by_name("battery");
+-	if (!batt_psy) {
+-		return -EPROBE_DEFER;
+-	}
+-
+-        bcdev = power_supply_get_drvdata(batt_psy);
+-	if (!bcdev)
+-		return -ENODEV;
+-
+ 	switch (chg_event) {
+ 	case THERMAL_BOARD_TEMP:
+ 		bcdev->thermal_board_temp = *(int *)val;
+ 		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_XM], XM_PROP_THERMAL_BOARD_TEMP, bcdev->thermal_board_temp);
+ 		if (rc < 0)
+-				return rc;
++			return rc;
+ 		break;
+ 	default:
+ 		break;
+@@ -4439,6 +4441,40 @@ static const struct thermal_cooling_device_ops battery_tcd_ops = {
  	.set_cur_state = battery_chg_set_cur_charge_cntl_limit,
  };
  
@@ -96,7 +126,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  static int battery_chg_probe(struct platform_device *pdev)
  {
  	struct battery_chg_dev *bcdev;
-@@ -4519,16 +4564,15 @@
+@@ -4519,16 +4555,15 @@ static int battery_chg_probe(struct platform_device *pdev)
  	INIT_WORK(&bcdev->current_battery_level_notifier_work, current_battery_level_notifier_work);
  	INIT_DELAYED_WORK(&bcdev->xm_prop_change_work, generate_xm_charge_uvent);
  	INIT_DELAYED_WORK(&bcdev->charger_debug_info_print_work, xm_charger_debug_info_print_work);
@@ -116,7 +146,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  	client_data.id = MSG_OWNER_BC;
  	client_data.name = "battery_charger";
  	client_data.msg_cb = battery_chg_callback;
-@@ -4541,7 +4585,7 @@
+@@ -4541,7 +4576,7 @@ static int battery_chg_probe(struct platform_device *pdev)
  		if (rc != -EPROBE_DEFER)
  			dev_err(dev, "Error in registering with pmic_glink %d\n",
  				rc);
@@ -125,7 +155,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  	}
  
  	down_write(&bcdev->state_sem);
-@@ -4601,7 +4645,6 @@
+@@ -4601,7 +4636,6 @@ static int battery_chg_probe(struct platform_device *pdev)
  
  #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
  	/* All native supplies are live, past the last probe failure path. */
@@ -133,7 +163,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  	{
  		unsigned long flags;
  
-@@ -4655,22 +4698,7 @@
+@@ -4655,22 +4689,7 @@ static int battery_chg_probe(struct platform_device *pdev)
  #endif
  	return 0;
  error:
@@ -157,7 +187,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  	return rc;
  }
  
-@@ -4682,42 +4710,29 @@
+@@ -4682,42 +4701,29 @@ static int battery_chg_remove(struct platform_device *pdev)
  	marble_devinfo_unregister(bcdev->model_entry);
  #endif
  	oplus_battery_unregister(bcdev);
@@ -221,9 +251,10 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  }
  
 diff --git a/drivers/power/supply/qti_battery_charger_xiaomi.c b/drivers/power/supply/qti_battery_charger_xiaomi.c
+index a46ce04..07088c3 100644
 --- a/drivers/power/supply/qti_battery_charger_xiaomi.c
 +++ b/drivers/power/supply/qti_battery_charger_xiaomi.c
-@@ -5331,9 +5331,9 @@
+@@ -5331,9 +5331,9 @@ void xm_charger_debug_info_print_work(struct work_struct *work)
  
  		interval = CHARGING_PERIOD_S;
  		schedule_delayed_work(&bcdev->charger_debug_info_print_work, interval * HZ);
@@ -235,22 +266,8 @@ diff --git a/drivers/power/supply/qti_battery_charger_xiaomi.c b/drivers/power/s
  	}
  
  }
-diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink.c
---- a/drivers/soc/qcom/qti_pmic_glink.c
-+++ b/drivers/soc/qcom/qti_pmic_glink.c
-@@ -387,6 +387,11 @@
- 	idr_remove(&client->pgdev->client_idr, client->id);
- 	mutex_unlock(&client->pgdev->client_lock);
- 
-+	/* RX drops client_lock after lookup. Drain callbacks that already
-+	 * found this client before freeing its private data. */
-+	if (current_work() != &client->pgdev->rx_work)
-+		flush_work(&client->pgdev->rx_work);
-+
- 	pmic_glink_dbg(client->pgdev, "Unregistered client %s\n", client->name);
- 	kfree(client->name);
- 	kfree(client);
 diff --git a/drivers/soc/qcom/panel_event_notifier.c b/drivers/soc/qcom/panel_event_notifier.c
+index 94591a0..69d3bb0 100644
 --- a/drivers/soc/qcom/panel_event_notifier.c
 +++ b/drivers/soc/qcom/panel_event_notifier.c
 @@ -7,6 +7,7 @@
@@ -261,7 +278,7 @@ diff --git a/drivers/soc/qcom/panel_event_notifier.c b/drivers/soc/qcom/panel_ev
  #include <linux/soc/qcom/panel_event_notifier.h>
  
  struct panel_event_notifier_entry {
-@@ -17,6 +18,7 @@
+@@ -17,6 +18,7 @@ struct panel_event_notifier_entry {
  };
  
  static DEFINE_MUTEX(panel_event_notifier_entries_lock);
@@ -269,7 +286,7 @@ diff --git a/drivers/soc/qcom/panel_event_notifier.c b/drivers/soc/qcom/panel_ev
  static struct panel_event_notifier_entry
  		panel_event_notifier_entries[PANEL_EVENT_NOTIFIER_CLIENT_MAX];
  
-@@ -109,6 +111,13 @@
+@@ -109,6 +111,13 @@ void panel_event_notifier_unregister(void *cookie)
  }
  EXPORT_SYMBOL(panel_event_notifier_unregister);
  
@@ -283,7 +300,7 @@ diff --git a/drivers/soc/qcom/panel_event_notifier.c b/drivers/soc/qcom/panel_ev
  /**
   * panel_event_notifion_trigger: responsible for triggering notifications.
   *                               Contains tag which notifies the panel
-@@ -129,7 +138,7 @@
+@@ -129,7 +138,7 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
  	struct panel_event_notifier_entry *entry;
  	panel_event_notifier_handler handler = NULL;
  	void *pvt_data;
@@ -292,7 +309,7 @@ diff --git a/drivers/soc/qcom/panel_event_notifier.c b/drivers/soc/qcom/panel_ev
  
  	if (!panel_event_notifier_tag_valid(tag)) {
  		pr_err("Invalid panel notifier tag\n");
-@@ -152,6 +161,7 @@
+@@ -152,6 +161,7 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
  			continue;
  		}
  
@@ -300,7 +317,7 @@ diff --git a/drivers/soc/qcom/panel_event_notifier.c b/drivers/soc/qcom/panel_ev
  		handler = entry->handler;
  		pvt_data = entry->pvt_data;
  		mutex_unlock(&panel_event_notifier_entries_lock);
-@@ -161,7 +171,7 @@
+@@ -161,7 +171,7 @@ void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
  
  		if (handler)
  			handler(tag, notification, pvt_data);
@@ -309,10 +326,27 @@ diff --git a/drivers/soc/qcom/panel_event_notifier.c b/drivers/soc/qcom/panel_ev
  	}
  }
  EXPORT_SYMBOL(panel_event_notification_trigger);
+diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink.c
+index a02abcf..4610715 100644
+--- a/drivers/soc/qcom/qti_pmic_glink.c
++++ b/drivers/soc/qcom/qti_pmic_glink.c
+@@ -387,6 +387,11 @@ int pmic_glink_unregister_client(struct pmic_glink_client *client)
+ 	idr_remove(&client->pgdev->client_idr, client->id);
+ 	mutex_unlock(&client->pgdev->client_lock);
+ 
++	/* RX drops client_lock after lookup. Drain callbacks that already
++	 * found this client before freeing its private data. */
++	if (current_work() != &client->pgdev->rx_work)
++		flush_work(&client->pgdev->rx_work);
++
+ 	pmic_glink_dbg(client->pgdev, "Unregistered client %s\n", client->name);
+ 	kfree(client->name);
+ 	kfree(client);
 diff --git a/include/linux/soc/qcom/panel_event_notifier.h b/include/linux/soc/qcom/panel_event_notifier.h
+index d2cc207..5467829
 --- a/include/linux/soc/qcom/panel_event_notifier.h
 +++ b/include/linux/soc/qcom/panel_event_notifier.h
-@@ -66,6 +66,8 @@
+@@ -66,6 +66,8 @@ void *panel_event_notifier_register(enum panel_event_notifier_tag tag,
  		struct drm_panel *panel,
  		panel_event_notifier_handler notif_handler, void *pvt_data);
  void panel_event_notifier_unregister(void *cookie);
@@ -321,7 +355,7 @@ diff --git a/include/linux/soc/qcom/panel_event_notifier.h b/include/linux/soc/q
  void panel_event_notification_trigger(enum panel_event_notifier_tag tag,
  		 struct panel_event_notification *notification);
  
-@@ -81,6 +83,9 @@
+@@ -81,6 +83,9 @@ static inline void *panel_event_notifier_register(enum panel_event_notifier_tag
  static inline void panel_event_notifier_unregister(void *cookie)
  {
  }

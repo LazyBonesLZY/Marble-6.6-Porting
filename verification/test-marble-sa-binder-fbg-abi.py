@@ -148,13 +148,18 @@ def check_static_invariants() -> None:
     assert ".suspend_noirq = goodix_spi_pm_suspend_noirq," in gspi_p
     assert "pm_wakeup_dev_event(&spi->dev, 1000, true);" in gspi_p
     assert "pm_wakeup_dev_event(cd->bus->dev, 1000, true);" in gspi_p
-    assert "pm_stay_awake(cd->bus->dev);" in gspi_p
+    assert "goodix_pm_stay_awake(cd);" in gspi_p
+    assert "goodix_pm_stay_awake(core_data);" in gspi_p
+    assert "wakeup_source_register(bus_interface->dev, \"goodix_ts_wake\");" in gspi_p
+    assert "mutex_lock(&core_data->pm_mutex);" in gspi_p
+    assert "cancel_delayed_work(&core_data->gesture_work);" in gspi_p
+    assert "synchronize_irq(core_data->irq);" in gspi_p
     assert "hw_ops->after_event_handler(cd);" in gspi_p
     assert "goodix_queue_gesture_work(" in gspi_p
-    assert "+	mutex_init(&core_data->tui_transition_lock);" in gspi_p
-    relax_pos = gspi_p.index("+	pm_relax(cd->bus->dev);")
-    wake_after_pos = gspi_p.index("+		pm_wakeup_dev_event(cd->bus->dev, wake_ms, true);")
-    assert relax_pos < wake_after_pos, "pm_relax() must precede post-event pm_wakeup_dev_event()"
+    assert "+\tmutex_init(&core_data->tui_transition_lock);" in gspi_p
+    relax_pos = gspi_p.index("+\tgoodix_pm_relax(cd);")
+    wake_after_pos = gspi_p.index("+\t\tpm_wakeup_dev_event(cd->bus->dev, wake_ms, true);")
+    assert relax_pos < wake_after_pos, "goodix_pm_relax() must precede post-event pm_wakeup_dev_event()"
 
     # Vetted & fixed Opt18 invariants
     p7 = (REPO / "patches/kernel/marble-p7-oplus-upstream-opt.patch").read_text()

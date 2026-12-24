@@ -40,15 +40,16 @@ extern struct proc_dir_entry *memleak_detect_dir;
 
 #define VM_STACK_XA_MAX	16384U
 
-static DEFINE_XARRAY(vm_stack_xa);
+static DEFINE_XARRAY_FLAGS(vm_stack_xa, XA_FLAGS_LOCK_IRQ);
 static DEFINE_SPINLOCK(vm_stack_ring_lock);
 static unsigned long *vm_stack_ring;
 static unsigned int vm_stack_ring_head;
 
 static inline void SET_VM_STACK_HASH(struct vm_struct *vm, u32 val)
 {
+	const gfp_t xa_gfp = __GFP_HIGH | __GFP_NOWARN;
 	unsigned long key = (unsigned long)vm;
-	unsigned long flags, evicted;
+	unsigned long flags, xa_flags, evicted;
 	void *old;
 
 	if (!key)
@@ -58,17 +59,18 @@ static inline void SET_VM_STACK_HASH(struct vm_struct *vm, u32 val)
 		spin_unlock_irqrestore(&vm_stack_ring_lock, flags);
 		return;
 	}
+	xa_lock_irqsave(&vm_stack_xa, xa_flags);
 	if (xa_load(&vm_stack_xa, key)) {
-		xa_store(&vm_stack_xa, key, xa_mk_value(val),
-			 GFP_NOWAIT | __GFP_NOWARN);
+		__xa_store(&vm_stack_xa, key, xa_mk_value(val), xa_gfp);
+		xa_unlock_irqrestore(&vm_stack_xa, xa_flags);
 		spin_unlock_irqrestore(&vm_stack_ring_lock, flags);
 		return;
 	}
 	evicted = vm_stack_ring[vm_stack_ring_head];
 	if (evicted)
-		xa_erase(&vm_stack_xa, evicted);
-	old = xa_store(&vm_stack_xa, key, xa_mk_value(val),
-		       GFP_NOWAIT | __GFP_NOWARN);
+		__xa_erase(&vm_stack_xa, evicted);
+	old = __xa_store(&vm_stack_xa, key, xa_mk_value(val), xa_gfp);
+	xa_unlock_irqrestore(&vm_stack_xa, xa_flags);
 	if (!xa_is_err(old)) {
 		vm_stack_ring[vm_stack_ring_head] = key;
 		vm_stack_ring_head = (vm_stack_ring_head + 1) % VM_STACK_XA_MAX;

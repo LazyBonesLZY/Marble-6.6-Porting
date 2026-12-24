@@ -90,6 +90,7 @@ struct lk_wait_bucket {
 };
 
 static struct lk_wait_bucket lk_wait_table[LK_WAIT_BUCKETS];
+static atomic_t lk_wait_active_slots = ATOMIC_INIT(0);
 static atomic64_t lk_wait_dropped;
 
 struct lk_track_stat {
@@ -202,6 +203,8 @@ bool lk_has_ux_waiter(const void *lock)
 			continue;
 		if (s->start_ns && now > s->start_ns &&
 		    now - s->start_ns > LK_WAIT_STALE_NS) {
+			if (s->task)
+				atomic_dec(&lk_wait_active_slots);
 			s->lock = NULL;
 			s->task = NULL;
 			s->start_ns = 0;
@@ -429,6 +432,9 @@ static void lk_wait_event(const void *lock, int stat_type, int rel_type,
 	need_osq = locking_opt_enable(LK_OSQ_ENABLE);
 	if (start && !need_stat && !need_rel && !need_osq)
 		return;
+	if (!start && !need_stat && !need_rel && !need_osq &&
+	    !atomic_read(&lk_wait_active_slots))
+		return;
 
 	b = &lk_wait_table[hash_ptr(lock, LK_WAIT_BITS)];
 	now = ktime_get_mono_fast_ns();
@@ -459,6 +465,7 @@ static void lk_wait_event(const void *lock, int stat_type, int rel_type,
 			empty = stale >= 0 ? stale : other;
 		if (empty >= 0) {
 			struct lk_wait_slot *s = &b->slots[empty];
+			bool was_empty = !s->task;
 
 			if (s->task && s->lock == lock)
 				active--;
@@ -469,6 +476,8 @@ static void lk_wait_event(const void *lock, int stat_type, int rel_type,
 			s->group = (u8)grp;
 			s->type = (u8)stat_type;
 			s->ux_or_rt = (grp != LK_GRP_OT);
+			if (was_empty)
+				atomic_inc(&lk_wait_active_slots);
 			active++;
 		} else {
 			atomic64_inc(&lk_wait_dropped);
@@ -486,6 +495,7 @@ static void lk_wait_event(const void *lock, int stat_type, int rel_type,
 				s->task = NULL;
 				s->lock = NULL;
 				s->ux_or_rt = false;
+				atomic_dec(&lk_wait_active_slots);
 				break;
 			}
 		}
@@ -954,6 +964,7 @@ int kern_lstat_init_state(void)
 {
 	unsigned int i;
 
+	atomic_set(&lk_wait_active_slots, 0);
 	for (i = 0; i < LK_WAIT_BUCKETS; i++)
 		raw_spin_lock_init(&lk_wait_table[i].guard);
 	for (i = 0; i < LK_STAT_LOCK_TYPES; i++)

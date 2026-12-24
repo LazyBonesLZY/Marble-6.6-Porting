@@ -235,7 +235,7 @@ int mm_fb_kevent_send_to_user(struct mm_kevent_packet *userinfo)
 
 	if (!READ_ONCE(mm_kevent_init_flag) || !userinfo)
 		return MM_KEVENT_BAD_VALUE;
-	if (userinfo->len >= MAX_PAYLOAD_DATASIZE)
+	if (userinfo->len > MAX_PAYLOAD_DATASIZE)
 		return MM_KEVENT_BAD_VALUE;
 
 	pid = mm_fb_kevent_get_pid(userinfo->tag);

@@ -14,6 +14,7 @@
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
+#include <linux/rcupdate.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -96,6 +97,7 @@ struct dpi_notify_node {
 
 struct dpi_app_cfg {
 	struct hlist_node node;
+	struct rcu_head rcu;
 	u32 uid;
 	dpi_match_fn fn;
 };
@@ -181,7 +183,7 @@ int oplus_dpi_register_app_match(u32 uid, dpi_match_fn fn)
 	spin_lock_bh(&s_match_lock);
 	hlist_for_each_entry(pos, &s_match_app_head, node) {
 		if (pos->uid == uid) {
-			pos->fn = fn;
+			WRITE_ONCE(pos->fn, fn);
 			spin_unlock_bh(&s_match_lock);
 			return 0;
 		}
@@ -193,9 +195,9 @@ int oplus_dpi_register_app_match(u32 uid, dpi_match_fn fn)
 	}
 	INIT_HLIST_NODE(&pos->node);
 	pos->uid = uid;
-	pos->fn = fn;
-	hlist_add_head(&pos->node, &s_match_app_head);
-	s_match_app_count++;
+	WRITE_ONCE(pos->fn, fn);
+	hlist_add_head_rcu(&pos->node, &s_match_app_head);
+	WRITE_ONCE(s_match_app_count, s_match_app_count + 1);
 	spin_unlock_bh(&s_match_lock);
 	return 0;
 }
@@ -208,9 +210,9 @@ int oplus_dpi_unregister_app_match(u32 uid)
 	spin_lock_bh(&s_match_lock);
 	hlist_for_each_entry_safe(pos, next, &s_match_app_head, node) {
 		if (pos->uid == uid) {
-			hlist_del_init(&pos->node);
-			kfree(pos);
-			s_match_app_count--;
+			hlist_del_rcu(&pos->node);
+			kfree_rcu(pos, rcu);
+			WRITE_ONCE(s_match_app_count, s_match_app_count - 1);
 			break;
 		}
 	}
@@ -223,14 +225,14 @@ static dpi_match_fn find_match_fn(u32 uid)
 	struct dpi_app_cfg *pos;
 	dpi_match_fn fn = NULL;
 
-	spin_lock_bh(&s_match_lock);
-	hlist_for_each_entry(pos, &s_match_app_head, node) {
+	rcu_read_lock();
+	hlist_for_each_entry_rcu(pos, &s_match_app_head, node) {
 		if (pos->uid == uid) {
-			fn = pos->fn;
+			fn = READ_ONCE(pos->fn);
 			break;
 		}
 	}
-	spin_unlock_bh(&s_match_lock);
+	rcu_read_unlock();
 	return fn;
 }
 
@@ -1078,9 +1080,10 @@ void oplus_dpi_module_fini(void)
 
 	spin_lock_bh(&s_match_lock);
 	hlist_for_each_entry_safe(apos, next, &s_match_app_head, node) {
-		hlist_del_init(&apos->node);
-		kfree(apos);
+		hlist_del_rcu(&apos->node);
+		kfree_rcu(apos, rcu);
 	}
-	s_match_app_count = 0;
+	WRITE_ONCE(s_match_app_count, 0);
 	spin_unlock_bh(&s_match_lock);
+	rcu_barrier();
 }

@@ -176,7 +176,7 @@ int fb_kevent_send_to_user(struct kernel_packet_info *userinfo)
 
 	if (!userinfo)
 		return -EINVAL;
-	if (userinfo->payload_length >= FB_MAX_UPLOAD_PAYLOAD_LEN)
+	if (userinfo->payload_length > FB_MAX_UPLOAD_PAYLOAD_LEN)
 		return -EMSGSIZE;
 
 	spin_lock_irqsave(&fb_lock, flags);

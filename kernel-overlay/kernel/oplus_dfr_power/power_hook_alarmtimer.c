@@ -86,11 +86,12 @@ static bool is_timerfd_alarmproc_fn(void *fn)
 
 static void alarm_stat_add_locked(pid_t pid, const char *comm, const char *fallback)
 {
+	const char *name = (comm && comm[0]) ? comm : fallback;
 	unsigned int i;
 
 	for (i = 0; i < alarm_stats_cnt; i++) {
 		if (alarm_stats[i].pid == pid &&
-		    !strncmp(alarm_stats[i].comm, comm, TASK_COMM_LEN)) {
+		    !strncmp(alarm_stats[i].comm, name, TASK_COMM_LEN)) {
 			alarm_stats[i].cnt++;
 			return;
 		}
@@ -101,8 +102,7 @@ static void alarm_stat_add_locked(pid_t pid, const char *comm, const char *fallb
 
 	i = alarm_stats_cnt++;
 	alarm_stats[i].pid = pid;
-	strscpy(alarm_stats[i].comm,
-		comm[0] ? comm : fallback, sizeof(alarm_stats[i].comm));
+	strscpy(alarm_stats[i].comm, name, sizeof(alarm_stats[i].comm));
 	alarm_stats[i].cnt = 1;
 }
 

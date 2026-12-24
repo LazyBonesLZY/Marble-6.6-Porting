@@ -4,16 +4,18 @@
  * genl family "oplus_stats" and sysctl net/oplus_stats_calc.
  */
 
+#include <linux/atomic.h>
 #include <linux/capability.h>
 #include <linux/cred.h>
-#include <linux/crc32.h>
 #include <linux/hashtable.h>
 #include <linux/if.h>
+#include <linux/jhash.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
+#include <linux/rcupdate.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -58,7 +60,12 @@ struct iface_uid_stats_value {
 
 struct iface_uid_stats {
 	struct hlist_node node;
-	struct iface_uid_stats_value value;
+	char iface[IFNAMSIZ];
+	u32 uid;
+	atomic64_t rx_bytes;
+	atomic64_t tx_bytes;
+	atomic64_t rx_packets;
+	atomic64_t tx_packets;
 };
 
 static const u8 s_upload_magic[8] = {
@@ -77,7 +84,19 @@ static struct genl_family s_stats_genl_family;
 
 static u32 stats_hash_key(const char *iface, u32 uid)
 {
-	return crc32(0, iface, strnlen(iface, IFNAMSIZ - 1)) ^ uid;
+	return jhash(iface, strnlen(iface, IFNAMSIZ - 1), uid);
+}
+
+static inline void stats_account(struct iface_uid_stats *pos, u32 len,
+				 int is_rx)
+{
+	if (is_rx) {
+		atomic64_add(len, &pos->rx_bytes);
+		atomic64_inc(&pos->rx_packets);
+	} else {
+		atomic64_add(len, &pos->tx_bytes);
+		atomic64_inc(&pos->tx_packets);
+	}
 }
 
 static void add_iface_uid_stats(const char *iface, u32 uid, u32 len, int is_rx)
@@ -85,17 +104,25 @@ static void add_iface_uid_stats(const char *iface, u32 uid, u32 len, int is_rx)
 	u32 key = stats_hash_key(iface, uid);
 	struct iface_uid_stats *pos;
 
+	BUILD_BUG_ON(!IS_ALIGNED(offsetof(struct iface_uid_stats, rx_bytes),
+				 sizeof(s64)));
+
+	rcu_read_lock();
+	hash_for_each_possible_rcu(s_stats_map, pos, node, key) {
+		if (pos->uid == uid &&
+		    !strncmp(pos->iface, iface, IFNAMSIZ)) {
+			stats_account(pos, len, is_rx);
+			rcu_read_unlock();
+			return;
+		}
+	}
+	rcu_read_unlock();
+
 	spin_lock_bh(&s_stats_lock);
 	hash_for_each_possible(s_stats_map, pos, node, key) {
-		if (pos->value.uid == uid &&
-		    !strncmp(pos->value.iface, iface, IFNAMSIZ)) {
-			if (is_rx) {
-				pos->value.rx_bytes += len;
-				pos->value.rx_packets++;
-			} else {
-				pos->value.tx_bytes += len;
-				pos->value.tx_packets++;
-			}
+		if (pos->uid == uid &&
+		    !strncmp(pos->iface, iface, IFNAMSIZ)) {
+			stats_account(pos, len, is_rx);
 			spin_unlock_bh(&s_stats_lock);
 			return;
 		}
@@ -110,17 +137,17 @@ static void add_iface_uid_stats(const char *iface, u32 uid, u32 len, int is_rx)
 		return;
 	}
 	INIT_HLIST_NODE(&pos->node);
-	strscpy(pos->value.iface, iface, IFNAMSIZ);
-	pos->value.uid = uid;
+	strscpy(pos->iface, iface, IFNAMSIZ);
+	pos->uid = uid;
 	if (is_rx) {
-		pos->value.rx_bytes = len;
-		pos->value.rx_packets = 1;
+		atomic64_set(&pos->rx_bytes, len);
+		atomic64_set(&pos->rx_packets, 1);
 	} else {
-		pos->value.tx_bytes = len;
-		pos->value.tx_packets = 1;
+		atomic64_set(&pos->tx_bytes, len);
+		atomic64_set(&pos->tx_packets, 1);
 	}
-	hash_add(s_stats_map, &pos->node, key);
-	s_stats_count++;
+	hash_add_rcu(s_stats_map, &pos->node, key);
+	WRITE_ONCE(s_stats_count, s_stats_count + 1);
 	spin_unlock_bh(&s_stats_lock);
 }
 
@@ -166,8 +193,16 @@ static int send_all_stats(u32 pid)
 			return -ENOMEM;
 		}
 		hash_for_each(s_stats_map, bkt, pos, node) {
-			if (copied < count)
-				snap[copied++] = pos->value;
+			if (copied < count) {
+				struct iface_uid_stats_value *v = &snap[copied++];
+
+				strscpy(v->iface, pos->iface, IFNAMSIZ);
+				v->uid = pos->uid;
+				v->rx_bytes = (u64)atomic64_read(&pos->rx_bytes);
+				v->tx_bytes = (u64)atomic64_read(&pos->tx_bytes);
+				v->rx_packets = (u64)atomic64_read(&pos->rx_packets);
+				v->tx_packets = (u64)atomic64_read(&pos->tx_packets);
+			}
 		}
 	}
 	spin_unlock_bh(&s_stats_lock);

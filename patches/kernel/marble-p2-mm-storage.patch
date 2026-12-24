@@ -1,5 +1,5 @@
 diff --git a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
-index 98c847cf..b15b473f 100644
+index 98c847c..b9609f7 100644
 --- a/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
 +++ b/drivers/ufs/core/oplus_bsp_storage_io_metrics.c
 @@ -1,28 +1,37 @@
@@ -125,7 +125,7 @@ index 98c847cf..b15b473f 100644
  #define OPLUS_BLOCK_BINS		5
  
  struct oplus_block_bin {
-@@ -279,13 +293,122 @@ struct oplus_block_bin {
+@@ -279,12 +293,121 @@ struct oplus_block_bin {
  	u64 bytes;
  };
  
@@ -143,10 +143,10 @@ index 98c847cf..b15b473f 100644
 +	u64 lat_ns[OPLUS_BLOCK_DIRS];
 +	u64 lat_max_ns[OPLUS_BLOCK_DIRS];
 +	struct oplus_block_lat bucket[OPLUS_BLOCK_DIRS][OPLUS_BLK_SZ_BUCKETS][OPLUS_BLK_STAGES];
- } ____cacheline_aligned;
- 
- static DEFINE_PER_CPU(struct oplus_block_cpu, block_samples);
- 
++} ____cacheline_aligned;
++
++static struct oplus_block_cpu __percpu *block_samples;
++
 +/* ---------------- Opt-in /proc/oplus_io_monitor/ (Per-CPU Lockless-Across-CPUs) ---------------- */
 +#define IO_MON_CPU_SLOTS	32
 +#define IO_MON_MERGE_SLOTS	256
@@ -165,8 +165,9 @@ index 98c847cf..b15b473f 100644
 +	raw_spinlock_t lock;
 +	unsigned int count;
 +	struct io_mon_entry table[IO_MON_CPU_SLOTS];
-+} ____cacheline_aligned;
-+
+ } ____cacheline_aligned;
+ 
+-static DEFINE_PER_CPU(struct oplus_block_cpu, block_samples);
 +static atomic_t io_mon_enabled = ATOMIC_INIT(0);
 +static unsigned int io_mon_output_rows = 32;
 +/* Dynamic percpu allocation consumes 0 B of 8 KiB PERCPU_MODULE_RESERVE. */
@@ -244,10 +245,9 @@ index 98c847cf..b15b473f 100644
 +	if (size)
 +		io_mon_record_issue(dir, size);
 +}
-+
+ 
  static unsigned int oplus_block_bin_index(u32 bytes)
  {
- 	if (bytes >= SZ_512K)
 @@ -299,6 +422,15 @@ static unsigned int oplus_block_bin_index(u32 bytes)
  	return 0;
  }
@@ -264,7 +264,7 @@ index 98c847cf..b15b473f 100644
  static void oplus_block_complete(void *unused, struct request *rq,
  				 blk_status_t status, unsigned int nr_bytes)
  {
-@@ -306,7 +438,9 @@ static void oplus_block_complete(void *unused, struct request *rq,
+@@ -306,9 +438,11 @@ static void oplus_block_complete(void *unused, struct request *rq,
  	struct oplus_block_bin *bin;
  	enum oplus_block_dir dir;
  	unsigned long flags;
@@ -272,24 +272,30 @@ index 98c847cf..b15b473f 100644
  	u32 size;
 +	int sz_bkt = -1;
  
- 	if (status != BLK_STS_OK || !nr_bytes)
+-	if (status != BLK_STS_OK || !nr_bytes)
++	if (status != BLK_STS_OK || !nr_bytes || !block_samples)
  		return;
-@@ -323,11 +457,32 @@ static void oplus_block_complete(void *unused, struct request *rq,
+ 
+ 	switch (req_op(rq)) {
+@@ -323,77 +457,179 @@ static void oplus_block_complete(void *unused, struct request *rq,
  	}
  
  	size = blk_rq_bytes(rq);
+-	sample = get_cpu_ptr(&block_samples);
 +	if (size == SZ_4K)
 +		sz_bkt = OPLUS_BLK_SZ_4K;
 +	else if (size >= SZ_512K)
 +		sz_bkt = OPLUS_BLK_SZ_512K;
 +
-+	now = ktime_get_ns();
-+	if (rq->start_time_ns && now > rq->start_time_ns)
-+		blk_lat = now - rq->start_time_ns;
-+	if (rq->io_start_time_ns && now > rq->io_start_time_ns)
-+		drv_lat = now - rq->io_start_time_ns;
++	if (rq->start_time_ns || rq->io_start_time_ns) {
++		now = ktime_get_ns();
++		if (rq->start_time_ns && now > rq->start_time_ns)
++			blk_lat = now - rq->start_time_ns;
++		if (rq->io_start_time_ns && now > rq->io_start_time_ns)
++			drv_lat = now - rq->io_start_time_ns;
++	}
 +
- 	sample = get_cpu_ptr(&block_samples);
++	sample = get_cpu_ptr(block_samples);
  	bin = &sample->io[dir][oplus_block_bin_index(size)];
  	raw_spin_lock_irqsave(&sample->lock, flags);
  	bin->count++;
@@ -305,9 +311,11 @@ index 98c847cf..b15b473f 100644
 +	if (drv_lat && sz_bkt >= 0)
 +		oplus_lat_add(&sample->bucket[dir][sz_bkt][OPLUS_BLK_STAGE_DRV], drv_lat);
  	raw_spin_unlock_irqrestore(&sample->lock, flags);
- 	put_cpu_ptr(&block_samples);
+-	put_cpu_ptr(&block_samples);
++	put_cpu_ptr(block_samples);
  }
-@@ -336,64 +491,140 @@ enum oplus_block_report {
+ 
+ enum oplus_block_report {
  	OPLUS_BLOCK_COUNT,
  	OPLUS_BLOCK_AVG_SIZE,
  	OPLUS_BLOCK_SIZE_DIST,
@@ -376,14 +384,17 @@ index 98c847cf..b15b473f 100644
 -	/* A CPU that went offline still contributes its earlier completions. */
 -	for_each_possible_cpu(cpu) {
 -		struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
++	if (!block_samples)
++		return 0;
+ 
+-		raw_spin_lock_irqsave(&sample->lock, flags);
 +	if (file->report <= OPLUS_BLOCK_SIZE_DIST) {
 +		struct oplus_block_bin sum[OPLUS_BLOCK_BINS] = {};
 +		u64 count = 0, bytes = 0;
 +
 +		for_each_possible_cpu(cpu) {
-+			struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
- 
--		raw_spin_lock_irqsave(&sample->lock, flags);
++			struct oplus_block_cpu *sample = per_cpu_ptr(block_samples, cpu);
++
 +			raw_spin_lock_irqsave(&sample->lock, flags);
 +			for (i = 0; i < OPLUS_BLOCK_BINS; i++) {
 +				sum[i].count += sample->io[file->dir][i].count;
@@ -425,7 +436,7 @@ index 98c847cf..b15b473f 100644
 -			seq_printf(seq, "%llu,", sum[i].count);
 -		seq_putc(seq, '\n');
 +		for_each_possible_cpu(cpu) {
-+			struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
++			struct oplus_block_cpu *sample = per_cpu_ptr(block_samples, cpu);
 +
 +			raw_spin_lock_irqsave(&sample->lock, flags);
 +			cnt += sample->lat_cnt[file->dir];
@@ -446,7 +457,7 @@ index 98c847cf..b15b473f 100644
 +		struct oplus_block_lat sum = {};
 +
 +		for_each_possible_cpu(cpu) {
-+			struct oplus_block_cpu *sample = per_cpu_ptr(&block_samples, cpu);
++			struct oplus_block_cpu *sample = per_cpu_ptr(block_samples, cpu);
 +			const struct oplus_block_lat *src;
 +
 +			raw_spin_lock_irqsave(&sample->lock, flags);
@@ -474,7 +485,7 @@ index 98c847cf..b15b473f 100644
  	return 0;
  }
  
-@@ -408,6 +639,570 @@ static int oplus_block_add_files(struct proc_dir_entry *dir)
+@@ -408,6 +644,570 @@ static int oplus_block_add_files(struct proc_dir_entry *dir)
  	return 0;
  }
  
@@ -1045,13 +1056,24 @@ index 98c847cf..b15b473f 100644
  static int __init oplus_ufs_init(void)
  {
  	struct proc_dir_entry *metrics, *forever;
-@@ -419,12 +1214,26 @@ static int __init oplus_ufs_init(void)
+@@ -416,15 +1216,38 @@ static int __init oplus_ufs_init(void)
+ 
+ 	for (i = 0; i < OPLUS_UFS_SLOTS; i++)
+ 		raw_spin_lock_init(&slots[i].lock);
++
++	block_samples = alloc_percpu(struct oplus_block_cpu);
++	if (!block_samples)
++		return -ENOMEM;
  	for_each_possible_cpu(cpu)
- 		raw_spin_lock_init(&per_cpu_ptr(&block_samples, cpu)->lock);
+-		raw_spin_lock_init(&per_cpu_ptr(&block_samples, cpu)->lock);
++		raw_spin_lock_init(&per_cpu_ptr(block_samples, cpu)->lock);
  
 +	io_mon_pcpu = alloc_percpu(struct io_mon_cpu);
-+	if (!io_mon_pcpu)
++	if (!io_mon_pcpu) {
++		free_percpu(block_samples);
++		block_samples = NULL;
 +		return -ENOMEM;
++	}
 +	for_each_possible_cpu(cpu)
 +		raw_spin_lock_init(&per_cpu_ptr(io_mon_pcpu, cpu)->lock);
  	ret = register_trace_android_vh_ufs_compl_command(oplus_ufs_complete, NULL);
@@ -1059,6 +1081,8 @@ index 98c847cf..b15b473f 100644
 +	if (ret) {
 +		free_percpu(io_mon_pcpu);
 +		io_mon_pcpu = NULL;
++		free_percpu(block_samples);
++		block_samples = NULL;
  		return ret;
 -	ret = register_trace_block_rq_complete(oplus_block_complete, NULL);
 +	}
@@ -1074,7 +1098,7 @@ index 98c847cf..b15b473f 100644
  
  	storage_dir = proc_mkdir("oplus_storage", NULL);
  	ret = -ENOMEM;
-@@ -438,28 +1247,46 @@ static int __init oplus_ufs_init(void)
+@@ -438,28 +1261,50 @@ static int __init oplus_ufs_init(void)
  		goto err_proc;
  	if (oplus_ufs_add_files(forever, forever_files, ARRAY_SIZE(forever_files)) ||
  	    oplus_ufs_add_files(metrics, window_files, ARRAY_SIZE(window_files)) ||
@@ -1100,6 +1124,8 @@ index 98c847cf..b15b473f 100644
  	tracepoint_synchronize_unregister();
 +	free_percpu(io_mon_pcpu);
 +	io_mon_pcpu = NULL;
++	free_percpu(block_samples);
++	block_samples = NULL;
  	return ret;
  }
  
@@ -1116,6 +1142,8 @@ index 98c847cf..b15b473f 100644
  	tracepoint_synchronize_unregister();
 +	free_percpu(io_mon_pcpu);
 +	io_mon_pcpu = NULL;
++	free_percpu(block_samples);
++	block_samples = NULL;
  }
  
  module_init(oplus_ufs_init);

@@ -251,10 +251,29 @@ static ssize_t file_rec_write(struct file *file, const char __user *buf,
 	}
 	spin_unlock_irqrestore(&rec_lock, flags);
 
-	if (toggle == 1)
-		static_branch_enable(&rec_enabled_key);
-	else if (toggle == 0)
+	if (toggle == 1) {
+		if (!rec_tp_registered) {
+			ret = register_trace_mm_filemap_add_to_page_cache(
+				filemap_add_cb, NULL);
+			if (ret) {
+				spin_lock_irqsave(&rec_lock, flags);
+				rec_enabled = false;
+				spin_unlock_irqrestore(&rec_lock, flags);
+			} else {
+				rec_tp_registered = true;
+			}
+		}
+		if (!ret)
+			static_branch_enable(&rec_enabled_key);
+	} else if (toggle == 0) {
 		static_branch_disable(&rec_enabled_key);
+		if (rec_tp_registered) {
+			unregister_trace_mm_filemap_add_to_page_cache(
+				filemap_add_cb, NULL);
+			tracepoint_synchronize_unregister();
+			rec_tp_registered = false;
+		}
+	}
 	mutex_unlock(&rec_ctl_lock);
 
 	return ret ? ret : (ssize_t)count;
@@ -272,7 +291,6 @@ static int __init oplus_file_record_init(void)
 {
 	unsigned long flags;
 	size_t i;
-	int ret;
 
 	rec_ring = kcalloc(FILE_REC_RING_MAX, sizeof(*rec_ring), GFP_KERNEL);
 	if (!rec_ring)
@@ -282,14 +300,6 @@ static int __init oplus_file_record_init(void)
 	for (i = 0; i < ARRAY_SIZE(default_comms); i++)
 		rec_add_locked(default_comms[i]);
 	spin_unlock_irqrestore(&rec_lock, flags);
-
-	ret = register_trace_mm_filemap_add_to_page_cache(filemap_add_cb, NULL);
-	if (ret) {
-		kfree(rec_ring);
-		rec_ring = NULL;
-		return ret;
-	}
-	rec_tp_registered = true;
 
 	rec_proc_legacy = proc_create("io_file_record", 0660, NULL,
 				      &file_rec_ops);
@@ -334,13 +344,13 @@ static void __exit oplus_file_record_exit(void)
 	mutex_lock(&rec_ctl_lock);
 	WRITE_ONCE(rec_enabled, false);
 	static_branch_disable(&rec_enabled_key);
-	mutex_unlock(&rec_ctl_lock);
 	if (rec_tp_registered) {
 		unregister_trace_mm_filemap_add_to_page_cache(filemap_add_cb,
 							      NULL);
 		tracepoint_synchronize_unregister();
 		rec_tp_registered = false;
 	}
+	mutex_unlock(&rec_ctl_lock);
 	kfree(rec_ring);
 	rec_ring = NULL;
 }

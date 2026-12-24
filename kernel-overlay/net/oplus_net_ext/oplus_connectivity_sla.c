@@ -50,8 +50,6 @@
 #define SLA_APP			11
 #define DUAL_STA_APP		12
 
-#define TIMESTAMP_ERROR_THRESHOLD	5
-
 #define OPLUS_SLA_FAMILY		"oplus_sla"
 #define OPLUS_SLA_FAMILY_VERSION	1
 
@@ -154,7 +152,6 @@ static int dns_network = WLAN0_INDEX;
 static int video_app_network = WLAN0_INDEX;
 static int game_mark;
 static int oplus_sla_vpn_connected;
-static atomic_t ts_error_count = ATOMIC_INIT(0);
 
 static u32 main_wlan_count;
 static u32 second_wlan_count;
@@ -442,6 +439,8 @@ static int mark_game_app_skb(struct nf_conn *ct, struct sk_buff *skb,
 		desired = game_info[app_type].mark;
 		read_unlock_bh(&sla_game_lock);
 	}
+	if (!desired)
+		return SLA_SKB_ACCEPT;
 	skb->mark = desired;
 
 	if (ct_mark && desired && ct_mark != desired) {
@@ -604,26 +603,35 @@ static unsigned int oplus_sla_output_hook(void *priv, struct sk_buff *skb,
 		read_unlock_bh(&sla_lock);
 		if (!is_dual && !is_dl)
 			return NF_ACCEPT;
+	} else {
+		return NF_ACCEPT;
 	}
 
 	if (ctinfo == IP_CT_NEW) {
 		struct sock *sk = skb_to_full_sk(skb);
+		u32 mark;
 
-		if (sk && mode == SLA_MODE_DUAL_WIFI &&
+		if (!sk)
+			return NF_ACCEPT;
+		if (mode == SLA_MODE_DUAL_WIFI &&
 		    mark_special_dual_wifi_flow(sk, app_uid, ct, skb) ==
 		    SLA_SKB_MARKED)
 			goto reroute;
-		if (sk) {
-			u32 mark;
-
-			read_lock_bh(&sla_lock);
-			mark = get_skb_mark_by_weight_locked();
-			read_unlock_bh(&sla_lock);
-			skb->mark = mark;
-			set_ct_mark(ct, mark);
-		}
+		read_lock_bh(&sla_lock);
+		mark = get_skb_mark_by_weight_locked();
+		read_unlock_bh(&sla_lock);
+		if (!mark)
+			return NF_ACCEPT;
+		skb->mark = mark;
+		set_ct_mark(ct, mark);
 	} else if (is_ct_established_or_related(ctinfo)) {
-		skb->mark = get_ct_mark(ct);
+		u32 ct_mark = get_ct_mark(ct);
+
+		if (!ct_mark)
+			return NF_ACCEPT;
+		skb->mark = ct_mark;
+	} else {
+		return NF_ACCEPT;
 	}
 
 	if (skb->mark == MAIN_WLAN_MARK)
@@ -632,68 +640,6 @@ static unsigned int oplus_sla_output_hook(void *priv, struct sk_buff *skb,
 reroute:
 	if (ip_route_me_harder(state->net, state->sk, skb, RTN_UNSPEC) < 0)
 		return NF_DROP;
-	return NF_ACCEPT;
-}
-
-static unsigned int oplus_sla_input_hook(void *priv, struct sk_buff *skb,
-					 const struct nf_hook_state *state)
-{
-	struct iphdr iph_buf;
-	struct tcphdr th_buf;
-	const struct iphdr *iph;
-	const struct tcphdr *th;
-	struct sock *sk;
-	struct tcp_sock *tp;
-	__be32 opts[3];
-	const __be32 *ptr;
-	int nh_off, l4_off;
-
-	if (!skb || !state || !state->net ||
-	    !READ_ONCE(oplus_sla_enable_status) ||
-	    !READ_ONCE(state->net->ipv4.sysctl_tcp_timestamps))
-		return NF_ACCEPT;
-	nh_off = skb_network_offset(skb);
-	if (nh_off < 0)
-		return NF_ACCEPT;
-	iph = skb_header_pointer(skb, nh_off, sizeof(iph_buf), &iph_buf);
-	if (!iph || iph->ihl < 5 || ip_is_fragment(iph) ||
-	    iph->protocol != IPPROTO_TCP)
-		return NF_ACCEPT;
-
-	sk = skb_to_full_sk(skb);
-	if (!sk || !sk_fullsock(sk) || sk->sk_type != SOCK_STREAM ||
-	    sk->sk_protocol != IPPROTO_TCP || sk->sk_state == TCP_TIME_WAIT ||
-	    sk->sk_state == TCP_NEW_SYN_RECV)
-		return NF_ACCEPT;
-
-	l4_off = nh_off + iph->ihl * 4;
-	th = skb_header_pointer(skb, l4_off, sizeof(th_buf), &th_buf);
-	if (!th || !th->ack || !th->syn || th->doff < 8)
-		return NF_ACCEPT;
-
-	ptr = skb_header_pointer(skb, l4_off + sizeof(th_buf),
-				 sizeof(opts), opts);
-	if (!ptr)
-		return NF_ACCEPT;
-	if (ptr[0] != htonl((TCPOPT_NOP << 24) | (TCPOPT_NOP << 16) |
-			    (TCPOPT_TIMESTAMP << 8) | TCPOLEN_TIMESTAMP))
-		return NF_ACCEPT;
-	if (!ptr[2])
-		return NF_ACCEPT;
-
-	tp = tcp_sk(sk);
-	/*
-	 * Never disable netns-wide sysctl_tcp_timestamps from NF_INET_LOCAL_IN
-	 * before tcp_v4_rcv() validates sequence numbers; only track telemetry.
-	 */
-	if (!between(ntohl(ptr[2]) - READ_ONCE(tp->tsoffset),
-		     READ_ONCE(tp->retrans_stamp), tcp_time_stamp(tp))) {
-		if (atomic_inc_return(&ts_error_count) >=
-		    TIMESTAMP_ERROR_THRESHOLD)
-			atomic_set(&ts_error_count, 0);
-	} else {
-		atomic_dec_if_positive(&ts_error_count);
-	}
 	return NF_ACCEPT;
 }
 
@@ -965,12 +911,6 @@ static struct nf_hook_ops oplus_sla_ops[] __read_mostly = {
 		.pf = NFPROTO_IPV4,
 		.hooknum = NF_INET_LOCAL_OUT,
 		.priority = NF_IP_PRI_CONNTRACK + 1,
-	},
-	{
-		.hook = oplus_sla_input_hook,
-		.pf = NFPROTO_IPV4,
-		.hooknum = NF_INET_LOCAL_IN,
-		.priority = NF_IP_PRI_FILTER + 1,
 	},
 };
 

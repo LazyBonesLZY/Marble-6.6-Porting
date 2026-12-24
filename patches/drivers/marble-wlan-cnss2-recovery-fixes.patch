@@ -35,7 +35,7 @@ index 2785b33..963b100 100644
  int cnss_bus_check_link_status(struct cnss_plat_data *plat_priv);
  int cnss_bus_recover_link_down(struct cnss_plat_data *plat_priv);
 diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/platform/cnss2/main.c
-index 6053839..eabdede 100644
+index 6053839..49a05ed 100644
 --- a/qcom/opensource/wlan/platform/cnss2/main.c
 +++ b/qcom/opensource/wlan/platform/cnss2/main.c
 @@ -1563,7 +1563,10 @@ static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
@@ -50,7 +50,30 @@ index 6053839..eabdede 100644
  	}
  
  	if (test_bit(ENABLE_WALTEST, &plat_priv->ctrl_params.quirks)) {
-@@ -1595,6 +1598,12 @@ shutdown:
+@@ -1581,10 +1584,20 @@ static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
+ 		ret = cnss_bus_call_driver_probe(plat_priv);
+ 	}
+ 
+-	if (ret && test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state))
++	if (ret && test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state)) {
++		clear_bit(CNSS_FW_READY, &plat_priv->driver_state);
++		clear_bit(CNSS_FW_MEM_READY, &plat_priv->driver_state);
++		if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
++			__pm_relax(plat_priv->recovery_ws);
++			clear_bit(CNSS_FW_BOOT_RECOVERY,
++				  &plat_priv->driver_state);
++			clear_bit(CNSS_DRIVER_RECOVERY,
++				  &plat_priv->driver_state);
++		}
+ 		goto out;
+-	else if (ret)
++	} else if (ret) {
+ 		goto shutdown;
++	}
+ 
+ 	cnss_vreg_unvote_type(plat_priv, CNSS_VREG_PRIM);
+ 
+@@ -1595,6 +1608,12 @@ shutdown:
  
  	clear_bit(CNSS_FW_READY, &plat_priv->driver_state);
  	clear_bit(CNSS_FW_MEM_READY, &plat_priv->driver_state);
@@ -63,7 +86,13 @@ index 6053839..eabdede 100644
  
  out:
  	return ret;
-@@ -3624,11 +3633,36 @@ void cnss_recovery_handler(struct cnss_plat_data *plat_priv)
+@@ -3621,14 +3640,42 @@ void cnss_recovery_handler(struct cnss_plat_data *plat_priv)
+ 	    !test_bit(CNSS_DRIVER_REGISTERED, &plat_priv->driver_state)) {
+ 		cnss_pr_dbg("Host driver not registered yet, ignore Device Power Up, 0x%lx\n",
+ 			    plat_priv->driver_state);
++		__pm_relax(plat_priv->recovery_ws);
++		clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
++		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
  		return;
  	}
  
@@ -102,7 +131,73 @@ index 6053839..eabdede 100644
  		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
  	}
  
-@@ -3874,6 +3908,17 @@ out:
+@@ -3720,6 +3767,11 @@ static int cnss_do_recovery(struct cnss_plat_data *plat_priv,
+ 	case CNSS_REASON_LINK_DOWN:
+ 		if (!cnss_bus_check_link_status(plat_priv)) {
+ 			cnss_pr_dbg("Skip link down recovery as link is already up\n");
++			__pm_relax(plat_priv->recovery_ws);
++			clear_bit(CNSS_FW_BOOT_RECOVERY,
++				  &plat_priv->driver_state);
++			clear_bit(CNSS_DRIVER_RECOVERY,
++				  &plat_priv->driver_state);
+ 			return 0;
+ 		}
+ 
+@@ -3732,6 +3784,9 @@ static int cnss_do_recovery(struct cnss_plat_data *plat_priv,
+ 			/* clear recovery bit here to avoid skipping
+ 			 * the recovery work for RDDM later
+ 			 */
++			__pm_relax(plat_priv->recovery_ws);
++			clear_bit(CNSS_FW_BOOT_RECOVERY,
++				  &plat_priv->driver_state);
+ 			clear_bit(CNSS_DRIVER_RECOVERY,
+ 				  &plat_priv->driver_state);
+ 			return 0;
+@@ -3795,12 +3850,19 @@ self_recovery:
+ 	    !test_bit(CNSS_DRIVER_REGISTERED, &plat_priv->driver_state)) {
+ 		cnss_pr_dbg("Host driver not registered yet, ignore Device Power Up, 0x%lx\n",
+ 			    plat_priv->driver_state);
++		__pm_relax(plat_priv->recovery_ws);
++		clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
++		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
+ 		return 0;
+ 	}
+ 
+ 	ret = cnss_bus_dev_powerup(plat_priv);
+-	if (ret)
++	if (ret) {
++		plat_priv->power_up_error = ret;
++		__pm_relax(plat_priv->recovery_ws);
++		clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
+ 		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
++	}
+ 
+ 	return 0;
+ }
+@@ -3828,6 +3890,22 @@ static int cnss_driver_recovery_hdlr(struct cnss_plat_data *plat_priv,
+ 	}
+ 
+ 	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
++		if (recovery_data->reason == CNSS_REASON_TIMEOUT &&
++		    !test_bit(CNSS_FW_READY, &plat_priv->driver_state)) {
++			cnss_pr_err("FW boot timed out during recovery, aborting stuck recovery (state=0x%lx)\n",
++				    plat_priv->driver_state);
++			set_bit(CNSS_FW_BOOT_RECOVERY,
++				&plat_priv->driver_state);
++			cnss_bus_dev_shutdown(plat_priv);
++			plat_priv->power_up_error = -ETIMEDOUT;
++			__pm_relax(plat_priv->recovery_ws);
++			clear_bit(CNSS_FW_BOOT_RECOVERY,
++				  &plat_priv->driver_state);
++			clear_bit(CNSS_DRIVER_RECOVERY,
++				  &plat_priv->driver_state);
++			ret = -ETIMEDOUT;
++			goto out;
++		}
+ 		cnss_pr_err("Recovery is already in progress, driver state 0x%lx\n",
+ 			    plat_priv->driver_state);
+ 		/* PCIe link down can happen at any time */
+@@ -3874,6 +3952,17 @@ out:
  int cnss_self_recovery(struct device *dev,
  		       enum cnss_recovery_reason reason)
  {
@@ -120,7 +215,7 @@ index 6053839..eabdede 100644
  	cnss_schedule_recovery(dev, reason);
  	return 0;
  }
-@@ -3886,6 +3931,11 @@ void cnss_schedule_recovery(struct device *dev,
+@@ -3886,6 +3975,11 @@ void cnss_schedule_recovery(struct device *dev,
  	struct cnss_recovery_data *data;
  	int gfp = GFP_KERNEL;
  
@@ -132,7 +227,7 @@ index 6053839..eabdede 100644
  	if (!test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state))
  		cnss_bus_update_status(plat_priv, CNSS_FW_DOWN);
  
-@@ -8202,6 +8252,101 @@ static void cnss_shutdown(struct platform_device *plat_dev)
+@@ -8202,6 +8296,111 @@ static void cnss_shutdown(struct platform_device *plat_dev)
  }
  #endif
  
@@ -149,13 +244,21 @@ index 6053839..eabdede 100644
 +	if (ret)
 +		return ret;
 +
-+	cnss_pci_reset_val = mode;
-+	if (!mode)
++	if (!mode) {
++		cnss_pci_reset_val = 0;
 +		return 0;
++	}
 +
 +	plat_priv = cnss_get_first_plat_priv();
 +	if (!plat_priv)
 +		return -ENODEV;
++
++	if (!test_bit(CNSS_DRIVER_REGISTER, &plat_priv->driver_state) ||
++	    !test_bit(CNSS_DRIVER_REGISTERED, &plat_priv->driver_state)) {
++		cnss_pr_dbg("Skip pci_reset=%u: host driver not registered (state=0x%lx)\n",
++			    mode, plat_priv->driver_state);
++		return -ENODEV;
++	}
 +
 +	if (test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state) ||
 +	    test_bit(CNSS_IN_PANIC, &plat_priv->driver_state) ||
@@ -167,12 +270,12 @@ index 6053839..eabdede 100644
 +		return -EBUSY;
 +	}
 +
-+	if (!test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state))
-+		cnss_bus_update_status(plat_priv, CNSS_FW_DOWN);
-+
 +	data = kzalloc(sizeof(*data), GFP_KERNEL);
 +	if (!data)
 +		return -ENOMEM;
++
++	if (!test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state))
++		cnss_bus_update_status(plat_priv, CNSS_FW_DOWN);
 +
 +	cnss_pr_info("Triggering CNSS recovery via pci_reset=%u\n", mode);
 +	data->reason = CNSS_REASON_DEFAULT;
@@ -180,6 +283,8 @@ index 6053839..eabdede 100644
 +				     0, data);
 +	if (ret)
 +		kfree(data);
++	else
++		cnss_pci_reset_val = mode;
 +
 +	return ret;
 +}
@@ -234,7 +339,7 @@ index 6053839..eabdede 100644
  static struct platform_driver cnss_platform_driver = {
  	.probe  = cnss_probe,
  	.remove = cnss_remove,
-@@ -8209,6 +8354,7 @@ static struct platform_driver cnss_platform_driver = {
+@@ -8209,6 +8408,7 @@ static struct platform_driver cnss_platform_driver = {
  	.driver = {
  		.name = "cnss2",
  		.of_match_table = cnss_of_match_table,
@@ -320,10 +425,38 @@ index dd080d0..79c8c6f 100644
  int cnss_pci_suspend_bus(struct cnss_pci_data *pci_priv);
  int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv);
 diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
-index 5ca1e0b..f7dd542 100644
+index 5ca1e0b..d393555 100644
 --- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
 +++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
-@@ -17881,11 +17881,30 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
+@@ -17843,19 +17843,24 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
+ 						size_t count,
+ 						loff_t *f_pos)
+ {
+-	char buf[3];
++	char buf[16] = { 0 };
+ 	static const char wlan_off_str[] = "OFF";
+ 	static const char wlan_on_str[] = "ON";
+ 	static const char wlan_wait_for_ready_str[] = "WAIT_FOR_READY";
+ 	int ret;
+ 	unsigned long rc;
++	size_t copy_len;
+ 	struct hdd_context *hdd_ctx;
+ 	bool is_wait_for_ready = false;
+ 	bool turning_on = false;
+ 
+-	if (copy_from_user(buf, user_buf, 3)) {
+-		pr_err("Failed to read buffer\n");
++	copy_len = min(count, sizeof(buf) - 1);
++	if (copy_len < 2)
+ 		return -EINVAL;
++
++	if (copy_from_user(buf, user_buf, copy_len)) {
++		pr_err("Failed to read buffer\n");
++		return -EFAULT;
+ 	}
+ 
+ 	if (strncmp(buf, wlan_off_str, strlen(wlan_off_str)) == 0) {
+@@ -17881,11 +17886,31 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
  	hdd_info("is_driver_loaded %d is_driver_recovering %d",
  		 cds_is_driver_loaded(), cds_is_driver_recovering());
  
@@ -346,6 +479,7 @@ index 5ca1e0b..f7dd542 100644
 +				hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
 +				if (hdd_ctx && hdd_ctx->parent_dev) {
 +					pr_err("Stuck in recovery on ON, retrying PLD recovery\n");
++					hdd_init_start_completion();
 +					pld_device_self_recovery(
 +						hdd_ctx->parent_dev,
 +						PLD_REASON_DEFAULT);

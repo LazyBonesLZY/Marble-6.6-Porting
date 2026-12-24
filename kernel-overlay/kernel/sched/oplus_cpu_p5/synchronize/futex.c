@@ -44,7 +44,19 @@ struct lk_futex_cpu_stats {
 	u64 wake_ux_calls;
 };
 
-static DEFINE_PER_CPU(struct lk_futex_cpu_stats, futex_cpu_stats);
+static struct lk_futex_cpu_stats __percpu *futex_cpu_stats;
+
+int futex_stats_alloc(void)
+{
+	futex_cpu_stats = alloc_percpu(struct lk_futex_cpu_stats);
+	return futex_cpu_stats ? 0 : -ENOMEM;
+}
+
+void futex_stats_free(void)
+{
+	free_percpu(futex_cpu_stats);
+	futex_cpu_stats = NULL;
+}
 
 static void lk_do_futex(void *unused, int cmd, unsigned int *flags,
 			u32 __user *uaddr2)
@@ -55,17 +67,18 @@ static void lk_do_futex(void *unused, int cmd, unsigned int *flags,
 	(void)flags;
 
 	if (!locking_opt_ready() ||
-	    !locking_opt_enable(LK_FUTEX_ENABLE | LK_MONITOR_ENABLE))
+	    !locking_opt_enable(LK_FUTEX_ENABLE | LK_MONITOR_ENABLE) ||
+	    unlikely(!futex_cpu_stats))
 		return;
 
 	if (op == FUTEX_WAKE || op == FUTEX_WAKE_BITSET) {
-		this_cpu_inc(futex_cpu_stats.wake_calls);
+		this_cpu_inc(futex_cpu_stats->wake_calls);
 		return;
 	}
 	if (op != FUTEX_WAIT && op != FUTEX_WAIT_BITSET)
 		return;
 
-	this_cpu_inc(futex_cpu_stats.wait_calls);
+	this_cpu_inc(futex_cpu_stats->wait_calls);
 	if (!uaddr2)
 		return;
 
@@ -74,18 +87,18 @@ static void lk_do_futex(void *unused, int cmd, unsigned int *flags,
 	if ((info.cmd & MAGIC_MASK) != MAGIC_NUM)
 		return;
 
-	this_cpu_inc(futex_cpu_stats.magic_queries);
+	this_cpu_inc(futex_cpu_stats->magic_queries);
 	if (info.cmd & OWNER_BIT)
-		this_cpu_inc(futex_cpu_stats.owner_hints);
+		this_cpu_inc(futex_cpu_stats->owner_hints);
 	if (info.cmd & THREAD_INFO_BIT)
-		this_cpu_inc(futex_cpu_stats.ti_queries);
+		this_cpu_inc(futex_cpu_stats->ti_queries);
 	if (info.cmd & TYPE_BIT) {
 		if (info.type & LOCK_ART)
-			this_cpu_inc(futex_cpu_stats.type_art);
+			this_cpu_inc(futex_cpu_stats->type_art);
 		if (info.type & LOCK_JUC)
-			this_cpu_inc(futex_cpu_stats.type_juc);
+			this_cpu_inc(futex_cpu_stats->type_juc);
 		if (info.type & LOCK_GC_COND)
-			this_cpu_inc(futex_cpu_stats.type_gc_cond);
+			this_cpu_inc(futex_cpu_stats->type_gc_cond);
 	}
 }
 
@@ -99,30 +112,32 @@ static void lk_alter_futex_plist_add(void *unused, struct plist_node *node,
 	(void)already_on_hb;
 
 	if (!locking_opt_ready() ||
-	    !locking_opt_enable(LK_FUTEX_ENABLE | LK_MONITOR_ENABLE))
+	    !locking_opt_enable(LK_FUTEX_ENABLE | LK_MONITOR_ENABLE) ||
+	    unlikely(!futex_cpu_stats))
 		return;
 
 	if (rt_task(current))
-		this_cpu_inc(futex_cpu_stats.plist_rt_enq);
+		this_cpu_inc(futex_cpu_stats->plist_rt_enq);
 	else if (marble_sa_task_ux(current))
-		this_cpu_inc(futex_cpu_stats.plist_ux_enq);
+		this_cpu_inc(futex_cpu_stats->plist_ux_enq);
 	else
-		this_cpu_inc(futex_cpu_stats.plist_ot_enq);
+		this_cpu_inc(futex_cpu_stats->plist_ot_enq);
 }
 
 static void lk_futex_wake_up_q_finish(void *unused, int nr_wake, int target_nr)
 {
 	if (!locking_opt_ready() ||
-	    !locking_opt_enable(LK_FUTEX_ENABLE | LK_MONITOR_ENABLE))
+	    !locking_opt_enable(LK_FUTEX_ENABLE | LK_MONITOR_ENABLE) ||
+	    unlikely(!futex_cpu_stats))
 		return;
 
-	this_cpu_inc(futex_cpu_stats.wake_finish_calls);
+	this_cpu_inc(futex_cpu_stats->wake_finish_calls);
 	if (nr_wake > 0)
-		this_cpu_add(futex_cpu_stats.wake_nr_total, (u64)nr_wake);
+		this_cpu_add(futex_cpu_stats->wake_nr_total, (u64)nr_wake);
 	if (target_nr > 0)
-		this_cpu_add(futex_cpu_stats.wake_target_total, (u64)target_nr);
+		this_cpu_add(futex_cpu_stats->wake_target_total, (u64)target_nr);
 	if (marble_sa_task_ux(current))
-		this_cpu_inc(futex_cpu_stats.wake_ux_calls);
+		this_cpu_inc(futex_cpu_stats->wake_ux_calls);
 }
 
 void futex_stats_show_seq(struct seq_file *m)
@@ -130,24 +145,27 @@ void futex_stats_show_seq(struct seq_file *m)
 	struct lk_futex_cpu_stats sum = {};
 	int cpu;
 
-	for_each_possible_cpu(cpu) {
-		struct lk_futex_cpu_stats *s = &per_cpu(futex_cpu_stats, cpu);
+	if (likely(futex_cpu_stats)) {
+		for_each_possible_cpu(cpu) {
+			struct lk_futex_cpu_stats *s =
+				per_cpu_ptr(futex_cpu_stats, cpu);
 
-		sum.wait_calls += READ_ONCE(s->wait_calls);
-		sum.wake_calls += READ_ONCE(s->wake_calls);
-		sum.magic_queries += READ_ONCE(s->magic_queries);
-		sum.owner_hints += READ_ONCE(s->owner_hints);
-		sum.ti_queries += READ_ONCE(s->ti_queries);
-		sum.type_art += READ_ONCE(s->type_art);
-		sum.type_juc += READ_ONCE(s->type_juc);
-		sum.type_gc_cond += READ_ONCE(s->type_gc_cond);
-		sum.plist_ux_enq += READ_ONCE(s->plist_ux_enq);
-		sum.plist_rt_enq += READ_ONCE(s->plist_rt_enq);
-		sum.plist_ot_enq += READ_ONCE(s->plist_ot_enq);
-		sum.wake_finish_calls += READ_ONCE(s->wake_finish_calls);
-		sum.wake_nr_total += READ_ONCE(s->wake_nr_total);
-		sum.wake_target_total += READ_ONCE(s->wake_target_total);
-		sum.wake_ux_calls += READ_ONCE(s->wake_ux_calls);
+			sum.wait_calls += READ_ONCE(s->wait_calls);
+			sum.wake_calls += READ_ONCE(s->wake_calls);
+			sum.magic_queries += READ_ONCE(s->magic_queries);
+			sum.owner_hints += READ_ONCE(s->owner_hints);
+			sum.ti_queries += READ_ONCE(s->ti_queries);
+			sum.type_art += READ_ONCE(s->type_art);
+			sum.type_juc += READ_ONCE(s->type_juc);
+			sum.type_gc_cond += READ_ONCE(s->type_gc_cond);
+			sum.plist_ux_enq += READ_ONCE(s->plist_ux_enq);
+			sum.plist_rt_enq += READ_ONCE(s->plist_rt_enq);
+			sum.plist_ot_enq += READ_ONCE(s->plist_ot_enq);
+			sum.wake_finish_calls += READ_ONCE(s->wake_finish_calls);
+			sum.wake_nr_total += READ_ONCE(s->wake_nr_total);
+			sum.wake_target_total += READ_ONCE(s->wake_target_total);
+			sum.wake_ux_calls += READ_ONCE(s->wake_ux_calls);
+		}
 	}
 
 	seq_printf(m, "wait_calls %llu\n", sum.wait_calls);

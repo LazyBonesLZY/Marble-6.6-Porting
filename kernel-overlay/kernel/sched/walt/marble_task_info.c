@@ -44,14 +44,18 @@ struct ti_spin {
 	unsigned int loops;
 	bool expired;
 };
-static DEFINE_PER_CPU(struct ti_spin[2], ti_spins);
+struct ti_spin_cpu {
+	struct ti_spin lock[2];
+};
+static struct ti_spin_cpu __percpu *ti_spins;
 
 static __always_inline void ti_spin_check(int type, bool *timeout, bool check_only)
 {
-	struct ti_spin *s = &this_cpu_ptr(ti_spins)[type];
+	struct ti_spin *s;
 
-	if (*timeout)
+	if (*timeout || unlikely(!ti_spins))
 		return;
+	s = &this_cpu_ptr(ti_spins)->lock[type];
 	if (!s->budget) {
 		if (check_only || unlikely(!READ_ONCE(ti_ready)))
 			return;
@@ -71,7 +75,11 @@ static __always_inline void ti_spin_check(int type, bool *timeout, bool check_on
 
 static void ti_spin_done(int type, bool taken)
 {
-	struct ti_spin *s = &this_cpu_ptr(ti_spins)[type];
+	struct ti_spin *s;
+
+	if (unlikely(!ti_spins))
+		return;
+	s = &this_cpu_ptr(ti_spins)->lock[type];
 
 	if (s->budget) {
 		s->taken += taken;
@@ -239,7 +247,8 @@ static bool ti_defer_spin(const void *lock, int type)
 	raw_spin_unlock_irqrestore(&b->guard, flags);
 	if (!found)
 		return false;
-	this_cpu_ptr(ti_spins)[type].skipped++;
+	if (likely(ti_spins))
+		this_cpu_ptr(ti_spins)->lock[type].skipped++;
 	return true;
 }
 
@@ -571,7 +580,7 @@ struct ti_load_cpu {
 	raw_spinlock_t lock;
 	struct ti_load data;
 };
-static DEFINE_PER_CPU(struct ti_load_cpu, ti_loads);
+static struct ti_load_cpu __percpu *ti_loads;
 static u64 ti_load_start;
 static int ti_camera = -1;
 
@@ -593,11 +602,17 @@ static int ti_camera_group(struct task_struct *p)
 
 static void ti_account(struct task_struct *p, struct task_struct *next, u64 start)
 {
-	struct ti_load_cpu *lc = this_cpu_ptr(&ti_loads);
-	struct ti_load *l = &lc->data;
-	u64 runtime = READ_ONCE(p->se.sum_exec_runtime), delta, scale;
+	struct ti_load_cpu *lc;
+	struct ti_load *l;
+	u64 runtime, delta, scale;
 	unsigned long flags;
 	int camera;
+
+	if (unlikely(!ti_loads))
+		return;
+	lc = this_cpu_ptr(ti_loads);
+	l = &lc->data;
+	runtime = READ_ONCE(p->se.sum_exec_runtime);
 
 	raw_spin_lock_irqsave(&lc->lock, flags);
 	if (unlikely(start != READ_ONCE(ti_load_start))) {
@@ -642,8 +657,10 @@ static void ti_sum_load(struct ti_load *sum)
 {
 	int cpu, i;
 
+	if (unlikely(!ti_loads))
+		return;
 	for_each_possible_cpu(cpu) {
-		struct ti_load_cpu *lc = &per_cpu(ti_loads, cpu);
+		struct ti_load_cpu *lc = per_cpu_ptr(ti_loads, cpu);
 		struct ti_load l;
 
 		raw_spin_lock_irq(&lc->lock);
@@ -880,13 +897,15 @@ static void ti_lock_stats(struct seq_file *m, enum ti_node node)
 		for (type = TI_MUTEX; type <= TI_WRITE; type++) {
 			u64 attempts = 0, taken = 0, timeouts = 0, skipped = 0;
 
-			for_each_possible_cpu(cpu) {
-				struct ti_spin *s = &per_cpu(ti_spins, cpu)[type];
+			if (likely(ti_spins)) {
+				for_each_possible_cpu(cpu) {
+					struct ti_spin *s = &per_cpu_ptr(ti_spins, cpu)->lock[type];
 
-				attempts += READ_ONCE(s->attempts);
-				taken += READ_ONCE(s->taken);
-				timeouts += READ_ONCE(s->timeouts);
-				skipped += READ_ONCE(s->skipped);
+					attempts += READ_ONCE(s->attempts);
+					taken += READ_ONCE(s->taken);
+					timeouts += READ_ONCE(s->timeouts);
+					skipped += READ_ONCE(s->skipped);
+				}
 			}
 			seq_printf(m, "%s %llu %llu %llu %llu\n", ti_locks[type],
 				   attempts, taken, timeouts, skipped);
@@ -1216,17 +1235,27 @@ static bool ti_file(struct proc_dir_entry *dir, const char *name, enum ti_node n
 
 int marble_task_info_init(void)
 {
-	struct proc_dir_entry *info, *locking = NULL, *dir;
+	struct proc_dir_entry *info = NULL, *locking = NULL, *dir;
 	int i, registered = 0, ret = -ENOMEM;
+
+	ti_spins = alloc_percpu(struct ti_spin_cpu);
+	if (!ti_spins)
+		return -ENOMEM;
+	ti_loads = alloc_percpu(struct ti_load_cpu);
+	if (!ti_loads) {
+		free_percpu(ti_spins);
+		ti_spins = NULL;
+		return -ENOMEM;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(ti_waits); i++)
 		raw_spin_lock_init(&ti_waits[i].guard);
 	for_each_possible_cpu(i)
-		raw_spin_lock_init(&per_cpu(ti_loads, i).lock);
+		raw_spin_lock_init(&per_cpu_ptr(ti_loads, i)->lock);
 	for_each_kernel_tracepoint(ti_find_freq_tp, &ti_tp_cpu_freq);
 	info = ti_dir("task_info", NULL);
 	if (!info)
-		return -ENOMEM;
+		goto fail;
 	dir = ti_dir("task_sched_info", info);
 	if (!dir || !ti_file(dir, "task_sched_info_enable", TI_ENABLE, 0660) ||
 	    !ti_file(dir, "pids_set", TI_PID_SET, 0660) ||
@@ -1283,5 +1312,9 @@ unwind:
 fail:
 	proc_remove(locking);
 	proc_remove(info);
+	free_percpu(ti_loads);
+	ti_loads = NULL;
+	free_percpu(ti_spins);
+	ti_spins = NULL;
 	return ret;
 }

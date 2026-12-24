@@ -495,20 +495,23 @@ static unsigned long bp_shrink_count(struct shrinker *s,
 				     struct shrink_control *sc)
 {
 	struct bp_state *bp = g_bp;
-	unsigned long total;
+	unsigned long total = 0;
 	int wm;
-	long reserve, surplus;
+	long cur, reserve, surplus;
 
 	if (!bp || !atomic_read(&bp_active))
 		return 0;
-	if (bp_mem_emergency()) {
-		reserve = 0;
-	} else {
-		wm = bp_effective_wm(bp);
-		reserve = wm > 0 ? (wm + BP_LOWORDER_WMASK) : 0;
+	cur = (long)bp_total_pages(bp);
+	if (cur > 0) {
+		if (bp_mem_emergency()) {
+			reserve = 0;
+		} else {
+			wm = bp_effective_wm(bp);
+			reserve = wm > 0 ? (wm + BP_LOWORDER_WMASK) : 0;
+		}
+		surplus = cur - reserve;
+		total = (surplus > 0 ? (unsigned long)surplus : 0);
 	}
-	surplus = bp_total_pages(bp) - reserve;
-	total = (surplus > 0 ? (unsigned long)surplus : 0);
 	if ((sc->gfp_mask & __GFP_FS) && gfpflags_allow_blocking(sc->gfp_mask))
 		total += READ_ONCE(cma_cached_pages);
 	return total;

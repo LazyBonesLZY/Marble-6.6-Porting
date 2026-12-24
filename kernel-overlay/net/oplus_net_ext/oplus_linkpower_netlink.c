@@ -94,5 +94,7 @@ int lp_netlink_init(void)
 
 void lp_netlink_fini(void)
 {
+	WRITE_ONCE(s_lp_pid, 0);
 	genl_unregister_family(&s_lp_genl_family);
+	WRITE_ONCE(s_lp_pid, 0);
 }

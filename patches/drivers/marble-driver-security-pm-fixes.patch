@@ -1031,10 +1031,21 @@ index 0807cb9..782ba21 100644
  		return -EINVAL;
  	}
 diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c
-index 0246add..67d7a79 100644
+index 0246add..717e163 100644
 --- a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c
 +++ b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c
-@@ -171,6 +171,8 @@ static ssize_t ath_procfs_diag_write_legacy(struct file *file,
+@@ -96,6 +96,10 @@ static ssize_t ath_procfs_diag_read_legacy(struct file *file,
+ 	struct hif_target_info *tgt_info;
+ 
+ 	hif_hdl = get_hif_hdl_from_file(file);
++	if (!hif_hdl || count > PAGE_SIZE)
++		return -EINVAL;
++	if (!count)
++		return 0;
+ 	scn = HIF_GET_SOFTC(hif_hdl);
+ 
+ 	read_buffer = qdf_mem_malloc(count);
+@@ -171,6 +175,8 @@ static ssize_t ath_procfs_diag_write_legacy(struct file *file,
  	struct hif_target_info *tgt_info;
  
  	hif_hdl = get_hif_hdl_from_file(file);
@@ -1043,7 +1054,19 @@ index 0246add..67d7a79 100644
  	scn = HIF_GET_SOFTC(hif_hdl);
  
  	write_buffer = qdf_mem_malloc(count);
-@@ -400,7 +402,7 @@ static ssize_t ath_procfs_diag_write_ext(struct file *file,
+@@ -334,8 +340,10 @@ static ssize_t ath_procfs_diag_read_ext(struct file *file, char __user *buf,
+ 	struct hif_softc *scn;
+ 	struct hif_target_info *tgt_info;
+ 
+-	if (!hif_hdl)
++	if (!hif_hdl || count > PAGE_SIZE)
+ 		return -EINVAL;
++	if (!count)
++		return 0;
+ 
+ 	read_buffer = qdf_mem_malloc(count);
+ 	if (!read_buffer)
+@@ -400,7 +408,7 @@ static ssize_t ath_procfs_diag_write_ext(struct file *file,
  	struct hif_softc *scn;
  	struct hif_target_info *tgt_info;
  

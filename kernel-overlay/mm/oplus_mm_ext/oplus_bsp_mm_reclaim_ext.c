@@ -119,31 +119,41 @@ static unsigned long ra_live_high_wm(void)
 
 static int ra_pressure_level(void)
 {
-	unsigned long wm = ra_live_high_wm();
-	unsigned long free_pg, total_pg, low_thresh, crit_thresh;
+	static unsigned long last_jiffies;
+	static int last_level;
+	unsigned long now = jiffies;
+	unsigned long prev = smp_load_acquire(&last_jiffies);
+	unsigned long wm, free_pg, total_pg, low_thresh, crit_thresh;
 	long avail_pg;
+	int level = 0;
 
-	if (!wm)
-		return 0;
-	free_pg = global_zone_page_state(NR_FREE_PAGES);
-	if (free_pg >= wm)
-		return 0;
+	if (prev && time_before(now, prev + HZ / 10))
+		return READ_ONCE(last_level);
 
-	/*
-	 * Gate readahead throttling on real si_mem_available(): NR_FREE_PAGES
-	 * normally hovers near WMARK_HIGH while GiB of clean page cache remain
-	 * available. Never crush cold-launch I/O when memory is plentiful.
-	 */
-	total_pg = totalram_pages();
-	avail_pg = si_mem_available();
-	low_thresh = min_t(unsigned long, total_pg / 8, SZ_1G >> PAGE_SHIFT);
-	crit_thresh = min_t(unsigned long, total_pg / 16, SZ_512M >> PAGE_SHIFT);
+	wm = ra_live_high_wm();
+	if (wm) {
+		free_pg = global_zone_page_state(NR_FREE_PAGES);
+		if (free_pg < wm) {
+			/*
+			 * Gate readahead throttling on real si_mem_available(): NR_FREE_PAGES
+			 * normally hovers near WMARK_HIGH while GiB of clean page cache remain
+			 * available. Never crush cold-launch I/O when memory is plentiful.
+			 */
+			total_pg = totalram_pages();
+			avail_pg = si_mem_available();
+			low_thresh = min_t(unsigned long, total_pg / 8, SZ_1G >> PAGE_SHIFT);
+			crit_thresh = min_t(unsigned long, total_pg / 16, SZ_512M >> PAGE_SHIFT);
 
-	if (avail_pg >= (long)low_thresh)
-		return 0;
-	if (avail_pg < (long)crit_thresh && free_pg < (wm >> 1))
-		return 2;
-	return 1;
+			if (avail_pg < (long)crit_thresh && free_pg < (wm >> 1))
+				level = 2;
+			else if (avail_pg < (long)low_thresh)
+				level = 1;
+		}
+	}
+
+	WRITE_ONCE(last_level, level);
+	smp_store_release(&last_jiffies, now ? now : 1UL);
+	return level;
 }
 
 static bool is_lowmem(void)
@@ -761,7 +771,7 @@ static bool free_swap_is_ok(void)
 
 	if (!min_pct)
 		return true;
-	prev = READ_ONCE(last_jiffies);
+	prev = smp_load_acquire(&last_jiffies);
 	if (prev && time_before(now, prev + HZ / 10))
 		return READ_ONCE(last_ok);
 	si_swapinfo(&si);
@@ -770,7 +780,7 @@ static bool free_swap_is_ok(void)
 	else
 		ok = si.freeswap * 100ULL >= si.totalswap * (unsigned long long)min_pct;
 	WRITE_ONCE(last_ok, ok);
-	WRITE_ONCE(last_jiffies, now ? now : 1UL);
+	smp_store_release(&last_jiffies, now ? now : 1UL);
 	return ok;
 }
 

@@ -346,6 +346,10 @@ static void oplus_score_calc_and_report(void)
 		link_score_msg.uplink_retrans_rate = retrans_rate;
 
 		spin_lock_bh(&downlink_score_lock);
+		if (downlink_score_info[i].link_index != downlink_index) {
+			spin_unlock_bh(&downlink_score_lock);
+			continue;
+		}
 		if (downlink_total_packets == 0) {
 			downlink_score = -1;
 			downlink_score_info[i].downlink_nodata_count++;
@@ -399,6 +403,8 @@ static void oplus_score_maybe_arm_timer(void)
 {
 	if (!READ_ONCE(s_score_unloading) &&
 	    READ_ONCE(oplus_score_enable_flag) &&
+	    READ_ONCE(oplus_score_user_pid) &&
+	    READ_ONCE(s_has_fg_uid) &&
 	    (READ_ONCE(oplus_score_uplink_num) ||
 	     READ_ONCE(oplus_score_downlink_num)))
 		mod_timer(&oplus_score_report_timer, jiffies + REPORT_PERIOD * HZ);
@@ -408,6 +414,8 @@ static void oplus_score_report_timer_function(struct timer_list *t)
 {
 	if (READ_ONCE(s_score_unloading) ||
 	    !READ_ONCE(oplus_score_enable_flag) ||
+	    !READ_ONCE(oplus_score_user_pid) ||
+	    !READ_ONCE(s_has_fg_uid) ||
 	    (!READ_ONCE(oplus_score_uplink_num) &&
 	     !READ_ONCE(oplus_score_downlink_num)))
 		return;
@@ -763,6 +771,9 @@ static void oplus_score_apply_foreground_uids(const u32 *uids, int num)
 		downlink_score_info[i].downlink_nodata_count = 0;
 	}
 	spin_unlock_bh(&downlink_score_lock);
+
+	if (any)
+		oplus_score_maybe_arm_timer();
 }
 
 static void oplus_score_add_link_idx(u32 link_index)
@@ -911,8 +922,13 @@ static int oplus_score_netlink_rcv_msg(struct sk_buff *skb, struct genl_info *in
 	if (!nla_ok(nla, rem))
 		return -EINVAL;
 
-	if (info->snd_portid)
+	if (info->snd_portid) {
+		u32 prev_pid = READ_ONCE(oplus_score_user_pid);
+
 		WRITE_ONCE(oplus_score_user_pid, info->snd_portid);
+		if (!prev_pid && nla_type(nla) != OPLUS_SCORE_MSG_ENABLE)
+			oplus_score_maybe_arm_timer();
+	}
 
 	switch (nla_type(nla)) {
 	case OPLUS_SCORE_MSG_ENABLE:

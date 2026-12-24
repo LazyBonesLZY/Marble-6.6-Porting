@@ -491,14 +491,18 @@ RETRY:
 					pr_err("fail to get path, ignore this record\n");
 					continue;
 				}
-				tmp_len = strlen(f_path);
-				if (!__write_to_format_buf(monitor, NULL, 0, tmp_len))
-					break;
-				if (!__write_to_format_buf(monitor, f_path, tmp_len, 0))
-					break;
-				if (!__write_range_to_format_buf(monitor,
-					buf->r_buf[i].offset, buf->r_buf[i].size))
-					break;
+				{
+					unsigned int saved_cur = monitor->format_buf_cur;
+
+					tmp_len = strlen(f_path);
+					if (!__write_to_format_buf(monitor, NULL, 0, tmp_len) ||
+					    !__write_to_format_buf(monitor, f_path, tmp_len, 0) ||
+					    !__write_range_to_format_buf(monitor,
+						buf->r_buf[i].offset, buf->r_buf[i].size)) {
+						monitor->format_buf_cur = saved_cur;
+						break;
+					}
+				}
 				pre = &buf->r_buf[i];
 			} else {
 				if (pre->inode == buf->r_buf[i].inode) {

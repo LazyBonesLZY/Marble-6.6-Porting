@@ -730,6 +730,9 @@ static struct kretprobe tctx_prio_krps[] = {
 	},
 };
 
+static DEFINE_MUTEX(prio_krps_lock);
+static bool prio_krps_registered;
+
 static int tctx_register_prio_krps(void)
 {
 	size_t i;
@@ -748,12 +751,34 @@ static int tctx_register_prio_krps(void)
 	return 0;
 }
 
+static int tctx_ensure_prio_krps_registered(void)
+{
+	int ret = 0;
+
+	if (likely(smp_load_acquire(&prio_krps_registered)))
+		return 0;
+
+	mutex_lock(&prio_krps_lock);
+	if (!prio_krps_registered) {
+		ret = tctx_register_prio_krps();
+		if (!ret)
+			smp_store_release(&prio_krps_registered, true);
+	}
+	mutex_unlock(&prio_krps_lock);
+	return ret;
+}
+
 static void tctx_unregister_prio_krps(void)
 {
 	size_t i;
 
-	for (i = ARRAY_SIZE(tctx_prio_krps); i > 0; i--)
-		unregister_kretprobe(&tctx_prio_krps[i - 1]);
+	mutex_lock(&prio_krps_lock);
+	if (prio_krps_registered) {
+		for (i = ARRAY_SIZE(tctx_prio_krps); i > 0; i--)
+			unregister_kretprobe(&tctx_prio_krps[i - 1]);
+		smp_store_release(&prio_krps_registered, false);
+	}
+	mutex_unlock(&prio_krps_lock);
 }
 
 static void tctx_on_newtask(void *unused, struct task_struct *p, unsigned long clone_flags)
@@ -1186,6 +1211,13 @@ static int handle_commit(struct tctx_ctrl_session *sess,
 		return 0;
 	}
 
+	if (pol->nr_hidden > 0) {
+		int ret = tctx_ensure_prio_krps_registered();
+
+		if (ret)
+			return ret;
+	}
+
 	if (req.mode == TCTX_COMMIT_SELF) {
 		struct signal_struct *cur_sig = READ_ONCE(current->signal);
 		struct tctx_sig_node *node;
@@ -1539,14 +1571,8 @@ static int __init marble_task_ctx_init(void)
 	if (ret)
 		goto err_newtask;
 
-	ret = tctx_register_prio_krps();
-	if (ret)
-		goto err_exit;
-
 	return 0;
 
-err_exit:
-	tracepoint_probe_unregister(tctx_tp_process_exit, tctx_on_process_exit, NULL);
 err_newtask:
 	unregister_trace_task_newtask(tctx_on_newtask, NULL);
 err_open:

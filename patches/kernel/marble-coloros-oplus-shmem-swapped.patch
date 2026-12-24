@@ -71,7 +71,7 @@ index 192ce55c1f2217d44b602cea773c359096fa3367..9b574f25711276628a1ac7705de89049
  static DEFINE_MUTEX(shmem_swaplist_mutex);
  
 +#ifdef CONFIG_OPLUS_SHMEM_SWAPPED_MEMINFO
-+static atomic_long_t shmem_swapped __read_mostly = ATOMIC_LONG_INIT(0);
++static atomic_long_t shmem_swapped = ATOMIC_LONG_INIT(0);
 +
 +unsigned long shmem_swapped_pages(void)
 +{

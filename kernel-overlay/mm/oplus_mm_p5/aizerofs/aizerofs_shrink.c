@@ -77,14 +77,14 @@ struct timer_list aizerofs_scene_timer;
 static int aizerofs_scene = 0;
 static void aizerofs_scene_timeout_callback(struct timer_list *t)
 {
-	aizerofs_scene = 0;
-	pr_debug("%s aizerofs_scene:%d!\n", __func__, aizerofs_scene);
+	WRITE_ONCE(aizerofs_scene, 0);
+	pr_debug("%s aizerofs_scene:%d!\n", __func__, READ_ONCE(aizerofs_scene));
 }
 
 int aizerofs_set_scene(unsigned long arg)
 {
-	aizerofs_scene = (int)arg;
-	pr_debug("%s aizerofs_scene:%d!\n", __func__, aizerofs_scene);
+	WRITE_ONCE(aizerofs_scene, (int)arg);
+	pr_debug("%s aizerofs_scene:%d!\n", __func__, READ_ONCE(aizerofs_scene));
 
 	mod_timer(&aizerofs_scene_timer,
 		  jiffies + msecs_to_jiffies(DEFAULT_TIMEOUT_TIMES_MS));
@@ -399,7 +399,6 @@ static int aizerofs_fsnotify_handle_event(
 		struct fsnotify_iter_info *iter_info)
 {
 	struct inode *inode;
-	struct path *path;
 	struct async_fsnotify_event *ev;
 	unsigned long flags;
 	bool is_dir;
@@ -407,14 +406,9 @@ static int aizerofs_fsnotify_handle_event(
 	if (!(mask & (FS_OPEN_WRITE | FS_DELETE_SELF | FS_MOVE_SELF)))
 		return 0;
 
-	if (mask & FS_OPEN_WRITE) {
-		path = (struct path *)data;
-		if (!path || !path->dentry)
-			return 0;
-		inode = d_inode(path->dentry);
-	} else {
-		inode = (struct inode *)data;
-	}
+	if (!data)
+		return 0;
+	inode = fsnotify_data_inode(data, data_type);
 	if (!inode)
 		return 0;
 	is_dir = S_ISDIR(inode->i_mode);
@@ -1612,12 +1606,13 @@ static unsigned long dmabuf_cache_shrink_count(struct shrinker *shrinker,
 		struct shrink_control *sc)
 {
 	unsigned long ret;
-	unsigned long available;
 
-	/* Don't shrink when in aizerofs scene and available is engough. */
-	available = si_mem_available();
-	if ((aizerofs_scene == SCENE_IMAGE_SEGMENTATION_OR_INPAINTING) &&
-		available > AIZEROFS_SCENE_SHRINK_AVAILABLE_WATER_MARK)
+	if (list_empty(&dbuf_cache_list))
+		return 0;
+
+	/* Don't shrink when in aizerofs scene and available is enough. */
+	if (READ_ONCE(aizerofs_scene) == SCENE_IMAGE_SEGMENTATION_OR_INPAINTING &&
+	    si_mem_available() > AIZEROFS_SCENE_SHRINK_AVAILABLE_WATER_MARK)
 		return 0;
 
 	ret = dmabuf_cache_shrink(sc->gfp_mask, 0, NULL);

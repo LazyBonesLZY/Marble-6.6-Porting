@@ -1,5 +1,5 @@
 diff --git a/drivers/soc/qcom/qcom_ramdump.c b/drivers/soc/qcom/qcom_ramdump.c
-index 8fcca3066..b3a70fd5f 100644
+index 8fcca3066..39c668046 100644
 --- a/drivers/soc/qcom/qcom_ramdump.c
 +++ b/drivers/soc/qcom/qcom_ramdump.c
 @@ -59,11 +59,6 @@ struct ramdump_device {
@@ -58,3 +58,113 @@ index 8fcca3066..b3a70fd5f 100644
  }
  
  int qcom_dump(struct list_head *segs, struct device *dev)
+@@ -124,18 +102,20 @@ int qcom_dump(struct list_head *segs, struct device *dev)
+ 		return -ENOMEM;
+ 
+ 	list_for_each_entry(segment, segs, node) {
+-		if (segment->va)
++		if (segment->va) {
+ 			memcpy(data + offset, segment->va, segment->size);
+-		else {
+-			ptr = devm_ioremap(dev, segment->da, segment->size);
++		} else {
++			ptr = ioremap(segment->da, segment->size);
+ 			if (!ptr) {
+ 				dev_err(dev,
+ 					"invalid coredump segment (%pad, %zu)\n",
+ 					&segment->da, segment->size);
+ 				memset(data + offset, 0xff, segment->size);
+-			} else
++			} else {
+ 				memcpy_fromio(data + offset, ptr,
+ 					      segment->size);
++				iounmap(ptr);
++			}
+ 		}
+ 		offset += segment->size;
+ 	}
+@@ -207,18 +187,20 @@ int qcom_elf_dump(struct list_head *segs, struct device *dev, unsigned char clas
+ 		set_phdr_property(phdr, class, p_flags, PF_R | PF_W | PF_X);
+ 		set_phdr_property(phdr, class, p_align, 0);
+ 
+-		if (segment->va)
++		if (segment->va) {
+ 			memcpy(data + offset, segment->va, segment->size);
+-		else {
+-			ptr = devm_ioremap(dev, segment->da, segment->size);
++		} else {
++			ptr = ioremap(segment->da, segment->size);
+ 			if (!ptr) {
+ 				dev_err(dev,
+ 					"invalid coredump segment (%pad, %zu)\n",
+ 					&segment->da, segment->size);
+ 				memset(data + offset, 0xff, segment->size);
+-			} else
++			} else {
+ 				memcpy_fromio(data + offset, ptr,
+ 					      segment->size);
++				iounmap(ptr);
++			}
+ 		}
+ 
+ 		offset += segment->size;
+@@ -233,9 +215,9 @@ int qcom_fw_elf_dump(struct firmware *fw, struct device *dev)
+ {
+ 	const struct elf32_phdr *phdrs, *phdr;
+ 	const struct elf32_hdr *ehdr;
+-	struct qcom_dump_segment *segment;
++	struct qcom_dump_segment *segment, *tmp;
+ 	struct list_head head;
+-	int i;
++	int i, ret = 0;
+ 
+ 	ehdr = (struct elf32_hdr *)fw->data;
+ 	phdrs = (struct elf32_phdr *)(ehdr + 1);
+@@ -255,8 +237,10 @@ int qcom_fw_elf_dump(struct firmware *fw, struct device *dev)
+ 
+ 
+ 		segment = kzalloc(sizeof(*segment), GFP_KERNEL);
+-		if (!segment)
+-			return -ENOMEM;
++		if (!segment) {
++			ret = -ENOMEM;
++			goto out_free;
++		}
+ 
+ 		segment->da = phdr->p_paddr;
+ 		segment->size = phdr->p_memsz;
+@@ -264,7 +248,13 @@ int qcom_fw_elf_dump(struct firmware *fw, struct device *dev)
+ 		list_add_tail(&segment->node, &head);
+ 	}
+ 	qcom_elf_dump(&head, dev, ELFCLASS32);
+-	return 0;
++
++out_free:
++	list_for_each_entry_safe(segment, tmp, &head, node) {
++		list_del(&segment->node);
++		kfree(segment);
++	}
++	return ret;
+ }
+ EXPORT_SYMBOL(qcom_fw_elf_dump);
+ 
+@@ -355,12 +345,17 @@ EXPORT_SYMBOL(qcom_create_ramdump_device);
+ 
+ void qcom_destroy_ramdump_device(void *dev)
+ {
+-	struct ramdump_device *rd_dev = dev_get_drvdata(dev);
+-	int minor = MINOR(rd_dev->cdev.dev);
++	struct ramdump_device *rd_dev;
++	int minor;
++
++	if (IS_ERR_OR_NULL(dev))
++		return;
+ 
++	rd_dev = dev_get_drvdata(dev);
+ 	if (IS_ERR_OR_NULL(rd_dev))
+ 		return;
+ 
++	minor = MINOR(rd_dev->cdev.dev);
+ 	cdev_del(&rd_dev->cdev);
+ 	device_unregister(rd_dev->dev);
+ 	ida_simple_remove(&rd_minor_id, minor);
