@@ -79,6 +79,7 @@ test "$(git -C src write-tree)" = "$(jq -r '.stable.merged_tree' "$repo/config/u
 grep -qx 'SUBLEVEL = 165' src/Makefile
 git -C src apply "$repo/patches/kernel/marble-kbuild-dts-override.patch"
 git -C src apply "$repo/patches/kernel/ufs-resume.patch"
+git -C src apply "$repo/patches/kernel/marble-qcom-ramdump-nonblocking-devcd.patch"
 git -C src apply --exclude='KernelSU/*' "$repo/patches/kernel/seccomp-detached-filter.patch"
 git -C src apply "$repo/patches/thinlto/kernel.patch"
 git -C src apply "$repo/patches/thinlto/mihw-memlat.patch"

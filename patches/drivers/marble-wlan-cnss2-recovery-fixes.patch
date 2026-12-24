@@ -1,8 +1,69 @@
+diff --git a/qcom/opensource/wlan/platform/cnss2/bus.c b/qcom/opensource/wlan/platform/cnss2/bus.c
+index 8c79026..7d25721 100644
+--- a/qcom/opensource/wlan/platform/cnss2/bus.c
++++ b/qcom/opensource/wlan/platform/cnss2/bus.c
+@@ -620,6 +620,19 @@ int cnss_bus_is_device_down(struct cnss_plat_data *plat_priv)
+ 	}
+ }
+ 
++bool cnss_bus_is_pci_link_down(struct cnss_plat_data *plat_priv)
++{
++	if (!plat_priv)
++		return false;
++
++	switch (plat_priv->bus_type) {
++	case CNSS_BUS_PCI:
++		return cnss_pci_is_link_down(plat_priv->bus_priv);
++	default:
++		return false;
++	}
++}
++
+ int cnss_bus_shutdown_cleanup(struct cnss_plat_data *plat_priv)
+ {
+ 	if (!plat_priv)
+diff --git a/qcom/opensource/wlan/platform/cnss2/bus.h b/qcom/opensource/wlan/platform/cnss2/bus.h
+index 2785b33..963b100 100644
+--- a/qcom/opensource/wlan/platform/cnss2/bus.h
++++ b/qcom/opensource/wlan/platform/cnss2/bus.h
+@@ -58,6 +58,7 @@ int cnss_bus_update_status(struct cnss_plat_data *plat_priv,
+ int cnss_bus_update_uevent(struct cnss_plat_data *plat_priv,
+ 			   enum cnss_driver_status status, void *data);
+ int cnss_bus_is_device_down(struct cnss_plat_data *plat_priv);
++bool cnss_bus_is_pci_link_down(struct cnss_plat_data *plat_priv);
+ int cnss_bus_shutdown_cleanup(struct cnss_plat_data *plat_priv);
+ int cnss_bus_check_link_status(struct cnss_plat_data *plat_priv);
+ int cnss_bus_recover_link_down(struct cnss_plat_data *plat_priv);
 diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/platform/cnss2/main.c
-index 6053839..f51b536 100644
+index 6053839..eabdede 100644
 --- a/qcom/opensource/wlan/platform/cnss2/main.c
 +++ b/qcom/opensource/wlan/platform/cnss2/main.c
-@@ -3624,11 +3624,36 @@ void cnss_recovery_handler(struct cnss_plat_data *plat_priv)
+@@ -1563,7 +1563,10 @@ static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
+ 
+ 	if (test_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state)) {
+ 		clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
+-		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
++		if (!test_bit(CNSS_DRIVER_PROBED, &plat_priv->driver_state) ||
++		    test_bit(CNSS_DRIVER_LOADING, &plat_priv->driver_state) ||
++		    test_bit(CNSS_DRIVER_IDLE_RESTART, &plat_priv->driver_state))
++			clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
+ 	}
+ 
+ 	if (test_bit(ENABLE_WALTEST, &plat_priv->ctrl_params.quirks)) {
+@@ -1595,6 +1598,12 @@ shutdown:
+ 
+ 	clear_bit(CNSS_FW_READY, &plat_priv->driver_state);
+ 	clear_bit(CNSS_FW_MEM_READY, &plat_priv->driver_state);
++	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
++		plat_priv->power_up_error = ret;
++		__pm_relax(plat_priv->recovery_ws);
++		clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
++		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
++	}
+ 
+ out:
+ 	return ret;
+@@ -3624,11 +3633,36 @@ void cnss_recovery_handler(struct cnss_plat_data *plat_priv)
  		return;
  	}
  
@@ -41,7 +102,7 @@ index 6053839..f51b536 100644
  		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
  	}
  
-@@ -3874,6 +3899,17 @@ out:
+@@ -3874,6 +3908,17 @@ out:
  int cnss_self_recovery(struct device *dev,
  		       enum cnss_recovery_reason reason)
  {
@@ -59,7 +120,7 @@ index 6053839..f51b536 100644
  	cnss_schedule_recovery(dev, reason);
  	return 0;
  }
-@@ -3886,6 +3922,11 @@ void cnss_schedule_recovery(struct device *dev,
+@@ -3886,6 +3931,11 @@ void cnss_schedule_recovery(struct device *dev,
  	struct cnss_recovery_data *data;
  	int gfp = GFP_KERNEL;
  
@@ -71,7 +132,7 @@ index 6053839..f51b536 100644
  	if (!test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state))
  		cnss_bus_update_status(plat_priv, CNSS_FW_DOWN);
  
-@@ -8202,6 +8243,101 @@ static void cnss_shutdown(struct platform_device *plat_dev)
+@@ -8202,6 +8252,101 @@ static void cnss_shutdown(struct platform_device *plat_dev)
  }
  #endif
  
@@ -151,7 +212,7 @@ index 6053839..f51b536 100644
 +	if (!test_bit(CNSS_PCI_PROBE_DONE, &plat_priv->driver_state))
 +		return sysfs_emit(buf, "driver_bad pcie_enumerate_fail\n");
 +
-+	if (cnss_bus_is_device_down(plat_priv) > 0)
++	if (cnss_bus_is_pci_link_down(plat_priv))
 +		return sysfs_emit(buf, "driver_bad pcie_link_down\n");
 +
 +	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state) ||
@@ -173,7 +234,7 @@ index 6053839..f51b536 100644
  static struct platform_driver cnss_platform_driver = {
  	.probe  = cnss_probe,
  	.remove = cnss_remove,
-@@ -8209,6 +8345,7 @@ static struct platform_driver cnss_platform_driver = {
+@@ -8209,6 +8354,7 @@ static struct platform_driver cnss_platform_driver = {
  	.driver = {
  		.name = "cnss2",
  		.of_match_table = cnss_of_match_table,
@@ -182,10 +243,22 @@ index 6053839..f51b536 100644
  		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
  #endif
 diff --git a/qcom/opensource/wlan/platform/cnss2/pci.c b/qcom/opensource/wlan/platform/cnss2/pci.c
-index 868b689..7750c57 100644
+index 868b689..579fcb9 100644
 --- a/qcom/opensource/wlan/platform/cnss2/pci.c
 +++ b/qcom/opensource/wlan/platform/cnss2/pci.c
-@@ -4964,6 +4964,9 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
+@@ -2166,6 +2166,11 @@ int cnss_pcie_is_device_down(struct cnss_pci_data *pci_priv)
+ 		pci_priv->pci_link_down_ind;
+ }
+ 
++bool cnss_pci_is_link_down(struct cnss_pci_data *pci_priv)
++{
++	return pci_priv && pci_priv->pci_link_down_ind;
++}
++
+ int cnss_pci_is_device_down(struct device *dev)
+ {
+ 	struct cnss_pci_data *pci_priv = cnss_get_pci_priv(to_pci_dev(dev));
+@@ -4964,6 +4969,9 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
  	if (ret) {
  		cnss_pr_err("Failed to enable PCI device, err = %d\n",
  			    ret);
@@ -195,7 +268,7 @@ index 868b689..7750c57 100644
  		goto out;
  	}
  
-@@ -4973,8 +4976,13 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
+@@ -4973,8 +4981,13 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
  	pci_set_master(pci_dev);
  
  skip_enable_pci:
@@ -210,7 +283,7 @@ index 868b689..7750c57 100644
  out:
  	return ret;
  }
-@@ -5083,7 +5091,7 @@ static int cnss_pci_resume(struct device *dev)
+@@ -5083,7 +5096,7 @@ static int cnss_pci_resume(struct device *dev)
  	int ret = 0;
  	struct pci_dev *pci_dev = to_pci_dev(dev);
  	struct cnss_pci_data *pci_priv = cnss_get_pci_priv(pci_dev);
@@ -219,7 +292,7 @@ index 868b689..7750c57 100644
  
  	if (!pci_priv)
  		goto out;
-@@ -5114,10 +5122,11 @@ static int cnss_pci_resume(struct device *dev)
+@@ -5114,10 +5127,11 @@ static int cnss_pci_resume(struct device *dev)
  
  	ret = cnss_pci_resume_driver(pci_priv);
  
@@ -234,6 +307,18 @@ index 868b689..7750c57 100644
  	return ret;
  }
  
+diff --git a/qcom/opensource/wlan/platform/cnss2/pci.h b/qcom/opensource/wlan/platform/cnss2/pci.h
+index dd080d0..79c8c6f 100644
+--- a/qcom/opensource/wlan/platform/cnss2/pci.h
++++ b/qcom/opensource/wlan/platform/cnss2/pci.h
+@@ -389,6 +389,7 @@ int cnss_pci_update_status(struct cnss_pci_data *pci_priv,
+ int cnss_pci_call_driver_uevent(struct cnss_pci_data *pci_priv,
+ 				enum cnss_driver_status status, void *data);
+ int cnss_pcie_is_device_down(struct cnss_pci_data *pci_priv);
++bool cnss_pci_is_link_down(struct cnss_pci_data *pci_priv);
+ int cnss_pci_shutdown_cleanup(struct cnss_pci_data *pci_priv);
+ int cnss_pci_suspend_bus(struct cnss_pci_data *pci_priv);
+ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv);
 diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
 index 5ca1e0b..f7dd542 100644
 --- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c

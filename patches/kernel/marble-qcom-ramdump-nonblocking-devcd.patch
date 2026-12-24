@@ -1,0 +1,60 @@
+diff --git a/drivers/soc/qcom/qcom_ramdump.c b/drivers/soc/qcom/qcom_ramdump.c
+index 8fcca3066..b3a70fd5f 100644
+--- a/drivers/soc/qcom/qcom_ramdump.c
++++ b/drivers/soc/qcom/qcom_ramdump.c
+@@ -59,11 +59,6 @@ struct ramdump_device {
+ 	struct device *dev;
+ };
+ 
+-struct qcom_ramdump_desc {
+-	void *data;
+-	struct completion dump_done;
+-};
+-
+ static int enable_dump_collection;
+ module_param(enable_dump_collection, int, 0644);
+ 
+@@ -73,34 +68,17 @@ bool dump_enabled(void)
+ }
+ EXPORT_SYMBOL(dump_enabled);
+ 
+-static ssize_t qcom_devcd_readv(char *buffer, loff_t offset, size_t count,
+-			   void *data, size_t datalen)
+-{
+-	struct qcom_ramdump_desc *desc = data;
+-
+-	return memory_read_from_buffer(buffer, count, &offset, desc->data, datalen);
+-}
+-
+-static void qcom_devcd_freev(void *data)
+-{
+-	struct qcom_ramdump_desc *desc = data;
+-
+-	vfree(desc->data);
+-	complete_all(&desc->dump_done);
+-}
+-
+ static int qcom_devcd_dump(struct device *dev, void *data, size_t datalen, gfp_t gfp)
+ {
+-	struct qcom_ramdump_desc desc;
+-
+-	desc.data = data;
+-	init_completion(&desc.dump_done);
+-
+-	dev_coredumpm(dev, NULL, &desc, datalen, gfp, qcom_devcd_readv, qcom_devcd_freev);
+-
+-	wait_for_completion(&desc.dump_done);
+-
+-	return !completion_done(&desc.dump_done);
++	/*
++	 * Callers (qcom_dump / qcom_elf_dump) have already copied all dump
++	 * segments into an owned vmalloc buffer. Hand it directly to
++	 * dev_coredumpv() instead of blocking wait_for_completion() on a
++	 * userspace reader for DEVCD_TIMEOUT (5 minutes), which otherwise
++	 * stalls WLAN/subsystem SSR recovery when no reader consumes devcd*.
++	 */
++	dev_coredumpv(dev, data, datalen, gfp);
++	return 0;
+ }
+ 
+ int qcom_dump(struct list_head *segs, struct device *dev)
