@@ -1,0 +1,21 @@
+diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-haptics.c
+index 02fc67a..0309f57 100644
+--- a/drivers/input/misc/qcom-hv-haptics.c
++++ b/drivers/input/misc/qcom-hv-haptics.c
+@@ -2890,13 +2890,10 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
+ 	 * buffer first if it's not been freed.
+ 	 */
+ 	kvfree(fifo->samples);
+-	fifo->samples = kcalloc(custom_data.length, sizeof(u8), GFP_KERNEL);
++	fifo->samples = kvcalloc(custom_data.length, sizeof(u8), GFP_KERNEL);
+ 	if (!fifo->samples) {
+-		fifo->samples = vmalloc(custom_data.length);
+-		if (!fifo->samples) {
+-			rc = -ENOMEM;
+-			goto unlock;
+-		}
++		rc = -ENOMEM;
++		goto unlock;
+ 	}
+ 
+ 	if (copy_from_user(fifo->samples,

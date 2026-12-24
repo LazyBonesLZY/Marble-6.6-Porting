@@ -1,0 +1,140 @@
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
+index f2b3b54..a9b5e08 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
+@@ -14,8 +14,12 @@
+   * General Public License for more details.
+   *
+   */
++#include <linux/atomic.h>
++#include <linux/completion.h>
++#include <linux/delay.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/pm.h>
+ #include <linux/spi/spi.h>
+ #include <linux/version.h>
+ 
+@@ -34,6 +38,29 @@
+ 
+ static struct platform_device *goodix_pdev;
+ struct goodix_bus_interface goodix_spi_bus[MAX_SUPPORTED_TOUCH_PANELS];
++static DECLARE_COMPLETION(goodix_spi_pm_resume_done);
++static atomic_t goodix_spi_pm_suspended = ATOMIC_INIT(0);
++
++static int goodix_spi_sync_wait(struct spi_device *spi,
++		struct spi_message *msg)
++{
++	int ret = 0, retry;
++
++	if (atomic_read_acquire(&goodix_spi_pm_suspended)) {
++		if (!wait_for_completion_timeout(&goodix_spi_pm_resume_done,
++						 msecs_to_jiffies(500)))
++			ts_info("wait spi pm resume timeout");
++	}
++
++	for (retry = 0; retry < 5; retry++) {
++		ret = spi_sync(spi, msg);
++		if (ret != -EACCES)
++			break;
++		usleep_range(3000, 5000);
++	}
++
++	return ret;
++}
+ 
+ /**
+  * goodix_spi_read_bra- read device register through spi bus
+@@ -82,7 +109,7 @@ static int goodix_spi_read_bra(struct device *dev, unsigned int addr,
+ 	xfers.len = SPI_READ_PREFIX_LEN + len;
+ 	xfers.cs_change = 0;
+ 	spi_message_add_tail(&xfers, &spi_msg);
+-	ret = spi_sync(spi, &spi_msg);
++	ret = goodix_spi_sync_wait(spi, &spi_msg);
+ 	if (ret < 0) {
+ 		ts_err("spi transfer error:%d", ret);
+ 		goto exit;
+@@ -133,7 +160,7 @@ static int goodix_spi_read(struct device *dev, unsigned int addr,
+ 	xfers.len = SPI_READ_PREFIX_LEN - 1 + len;
+ 	xfers.cs_change = 0;
+ 	spi_message_add_tail(&xfers, &spi_msg);
+-	ret = spi_sync(spi, &spi_msg);
++	ret = goodix_spi_sync_wait(spi, &spi_msg);
+ 	if (ret < 0) {
+ 		ts_err("spi transfer error:%d", ret);
+ 		goto exit;
+@@ -180,7 +207,7 @@ static int goodix_spi_write(struct device *dev, unsigned int addr,
+ 	xfers.len = SPI_WRITE_PREFIX_LEN + len;
+ 	xfers.cs_change = 0;
+ 	spi_message_add_tail(&xfers, &spi_msg);
+-	ret = spi_sync(spi, &spi_msg);
++	ret = goodix_spi_sync_wait(spi, &spi_msg);
+ 	if (ret < 0)
+ 		ts_err("spi transfer error:%d", ret);
+ 
+@@ -216,6 +243,9 @@ static int goodix_spi_probe(struct spi_device *spi)
+ 		return ret;
+ 
+ 	/* init spi_device */
++	atomic_set(&goodix_spi_pm_suspended, 0);
++	reinit_completion(&goodix_spi_pm_resume_done);
++	complete_all(&goodix_spi_pm_resume_done);
+ 	spi->mode          = SPI_MODE_0;
+ 	spi->bits_per_word = 8;
+ 
+@@ -286,16 +316,45 @@ err_pdev:
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
+ 	static void goodix_spi_remove(struct spi_device *spi)
+ 	{
++	atomic_set(&goodix_spi_pm_suspended, 0);
++	complete_all(&goodix_spi_pm_resume_done);
+ 	platform_device_unregister(goodix_pdev);
+ 	}
+ #else
+ 	static int goodix_spi_remove(struct spi_device *spi)
+ 	{
++	atomic_set(&goodix_spi_pm_suspended, 0);
++	complete_all(&goodix_spi_pm_resume_done);
+ 	platform_device_unregister(goodix_pdev);
+ 	return 0;
+ 	}
+ #endif
+ 
++#ifdef CONFIG_PM_SLEEP
++static int goodix_spi_pm_suspend(struct device *dev)
++{
++	reinit_completion(&goodix_spi_pm_resume_done);
++	atomic_set_release(&goodix_spi_pm_suspended, 1);
++	return 0;
++}
++
++static int goodix_spi_pm_resume(struct device *dev)
++{
++	atomic_set_release(&goodix_spi_pm_suspended, 0);
++	complete_all(&goodix_spi_pm_resume_done);
++	return 0;
++}
++
++static const struct dev_pm_ops goodix_spi_pm_ops = {
++	.suspend = goodix_spi_pm_suspend,
++	.resume = goodix_spi_pm_resume,
++	.freeze = goodix_spi_pm_suspend,
++	.thaw = goodix_spi_pm_resume,
++	.poweroff = goodix_spi_pm_suspend,
++	.restore = goodix_spi_pm_resume,
++};
++#endif
++
+ static const struct spi_device_id spi_id_table[] = {
+ 	{TS_DRIVER_NAME, 0},
+ 	{},
+@@ -306,6 +365,9 @@ static struct spi_driver goodix_spi_driver = {
+ 		.name = TS_DRIVER_NAME,
+ 		//.owner = THIS_MODULE,
+ 		.of_match_table = spi_matchs,
++#ifdef CONFIG_PM_SLEEP
++		.pm = &goodix_spi_pm_ops,
++#endif
+ 	},
+ 	.id_table = spi_id_table,
+ 	.probe = goodix_spi_probe,
