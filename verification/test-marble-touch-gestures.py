@@ -38,12 +38,17 @@ typedef uint32_t u32;
 #define copy_from_user(d,s,n) (memcpy(d,s,n), 0)
 #define mutex_lock(p) assert(!(*(p))++)
 #define mutex_unlock(p) assert(--(*(p)) == 0)
+#define GOODIX_NORMAL_GESTURE_DELAY_MS 300
+#define msecs_to_jiffies(ms) (ms)
+#define pm_wakeup_event(dev, ms) do { assert((dev) != NULL && (ms) >= 800); ++woke; } while (0)
 #define queue_delayed_work(...) (++queued)
 #define strim(s) (s)
 #define kstrtoint(s,b,p) (*(p) = strtol(s, NULL, b), 0)
 #define kstrtou32(s,b,p) (*(p) = strtoul(s, NULL, b), 0)
-static unsigned int queued;
+static unsigned int queued, woke;
+struct goodix_bus_interface { void *dev; };
 struct goodix_ts_core {
+    struct goodix_bus_interface *bus;
     struct {
         int lock, double_tap_enable;
         bool master_configured, indep_configured, updating;
@@ -63,10 +68,13 @@ checks = r'''
     assert(cd.game.double_tap_enable == (mode)); \
     assert(goodix_effective_gesture_type(&cd) == (GESTURE_FOD_PRESS | (bits))); \
     assert(cd.game.lock == 0); \
+    assert(woke == queued); \
 } while (0)
 int main(void)
 {
-    struct goodix_ts_core cd = { .init_stage = CORE_INIT_STAGE2, .gesture_wq = true,
+    int dummy_dev = 1;
+    struct goodix_bus_interface bus = { .dev = &dummy_dev };
+    struct goodix_ts_core cd = { .bus = &bus, .init_stage = CORE_INIT_STAGE2, .gesture_wq = true,
         .suspended = 1, .gesture_type = GESTURE_FOD_PRESS };
     struct file file = { &cd };
     MASK("65536"); CHECK(1, GESTURE_SINGLE_TAP);
@@ -74,7 +82,7 @@ int main(void)
     MASTER("0");
     unsigned int before = queued;
     MASK("0065538"); CHECK(0, 0);
-    assert(cd.game.gesture_bitmap == 65538 && queued == before);
+    assert(cd.game.gesture_bitmap == 65538 && queued == before && woke == before);
     MASTER("1"); CHECK(1, GESTURE_SINGLE_TAP | GESTURE_DOUBLE_TAP);
     MASTER("2"); MASK("0"); CHECK(2, 0);
     MASTER("1"); CHECK(1, 0);
@@ -91,6 +99,7 @@ int main(void)
 }
 '''
 code = '\n'.join((shim, function(header, 'static inline unsigned int goodix_effective_gesture_type('),
+                  function(core, 'static void goodix_queue_gesture_work('),
                   function(core, 'static void goodix_apply_oplus_gestures_locked('),
                   function(core, 'static ssize_t goodix_double_tap_write('),
                   function(core, 'static ssize_t goodix_double_tap_indep_write('), checks))

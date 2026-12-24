@@ -139,6 +139,23 @@ def check_static_invariants() -> None:
     assert '"0,0:0,0:0,0:0,0:0,0:0,0:0,0"' in aod_p
     assert "cd->game.indep_configured = true;" in aod_p
 
+    # Goodix deep-sleep SPI/wakeup reliability invariants
+    gspi_p = (REPO / "patches/drivers/marble-goodix-spi-pm-resume-wait.patch").read_text()
+    assert "marble-goodix-spi-pm-resume-wait.patch" in SOURCES_SH.read_text()
+    assert "device_init_wakeup(&spi->dev, true);" in gspi_p
+    assert "device_init_wakeup(&spi->dev, false);" in gspi_p
+    assert "goodix_spi_xfer_active" in gspi_p
+    assert ".suspend_noirq = goodix_spi_pm_suspend_noirq," in gspi_p
+    assert "pm_wakeup_dev_event(&spi->dev, 1000, true);" in gspi_p
+    assert "pm_wakeup_dev_event(cd->bus->dev, 1000, true);" in gspi_p
+    assert "pm_stay_awake(cd->bus->dev);" in gspi_p
+    assert "hw_ops->after_event_handler(cd);" in gspi_p
+    assert "goodix_queue_gesture_work(" in gspi_p
+    assert "+	mutex_init(&core_data->tui_transition_lock);" in gspi_p
+    relax_pos = gspi_p.index("+	pm_relax(cd->bus->dev);")
+    wake_after_pos = gspi_p.index("+		pm_wakeup_dev_event(cd->bus->dev, wake_ms, true);")
+    assert relax_pos < wake_after_pos, "pm_relax() must precede post-event pm_wakeup_dev_event()"
+
     # Vetted & fixed Opt18 invariants
     p7 = (REPO / "patches/kernel/marble-p7-oplus-upstream-opt.patch").read_text()
     assert "static bool marble_mglru_cool_unmap __read_mostly = true;" in p7

@@ -1,5 +1,5 @@
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
-index f2b3b54..a9b5e08 100644
+index f2b3b54..c66618b 100644
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
 @@ -14,8 +14,12 @@
@@ -15,29 +15,45 @@ index f2b3b54..a9b5e08 100644
  #include <linux/spi/spi.h>
  #include <linux/version.h>
  
-@@ -34,6 +38,29 @@
+@@ -34,6 +38,45 @@
  
  static struct platform_device *goodix_pdev;
  struct goodix_bus_interface goodix_spi_bus[MAX_SUPPORTED_TOUCH_PANELS];
 +static DECLARE_COMPLETION(goodix_spi_pm_resume_done);
 +static atomic_t goodix_spi_pm_suspended = ATOMIC_INIT(0);
++static atomic_t goodix_spi_xfer_active = ATOMIC_INIT(0);
 +
 +static int goodix_spi_sync_wait(struct spi_device *spi,
 +		struct spi_message *msg)
 +{
-+	int ret = 0, retry;
++	int ret = 0, retry = 0, pm_waits = 0;
 +
-+	if (atomic_read_acquire(&goodix_spi_pm_suspended)) {
-+		if (!wait_for_completion_timeout(&goodix_spi_pm_resume_done,
-+						 msecs_to_jiffies(500)))
-+			ts_info("wait spi pm resume timeout");
-+	}
++	while (retry < 15) {
++		if (atomic_read_acquire(&goodix_spi_pm_suspended)) {
++			pm_wakeup_dev_event(&spi->dev, 1000, true);
++			if (pm_waits++ >= 2)
++				return -EACCES;
++			if (!wait_for_completion_timeout(&goodix_spi_pm_resume_done,
++							 msecs_to_jiffies(1000))) {
++				ts_err("wait spi pm resume timeout");
++				return -EACCES;
++			}
++			continue;
++		}
 +
-+	for (retry = 0; retry < 5; retry++) {
++		atomic_inc(&goodix_spi_xfer_active);
++		smp_mb__after_atomic();
++		if (atomic_read(&goodix_spi_pm_suspended)) {
++			atomic_dec(&goodix_spi_xfer_active);
++			continue;
++		}
++
 +		ret = spi_sync(spi, msg);
-+		if (ret != -EACCES)
++		atomic_dec(&goodix_spi_xfer_active);
++		if (ret != -EACCES && ret != -EBUSY)
 +			break;
-+		usleep_range(3000, 5000);
++		retry++;
++		usleep_range(6000, 8000);
 +	}
 +
 +	return ret;
@@ -45,7 +61,7 @@ index f2b3b54..a9b5e08 100644
  
  /**
   * goodix_spi_read_bra- read device register through spi bus
-@@ -82,7 +109,7 @@ static int goodix_spi_read_bra(struct device *dev, unsigned int addr,
+@@ -82,7 +125,7 @@ static int goodix_spi_read_bra(struct device *dev, unsigned int addr,
  	xfers.len = SPI_READ_PREFIX_LEN + len;
  	xfers.cs_change = 0;
  	spi_message_add_tail(&xfers, &spi_msg);
@@ -54,7 +70,7 @@ index f2b3b54..a9b5e08 100644
  	if (ret < 0) {
  		ts_err("spi transfer error:%d", ret);
  		goto exit;
-@@ -133,7 +160,7 @@ static int goodix_spi_read(struct device *dev, unsigned int addr,
+@@ -133,7 +176,7 @@ static int goodix_spi_read(struct device *dev, unsigned int addr,
  	xfers.len = SPI_READ_PREFIX_LEN - 1 + len;
  	xfers.cs_change = 0;
  	spi_message_add_tail(&xfers, &spi_msg);
@@ -63,7 +79,7 @@ index f2b3b54..a9b5e08 100644
  	if (ret < 0) {
  		ts_err("spi transfer error:%d", ret);
  		goto exit;
-@@ -180,7 +207,7 @@ static int goodix_spi_write(struct device *dev, unsigned int addr,
+@@ -180,7 +223,7 @@ static int goodix_spi_write(struct device *dev, unsigned int addr,
  	xfers.len = SPI_WRITE_PREFIX_LEN + len;
  	xfers.cs_change = 0;
  	spi_message_add_tail(&xfers, &spi_msg);
@@ -72,7 +88,7 @@ index f2b3b54..a9b5e08 100644
  	if (ret < 0)
  		ts_err("spi transfer error:%d", ret);
  
-@@ -216,6 +243,9 @@ static int goodix_spi_probe(struct spi_device *spi)
+@@ -216,6 +259,9 @@ static int goodix_spi_probe(struct spi_device *spi)
  		return ret;
  
  	/* init spi_device */
@@ -82,13 +98,36 @@ index f2b3b54..a9b5e08 100644
  	spi->mode          = SPI_MODE_0;
  	spi->bits_per_word = 8;
  
-@@ -286,16 +316,45 @@ err_pdev:
+@@ -264,6 +310,13 @@ static int goodix_spi_probe(struct spi_device *spi)
+ 	goodix_pdev->dev.platform_data = &goodix_spi_bus[idx];
+ 	goodix_pdev->dev.release = goodix_pdev_release;
+ 
++	/*
++	 * Enable wakeup source on the SPI bus device before registering the
++	 * core platform device so pm_wakeup_* / pm_stay_awake / pm_relax on
++	 * cd->bus->dev are active instead of silent no-ops.
++	 */
++	device_init_wakeup(&spi->dev, true);
++
+ 	/*
+ 	 * register platform device, then the goodix_ts_core
+ 	 * module will probe the touch deivce.
+@@ -277,6 +330,7 @@ static int goodix_spi_probe(struct spi_device *spi)
+ 	return 0;
+ 
+ err_pdev:
++	device_init_wakeup(&spi->dev, false);
+ 	kfree(goodix_pdev);
+ 	goodix_pdev = NULL;
+ 	ts_info("spi probe out, %d", ret);
+@@ -286,16 +340,72 @@ err_pdev:
  #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0))
  	static void goodix_spi_remove(struct spi_device *spi)
  	{
 +	atomic_set(&goodix_spi_pm_suspended, 0);
 +	complete_all(&goodix_spi_pm_resume_done);
  	platform_device_unregister(goodix_pdev);
++	device_init_wakeup(&spi->dev, false);
  	}
  #else
  	static int goodix_spi_remove(struct spi_device *spi)
@@ -96,6 +135,7 @@ index f2b3b54..a9b5e08 100644
 +	atomic_set(&goodix_spi_pm_suspended, 0);
 +	complete_all(&goodix_spi_pm_resume_done);
  	platform_device_unregister(goodix_pdev);
++	device_init_wakeup(&spi->dev, false);
  	return 0;
  	}
  #endif
@@ -103,8 +143,30 @@ index f2b3b54..a9b5e08 100644
 +#ifdef CONFIG_PM_SLEEP
 +static int goodix_spi_pm_suspend(struct device *dev)
 +{
++	if (atomic_read(&goodix_spi_xfer_active) > 0) {
++		ts_info("defer spi pm suspend while transfer active");
++		return -EBUSY;
++	}
++	return 0;
++}
++
++static int goodix_spi_pm_suspend_noirq(struct device *dev)
++{
++	/*
++	 * Gate SPI transfers only after suspend_device_irqs() has finished
++	 * synchronize_irq() and armed wakeup IRQs, avoiding AB-BA deadlocks
++	 * between synchronize_irq() and goodix_spi_sync_wait().
++	 */
 +	reinit_completion(&goodix_spi_pm_resume_done);
-+	atomic_set_release(&goodix_spi_pm_suspended, 1);
++	smp_wmb();
++	atomic_set(&goodix_spi_pm_suspended, 1);
++	smp_mb();
++	if (atomic_read(&goodix_spi_xfer_active) > 0) {
++		atomic_set_release(&goodix_spi_pm_suspended, 0);
++		complete_all(&goodix_spi_pm_resume_done);
++		ts_info("defer spi pm suspend_noirq while transfer active");
++		return -EBUSY;
++	}
 +	return 0;
 +}
 +
@@ -118,17 +180,20 @@ index f2b3b54..a9b5e08 100644
 +static const struct dev_pm_ops goodix_spi_pm_ops = {
 +	.suspend = goodix_spi_pm_suspend,
 +	.resume = goodix_spi_pm_resume,
++	.suspend_noirq = goodix_spi_pm_suspend_noirq,
 +	.freeze = goodix_spi_pm_suspend,
 +	.thaw = goodix_spi_pm_resume,
++	.freeze_noirq = goodix_spi_pm_suspend_noirq,
 +	.poweroff = goodix_spi_pm_suspend,
 +	.restore = goodix_spi_pm_resume,
++	.poweroff_noirq = goodix_spi_pm_suspend_noirq,
 +};
 +#endif
 +
  static const struct spi_device_id spi_id_table[] = {
  	{TS_DRIVER_NAME, 0},
  	{},
-@@ -306,6 +365,9 @@ static struct spi_driver goodix_spi_driver = {
+@@ -306,6 +416,9 @@ static struct spi_driver goodix_spi_driver = {
  		.name = TS_DRIVER_NAME,
  		//.owner = THIS_MODULE,
  		.of_match_table = spi_matchs,
@@ -138,3 +203,212 @@ index f2b3b54..a9b5e08 100644
  	},
  	.id_table = spi_id_table,
  	.probe = goodix_spi_probe,
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+index f58ddaf..6ca48e5 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -676,6 +676,15 @@ static ssize_t goodix_double_tap_read(struct file *file, char __user *buf,
+ 	return simple_read_from_buffer(buf, count, pos, line, len);
+ }
+ 
++static void goodix_queue_gesture_work(struct goodix_ts_core *cd)
++{
++	if (cd->bus && cd->bus->dev)
++		pm_wakeup_event(cd->bus->dev,
++				GOODIX_NORMAL_GESTURE_DELAY_MS + 500);
++	queue_delayed_work(cd->gesture_wq, &cd->gesture_work,
++			   msecs_to_jiffies(GOODIX_NORMAL_GESTURE_DELAY_MS));
++}
++
+ static void goodix_apply_oplus_gestures_locked(struct goodix_ts_core *cd,
+ 					       bool nonui, bool dt, bool st)
+ {
+@@ -690,8 +699,7 @@ static void goodix_apply_oplus_gestures_locked(struct goodix_ts_core *cd,
+ 		cd->gesture_type &= ~GESTURE_SINGLE_TAP;
+ 
+ 	if (atomic_read(&cd->suspended))
+-		queue_delayed_work(cd->gesture_wq, &cd->gesture_work,
+-				   msecs_to_jiffies(GOODIX_NORMAL_GESTURE_DELAY_MS));
++		goodix_queue_gesture_work(cd);
+ }
+ 
+ void goodix_record_oplus_gesture(struct goodix_ts_core *cd, int oplus_type,
+@@ -3025,7 +3033,9 @@ static void goodix_suspend_work(struct work_struct *work)
+ {
+ 	struct goodix_ts_core *core_data = container_of(work, struct goodix_ts_core, suspend_work);
+ 
++	pm_stay_awake(core_data->bus->dev);
+ 	goodix_ts_suspend(core_data);
++	pm_relax(core_data->bus->dev);
+ }
+ 
+ /**
+@@ -3162,7 +3172,12 @@ static void goodix_set_gesture_work(struct work_struct *work)
+ 	/* Goodix Berlin 0xA6 expects 0 to enable gesture reporting. */
+ 	res = hw_ops->gesture(core_data, 0);
+ 	if (res) {
+-		ts_err("failed enter gesture mode");
++		ts_err("failed enter gesture mode, res:%d, retrying", res);
++		msleep(20);
++		res = hw_ops->gesture(core_data, 0);
++	}
++	if (res) {
++		ts_err("failed enter gesture mode after retry, res:%d", res);
+ 		goto exit;
+ 	} else {
+ 		ts_info("enter gesture mode");
+@@ -3212,8 +3227,7 @@ static int goodix_set_cur_value(void *private, enum touch_mode mode, int value)
+ 	}
+ 
+ 	if (atomic_read(&ts_core->suspended))
+-		queue_delayed_work(ts_core->gesture_wq, &ts_core->gesture_work,
+-				   msecs_to_jiffies(GOODIX_NORMAL_GESTURE_DELAY_MS));
++		goodix_queue_gesture_work(ts_core);
+ 
+ 	return 0;
+ }
+@@ -3264,6 +3278,7 @@ static void goodix_panel_notifier_callback(enum panel_event_notifier_tag tag,
+ 	case DRM_PANEL_EVENT_BLANK:
+ 	case DRM_PANEL_EVENT_BLANK_LP:
+ 		if (notification->notif_data.early_trigger) {
++			pm_wakeup_event(core_data->bus->dev, 500);
+ 			flush_workqueue(core_data->power_wq);
+ 			queue_work(core_data->power_wq, &core_data->suspend_work);
+ 		}
+@@ -3933,6 +3948,7 @@ static int goodix_ts_probe(struct platform_device *pdev)
+ 	core_data->bus = bus_interface;
+ 	mutex_init(&core_data->game.lock);
+ 	mutex_init(&core_data->cmd_lock);
++	mutex_init(&core_data->tui_transition_lock);
+ 	init_completion(&core_data->init_done);
+ 
+ 	if (IS_ENABLED(CONFIG_OF) && bus_interface->dev->of_node) {
+@@ -3994,7 +4010,6 @@ skip_to_power_gpio_setup:
+ 
+ 	qts_en = of_property_read_bool(node, "goodix,qts_en");
+ 	if (qts_en) {
+-		mutex_init(&core_data->tui_transition_lock);
+ 		goodix_ts_fill_qts_vendor_data(&qts_vendor_data, core_data);
+ 
+ 		ret = qts_client_register(&qts_vendor_data);
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+index 9f7b8c6..e5f49d9 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+@@ -627,6 +627,10 @@ static inline void goodix_ts_set_irq_wake(struct goodix_ts_core *cd,
+ 	ret = enable ? enable_irq_wake(cd->irq) : disable_irq_wake(cd->irq);
+ 	if (!ret)
+ 		cd->irq_wake_enabled = enable;
++	else
++		pr_err("[GTP-ERR][%s:%d] failed %s irq wake for irq %d, ret:%d\n",
++		       __func__, __LINE__, enable ? "enable" : "disable",
++		       cd->irq, ret);
+ }
+ 
+ static inline unsigned int goodix_effective_gesture_type(
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c
+index c8d7dce..d272adb 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_gesture.c
+@@ -236,7 +236,8 @@ static int gsx_gesture_ist(struct goodix_ts_core *cd,
+ {
+ 	struct goodix_ts_hw_ops *hw_ops = cd->hw_ops;
+ 	struct goodix_ts_event gs_event = { 0 };
+-	int ret;
++	unsigned int wake_ms = 0;
++	int ret = 0, retry;
+ 
+ 	ts_debug(
+ 		"gsx_gesture_ist called, gesture type is %d, nonui enabled is %d",
+@@ -246,15 +247,28 @@ static int gsx_gesture_ist(struct goodix_ts_core *cd,
+ 	    goodix_effective_gesture_type(cd) == 0)
+ 		return EVT_CONTINUE;
+ 
+-	ret = hw_ops->event_handler(cd, &gs_event);
++	pm_wakeup_dev_event(cd->bus->dev, 1000, true);
++	pm_stay_awake(cd->bus->dev);
++
++	for (retry = 0; retry < 3; retry++) {
++		memset(&gs_event, 0, sizeof(gs_event));
++		ret = hw_ops->event_handler(cd, &gs_event);
++		if (!ret)
++			break;
++		ts_err("failed get gesture data, ret:%d retry:%d", ret, retry);
++		if (ret == -EACCES)
++			break;
++		usleep_range(5000, 7000);
++	}
+ 	if (ret) {
+-		ts_err("failed get gesture data");
++		if (ret != -EACCES && hw_ops->after_event_handler)
++			hw_ops->after_event_handler(cd);
+ 		goto re_send_ges_cmd;
+ 	}
+ 
+ 	if (!(gs_event.event_type & EVENT_GESTURE)) {
+ 		ts_err("invalid event type: 0x%x",
+-			cd->ts_event.event_type);
++			gs_event.event_type);
+ 		goto re_send_ges_cmd;
+ 	}
+ 
+@@ -269,7 +283,7 @@ static int gsx_gesture_ist(struct goodix_ts_core *cd,
+ 			if (oplus_dt != 0 &&
+ 			    ((READ_ONCE(cd->game.gesture_bitmap) & BIT(16)) ||
+ 			     oplus_dt == 3)) {
+-				pm_wakeup_event(cd->bus->dev, 500);
++				wake_ms = 1000;
+ 				input_report_key(cd->input_dev, KEY_GOTO, 1);
+ 				input_sync(cd->input_dev);
+ 				input_report_key(cd->input_dev, KEY_GOTO, 0);
+@@ -303,12 +317,13 @@ static int gsx_gesture_ist(struct goodix_ts_core *cd,
+ 			ts_info("get DOUBLE-TAP gesture");
+ 			goodix_record_oplus_gesture(cd, 1, gs_event.gesture_data);
+ 			if (oplus_en) {
+-				pm_wakeup_event(cd->bus->dev, 500);
++				wake_ms = 1000;
+ 				input_report_key(cd->input_dev, KEY_GOTO, 1);
+ 				input_sync(cd->input_dev);
+ 				input_report_key(cd->input_dev, KEY_GOTO, 0);
+ 				input_sync(cd->input_dev);
+ 			} else if (xiaomi_touch_notify_double_tap()) {
++				wake_ms = 1000;
+ 				input_report_key(cd->input_dev, KEY_WAKEUP, 1);
+ 				input_sync(cd->input_dev);
+ 				input_report_key(cd->input_dev, KEY_WAKEUP, 0);
+@@ -341,8 +356,18 @@ static int gsx_gesture_ist(struct goodix_ts_core *cd,
+ 	}
+ 
+ re_send_ges_cmd:
+-	if (hw_ops->gesture(cd, 0))
+-		ts_info("warning: failed re_send gesture cmd");
++	if (ret != -EACCES && atomic_read(&cd->suspended) &&
++	    goodix_effective_gesture_type(cd) != 0) {
++		if (hw_ops->gesture(cd, 0))
++			ts_info("warning: failed re_send gesture cmd");
++	}
++	/*
++	 * pm_relax() deactivates the wakeup source and cancels any armed timer,
++	 * so arm the post-event wakeup window only after relaxing.
++	 */
++	pm_relax(cd->bus->dev);
++	if (wake_ms)
++		pm_wakeup_dev_event(cd->bus->dev, wake_ms, true);
+ 	return EVT_CANCEL_IRQEVT;
+ }
+ 
+@@ -364,8 +389,13 @@ static int gsx_gesture_before_suspend(struct goodix_ts_core *cd,
+ 		return EVT_CONTINUE;
+ 
+ 	ret = hw_ops->gesture(cd, 0);
++	if (ret) {
++		ts_err("failed enter gesture mode, ret:%d, retrying", ret);
++		msleep(20);
++		ret = hw_ops->gesture(cd, 0);
++	}
+ 	if (ret)
+-		ts_err("failed enter gesture mode");
++		ts_err("failed enter gesture mode after retry, ret:%d", ret);
+ 	else
+ 		ts_info("enter gesture mode, type[0x%02X]", cd->gesture_type);
+ 
