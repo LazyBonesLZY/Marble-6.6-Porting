@@ -175,7 +175,7 @@ index eab5edc..3083960 100644
  	panel->mi.aod_als_dbv = 0;
  	dsi_panel_mi_aod_als_mode(panel, false);
  	panel->mi.doze_active = DSI_PANEL_MI_DOZE_OFF;
-@@ -476,21 +510,92 @@ static int dsi_panel_mi_set_dbv_lp(struct dsi_panel *panel, u32 dbv)
+@@ -476,21 +510,95 @@ static int dsi_panel_mi_set_dbv_lp(struct dsi_panel *panel, u32 dbv)
  	unsigned long mode_flags = dsi->mode_flags;
  	int rc;
  
@@ -194,14 +194,15 @@ index eab5edc..3083960 100644
  
 -static enum dsi_panel_mi_doze dsi_panel_mi_doze_target(struct dsi_panel_mi *mi)
 +/*
-+ * Marble (36_0d_0b) normal DBV 5..2047 maps linearly to 2..500 nits.
-+ * ColorOS panoramic AOD rank-0 (0..25 lux) requests DBV ~11 (~3.5 nits)
-+ * under a dark wallpaper scrim, which is barely visible and sits in the
-+ * panel's low-DBV flicker band. Lift continuous DOZE DBV to a flicker-free
-+ * ~20-nit floor (DBV 80, well below bl_sync_threshold 327) while honoring
-+ * any stricter thermal aod_als_ceiling cap.
++ * Marble (36_0d_0b & 36_02_0a) normal DBV 5..2047 maps linearly to 2..500 nits.
++ * Stock DT defines mi,doze-hbm-dbv-level = 245 (~60 nits) and bl_sync_threshold
++ * = 327 (~80 nits). ColorOS panoramic AOD rank-0 and classic AOD fallback can
++ * request DBV ~10..38 (~3..10 nits) under a dark wallpaper scrim, which is too
++ * dim and sits near the panel's low-DBV flicker band. Lift continuous DOZE DBV
++ * to a readable, flicker-free ~37-nit floor (DBV 152, well below
++ * bl_sync_threshold 327) while honoring any stricter thermal aod_als_ceiling cap.
 + */
-+#define DSI_PANEL_MI_CONT_DOZE_FLOOR_DBV 80U
++#define DSI_PANEL_MI_CONT_DOZE_FLOOR_DBV 152U
 +
 +static u32 dsi_panel_mi_clamp_continuous_doze_dbv(struct dsi_panel *panel,
 +						  u32 raw_bl)
@@ -228,8 +229,10 @@ index eab5edc..3083960 100644
 +
 +static u32 dsi_panel_mi_continuous_doze_dbv(struct dsi_panel *panel)
 +{
-+	return dsi_panel_mi_clamp_continuous_doze_dbv(panel,
-+						      panel->mi.last_bl_lvl);
++	u32 raw_bl = panel->mi.last_bl_lvl ? panel->mi.last_bl_lvl :
++		     DSI_PANEL_MI_CONT_DOZE_FLOOR_DBV;
++
++	return dsi_panel_mi_clamp_continuous_doze_dbv(panel, raw_bl);
 +}
 +
 +static int dsi_panel_mi_exit_hw_doze(struct dsi_panel *panel)
@@ -305,7 +308,7 @@ index eab5edc..3083960 100644
  			if (!use_capped_dbv)
  				mi->aod_als_dbv = 0;
  			if (target != DSI_PANEL_MI_DOZE_OFF)
-@@ -602,14 +726,47 @@ int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze)
+@@ -602,14 +729,46 @@ int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze)
  	bool leave_doze = mi->doze && !doze;
  
  	mi->doze = doze;
@@ -319,8 +322,7 @@ index eab5edc..3083960 100644
  		return 0;
  
 +	if (doze && dsi_panel_mi_track_doze_dbv(panel) &&
-+	    (mi->doze_continuous_bl ||
-+	     (!mi->doze_request && mi->last_bl_lvl > panel->bl_config.bl_min_level))) {
++	    (mi->doze_continuous_bl || !mi->doze_request)) {
 +		bool need_bl_sync = mi->doze_hw_active || mi->hbm_active;
 +		u32 cap;
 +

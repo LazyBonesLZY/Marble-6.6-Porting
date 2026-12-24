@@ -384,7 +384,8 @@ for needle, label in [
     ("if (!dsi_panel_mi_aod_als_active(panel))", "request_doze(0) re-applies auto/continuous doze"),
     ("if (!mi->doze && mi->hbm_reg53 && mi->last_bl_lvl > normal_max)", "guard LHBM_OFF_TO_HBM during panoramic doze"),
     ("(mi->aod_als_applying || mi->doze_continuous_bl ||", "preserve continuous doze across bl_min_level and legacy doze_request"),
-    ("#define DSI_PANEL_MI_CONT_DOZE_FLOOR_DBV 80U", "panoramic continuous doze floor constant"),
+    ("#define DSI_PANEL_MI_CONT_DOZE_FLOOR_DBV 152U", "panoramic continuous doze floor constant"),
+    ("(mi->doze_continuous_bl || !mi->doze_request)) {", "enter continuous doze on OFF -> DOZE without 5-nit LBM fallback"),
     ("static u32 dsi_panel_mi_clamp_continuous_doze_dbv(struct dsi_panel *panel,", "continuous doze floor/ceiling clamp helper"),
     ("if (!dsi_panel_mi_track_doze_dbv(panel) || panel->bl_config.lp_mode)", "keep M16T video-mode 0x51 out of LPM"),
     ("if (mi->doze_continuous_bl)\n\t\treturn 0;", "isolate active continuous doze from legacy MI_SET_DOZE polls"),
@@ -438,6 +439,7 @@ with TemporaryDirectory(prefix="marble-oplus-display-host-") as work:
         return src[idx:end]
 
     clamp_fn = extract_fn(mi_c, "static u32 dsi_panel_mi_clamp_continuous_doze_dbv(")
+    cont_fn = extract_fn(mi_c, "static u32 dsi_panel_mi_continuous_doze_dbv(")
     m16t_fn = extract_fn(mi_c, "bool dsi_panel_mi_is_m16t(")
     track_fn = extract_fn(mi_c, "static bool dsi_panel_mi_track_doze_dbv(")
     aod_als_fn = extract_fn(mi_c, "bool dsi_panel_mi_aod_als_supported(")
@@ -455,6 +457,7 @@ with TemporaryDirectory(prefix="marble-oplus-display-host-") as work:
 {fps_post_fn}
 {hfp_fn}
 {clamp_fn}
+{cont_fn}
 static void test_continuous_doze_clamp(void)
 {{
     struct dsi_panel p = {{
@@ -462,15 +465,22 @@ static void test_continuous_doze_clamp(void)
         .mi = {{ .aod_als_ceiling = 0 }},
     }};
     assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 0) == 0);
-    assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 5) == 80);
-    assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 11) == 80);
-    assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 80) == 80);
-    assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 104) == 104);
+    assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 5) == 152);
+    assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 11) == 152);
+    assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 80) == 152);
+    assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 152) == 152);
     assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 200) == 200);
     assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 3000) == 2047);
-    p.mi.aod_als_ceiling = 31; /* thermal cap DBV 30 overrides floor 80 */
+    /* Direct OFF -> DOZE (last_bl_lvl == 0) starts at readable ~37-nit floor, not 5-nit LBM */
+    p.mi.last_bl_lvl = 0;
+    assert(dsi_panel_mi_continuous_doze_dbv(&p) == 152);
+    p.mi.last_bl_lvl = 200;
+    assert(dsi_panel_mi_continuous_doze_dbv(&p) == 200);
+    p.mi.aod_als_ceiling = 31; /* thermal cap DBV 30 overrides floor 152 */
     assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 11) == 30);
     assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 200) == 30);
+    p.mi.last_bl_lvl = 0;
+    assert(dsi_panel_mi_continuous_doze_dbv(&p) == 30);
     p.mi.aod_als_ceiling = 5; /* thermal cap below bl_min_level floors at bl_min_level */
     assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 11) == 8);
 }}

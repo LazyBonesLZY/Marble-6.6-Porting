@@ -364,7 +364,7 @@ diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c b/qcom/opens
  }
  
  bool dsi_panel_mi_is_m16t(struct dsi_panel *panel)
-@@ -739,11 +768,22 @@
+@@ -741,10 +770,21 @@
  	if (!doze) {
  		mi->doze_request = 0;
  		mi->doze_continuous_bl = false;
@@ -385,8 +385,7 @@ diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c b/qcom/opens
 +		dsi_panel_mi_disable_video_trim(panel);
 +
  	if (doze && dsi_panel_mi_track_doze_dbv(panel) &&
- 	    (mi->doze_continuous_bl ||
- 	     (!mi->doze_request && mi->last_bl_lvl > panel->bl_config.bl_min_level))) {
+ 	    (mi->doze_continuous_bl || !mi->doze_request)) {
 @@ -1207,6 +1247,10 @@
  	if (!panel->cur_mode || !panel->cur_mode->priv_info)
  		return false;
