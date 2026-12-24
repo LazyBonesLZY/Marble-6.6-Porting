@@ -341,15 +341,22 @@ int main(void)
 }
 """
 dsi_dir = modules / "qcom/opensource/display-drivers/msm/dsi"
+sde_dir = modules / "qcom/opensource/display-drivers/msm/sde"
 mi_h = (dsi_dir / "dsi_panel_mi.h").read_text()
 mi_c = (dsi_dir / "dsi_panel_mi.c").read_text()
 panel_c = (dsi_dir / "dsi_panel.c").read_text()
 disp_c = (dsi_dir / "dsi_display.c").read_text()
+enc_c = (sde_dir / "sde_encoder.c").read_text()
+conn_c = (sde_dir / "sde_connector.c").read_text()
+kms_c = (sde_dir / "sde_kms.c").read_text()
 for needle, label in [
     ("u32 last_normal_bl_lvl;", "dsi_panel_mi.h last_normal_bl_lvl"),
     ("bool doze_continuous_bl;", "dsi_panel_mi.h doze_continuous_bl"),
     ("bool doze_hw_active;", "dsi_panel_mi.h doze_hw_active"),
     ("bool aod_als_applying;", "dsi_panel_mi.h aod_als_applying"),
+    ("bool fps_gamma_post_kickoff;", "dsi_panel_mi.h fps_gamma_post_kickoff"),
+    ("bool dsi_panel_mi_is_m16t(struct dsi_panel *panel);", "dsi_panel_mi.h is_m16t decl"),
+    ("bool dsi_panel_mi_fps_gamma_post_kickoff(struct dsi_panel *panel);", "dsi_panel_mi.h fps_gamma_post_kickoff decl"),
 ]:
     assert needle in mi_h, f"missing {label}"
 for needle, label in [
@@ -366,35 +373,62 @@ for needle, label in [
     ("(mi->aod_als_applying || mi->doze_continuous_bl ||", "preserve continuous doze across bl_min_level and legacy doze_request"),
     ("#define DSI_PANEL_MI_CONT_DOZE_FLOOR_DBV 80U", "panoramic continuous doze floor constant"),
     ("static u32 dsi_panel_mi_clamp_continuous_doze_dbv(struct dsi_panel *panel,", "continuous doze floor/ceiling clamp helper"),
-    ("if (!dsi_panel_mi_track_doze_dbv(panel) || panel->bl_config.lp_mode)", "keep 36_0d_0b video-mode 0x51 out of LPM"),
+    ("if (!dsi_panel_mi_track_doze_dbv(panel) || panel->bl_config.lp_mode)", "keep M16T video-mode 0x51 out of LPM"),
     ("if (mi->doze_continuous_bl)\n\t\treturn 0;", "isolate active continuous doze from legacy MI_SET_DOZE polls"),
     ("dbv = (mi->doze && mi->doze_continuous_bl) ?", "keep LHBM-on DBV aligned with continuous doze floor"),
+    ('"xiaomi 36 02 0a video mode dsc dsi panel"', "36_02_0a M16T panel support"),
+    ("bool dsi_panel_mi_is_m16t(struct dsi_panel *panel)", "dsi_panel_mi_is_m16t helper"),
+    ("(!mi->doze_cmd_fps ||", "doze_cmd_fps == 0 support for 36_02_0a"),
+    ("bool dsi_panel_mi_fps_gamma_post_kickoff(struct dsi_panel *panel)", "post-kickoff fps gamma helper"),
 ]:
     assert needle in mi_c, f"missing {label}"
 assert "panel->mi.last_normal_bl_lvl ?" in panel_c, "missing dsi_panel_set_nolp normal BL restore"
+assert "dsi_panel_mi_esd_irq_ctrl(panel, true);" in panel_c, "missing NOLP ESD IRQ re-enable"
 assert "dsi_display_mi_notify(display, DSI_DISPLAY_MI_DBV," in disp_c, "missing NOLP DBV ALS notify"
-print("PASS: panoramic AOD continuous DBV, 0x6d exit, floor/LPM/MI_SET_DOZE anti-flicker, and NOLP BL/ALS restore guards")
+assert "dsi_panel_mi_is_m16t(display->panel)" in disp_c, "missing M16T check in dsi_display.c"
+assert "((const u8 *)msg->tx_buf)[0] == MIPI_DCS_SET_DISPLAY_BRIGHTNESS" in disp_c, "missing M16T 0x51 async wait"
+vid_dis_idx = disp_c.index("static int dsi_display_vid_engine_disable(")
+assert "flush_workqueue(display->post_cmd_tx_workq);" in disp_c[vid_dis_idx:disp_c.index("static int dsi_display_phy_enable(", vid_dis_idx)], "missing vid_engine_disable post_cmd_tx_workq flush"
+assert "_sde_encoder_mi_fps_gamma_post(post_gamma_panel);" in enc_c, "missing post-kickoff fps gamma hook"
+assert "backlight_update_status(bd);" in conn_c, "missing cooling callback backlight_update_status"
+assert "msm_property_install_volatile_range(" in conn_c, "missing volatile brightness property"
+assert "c_conn->encoder) ?" in kms_c, "missing c_conn->encoder panel event fix"
+print("PASS: panoramic AOD continuous DBV, 36_02_0a/36_0d_0b M16T parity, post-kickoff gamma, async 0x51 + vid_engine flush, and NOLP ESD/BL/ALS guards")
 with TemporaryDirectory(prefix="marble-oplus-display-host-") as work:
     p = Path(work) / "display-check.c"
     exe = Path(work) / "display-check"
     m_floor = re.search(r"#define DSI_PANEL_MI_CONT_DOZE_FLOOR_DBV\s+\d+U", mi_c)
     assert m_floor, "missing DSI_PANEL_MI_CONT_DOZE_FLOOR_DBV define"
-    clamp_idx = mi_c.rindex("static u32 dsi_panel_mi_clamp_continuous_doze_dbv(")
-    clamp_brace = mi_c.index("{", clamp_idx)
-    depth = 0
-    clamp_end = clamp_brace
-    for i in range(clamp_brace, len(mi_c)):
-        if mi_c[i] == "{":
-            depth += 1
-        elif mi_c[i] == "}":
-            depth -= 1
-            if depth == 0:
-                clamp_end = i + 1
-                break
-    clamp_fn = mi_c[clamp_idx:clamp_end]
+    def extract_fn(src, sig):
+        idx = src.rindex(sig)
+        brace = src.index("{", idx)
+        depth = 0
+        end = brace
+        for i in range(brace, len(src)):
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        return src[idx:end]
+
+    clamp_fn = extract_fn(mi_c, "static u32 dsi_panel_mi_clamp_continuous_doze_dbv(")
+    m16t_fn = extract_fn(mi_c, "bool dsi_panel_mi_is_m16t(")
+    track_fn = extract_fn(mi_c, "static bool dsi_panel_mi_track_doze_dbv(")
+    aod_als_fn = extract_fn(mi_c, "bool dsi_panel_mi_aod_als_supported(")
+    fps_post_fn = extract_fn(mi_c, "bool dsi_panel_mi_fps_gamma_post_kickoff(")
     clamp_test = f"""
 #define max_t(type, a, b) ((type)(a) > (type)(b) ? (type)(a) : (type)(b))
+#define U16_MAX 65535U
+#define DSI_OP_VIDEO_MODE 0
+#define DSI_OP_CMD_MODE 1
 {m_floor.group(0)}
+{m16t_fn}
+{track_fn}
+{aod_als_fn}
+{fps_post_fn}
 {clamp_fn}
 static void test_continuous_doze_clamp(void)
 {{
@@ -415,17 +449,52 @@ static void test_continuous_doze_clamp(void)
     p.mi.aod_als_ceiling = 5; /* thermal cap below bl_min_level floors at bl_min_level */
     assert(dsi_panel_mi_clamp_continuous_doze_dbv(&p, 11) == 8);
 }}
+static void test_m16t_dual_panel_support(void)
+{{
+    struct dsi_panel pa = {{
+        .name = "xiaomi 36 02 0a video mode dsc dsi panel",
+        .panel_mode = DSI_OP_VIDEO_MODE,
+        .mi = {{ .doze_lbm_dbv = 20, .doze_hbm_dbv = 245, .doze_cmd_fps = 0, .fps_gamma_post_kickoff = true }},
+    }};
+    struct dsi_panel pb = {{
+        .name = "xiaomi 36 0d 0b video mode dsc dsi panel",
+        .panel_mode = DSI_OP_VIDEO_MODE,
+        .mi = {{ .doze_lbm_dbv = 20, .doze_hbm_dbv = 245, .doze_cmd_fps = 30, .fps_gamma_post_kickoff = false }},
+    }};
+    struct dsi_panel other = {{
+        .name = "visionox r66451 fhd plus video",
+        .panel_mode = DSI_OP_VIDEO_MODE,
+        .mi = {{ .doze_lbm_dbv = 20, .doze_hbm_dbv = 245 }},
+    }};
+    struct dsi_panel cmd_pa = pa;
+    cmd_pa.panel_mode = DSI_OP_CMD_MODE;
+
+    assert(dsi_panel_mi_is_m16t(&pa));
+    assert(dsi_panel_mi_is_m16t(&pb));
+    assert(!dsi_panel_mi_is_m16t(&other));
+    assert(!dsi_panel_mi_is_m16t(&cmd_pa));
+    assert(!dsi_panel_mi_is_m16t(NULL));
+
+    assert(dsi_panel_mi_track_doze_dbv(&pa));
+    assert(dsi_panel_mi_track_doze_dbv(&pb));
+    assert(dsi_panel_mi_aod_als_supported(&pa));
+    assert(dsi_panel_mi_aod_als_supported(&pb));
+    assert(!dsi_panel_mi_aod_als_supported(&other));
+    assert(dsi_panel_mi_fps_gamma_post_kickoff(&pa));
+    assert(!dsi_panel_mi_fps_gamma_post_kickoff(&pb));
+    assert(!dsi_panel_mi_fps_gamma_post_kickoff(NULL));
+}}
 """
     shim_ext = shim.replace(
         "struct { u32 brightness, bl_max_level; } bl_config;",
-        "struct { u32 brightness, bl_min_level, bl_max_level; } bl_config;",
+        "const char *name;\n    int panel_mode;\n    struct { u32 brightness, bl_min_level, bl_max_level; } bl_config;",
     ).replace(
         "u32 lhbm_nits, last_bl_lvl, doze_request;",
-        "u32 lhbm_nits, last_bl_lvl, doze_request, aod_als_ceiling;",
+        "u32 lhbm_nits, last_bl_lvl, doze_request, aod_als_ceiling, doze_lbm_dbv, doze_hbm_dbv, doze_cmd_fps;\n    bool fps_gamma_post_kickoff;",
     )
     run_ext = run.replace(
         "    puts(\"PASS:",
-        "    test_continuous_doze_clamp();\n    puts(\"PASS:",
+        "    test_continuous_doze_clamp();\n    test_m16t_dual_panel_support();\n    puts(\"PASS:",
     )
     p.write_text(shim_ext + "\n" + actual + clamp_test + run_ext)
     subprocess.run(shlex.split(os.environ.get("CC", "cc")) +

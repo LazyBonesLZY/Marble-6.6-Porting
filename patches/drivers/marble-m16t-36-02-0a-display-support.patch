@@ -1,0 +1,412 @@
+From: Marble 6.6 Porting <marble66@local>
+Subject: [PATCH] display-drivers: enable full Marble M16T 36_02_0a panel support and upstream display fixes
+
+Marble ships two original factory panels: CSOT 36_0d_0b (M16T_PANEL_PB)
+and Tianma 36_02_0a (M16T_PANEL_PA). Previously, dsi_panel_mi_track_doze_dbv()
+and the 30 Hz HFP DFPS override in dsi_display.c hardcoded only
+"xiaomi 36 0d 0b video mode dsc dsi panel" (plus mi,doze-cmd-fps == 30,
+which 36_02_0a omits in DT).
+
+Because dsi_panel_mi_aod_als_supported() calls dsi_panel_mi_track_doze_dbv(),
+36_02_0a devices failed to create /dev/mi_display/disp_feature and the
+/sys/class/mi_display/disp-DSI-0/{brightness_clone,max_brightness_clone,
+panel_info,flatmode_check} sysfs nodes, and left doze_conn NULL.
+Stock Marble HWC (libsdmcore.so HWPeripheralDRM::SetPanelBrightness) writes
+every non-zero brightness level exclusively to brightness_clone, so 36_02_0a
+stuck at UEFI boot brightness, crashed citsensor-hal-2-0 in a loop, and stayed
+permanently at DBV 0 (black screen with working touch) after the first screen
+off because 36_02_0a's on-command initializes 0x51 DBV to 0.
+
+Fix 36_02_0a parity and backport the matching upstream Marble display fixes:
+- Add dsi_panel_mi_is_m16t() covering both 36_0d_0b and 36_02_0a video-mode
+  panels and use it in dsi_panel_mi_track_doze_dbv() and 30 Hz HFP DFPS.
+- Honor mi->doze_cmd_fps == 0 in dsi_panel_mi_apply_doze() and
+  dsi_panel_mi_aod_als_active() so 36_02_0a thermal/ALS doze paths work at
+  its native refresh rates, and update doze_active only on !rc.
+- Support post-kickoff video-mode fps gamma (upstream 57ce1498e8 + a2e821869b),
+  defaulting enabled on 36_02_0a (matching stock OS2/OS3 and Pzqqt even with
+  the pinned signed DTBO) and releasing panel_lock before active-line polling.
+- Re-enable panel ESD IRQ in dsi_panel_set_nolp() on !rc (upstream a2e821869b).
+- Use DSI_CTRL_CMD_ASYNC_WAIT for live HS 0x51 brightness writes on both M16T
+  panels (Pzqqt 4e9d2caaf2), paired with post_cmd_tx_workq flush in
+  dsi_display_vid_engine_disable() and hardened atomic brightness kickoff
+  (upstream ded5c61a38).
+- Serialize cooling callback via backlight_update_status() (upstream 45bec259b2)
+  and use c_conn->encoder for panel event notifications (upstream 1917283750).
+
+---
+ .../msm/dsi/dsi_display.c                     | 37 ++++++++++++-
+ .../msm/dsi/dsi_panel.c                       |  3 ++
+ .../msm/dsi/dsi_panel_mi.c                    | 38 ++++++++++----
+ .../msm/dsi/dsi_panel_mi.h                    |  7 +++
+ .../msm/sde/sde_connector.c                   | 19 +++++--
+ .../msm/sde/sde_encoder.c                     | 52 ++++++++++++++-----
+ .../msm/sde/sde_kms.c                         |  2 +-
+ 7 files changed, 128 insertions(+), 30 deletions(-)
+
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+index d7a2c44..9c1a7f2 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+@@ -9,6 +9,7 @@
+ #include <linux/err.h>
+ #include <linux/version.h>
+ #include <linux/ktime.h>
++#include <video/mipi_display.h>
+ 
+ #include "msm_drv.h"
+ #include "sde_connector.h"
+@@ -756,6 +757,21 @@ static void dsi_display_set_cmd_tx_ctrl_flags(struct dsi_display *display,
+ 				flags |= DSI_CTRL_CMD_ASYNC_WAIT;
+ 		if (msg->flags & MIPI_DSI_MSG_ASYNC_OVERRIDE)
+ 				flags |= DSI_CTRL_CMD_ASYNC_WAIT;
++		/*
++		 * M16T video-mode panels schedule HS brightness updates in
++		 * vertical blanking; use async wait so synchronous sysfs
++		 * writes do not stall HWC/SurfaceFlinger during ramps.
++		 */
++		if (dsi_panel_mi_is_m16t(display->panel) &&
++				display->panel->panel_initialized &&
++				!(flags & DSI_CTRL_CMD_FIFO_STORE) &&
++				!(flags & DSI_CTRL_CMD_NON_EMBEDDED_MODE) &&
++				(cmd->post_wait_ms == 0) &&
++				!(cmd->ctrl_flags & DSI_CTRL_CMD_READ) &&
++				!(msg->flags & (MIPI_DSI_MSG_USE_LPM | MIPI_DSI_MSG_BATCH_COMMAND)) &&
++				msg->tx_buf && msg->tx_len > 0 &&
++				((const u8 *)msg->tx_buf)[0] == MIPI_DCS_SET_DISPLAY_BRIGHTNESS)
++			flags |= DSI_CTRL_CMD_ASYNC_WAIT;
+ 	}
+ 
+ 	cmd->ctrl_flags |= flags;
+@@ -3182,6 +3198,20 @@ static int dsi_display_vid_engine_disable(struct dsi_display *display)
+ 	struct dsi_display_ctrl *m_ctrl, *ctrl;
+ 	bool skip_op = is_skip_op_required(display);
+ 
++	/*
++	 * Ensure any queued asynchronous DCS command waits (e.g. M16T 0x51
++	 * brightness updates or atomic pre_kickoff transfers) complete before
++	 * stopping video timing, preventing a 200 ms DMA timeout race on off.
++	 */
++	display_for_each_ctrl(i, display) {
++		ctrl = &display->ctrl[i];
++		if (!ctrl->ctrl || !(ctrl->ctrl->post_tx_queued))
++			continue;
++		flush_workqueue(display->post_cmd_tx_workq);
++		cancel_work_sync(&ctrl->ctrl->post_cmd_tx_work);
++		ctrl->ctrl->post_tx_queued = false;
++	}
++
+ 	m_ctrl = &display->ctrl[display->video_master_idx];
+ 
+ 	display_for_each_ctrl(i, display) {
+@@ -5044,9 +5074,7 @@ static int dsi_display_get_dfps_timing(struct dsi_display *display,
+ 	/* M16T keeps the vertical scan at its base timing in 30 Hz AOD. */
+ 	if (from_mode_table && timing->refresh_rate == 30 &&
+ 	    dfps_caps.type == DSI_DFPS_IMMEDIATE_VFP &&
+-	    display->panel->panel_mode == DSI_OP_VIDEO_MODE &&
+-	    display->panel->mi.doze_cmd_fps == 30 && display->panel->name &&
+-	    !strcmp(display->panel->name, "xiaomi 36 0d 0b video mode dsc dsi panel"))
++	    dsi_panel_mi_is_m16t(display->panel))
+ 		dfps_caps.type = DSI_DFPS_IMMEDIATE_HFP;
+ 
+ 	switch (dfps_caps.type) {
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c b/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c
+index 2675a88..a8e21b4 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel.c
+@@ -4632,6 +4632,9 @@ int dsi_panel_set_nolp(struct dsi_panel *panel)
+ 		if (restore_bl)
+ 			dsi_panel_update_backlight(panel, restore_bl);
+ 	}
++
++	if (!rc)
++		dsi_panel_mi_esd_irq_ctrl(panel, true);
+ exit:
+ 	mutex_unlock(&panel->panel_lock);
+ 	return rc;
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+index 3083960..8c25de1 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+@@ -273,6 +273,10 @@ void dsi_panel_mi_parse(struct dsi_panel *panel)
+ 	    utils->read_u32_array(utils->data, "mi,dfps-vfp", mi->dfps_vfp,
+ 			mi->dfps_vfp_count))
+ 		mi->dfps_vfp_count = 0;
++	mi->fps_gamma_post_kickoff = utils->read_bool(utils->data,
++			"mi,fps-gamma-post-kickoff") ||
++		(panel->name &&
++		 !strcmp(panel->name, "xiaomi 36 02 0a video mode dsc dsi panel"));
+ }
+ 
+ void dsi_panel_mi_parse_cmd_update(struct dsi_panel_cmd_set *set,
+@@ -491,11 +495,16 @@ bool dsi_panel_mi_has_doze(struct dsi_panel *panel)
+ 	return panel->cur_mode->priv_info->cmd_sets[DSI_CMD_SET_MI_DOZE_LBM].count;
+ }
+ 
++bool dsi_panel_mi_is_m16t(struct dsi_panel *panel)
++{
++	return panel && panel->name && panel->panel_mode == DSI_OP_VIDEO_MODE &&
++		(!strcmp(panel->name, "xiaomi 36 0d 0b video mode dsc dsi panel") ||
++		 !strcmp(panel->name, "xiaomi 36 02 0a video mode dsc dsi panel"));
++}
++
+ static bool dsi_panel_mi_track_doze_dbv(struct dsi_panel *panel)
+ {
+-	return panel->name && panel->panel_mode == DSI_OP_VIDEO_MODE &&
+-		panel->mi.doze_cmd_fps == 30 &&
+-		!strcmp(panel->name, "xiaomi 36 0d 0b video mode dsc dsi panel");
++	return dsi_panel_mi_is_m16t(panel);
+ }
+ 
+ static bool dsi_panel_mi_needs_doze_fallback(struct dsi_panel *panel)
+@@ -622,7 +631,8 @@ static int dsi_panel_mi_apply_doze(struct dsi_panel *panel,
+ 
+ 	if (track_dbv && !fallback && target != DSI_PANEL_MI_DOZE_OFF &&
+ 	    mi->aod_als_ceiling && panel->cur_mode &&
+-	    panel->cur_mode->timing.refresh_rate == 30) {
++	    (!mi->doze_cmd_fps ||
++	     panel->cur_mode->timing.refresh_rate == mi->doze_cmd_fps)) {
+ 		u32 ceiling = mi->aod_als_ceiling - 1;
+ 
+ 		if (ceiling < mi->doze_hbm_dbv)
+@@ -714,7 +724,7 @@ static int dsi_panel_mi_apply_doze(struct dsi_panel *panel,
+ 	else if (target == DSI_PANEL_MI_DOZE_OFF)
+ 		dsi_panel_mi_queue_dimming(panel);
+ 
+-	if (!track_dbv || !rc)
++	if (!rc)
+ 		mi->doze_active = target;
+ 
+ 	return rc;
+@@ -799,7 +809,9 @@ static bool dsi_panel_mi_aod_als_active(struct dsi_panel *panel)
+ 	return dsi_panel_mi_aod_als_supported(panel) && panel->panel_initialized &&
+ 	       ((panel->power_mode == SDE_MODE_DPMS_LP2 && mi->aod_als_lp2) ||
+ 		panel->power_mode == SDE_MODE_DPMS_LP1) &&
+-	       panel->cur_mode && panel->cur_mode->timing.refresh_rate == 30 &&
++	       panel->cur_mode &&
++	       (!mi->doze_cmd_fps ||
++		panel->cur_mode->timing.refresh_rate == mi->doze_cmd_fps) &&
+ 	       panel->cur_mode->priv_info && mi->doze && !mi->lhbm_nits &&
+ 	       !mi->hbm_active && !atomic_read(&panel->esd_recovery_pending);
+ }
+@@ -1201,6 +1213,11 @@ bool dsi_panel_mi_has_fps_gamma(struct dsi_panel *panel)
+ 			panel->cur_mode->priv_info->cmd_sets[type].count;
+ }
+ 
++bool dsi_panel_mi_fps_gamma_post_kickoff(struct dsi_panel *panel)
++{
++	return panel && panel->mi.fps_gamma_post_kickoff;
++}
++
+ /* Called with panel_lock held, after switching the video mode refresh rate */
+ void dsi_panel_mi_fps_gamma(struct dsi_panel *panel)
+ {
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h
+index 3435246..7a913e2 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.h
+@@ -80,6 +80,7 @@ enum dsi_panel_mi_doze {
+  * @underflow_black: Show black instead of blue on video mode underflows.
+  * @dfps_vfp:     <fps vfp> pairs overriding the dynamic fps front porches.
+  * @dfps_vfp_count: Number of u32 in @dfps_vfp.
++ * @fps_gamma_post_kickoff: Send video mode fps gamma commands after kickoff.
+  */
+ struct dsi_panel_mi {
+ 	bool hbm_reg53;
+@@ -150,6 +151,7 @@ struct dsi_panel_mi {
+ 	bool underflow_black;
+ 	u32 dfps_vfp[8];
+ 	int dfps_vfp_count;
++	bool fps_gamma_post_kickoff;
+ };
+ 
+ int dsi_panel_mi_flat_status(struct dsi_panel *panel, bool *enabled);
+@@ -172,6 +174,8 @@ void dsi_panel_mi_reset_state(struct dsi_panel *panel);
+ 
+ bool dsi_panel_mi_has_doze(struct dsi_panel *panel);
+ 
++bool dsi_panel_mi_is_m16t(struct dsi_panel *panel);
++
+ int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze);
+ void dsi_panel_mi_sync_doze_dbv(struct dsi_panel *panel);
+ void dsi_panel_mi_aod_als_mode(struct dsi_panel *panel, bool lp2);
+@@ -194,6 +199,8 @@ void dsi_panel_mi_update_on_cmds(struct dsi_panel *panel);
+ 
+ bool dsi_panel_mi_has_fps_gamma(struct dsi_panel *panel);
+ 
++bool dsi_panel_mi_fps_gamma_post_kickoff(struct dsi_panel *panel);
++
+ void dsi_panel_mi_fps_gamma(struct dsi_panel *panel);
+ 
+ void dsi_panel_mi_override_dfps_vfp(struct dsi_panel *panel,
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_connector.c b/qcom/opensource/display-drivers/msm/sde/sde_connector.c
+index 4b610be..c9d8371 100644
+--- a/qcom/opensource/display-drivers/msm/sde/sde_connector.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_connector.c
+@@ -248,7 +248,7 @@ static int sde_backlight_cooling_cb(struct notifier_block *nb,
+ 	WRITE_ONCE(c_conn->thermal_max_brightness, val);
+ 	sde_marble_aod_sync_thermal(c_conn);
+ 
+-	sde_backlight_device_update_status(bd);
++	backlight_update_status(bd);
+ 	return 0;
+ }
+ 
+@@ -1093,7 +1093,8 @@ static int _sde_connector_update_dirty_properties(
+ 	struct sde_connector *c_conn;
+ 	struct sde_connector_state *c_state;
+ 	int idx, lp_rc = 0;
+-	u32 b_lvl;
++	bool bl_dirty = false;
++	u32 b_lvl = 0;
+ 
+ 	if (!connector) {
+ 		SDE_ERROR("invalid argument\n");
+@@ -1128,7 +1129,7 @@ static int _sde_connector_update_dirty_properties(
+ 		case CONNECTOR_PROP_BRIGHTNESS:
+ 			b_lvl = sde_connector_get_property(connector->state,
+ 						CONNECTOR_PROP_BRIGHTNESS);
+-			backlight_device_set_brightness(c_conn->bl_device, b_lvl);
++			bl_dirty = true;
+ 			break;
+ 		default:
+ 			/* nothing to do for most properties */
+@@ -1137,6 +1138,14 @@ static int _sde_connector_update_dirty_properties(
+ 	}
+ 	mutex_unlock(&c_conn->property_info.property_lock);
+ 
++	/*
++	 * Apply atomic brightness outside property_lock so concurrent
++	 * atomic_set_property calls on the HWC thread cannot stall on
++	 * panel/ctrl locks, and CONNECTOR_PROP_LP always takes effect first.
++	 */
++	if (bl_dirty && c_conn->bl_device)
++		backlight_device_set_brightness(c_conn->bl_device, b_lvl);
++
+ 	/* if colorspace needs to be updated do it first */
+ 	if (c_conn->colorspace_updated) {
+ 		c_conn->colorspace_updated = false;
+@@ -3528,9 +3537,10 @@ static int _sde_connector_install_properties(struct drm_device *dev,
+ 	if (connector_type == DRM_MODE_CONNECTOR_DSI) {
+ 		dsi_display = (struct dsi_display *)(display);
+ 		if (dsi_display && dsi_display->panel) {
+-			msm_property_install_range(&c_conn->property_info, "brightness",
+-			0x0, 0, 0xFFFF, 0,
+-			CONNECTOR_PROP_BRIGHTNESS);
++			msm_property_install_volatile_range(
++					&c_conn->property_info, "brightness",
++					0x0, 0, 0xFFFF, 0,
++					CONNECTOR_PROP_BRIGHTNESS);
+ 		}
+ 	}
+ 
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_encoder.c b/qcom/opensource/display-drivers/msm/sde/sde_encoder.c
+index 9e312c8..d01b4a5 100644
+--- a/qcom/opensource/display-drivers/msm/sde/sde_encoder.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_encoder.c
+@@ -5198,32 +5198,57 @@ static void _sde_encoder_vid_wait_for_active(struct sde_encoder_virt *sde_enc)
+ }
+ 
+ /* Xiaomi video mode panels need a gamma update matching the new refresh rate */
+-static void _sde_encoder_mi_fps_gamma(struct sde_encoder_virt *sde_enc)
++static struct dsi_panel *_sde_encoder_mi_fps_gamma_pre(
++		struct sde_encoder_virt *sde_enc)
+ {
+ 	struct drm_bridge *bridge;
+ 	struct dsi_bridge *c_bridge;
+ 	struct dsi_panel *panel;
++	bool has_gamma;
+ 
+ 	if (sde_enc->disp_info.intf_type != DRM_MODE_CONNECTOR_DSI ||
+ 	    !sde_encoder_check_curr_mode(&sde_enc->base, MSM_DISPLAY_VIDEO_MODE))
+-		return;
++		return NULL;
+ 
+ 	bridge = drm_bridge_chain_get_first_bridge(&sde_enc->base);
+ 	if (!bridge)
+-		return;
++		return NULL;
+ 
+ 	c_bridge = container_of(bridge, struct dsi_bridge, base);
+ 	if (!c_bridge->display || !c_bridge->display->panel ||
+ 	    !(c_bridge->dsi_mode.dsi_mode_flags & DSI_MODE_FLAG_VRR))
+-		return;
++		return NULL;
+ 
+ 	panel = c_bridge->display->panel;
+ 	mutex_lock(&panel->panel_lock);
+-	if (dsi_panel_mi_has_fps_gamma(panel)) {
+-		_sde_encoder_vid_wait_for_active(sde_enc);
++	has_gamma = dsi_panel_mi_has_fps_gamma(panel);
++	mutex_unlock(&panel->panel_lock);
++	if (!has_gamma)
++		return NULL;
++
++	if (dsi_panel_mi_fps_gamma_post_kickoff(panel)) {
++		_sde_encoder_vid_wait_for_active(sde_enc);
++		return panel;
++	}
++
++	_sde_encoder_vid_wait_for_active(sde_enc);
++	mutex_lock(&panel->panel_lock);
++	if (dsi_panel_mi_has_fps_gamma(panel))
+ 		dsi_panel_mi_fps_gamma(panel);
+-	}
+ 	mutex_unlock(&panel->panel_lock);
++
++	return NULL;
++}
++
++static void _sde_encoder_mi_fps_gamma_post(struct dsi_panel *panel)
++{
++	if (!panel)
++		return;
++
++	mutex_lock(&panel->panel_lock);
++	if (dsi_panel_mi_has_fps_gamma(panel))
++		dsi_panel_mi_fps_gamma(panel);
++	mutex_unlock(&panel->panel_lock);
+ }
+ 
+ void sde_encoder_kickoff(struct drm_encoder *drm_enc, bool config_changed)
+@@ -5237,6 +5260,7 @@ void sde_encoder_kickoff_commit(struct drm_encoder *drm_enc, bool config_changed
+ 	struct sde_encoder_virt *sde_enc;
+ 	struct sde_encoder_phys *phys;
+ 	struct sde_kms *sde_kms;
++	struct dsi_panel *post_gamma_panel;
+ 	unsigned int i;
+ 
+ 	if (!drm_enc) {
+@@ -5269,7 +5293,7 @@ void sde_encoder_kickoff_commit(struct drm_encoder *drm_enc, bool config_changed
+ 	}
+ 	if (sde_enc->cur_master)
+ 		_sde_encoder_update_retire_txq(sde_enc->cur_master, sde_kms);
+-	_sde_encoder_mi_fps_gamma(sde_enc);
++	post_gamma_panel = _sde_encoder_mi_fps_gamma_pre(sde_enc);
+ 
+ 	/* All phys encs are ready to go, trigger the kickoff */
+ 	_sde_encoder_kickoff_phys(sde_enc, config_changed, atomic);
+@@ -5281,6 +5305,8 @@ void sde_encoder_kickoff_commit(struct drm_encoder *drm_enc, bool config_changed
+ 			phys->ops.handle_post_kickoff(phys);
+ 	}
+ 
++	_sde_encoder_mi_fps_gamma_post(post_gamma_panel);
++
+ 	if (sde_enc->autorefresh_solver_disable &&
+ 			!_sde_encoder_is_autorefresh_enabled(sde_enc))
+ 		_sde_encoder_update_rsc_client(drm_enc, true);
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_kms.c b/qcom/opensource/display-drivers/msm/sde/sde_kms.c
+index 13c7d1a..f2c4a89 100644
+--- a/qcom/opensource/display-drivers/msm/sde/sde_kms.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_kms.c
+@@ -1050,7 +1050,7 @@ static void _sde_kms_drm_check_dpms(struct drm_atomic_state *old_state,
+ 				continue;
+ 
+ 			panel_type = sde_encoder_is_primary_display(
+-				connector->encoder) ?
++				c_conn->encoder) ?
+ 				PANEL_EVENT_NOTIFICATION_PRIMARY :
+ 				PANEL_EVENT_NOTIFICATION_SECONDARY;
+ 
+-- 
+2.43.0
