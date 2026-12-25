@@ -82,6 +82,10 @@ typedef pthread_mutex_t spinlock_t;
 #define DEFINE_SPINLOCK(name) spinlock_t name = PTHREAD_MUTEX_INITIALIZER
 #define spin_lock_irqsave(p, f) do { (f) = 1; pthread_mutex_lock((p)); } while (0)
 #define spin_unlock_irqrestore(p, f) do { (void)(f); pthread_mutex_unlock((p)); } while (0)
+struct mutex { pthread_mutex_t lock; };
+#define DEFINE_MUTEX(name) struct mutex name = { PTHREAD_MUTEX_INITIALIZER }
+#define mutex_lock(m) pthread_mutex_lock(&(m)->lock)
+#define mutex_unlock(m) pthread_mutex_unlock(&(m)->lock)
 struct task_struct { char comm[TASK_COMM_LEN]; };
 static struct task_struct mock_current = { "mock" };
 #define current (&mock_current)

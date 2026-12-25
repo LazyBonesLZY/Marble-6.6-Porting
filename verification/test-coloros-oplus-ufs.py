@@ -40,6 +40,10 @@ static struct task_struct mock_current = { "mock" };
 #define DEFINE_SPINLOCK(name) spinlock_t name = 0
 #define spin_lock_irqsave(p, f) do { (f) = 0; while (atomic_exchange_explicit((p), 1, memory_order_acquire)) sched_yield(); } while (0)
 #define spin_unlock_irqrestore(p, f) do { assert(!(f)); atomic_store_explicit((p), 0, memory_order_release); } while (0)
+struct mutex { pthread_mutex_t lock; };
+#define DEFINE_MUTEX(name) struct mutex name = { PTHREAD_MUTEX_INITIALIZER }
+#define mutex_lock(m) pthread_mutex_lock(&(m)->lock)
+#define mutex_unlock(m) pthread_mutex_unlock(&(m)->lock)
 #define IS_ENABLED(x) 0
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
