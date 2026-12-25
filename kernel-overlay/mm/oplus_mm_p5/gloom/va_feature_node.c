@@ -22,6 +22,8 @@
 #include "va_feature_hash.h"
 #include "reserve_area.h"
 
+extern int gloom_ensure_vendor_hooks(void);
+
 static int pid_s;
 
 /* cat /proc/oplus_mem/gloom_va_feature_debug */
@@ -169,6 +171,10 @@ static ssize_t proc_va_feature_write(struct file *file, const char __user *buf,
 
 	if (!test_thread_flag(TIF_32BIT))
 		return -ENOTTY;
+
+	ret = gloom_ensure_vendor_hooks();
+	if (ret)
+		return ret;
 
 	pid = current->group_leader->pid;
 	va_metadata_p = (struct va_metadata *)kzalloc(sizeof(struct va_metadata), GFP_KERNEL);

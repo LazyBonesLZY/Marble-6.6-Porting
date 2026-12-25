@@ -739,11 +739,14 @@ static int tctx_register_prio_krps(void)
 	int ret;
 
 	for (i = 0; i < ARRAY_SIZE(tctx_prio_krps); i++) {
+		tctx_prio_krps[i].kp.addr = NULL;
 		ret = register_kretprobe(&tctx_prio_krps[i]);
 		if (ret) {
+			tctx_prio_krps[i].kp.addr = NULL;
 			while (i > 0) {
 				i--;
 				unregister_kretprobe(&tctx_prio_krps[i]);
+				tctx_prio_krps[i].kp.addr = NULL;
 			}
 			return ret;
 		}
@@ -774,8 +777,10 @@ static void tctx_unregister_prio_krps(void)
 
 	mutex_lock(&prio_krps_lock);
 	if (prio_krps_registered) {
-		for (i = ARRAY_SIZE(tctx_prio_krps); i > 0; i--)
+		for (i = ARRAY_SIZE(tctx_prio_krps); i > 0; i--) {
 			unregister_kretprobe(&tctx_prio_krps[i - 1]);
+			tctx_prio_krps[i - 1].kp.addr = NULL;
+		}
 		smp_store_release(&prio_krps_registered, false);
 	}
 	mutex_unlock(&prio_krps_lock);

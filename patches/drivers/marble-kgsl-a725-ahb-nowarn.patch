@@ -1,16 +1,75 @@
+diff --git a/qcom/opensource/graphics-kernel/adreno.h b/qcom/opensource/graphics-kernel/adreno.h
+--- a/qcom/opensource/graphics-kernel/adreno.h
++++ b/qcom/opensource/graphics-kernel/adreno.h
+@@ -972,8 +972,8 @@ struct adreno_gpudev {
+ 	void (*gpu_keepalive)(struct adreno_device *adreno_dev,
+ 			bool state);
+ 	bool (*hw_isidle)(struct adreno_device *adreno_dev);
+ 	const char *(*iommu_fault_block)(struct kgsl_device *device,
+-				unsigned int fsynr1);
++				unsigned int fsynr1, char *buf, size_t size);
+ 	int (*reset)(struct adreno_device *adreno_dev);
+ 	/** @read_alwayson: Return the current value of the alwayson counter */
+ 	u64 (*read_alwayson)(struct adreno_device *adreno_dev);
+diff --git a/qcom/opensource/graphics-kernel/adreno_a6xx.c b/qcom/opensource/graphics-kernel/adreno_a6xx.c
+--- a/qcom/opensource/graphics-kernel/adreno_a6xx.c
++++ b/qcom/opensource/graphics-kernel/adreno_a6xx.c
+@@ -1698,10 +1698,9 @@ static const char *const uche_client_a660[] = { "VFD", "SP", "VSC", "VPC",
+ #define SCOOBYDOO 0x5c00bd00
+ 
+ static const char *a6xx_fault_block_uche(struct kgsl_device *device,
+-		unsigned int mid)
++		unsigned int mid, char *str, size_t size)
+ {
+ 	unsigned int uche_client_id = 0;
+-	static char str[40];
+ 
+ 	/*
+ 	 * Smmu driver takes a vote on CX gdsc before calling the kgsl
+@@ -1734,25 +1733,25 @@ static const char *a6xx_fault_block_uche(struct kgsl_device *device,
+ 			return "UCHE: Unknown";
+ 
+ 		if (mid == 1)
+-			snprintf(str, sizeof(str), "UCHE: Not %s",
++			snprintf(str, size, "UCHE: Not %s",
+ 				uche_client_a660[uche_client_id]);
+ 		else if (mid == 3)
+-			snprintf(str, sizeof(str), "UCHE: %s",
++			snprintf(str, size, "UCHE: %s",
+ 				uche_client_a660[uche_client_id]);
+ 	} else {
+ 		uche_client_id &= A6XX_UCHE_CLIENT_PF_CLIENT_ID_MASK;
+ 		if (uche_client_id >= ARRAY_SIZE(uche_client))
+ 			return "UCHE: Unknown";
+ 
+-		snprintf(str, sizeof(str), "UCHE: %s",
++		snprintf(str, size, "UCHE: %s",
+ 			uche_client[uche_client_id][mid - 1]);
+ 	}
+ 
+ 	return str;
+ }
+ 
+ static const char *a6xx_iommu_fault_block(struct kgsl_device *device,
+-		unsigned int fsynr1)
++		unsigned int fsynr1, char *buf, size_t size)
+ {
+ 	unsigned int mid = fsynr1 & 0xff;
+ 
+@@ -1762,7 +1761,7 @@ static const char *a6xx_iommu_fault_block(struct kgsl_device *device,
+ 	case 1:
+ 	case 2:
+ 	case 3:
+-		return a6xx_fault_block_uche(device, mid);
++		return a6xx_fault_block_uche(device, mid, buf, size);
+ 	case 4:
+ 		return "CCU";
+ 	case 6:
 diff --git a/qcom/opensource/graphics-kernel/adreno_gen7.c b/qcom/opensource/graphics-kernel/adreno_gen7.c
 index 4dbf634..3459b12 100644
 --- a/qcom/opensource/graphics-kernel/adreno_gen7.c
 +++ b/qcom/opensource/graphics-kernel/adreno_gen7.c
-@@ -6,6 +6,7 @@
- 
- #include <linux/debugfs.h>
- #include <linux/io.h>
-+#include <linux/percpu.h>
- #include <linux/of.h>
- #include <linux/of_fdt.h>
- #include <linux/of_device.h>
-@@ -1106,12 +1107,12 @@ void gen7_spin_idle_debug(struct adreno_device *adreno_dev,
+@@ -1106,12 +1106,12 @@ void gen7_spin_idle_debug(struct adreno_device *adreno_dev,
  	kgsl_regread(device, GEN7_RBBM_INT_0_STATUS, &intstatus);
  	kgsl_regread(device, GEN7_CP_HW_FAULT, &hwfault);
  
@@ -25,7 +84,7 @@ index 4dbf634..3459b12 100644
  
  	kgsl_device_snapshot(device, NULL, NULL, false);
  }
-@@ -1439,9 +1440,15 @@ static void gen7_err_callback(struct adreno_device *adreno_dev, int bit)
+@@ -1439,9 +1439,15 @@ static void gen7_err_callback(struct adreno_device *adreno_dev, int bit)
  
  		kgsl_regread(device, GEN7_CP_RL_ERROR_DETAILS_0, &err_details_0);
  		kgsl_regread(device, GEN7_CP_RL_ERROR_DETAILS_1, &err_details_1);
@@ -44,44 +103,47 @@ index 4dbf634..3459b12 100644
  		break;
  		}
  	case GEN7_INT_ATBASYNCFIFOOVERFLOW:
-@@ -1542,11 +1548,13 @@ fail:
+@@ -1542,34 +1548,33 @@ fail:
  	return str;
  }
  
-+static DEFINE_PER_CPU(char[36], gen7_fault_block_str);
-+
  static const char *gen7_iommu_fault_block(struct kgsl_device *device,
- 		unsigned int fsynr1)
+-		unsigned int fsynr1)
++		unsigned int fsynr1, char *buf, size_t size)
  {
  	unsigned int mid = fsynr1 & 0xff;
 -	static char str[36];
-+	char *str = raw_cpu_ptr(gen7_fault_block_str);
  
  	switch (mid) {
  	case 0x0:
-@@ -1556,7 +1564,7 @@ static const char *gen7_iommu_fault_block(struct kgsl_device *device,
+ 		return "CP";
+ 	case 0x1:
+ 		return "UCHE: Unknown";
  	case 0x2:
  		return "UCHE_LPAC: Unknown";
  	case 0x3:
 -		return gen7_fault_block_uche(device, str, sizeof(str), false);
-+		return gen7_fault_block_uche(device, str, sizeof(gen7_fault_block_str), false);
++		return gen7_fault_block_uche(device, buf, size, false);
  	case 0x4:
  		return "CCU";
  	case 0x5:
-@@ -1566,10 +1574,10 @@ static const char *gen7_iommu_fault_block(struct kgsl_device *device,
+ 		return "Flag cache";
+ 	case 0x6:
+ 		return "PREFETCH";
  	case 0x7:
  		return "GMU";
  	case 0x8:
 -		return gen7_fault_block_uche(device, str, sizeof(str), true);
-+		return gen7_fault_block_uche(device, str, sizeof(gen7_fault_block_str), true);
++		return gen7_fault_block_uche(device, buf, size, true);
  	}
  
 -	snprintf(str, sizeof(str), "Unknown (mid: %u)", mid);
-+	snprintf(str, sizeof(gen7_fault_block_str), "Unknown (mid: %u)", mid);
- 	return str;
+-	return str;
++	snprintf(buf, size, "Unknown (mid: %u)", mid);
++	return buf;
  }
  
-@@ -1596,7 +1604,7 @@ static void gen7_gpc_err_int_callback(struct adreno_device *adreno_dev, int bit)
+@@ -1596,7 +1601,7 @@ static void gen7_gpc_err_int_callback(struct adreno_device *adreno_dev, int bit)
  	 * with help of register dump.
  	 */
  
@@ -90,6 +152,68 @@ index 4dbf634..3459b12 100644
  	adreno_irqctrl(adreno_dev, 0);
  
  	/* Trigger a fault in the dispatcher - this will effect a restart */
+diff --git a/qcom/opensource/graphics-kernel/adreno_gen8.c b/qcom/opensource/graphics-kernel/adreno_gen8.c
+--- a/qcom/opensource/graphics-kernel/adreno_gen8.c
++++ b/qcom/opensource/graphics-kernel/adreno_gen8.c
+@@ -2101,34 +2101,33 @@ fail:
+ }
+ 
+ static const char *gen8_iommu_fault_block(struct kgsl_device *device,
+-		u32 fsynr1)
++		u32 fsynr1, char *buf, size_t size)
+ {
+ 	u32 mid = fsynr1 & 0xff;
+-	static char str[36];
+ 
+ 	switch (mid) {
+ 	case 0x0:
+ 		return "CP";
+ 	case 0x1:
+ 		return "UCHE: Unknown";
+ 	case 0x2:
+ 		return "UCHE_LPAC: Unknown";
+ 	case 0x3:
+-		return gen8_fault_block_uche(device, str, sizeof(str), false);
++		return gen8_fault_block_uche(device, buf, size, false);
+ 	case 0x4:
+ 		return "CCU";
+ 	case 0x5:
+ 		return "Flag cache";
+ 	case 0x6:
+ 		return "PREFETCH";
+ 	case 0x7:
+ 		return "GMU";
+ 	case 0x8:
+-		return gen8_fault_block_uche(device, str, sizeof(str), true);
++		return gen8_fault_block_uche(device, buf, size, true);
+ 	case 0x9:
+ 		return "UCHE_HPAC";
+ 	}
+ 
+-	snprintf(str, sizeof(str), "Unknown (mid: %u)", mid);
+-	return str;
++	snprintf(buf, size, "Unknown (mid: %u)", mid);
++	return buf;
+ }
+diff --git a/qcom/opensource/graphics-kernel/kgsl_iommu.c b/qcom/opensource/graphics-kernel/kgsl_iommu.c
+--- a/qcom/opensource/graphics-kernel/kgsl_iommu.c
++++ b/qcom/opensource/graphics-kernel/kgsl_iommu.c
+@@ -1115,12 +1115,14 @@ static void kgsl_iommu_print_fault(struct kgsl_mmu *mmu,
+ 		(flags & IOMMU_FAULT_WRITE) ? "write" : "read", fault_type);
+ 
+ 	if (gpudev->iommu_fault_block) {
++		char fault_block[40];
+ 		u32 fsynr1 = KGSL_IOMMU_GET_CTX_REG(ctxt,
+ 			KGSL_IOMMU_CTX_FSYNR1);
+ 
+ 		dev_crit(device->dev,
+ 			"FAULTING BLOCK: %s\n",
+-			gpudev->iommu_fault_block(device, fsynr1));
++			gpudev->iommu_fault_block(device, fsynr1,
++				fault_block, sizeof(fault_block)));
+ 	}
+ 
+ 	/* Don't print the debug if this is a permissions fault */
 diff --git a/qcom/opensource/graphics-kernel/adreno_hwsched.c b/qcom/opensource/graphics-kernel/adreno_hwsched.c
 index 60b3f6a..833305c 100644
 --- a/qcom/opensource/graphics-kernel/adreno_hwsched.c

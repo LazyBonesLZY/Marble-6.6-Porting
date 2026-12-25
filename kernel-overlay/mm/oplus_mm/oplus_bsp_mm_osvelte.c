@@ -45,6 +45,7 @@
 #include <linux/vmalloc.h>
 #include <linux/vmstat.h>
 #include <linux/wait.h>
+#include <uapi/linux/dma-buf.h>
 #include <trace/events/vmscan.h>
 #include "../slab.h"
 
@@ -659,11 +660,17 @@ static int osv_dmabuf_each_cb(const struct dma_buf *db, void *priv)
 
 	ctx->count++;
 	ctx->size += db->size;
-	if (ctx->m)
+	if (ctx->m) {
+		char name[DMA_BUF_NAME_LEN];
+
+		spin_lock((spinlock_t *)&db->name_lock);
+		strscpy(name, db->name ?: "", sizeof(name));
+		spin_unlock((spinlock_t *)&db->name_lock);
 		seq_printf(ctx->m, "%-16zu %-16s %s\n",
 			   db->size >> 10,
 			   db->exp_name ?: "unknown",
-			   db->name ?: "");
+			   name);
+	}
 	return 0;
 }
 

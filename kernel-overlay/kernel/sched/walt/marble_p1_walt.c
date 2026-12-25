@@ -356,12 +356,13 @@ static void msa_refresh_irq_fn(struct irq_work *work)
 
 static int msa_refresh_cpu_online(unsigned int cpu)
 {
+	struct msa_refresh_cpu __percpu *rq_pcpu = smp_load_acquire(&msa_refresh_q);
 	struct msa_refresh_cpu *q;
 	unsigned long flags;
 
-	if (!msa_refresh_q)
+	if (!rq_pcpu)
 		return 0;
-	q = per_cpu_ptr(msa_refresh_q, cpu);
+	q = per_cpu_ptr(rq_pcpu, cpu);
 	raw_spin_lock_irqsave(&q->lock, flags);
 	WRITE_ONCE(q->online, true);
 	raw_spin_unlock_irqrestore(&q->lock, flags);
@@ -370,12 +371,13 @@ static int msa_refresh_cpu_online(unsigned int cpu)
 
 static int msa_refresh_cpu_offline(unsigned int cpu)
 {
+	struct msa_refresh_cpu __percpu *rq_pcpu = smp_load_acquire(&msa_refresh_q);
 	struct msa_refresh_cpu *q;
 	unsigned long flags;
 
-	if (!msa_refresh_q)
+	if (!rq_pcpu)
 		return 0;
-	q = per_cpu_ptr(msa_refresh_q, cpu);
+	q = per_cpu_ptr(rq_pcpu, cpu);
 	/*
 	 * CPUHP_AP_ONLINE_DYN teardown runs before CPUHP_TEARDOWN_CPU clears
 	 * cpu_online(cpu). Gate q->online under q->lock first so no late
@@ -409,19 +411,23 @@ static bool msa_try_enqueue_refresh(struct msa_refresh_cpu *q,
 
 void marble_walt_sa_refresh_deferred(struct task_struct *p)
 {
+	struct msa_refresh_cpu __percpu *rq_pcpu;
 	struct msa_refresh_cpu *q;
 	unsigned long flags;
 	unsigned int this_cpu, dst_cpu;
 	bool queued = false;
 
-	if (!p || !msa_refresh_q || !marble_walt_sa_ready() || !marble_sa_normal(p))
+	if (!p || !marble_walt_sa_ready() || !marble_sa_normal(p))
+		return;
+	rq_pcpu = smp_load_acquire(&msa_refresh_q);
+	if (unlikely(!rq_pcpu))
 		return;
 	if (unlikely(atomic_fetch_add_unless(&msa_put_reserved, 1, MSA_PUT_RING) >=
 		     MSA_PUT_RING))
 		return;
 	local_irq_save(flags);
 	this_cpu = smp_processor_id();
-	q = this_cpu_ptr(msa_refresh_q);
+	q = this_cpu_ptr(rq_pcpu);
 	if (msa_try_enqueue_refresh(q, this_cpu, p)) {
 		irq_work_queue(&q->work);
 		queued = true;
@@ -431,7 +437,7 @@ void marble_walt_sa_refresh_deferred(struct task_struct *p)
 
 			if (dst_cpu == this_cpu)
 				continue;
-			tq = per_cpu_ptr(msa_refresh_q, dst_cpu);
+			tq = per_cpu_ptr(rq_pcpu, dst_cpu);
 			if (!READ_ONCE(tq->online))
 				continue;
 			if (msa_try_enqueue_refresh(tq, dst_cpu, p)) {
@@ -646,7 +652,7 @@ void marble_p1_ddl_enqueue(struct rq *rq, struct task_struct *p)
 	struct list_head *head = &per_cpu(msa_ddl_rq, cpu_of(rq));
 	u16 ms = READ_ONCE(ext->ddl_ms);
 
-	if (likely(!ms))
+	if (likely(!ms) || unlikely(!head->next))
 		return;
 	if (!ext->ddl_node.next)
 		INIT_LIST_HEAD(&ext->ddl_node);
@@ -675,8 +681,10 @@ void marble_p1_ddl_check_rq(struct rq *rq)
 	const struct marble_ddl_ops *ops;
 	u64 now;
 
-	if (likely(list_empty(head)))
+	if (likely(!head->next || list_empty(head)))
 		return;
+	if (!(rq->clock_update_flags & RQCF_UPDATED))
+		update_rq_clock(rq);
 	now = rq_clock(rq);
 	list_for_each_entry_safe(ext, tmp, head, ddl_node) {
 		struct task_struct *p = container_of((u64 *)ext, struct task_struct,
@@ -889,6 +897,7 @@ EXPORT_SYMBOL_GPL(marble_sa_ux_tl_enabled);
 void marble_p1_walt_init(void)
 {
 	struct msa_ux_tl_cpu __percpu *ux_tl;
+	struct msa_refresh_cpu __percpu *rq_buf;
 	int cpu;
 
 	ux_tl = alloc_percpu(struct msa_ux_tl_cpu);
@@ -897,20 +906,22 @@ void marble_p1_walt_init(void)
 	else
 		pr_err("marble_p1_walt: failed to allocate msa_ux_tl\n");
 
-	msa_refresh_q = alloc_percpu(struct msa_refresh_cpu);
+	rq_buf = alloc_percpu(struct msa_refresh_cpu);
 	for_each_possible_cpu(cpu) {
-		if (msa_refresh_q) {
-			struct msa_refresh_cpu *q = per_cpu_ptr(msa_refresh_q, cpu);
+		if (rq_buf) {
+			struct msa_refresh_cpu *q = per_cpu_ptr(rq_buf, cpu);
 
 			raw_spin_lock_init(&q->lock);
 			init_irq_work(&q->work, msa_refresh_irq_fn);
 		}
 		INIT_LIST_HEAD(&per_cpu(msa_ddl_rq, cpu));
 	}
-	if (msa_refresh_q)
+	if (rq_buf) {
+		smp_store_release(&msa_refresh_q, rq_buf);
 		cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
 				  "sched/marble_p1_walt:online",
 				  msa_refresh_cpu_online, msa_refresh_cpu_offline);
-	else
+	} else {
 		pr_err("marble_p1_walt: failed to allocate msa_refresh_q\n");
+	}
 }

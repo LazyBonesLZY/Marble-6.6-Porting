@@ -778,7 +778,6 @@ struct kd_flush_work {
 };
 
 static DEFINE_MUTEX(kd_flush_lock);
-static DEFINE_PER_CPU(struct kd_flush_work, kd_slub_flush);
 
 static void kd_flush_cpu_slab_work(struct work_struct *w)
 {
@@ -801,33 +800,53 @@ static bool has_cpu_slab(int cpu, struct kmem_cache *s)
 
 static void kd_flush_all(struct kmem_cache *s)
 {
-	struct kd_flush_work *fw;
+	struct kd_flush_work *fws;
 	unsigned int cpu;
+
+	fws = kcalloc(nr_cpu_ids, sizeof(*fws), GFP_KERNEL);
 
 	cpus_read_lock();
 	mutex_lock(&kd_flush_lock);
 
-	for_each_online_cpu(cpu) {
-		fw = &per_cpu(kd_slub_flush, cpu);
-		if (!has_cpu_slab(cpu, s)) {
-			fw->skip = true;
-			continue;
-		}
-		INIT_WORK(&fw->work, kd_flush_cpu_slab_work);
-		fw->skip = false;
-		fw->s = s;
-		schedule_work_on(cpu, &fw->work);
-	}
+	if (fws) {
+		for_each_online_cpu(cpu) {
+			struct kd_flush_work *fw = &fws[cpu];
 
-	for_each_online_cpu(cpu) {
-		fw = &per_cpu(kd_slub_flush, cpu);
-		if (fw->skip)
-			continue;
-		flush_work(&fw->work);
+			if (!has_cpu_slab(cpu, s)) {
+				fw->skip = true;
+				continue;
+			}
+			INIT_WORK(&fw->work, kd_flush_cpu_slab_work);
+			fw->skip = false;
+			fw->s = s;
+			schedule_work_on(cpu, &fw->work);
+		}
+
+		for_each_online_cpu(cpu) {
+			struct kd_flush_work *fw = &fws[cpu];
+
+			if (fw->skip)
+				continue;
+			flush_work(&fw->work);
+		}
+	} else {
+		for_each_online_cpu(cpu) {
+			struct kd_flush_work fw;
+
+			if (!has_cpu_slab(cpu, s))
+				continue;
+			INIT_WORK_ONSTACK(&fw.work, kd_flush_cpu_slab_work);
+			fw.skip = false;
+			fw.s = s;
+			schedule_work_on(cpu, &fw.work);
+			flush_work(&fw.work);
+			destroy_work_on_stack(&fw.work);
+		}
 	}
 
 	mutex_unlock(&kd_flush_lock);
 	cpus_read_unlock();
+	kfree(fws);
 }
 /*
  * Per slab locking using the pagelock

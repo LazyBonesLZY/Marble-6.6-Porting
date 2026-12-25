@@ -672,6 +672,31 @@ static void io_monitor_finish_handle(io_monitor *monitor)
 
 static DEFINE_MUTEX(frr_ctrl_mutex);
 
+static int io_monitor_hook_register(void);
+static void io_monitor_hook_unregister(void);
+static bool frr_hooks_registered;
+
+static int frr_ensure_hooks_registered_locked(void)
+{
+	int ret;
+
+	if (frr_hooks_registered)
+		return 0;
+	ret = io_monitor_hook_register();
+	if (!ret)
+		frr_hooks_registered = true;
+	return ret;
+}
+
+static void frr_unregister_hooks_locked(void)
+{
+	if (!frr_hooks_registered)
+		return;
+	frr_hooks_registered = false;
+	io_monitor_hook_unregister();
+	tracepoint_synchronize_unregister();
+}
+
 static bool io_monitor_status_set(io_monitor_status status,
 	io_monitor_type type, int tgid)
 {
@@ -697,6 +722,8 @@ static bool io_monitor_status_set(io_monitor_status status,
 	}
 	if (!monitor->buf || !monitor->format_buf) {
 		if (status == IO_MONITOR_STATUS_RESET) {
+			static_branch_disable(&frr_recording_key);
+			frr_unregister_hooks_locked();
 			spin_lock(&monitor->m_lock);
 			monitor->tgid = -1;
 			monitor->status = IO_MONITOR_STATUS_INIT;
@@ -780,6 +807,7 @@ static bool io_monitor_status_set(io_monitor_status status,
 	/* Run d_path() / fput() outside monitor->m_lock; frr_ctrl_mutex serializes control. */
 	if (do_reset) {
 		static_branch_disable(&frr_recording_key);
+		frr_unregister_hooks_locked();
 		io_monitor_reset(monitor);
 		if (status == IO_MONITOR_STATUS_INIT) {
 			spin_lock(&monitor->m_lock);
@@ -789,11 +817,20 @@ static bool io_monitor_status_set(io_monitor_status status,
 		}
 	} else if (do_finish) {
 		static_branch_disable(&frr_recording_key);
+		frr_unregister_hooks_locked();
 		io_monitor_finish_handle(monitor);
 	} else if (ret && status == IO_MONITOR_STATUS_START) {
-		static_branch_enable(&frr_recording_key);
+		if (frr_ensure_hooks_registered_locked()) {
+			spin_lock(&monitor->m_lock);
+			monitor->status = IO_MONITOR_STATUS_INIT;
+			spin_unlock(&monitor->m_lock);
+			ret = false;
+		} else {
+			static_branch_enable(&frr_recording_key);
+		}
 	} else if (ret && status == IO_MONITOR_STATUS_STOP) {
 		static_branch_disable(&frr_recording_key);
+		frr_unregister_hooks_locked();
 	}
 	mutex_unlock(&frr_ctrl_mutex);
 	return ret;
@@ -1110,8 +1147,6 @@ static bool frr_inited;
 
 static int __init file_read_record_init(void)
 {
-	int ret;
-
 	if (!frr_enable)
 		return 0;
 	if (!io_monitor_init())
@@ -1120,13 +1155,6 @@ static int __init file_read_record_init(void)
 		io_monitor_free(g_read_monitor);
 		g_read_monitor = NULL;
 		return -ENOMEM;
-	}
-	ret = io_monitor_hook_register();
-	if (ret) {
-		oplus_frr_proc_remove();
-		io_monitor_free(g_read_monitor);
-		g_read_monitor = NULL;
-		return ret;
 	}
 	frr_inited = true;
 	pr_info("File Read Record init ok\n");
@@ -1138,10 +1166,11 @@ static void __exit file_read_record_exit(void)
 	if (!frr_inited)
 		return;
 	frr_inited = false;
-	static_branch_disable(&frr_recording_key);
 	oplus_frr_proc_remove();
-	io_monitor_hook_unregister();
-	tracepoint_synchronize_unregister();
+	mutex_lock(&frr_ctrl_mutex);
+	static_branch_disable(&frr_recording_key);
+	frr_unregister_hooks_locked();
+	mutex_unlock(&frr_ctrl_mutex);
 	io_monitor_free(g_read_monitor);
 	g_read_monitor = NULL;
 }

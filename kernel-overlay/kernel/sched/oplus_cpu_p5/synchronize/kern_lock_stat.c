@@ -42,6 +42,7 @@
 #include <linux/spinlock.h>
 #include <linux/stacktrace.h>
 #include <linux/string.h>
+#include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 #include <trace/hooks/dtask.h>
 
@@ -1047,6 +1048,7 @@ err_m_fin:
 err_m_start:
 	unregister_trace_android_vh_mutex_wait_start(
 		lk_mutex_wait_start, NULL);
+	tracepoint_synchronize_unregister();
 	return ret;
 }
 

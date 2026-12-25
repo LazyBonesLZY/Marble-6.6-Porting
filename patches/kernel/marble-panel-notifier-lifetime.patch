@@ -15,12 +15,13 @@ diff --git a/drivers/input/fingerprint/fpc_1540/fpc1020_tee.c b/drivers/input/fi
 index 0bb950e..10d0665 100644
 --- a/drivers/input/fingerprint/fpc_1540/fpc1020_tee.c
 +++ b/drivers/input/fingerprint/fpc_1540/fpc1020_tee.c
-@@ -119,6 +119,8 @@ struct fpc1020_data {
+@@ -119,6 +119,9 @@ struct fpc1020_data {
  	struct mutex lock; /* To set/get exported values in sysfs */
  	bool prepared;
  	bool irq_requested;
 +	bool irq_enabled;
 +	bool irq_wake_enabled;
++	bool vreg_enabled;
  	bool gpios_requested;
  
  	atomic_t wakeup_enabled; /* Used both in ISR and non-ISR */
@@ -85,8 +86,9 @@ index 0bb950e..10d0665 100644
  			dev_info(dev, "fpc irq_gpio is disable. \n");
  		}
  	} else {
-@@ -519,6 +538,9 @@ exit:
- static void power_reset(void)
+@@ -519,15 +538,26 @@ exit:
+-static void power_reset(void)
++static void power_reset(struct fpc1020_data *fpc1020)
  {
  	int status = -EINVAL;
 +
@@ -95,7 +97,26 @@ index 0bb950e..10d0665 100644
  	status = regulator_get_voltage(vreg);
  	pr_info("%s, voltage before power down is %d\n", __func__, status);
  
-@@ -538,7 +560,7 @@ static ssize_t power_ctrl_get(struct device *device,
+ 	/* power down */
+-	status = regulator_disable(vreg);
++	if (fpc1020->vreg_enabled) {
++		status = regulator_disable(vreg);
++		if (!status)
++			fpc1020->vreg_enabled = false;
++	}
+ 	usleep_range(100 * 1000, 200 * 1000);
+ 
+ 	/* power up */
+-	status = regulator_enable(vreg);
++	if (!fpc1020->vreg_enabled) {
++		status = regulator_enable(vreg);
++		if (!status)
++			fpc1020->vreg_enabled = true;
++	}
+ 	usleep_range(100 * 1000, 200 * 1000);
+ }
+ 
+@@ -538,7 +569,7 @@ static ssize_t power_ctrl_get(struct device *device,
  	struct fpc1020_data *fpc1020 = dev_get_drvdata(device);
  
  	mutex_lock(&fpc1020->lock);
@@ -104,7 +125,7 @@ index 0bb950e..10d0665 100644
  	mutex_unlock(&fpc1020->lock);
  
  	return scnprintf(buffer, PAGE_SIZE, "%i\n", enabled);
-@@ -553,6 +575,10 @@ static ssize_t power_ctrl_set(struct device *device,
+@@ -553,24 +584,35 @@ static ssize_t power_ctrl_set(struct device *device,
  	struct fpc1020_data *fpc1020 = dev_get_drvdata(device);
  
  	mutex_lock(&fpc1020->lock);
@@ -115,7 +136,45 @@ index 0bb950e..10d0665 100644
  
  	if (!strncmp(buf, "enable", strlen("enable"))) {
  		enabled = regulator_is_enabled(vreg);
-@@ -666,9 +692,12 @@ static int device_prepare(struct fpc1020_data *fpc1020, bool enable)
+-		if (enabled <= 0) {
++		if (enabled <= 0 && !fpc1020->vreg_enabled) {
+ 			status = regulator_enable(vreg);
++			if (!status)
++				fpc1020->vreg_enabled = true;
+ 			usleep_range(100 * 1000, 200 * 1000);
+ 		}
+ 	} else if (!strncmp(buf, "disable", strlen("disable"))) {
+-		enabled = regulator_is_enabled(vreg);
+-		if (enabled > 0) {
++		if (fpc1020->vreg_enabled) {
+ 			status = regulator_disable(vreg);
++			if (!status)
++				fpc1020->vreg_enabled = false;
+ 		}
+ 	} else if (!strncmp(buf, "force_disable", strlen("force_disable"))) {
+ 		status = regulator_force_disable(vreg);
++		if (!status)
++			fpc1020->vreg_enabled = false;
+ 	} else if (!strncmp(buf, "power_on_reset", strlen("power_on_reset"))) {
+ 		enabled = regulator_is_enabled(vreg);
+-		if (enabled <= 0) {
++		if (enabled <= 0 && !fpc1020->vreg_enabled) {
+ 			status = regulator_enable(vreg);
++			if (!status)
++				fpc1020->vreg_enabled = true;
+ 			usleep_range(100 * 1000, 200 * 1000);
+ 		}
+ 		status = hw_reset(fpc1020);
+@@ -613,7 +659,7 @@ static ssize_t hw_reset_set(struct device *dev, struct device_attribute *attr,
+ 
+ 	if (!strncmp(buf, "reset", strlen("reset"))) {
+ 		mutex_lock(&fpc1020->lock);
+-		power_reset();
++		power_reset(fpc1020);
+ 		rc = hw_reset(fpc1020);
+ 		mutex_unlock(&fpc1020->lock);
+ 	} else {
+@@ -666,11 +712,15 @@ static int device_prepare(struct fpc1020_data *fpc1020, bool enable)
  			pr_info("Try to enable fp_vdd_vreg\n");
  			vreg = regulator_get(dev, "fp_vdd_vreg");
  
@@ -129,8 +188,19 @@ index 0bb950e..10d0665 100644
 +					rc);
  				goto exit;
  			}
++			fpc1020->vreg_enabled = false;
  
-@@ -729,7 +758,7 @@ static int device_prepare(struct fpc1020_data *fpc1020, bool enable)
+ 			if (regulator_is_enabled(vreg)) {
+ 				pr_info("fp_vdd_vreg is already enabled!\n");
+@@ -688,6 +738,7 @@ static int device_prepare(struct fpc1020_data *fpc1020, bool enable)
+ 					vreg = NULL;
+ 					goto exit;
+ 				}
++				fpc1020->vreg_enabled = true;
+ 			}
+ 
+ 			pr_info("fp_vdd_vreg is enabled %d!\n",
+@@ -729,7 +780,7 @@ static int device_prepare(struct fpc1020_data *fpc1020, bool enable)
  			pr_info("%s:cancel_delayed_work_sync\n", __func__);
  		}
  		if (!IS_ERR_OR_NULL(cookie)) {
@@ -139,7 +209,7 @@ index 0bb950e..10d0665 100644
  			cookie = NULL;
  			active_panel = NULL;
  			pr_info("%s:panel_event_notifier_unregister\n", __func__);
-@@ -746,11 +775,15 @@ static int device_prepare(struct fpc1020_data *fpc1020, bool enable)
+@@ -746,11 +797,16 @@ static int device_prepare(struct fpc1020_data *fpc1020, bool enable)
  		usleep_range(PWR_ON_SLEEP_MIN_US, PWR_ON_SLEEP_MAX_US);
  
  		if (power_cfg == 0) {
@@ -149,11 +219,12 @@ index 0bb950e..10d0665 100644
 -				dev_dbg(dev, "fpc vreg disable failed. \n");
 -				goto exit;
 +			if (!IS_ERR_OR_NULL(vreg)) {
-+				if (regulator_is_enabled(vreg) > 0) {
++				if (fpc1020->vreg_enabled) {
 +					rc = regulator_disable(vreg);
 +					if (rc)
 +						dev_dbg(dev,
 +							"fpc vreg disable failed. \n");
++					fpc1020->vreg_enabled = false;
 +				}
 +				regulator_put(vreg);
 +				vreg = NULL;
@@ -185,7 +256,16 @@ index 0bb950e..10d0665 100644
  		mutex_unlock(&fpc1020->lock);
  		pr_debug("fpc disable irq\n");
  	}
-@@ -1334,18 +1377,35 @@ static int fpc1020_remove(struct platform_device *pdev)
+@@ -1326,26 +1400,46 @@ static int fpc1020_remove(struct platform_device *pdev)
+ {
+ 	struct fpc1020_data *fpc1020 = platform_get_drvdata(pdev);
+ 
++	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
+ #ifndef FPC_DRM_INTERFACE_WA
+ 	if (fpc1020->screen_state_wq) {
+ 		cancel_delayed_work_sync(&fpc1020->screen_state_dw);
+ 		destroy_workqueue(fpc1020->screen_state_wq);
+ 		fpc1020->screen_state_wq = NULL;
  	}
  
  	if (!IS_ERR_OR_NULL(cookie)) {
@@ -196,9 +276,11 @@ index 0bb950e..10d0665 100644
  		pr_info("%s:panel_event_notifier_unregister\n", __func__);
  	}
  #endif
- 	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
+-	sysfs_remove_group(&pdev->dev.kobj, &attribute_group);
 -	mutex_destroy(&fpc1020->lock);
 -	mutex_destroy(&fpc1020->fb_lock);
++	(void)vreg_setup(fpc1020, "vdd_ana", false);
++	(void)request_vreg_gpio(fpc1020, false);
 +	if (fpc1020->irq_requested && gpio_is_valid(fpc1020->irq_gpio)) {
 +		if (fpc1020->irq_wake_enabled) {
 +			disable_irq_wake(gpio_to_irq(fpc1020->irq_gpio));
@@ -209,16 +291,19 @@ index 0bb950e..10d0665 100644
 +		fpc1020->irq_requested = false;
 +		fpc1020->irq_enabled = false;
 +	}
++	(void)reset_gpio_res(fpc1020);
 +	if (!IS_ERR_OR_NULL(vreg)) {
-+		if (regulator_is_enabled(vreg) > 0)
++		if (fpc1020->vreg_enabled) {
 +			regulator_disable(vreg);
++			fpc1020->vreg_enabled = false;
++		}
 +		regulator_put(vreg);
 +		vreg = NULL;
 +	}
  	wakeup_source_unregister(fpc1020->ttw_wl);
+-	(void)vreg_setup(fpc1020, "vdd_ana", false);
+-	(void)reset_gpio_res(fpc1020);
 +	fpc1020->ttw_wl = NULL;
- 	(void)vreg_setup(fpc1020, "vdd_ana", false);
- 	(void)reset_gpio_res(fpc1020);
 +	mutex_destroy(&fpc1020->lock);
 +	mutex_destroy(&fpc1020->fb_lock);
  	//unregister_hw_component_info(HWMON_CONPONENT_NAME);
@@ -286,26 +371,14 @@ index 20c7ba8..b1f883b 100644
  	gf_dev->device_available = 0;
  	return status;
  }
-@@ -1056,6 +1068,8 @@ static int gf_remove(struct platform_device *pdev)
+@@ -1056,43 +1068,45 @@ static int gf_remove(struct platform_device *pdev)
  #endif
  {
  	struct gf_dev *gf_dev = &gf;
 +	bool free_irq_now;
 +	bool disable_wake;
  
- 	if (gf_dev->screen_state_wq) {
- 		cancel_delayed_work_sync(&gf_dev->screen_state_dw);
-@@ -1064,35 +1078,37 @@ static int gf_remove(struct platform_device *pdev)
- 	}
- 
- 	if (active_panel && !IS_ERR_OR_NULL(cookie)) {
--		panel_event_notifier_unregister(cookie);
-+		panel_event_notifier_unregister_sync(cookie);
- 		cookie = NULL;
- 		active_panel = NULL;
- 	}
- 
-+	/* prevent new opens and claim IRQ ownership before releasing wakelock */
++	/* prevent new opens and drain work/notifier/IRQ ownership under lock */
 +	mutex_lock(&device_list_lock);
 +	list_del(&gf_dev->device_entry);
 +	device_destroy(gf_class, gf_dev->devt);
@@ -315,13 +388,26 @@ index 20c7ba8..b1f883b 100644
 +	gf_dev->irq_requested = false;
 +	gf_dev->irq_wake_enabled = false;
 +	gf_dev->irq_enabled = 0;
+ 	if (gf_dev->screen_state_wq) {
+ 		cancel_delayed_work_sync(&gf_dev->screen_state_dw);
+ 		destroy_workqueue(gf_dev->screen_state_wq);
+ 		gf_dev->screen_state_wq = NULL;
+ 	}
+-
+-	if (active_panel && !IS_ERR_OR_NULL(cookie)) {
+-		panel_event_notifier_unregister(cookie);
++	if (!IS_ERR_OR_NULL(cookie)) {
++		panel_event_notifier_unregister_sync(cookie);
+ 		cookie = NULL;
+ 		active_panel = NULL;
+ 	}
 +	mutex_unlock(&device_list_lock);
 +
 +	if (disable_wake)
 +		disable_irq_wake(gf_dev->irq);
 +	if (free_irq_now)
 +		free_irq(gf_dev->irq, gf_dev);
-+
+ 
  	gf_power_off(gf_dev);
  
  	wakeup_source_unregister(fp_wakelock);
@@ -349,6 +435,23 @@ index 20c7ba8..b1f883b 100644
  #if defined(USE_PLATFORM_BUS)
  	return 0;
  #endif
+@@ -1158,13 +1175,13 @@ module_init(gf_init);
+ 
+ static void __exit gf_exit(void)
+ {
+-#ifdef GF_NETLINK_ENABLE
+-	netlink_exit();
+-#endif
+ #if defined(USE_PLATFORM_BUS)
+ 	platform_driver_unregister(&gf_driver);
+ #elif defined(USE_SPI_BUS)
+ 	spi_unregister_driver(&gf_driver);
++#endif
++#ifdef GF_NETLINK_ENABLE
++	netlink_exit();
+ #endif
+ 	class_destroy(gf_class);
+ 	unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
 diff --git a/drivers/input/fingerprint/goodix_tee/gf_spi.h b/drivers/input/fingerprint/goodix_tee/gf_spi.h
 index e0039c6..960d0a4 100644
 --- a/drivers/input/fingerprint/goodix_tee/gf_spi.h
@@ -380,7 +483,7 @@ index 10e45b4..d5f936f 100644
  		return;
  	}
  
-@@ -37,33 +38,32 @@ void sendnlmsg(char *message)
+@@ -37,33 +38,33 @@ void sendnlmsg(char *message)
  		return;
  	}
  
@@ -396,6 +499,7 @@ index 10e45b4..d5f936f 100644
 -	message[slen] = '\0';
 -	memcpy(NLMSG_DATA(nlh), message, slen + 1);
 -	ret = netlink_unicast(nl_sk, skb_1, pid, MSG_DONTWAIT);
++	memset(NLMSG_DATA(nlh), 0, MAX_MSGSIZE);
 +	memcpy(NLMSG_DATA(nlh), message, slen);
 +	((char *)NLMSG_DATA(nlh))[slen] = '\0';
 +	ret = netlink_unicast(nl_sk, skb_1, target_pid, MSG_DONTWAIT);

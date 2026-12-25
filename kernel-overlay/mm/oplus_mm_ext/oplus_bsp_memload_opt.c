@@ -61,12 +61,20 @@ static inline void set_lookaround_ref(struct folio *folio)
 
 static inline void clear_lookaround_ref(struct page *page)
 {
-	clear_bit(PG_oem_reserved_1, folio_flags(page_folio(page), 0));
+	unsigned long *flags = folio_flags(page_folio(page), 0);
+
+	if (likely(!test_bit(PG_oem_reserved_1, flags)))
+		return;
+	clear_bit(PG_oem_reserved_1, flags);
 }
 
 static inline bool test_clear_lookaround_ref(struct folio *folio)
 {
-	return test_and_clear_bit(PG_oem_reserved_1, folio_flags(folio, 0));
+	unsigned long *flags = folio_flags(folio, 0);
+
+	if (likely(!test_bit(PG_oem_reserved_1, flags)))
+		return false;
+	return test_and_clear_bit(PG_oem_reserved_1, flags);
 }
 
 static bool look_around_enable = true;
@@ -105,6 +113,7 @@ static atomic64_t mglru_cool_unmap = ATOMIC64_INIT(0);
 static struct proc_dir_entry *look_around_entry;
 static struct proc_dir_entry *mapped_protect_entry;
 static struct proc_dir_entry *mglru_debug_entry;
+static bool classic_lru_hooks_registered;
 
 static inline void atomic_long_dec_floor0(atomic_long_t *v)
 {
@@ -696,14 +705,9 @@ static const struct proc_ops mglru_debug_ops = {
 	.proc_release = single_release,
 };
 
-static int __init oplus_memload_opt_init(void)
+static int __init register_classic_lru_hooks(void)
 {
-	int ret, retry = 0;
-	unsigned long total = totalram_pages();
-
-	WRITE_ONCE(memavail_noprotected, total / 10);
-	WRITE_ONCE(mapcount_protected_high[0], (total / 10) >> 1);
-	WRITE_ONCE(mapcount_protected_high[1], (total / 10) >> 1);
+	int ret;
 
 	/* look_around hooks */
 	ret = register_trace_android_vh_look_around(vh_look_around, NULL);
@@ -722,7 +726,7 @@ static int __init oplus_memload_opt_init(void)
 	if (ret)
 		goto err_la3;
 
-	/* mapped_protect hooks */
+	/* mapped_protect classic-LRU hooks */
 	ret = register_trace_android_vh_page_referenced_check_bypass(
 		vh_page_referenced_check_bypass, NULL);
 	if (ret)
@@ -739,28 +743,102 @@ static int __init oplus_memload_opt_init(void)
 		vh_del_page_from_lrulist, NULL);
 	if (ret)
 		goto err_mp3;
-	ret = register_trace_android_vh_page_should_be_protected(
-		vh_page_should_be_protected, NULL);
-	if (ret)
-		goto err_mp4;
 	ret = register_trace_android_vh_mark_page_accessed(
 		vh_mark_page_accessed, NULL);
 	if (ret)
-		goto err_mp5;
+		goto err_mp4;
+
+	classic_lru_hooks_registered = true;
+	return 0;
+
+err_mp4:
+	unregister_trace_android_vh_del_page_from_lrulist(
+		vh_del_page_from_lrulist, NULL);
+err_mp3:
+	unregister_trace_android_vh_add_page_to_lrulist(
+		vh_add_page_to_lrulist, NULL);
+err_mp2:
+	unregister_trace_android_vh_update_page_mapcount(
+		vh_update_page_mapcount, NULL);
+err_mp1:
+	unregister_trace_android_vh_page_referenced_check_bypass(
+		vh_page_referenced_check_bypass, NULL);
+err_la4:
+	unregister_trace_android_vh_look_around_migrate_folio(
+		vh_look_around_migrate_folio, NULL);
+err_la3:
+	unregister_trace_android_vh_test_clear_look_around_ref(
+		vh_test_clear_look_around_ref, NULL);
+err_la2:
+	unregister_trace_android_vh_check_folio_look_around_ref(
+		vh_check_folio_look_around_ref, NULL);
+err_la1:
+	unregister_trace_android_vh_look_around(vh_look_around, NULL);
+	tracepoint_synchronize_unregister();
+	return ret;
+}
+
+static void unregister_classic_lru_hooks(void)
+{
+	if (!classic_lru_hooks_registered)
+		return;
+	classic_lru_hooks_registered = false;
+
+	unregister_trace_android_vh_mark_page_accessed(
+		vh_mark_page_accessed, NULL);
+	unregister_trace_android_vh_del_page_from_lrulist(
+		vh_del_page_from_lrulist, NULL);
+	unregister_trace_android_vh_add_page_to_lrulist(
+		vh_add_page_to_lrulist, NULL);
+	unregister_trace_android_vh_update_page_mapcount(
+		vh_update_page_mapcount, NULL);
+	unregister_trace_android_vh_page_referenced_check_bypass(
+		vh_page_referenced_check_bypass, NULL);
+
+	unregister_trace_android_vh_look_around_migrate_folio(
+		vh_look_around_migrate_folio, NULL);
+	unregister_trace_android_vh_test_clear_look_around_ref(
+		vh_test_clear_look_around_ref, NULL);
+	unregister_trace_android_vh_check_folio_look_around_ref(
+		vh_check_folio_look_around_ref, NULL);
+	unregister_trace_android_vh_look_around(vh_look_around, NULL);
+}
+
+static int __init oplus_memload_opt_init(void)
+{
+	int ret, retry = 0;
+	unsigned long total = totalram_pages();
+
+	WRITE_ONCE(memavail_noprotected, total / 10);
+	WRITE_ONCE(mapcount_protected_high[0], (total / 10) >> 1);
+	WRITE_ONCE(mapcount_protected_high[1], (total / 10) >> 1);
+
+	/* Skip classic-LRU-only hooks when MGLRU is active. */
+	if (!lru_gen_enabled()) {
+		ret = register_classic_lru_hooks();
+		if (ret)
+			return ret;
+	}
+
+	/* mapped_protect shared/debug hooks */
+	ret = register_trace_android_vh_page_should_be_protected(
+		vh_page_should_be_protected, NULL);
+	if (ret)
+		goto err_classic;
 	ret = register_trace_android_vh_do_traversal_lruvec(
 		vh_do_traversal_lruvec, NULL);
 	if (ret)
-		goto err_mp6;
+		goto err_mp5;
 	ret = register_trace_android_vh_show_mapcount_pages(
 		vh_show_mapcount_pages, NULL);
 	if (ret)
-		goto err_mp7;
+		goto err_mp6;
 
 	/* mglru_opt hooks */
 	ret = register_trace_android_vh_folio_add_lru_folio_activate(
 		vh_folio_add_lru_folio_activate, NULL);
 	if (ret)
-		goto err_mp8;
+		goto err_mp7;
 	ret = register_trace_android_vh_filemap_fault_pre_folio_locked(
 		vh_filemap_fault_folio_activate, NULL);
 	if (ret)
@@ -770,7 +848,7 @@ static int __init oplus_memload_opt_init(void)
 	if (ret)
 		goto err_mg2;
 
-	if (!lru_gen_enabled()) {
+	if (classic_lru_hooks_registered) {
 		do {
 			atomic_long_set(&nr_mapped_multiple_debug[0], 0);
 			atomic_long_set(&nr_mapped_multiple_debug[1], 0);
@@ -810,41 +888,17 @@ err_mg2:
 err_mg1:
 	unregister_trace_android_vh_folio_add_lru_folio_activate(
 		vh_folio_add_lru_folio_activate, NULL);
-err_mp8:
+err_mp7:
 	unregister_trace_android_vh_show_mapcount_pages(
 		vh_show_mapcount_pages, NULL);
-err_mp7:
+err_mp6:
 	unregister_trace_android_vh_do_traversal_lruvec(
 		vh_do_traversal_lruvec, NULL);
-err_mp6:
-	unregister_trace_android_vh_mark_page_accessed(
-		vh_mark_page_accessed, NULL);
 err_mp5:
 	unregister_trace_android_vh_page_should_be_protected(
 		vh_page_should_be_protected, NULL);
-err_mp4:
-	unregister_trace_android_vh_del_page_from_lrulist(
-		vh_del_page_from_lrulist, NULL);
-err_mp3:
-	unregister_trace_android_vh_add_page_to_lrulist(
-		vh_add_page_to_lrulist, NULL);
-err_mp2:
-	unregister_trace_android_vh_update_page_mapcount(
-		vh_update_page_mapcount, NULL);
-err_mp1:
-	unregister_trace_android_vh_page_referenced_check_bypass(
-		vh_page_referenced_check_bypass, NULL);
-err_la4:
-	unregister_trace_android_vh_look_around_migrate_folio(
-		vh_look_around_migrate_folio, NULL);
-err_la3:
-	unregister_trace_android_vh_test_clear_look_around_ref(
-		vh_test_clear_look_around_ref, NULL);
-err_la2:
-	unregister_trace_android_vh_check_folio_look_around_ref(
-		vh_check_folio_look_around_ref, NULL);
-err_la1:
-	unregister_trace_android_vh_look_around(vh_look_around, NULL);
+err_classic:
+	unregister_classic_lru_hooks();
 	tracepoint_synchronize_unregister();
 	return ret;
 }
@@ -871,26 +925,10 @@ static void __exit oplus_memload_opt_exit(void)
 		vh_show_mapcount_pages, NULL);
 	unregister_trace_android_vh_do_traversal_lruvec(
 		vh_do_traversal_lruvec, NULL);
-	unregister_trace_android_vh_mark_page_accessed(
-		vh_mark_page_accessed, NULL);
 	unregister_trace_android_vh_page_should_be_protected(
 		vh_page_should_be_protected, NULL);
-	unregister_trace_android_vh_del_page_from_lrulist(
-		vh_del_page_from_lrulist, NULL);
-	unregister_trace_android_vh_add_page_to_lrulist(
-		vh_add_page_to_lrulist, NULL);
-	unregister_trace_android_vh_update_page_mapcount(
-		vh_update_page_mapcount, NULL);
-	unregister_trace_android_vh_page_referenced_check_bypass(
-		vh_page_referenced_check_bypass, NULL);
 
-	unregister_trace_android_vh_look_around_migrate_folio(
-		vh_look_around_migrate_folio, NULL);
-	unregister_trace_android_vh_test_clear_look_around_ref(
-		vh_test_clear_look_around_ref, NULL);
-	unregister_trace_android_vh_check_folio_look_around_ref(
-		vh_check_folio_look_around_ref, NULL);
-	unregister_trace_android_vh_look_around(vh_look_around, NULL);
+	unregister_classic_lru_hooks();
 
 	tracepoint_synchronize_unregister();
 	pr_info("exited cleanly\n");

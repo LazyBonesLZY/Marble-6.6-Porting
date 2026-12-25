@@ -734,6 +734,31 @@ static struct attribute_group aizerofs_attr_group = {
 DEFINE_STATIC_KEY_FALSE(aizerofs_enable);
 static DEFINE_MUTEX(aizerofs_enable_lock);
 static bool last_enabled = false;
+static bool fsnotify_hook_registered = false;
+static bool aizerofs_exiting = false;
+
+static void fsnotify_open_hook(void *data, struct file *file, __u32 *mask)
+{
+	if (!aizerofs_enabled())
+		return;
+	if (file->f_mode & FMODE_WRITE)
+		*mask |= FS_OPEN_WRITE;
+}
+
+static void aizerofs_disable_locked(bool destroy_caches)
+{
+	enabled = false;
+	last_enabled = false;
+	static_branch_disable(&aizerofs_enable);
+	if (fsnotify_hook_registered) {
+		fsnotify_hook_registered = false;
+		unregister_trace_android_vh_fsnotify_open(fsnotify_open_hook, NULL);
+		tracepoint_synchronize_unregister();
+	}
+	if (destroy_caches)
+		dmabuf_caches_destroy_all();
+}
+
 static int aizerofs_enabled_store(const char *val,
 		const struct kernel_param *kp)
 {
@@ -741,6 +766,10 @@ static int aizerofs_enabled_store(const char *val,
 	int rc;
 
 	mutex_lock(&aizerofs_enable_lock);
+	if (aizerofs_exiting) {
+		mutex_unlock(&aizerofs_enable_lock);
+		return -ENODEV;
+	}
 	rc = param_set_bool(val, kp);
 	if (rc < 0) {
 		mutex_unlock(&aizerofs_enable_lock);
@@ -749,12 +778,21 @@ static int aizerofs_enabled_store(const char *val,
 
 	now_enabled = enabled;
 	if (last_enabled != now_enabled) {
-		last_enabled = now_enabled;
 		if (now_enabled) {
+			if (!fsnotify_hook_registered) {
+				rc = register_trace_android_vh_fsnotify_open(
+					fsnotify_open_hook, NULL);
+				if (rc) {
+					enabled = false;
+					mutex_unlock(&aizerofs_enable_lock);
+					return rc;
+				}
+				fsnotify_hook_registered = true;
+			}
+			last_enabled = true;
 			static_branch_enable(&aizerofs_enable);
 		} else {
-			static_branch_disable(&aizerofs_enable);
-			dmabuf_caches_destroy_all();
+			aizerofs_disable_locked(true);
 		}
 	}
 	mutex_unlock(&aizerofs_enable_lock);
@@ -770,23 +808,11 @@ module_param_cb(enabled, &enabled_param_ops, &enabled, 0600);
 MODULE_PARM_DESC(enabled,
 	"Enable or disable aizerofs (default: enable)");
 
-static void fsnotify_open_hook(void *data, struct file *file, __u32 *mask)
-{
-	if (!aizerofs_enabled())
-		return;
-	if (file->f_mode & FMODE_WRITE)
-		*mask |= FS_OPEN_WRITE;
-}
-
 extern void dmabuf_cache_exit(void);
 
 static int __init aizerofs_init(void)
 {
 	int ret;
-
-	ret = register_trace_android_vh_fsnotify_open(fsnotify_open_hook, NULL);
-	if (ret)
-		return ret;
 
 	ret = misc_register(&aizerofs_misc_device);
 	if (ret)
@@ -807,8 +833,10 @@ static int __init aizerofs_init(void)
 err_misc:
 	misc_deregister(&aizerofs_misc_device);
 err_vh:
-	unregister_trace_android_vh_fsnotify_open(fsnotify_open_hook, NULL);
-	tracepoint_synchronize_unregister();
+	mutex_lock(&aizerofs_enable_lock);
+	aizerofs_exiting = true;
+	aizerofs_disable_locked(false);
+	mutex_unlock(&aizerofs_enable_lock);
 	return ret;
 }
 module_init(aizerofs_init);
@@ -819,9 +847,10 @@ static void __exit aizerofs_exit(void)
 	sysfs_remove_group(kernel_kobj, &aizerofs_attr_group);
 #endif
 	misc_deregister(&aizerofs_misc_device);
-	static_branch_disable(&aizerofs_enable);
-	unregister_trace_android_vh_fsnotify_open(fsnotify_open_hook, NULL);
-	tracepoint_synchronize_unregister();
+	mutex_lock(&aizerofs_enable_lock);
+	aizerofs_exiting = true;
+	aizerofs_disable_locked(false);
+	mutex_unlock(&aizerofs_enable_lock);
 	dmabuf_cache_exit();
 }
 module_exit(aizerofs_exit);

@@ -66,7 +66,7 @@ index 415c0a1..aa7b481 100644
 +
 +		if ((changed && (running_mvp || first_mvp != NULL)) ||
 +		    (running_mvp && !wrq->skip_mvp &&
-+		     first_mvp && first_mvp != wts))
++		     first_mvp != wts))
 +			resched_curr(rq);
 +	}
  
@@ -102,7 +102,7 @@ index 415c0a1..aa7b481 100644
 +			return; /* CFS decides preemption */
 +		}
 +
-+		resched = changed || (first_mvp && first_mvp != wts_c) ||
++		resched = changed || first_mvp != wts_c ||
 +			  (p_is_mvp && wts_p->mvp_prio > wts_c->mvp_prio);
 +	}
  

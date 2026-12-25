@@ -100,7 +100,9 @@ def check_static_invariants() -> None:
     assert "(err_details[0] == 0x10008e06 || err_details[0] == 0x10008e07)" in kp
     assert "dev_warn_once(" in kp
     assert "marble-kgsl-a725-ahb-nowarn.patch" in SOURCES_SH.read_text()
-    assert "DEFINE_PER_CPU(char[36], gen7_fault_block_str)" in kp
+    assert "char fault_block[40];" in kp
+    assert "DEFINE_PER_CPU(char[36], gen7_fault_block_str)" not in kp
+    assert "raw_cpu_ptr(gen7_fault_block_str)" not in kp
 
     fbg_c = FBG_FREQ_C.read_text()
     assert "game_ed_user_pid_ref" in fbg_c and "game_ed_user_task" not in fbg_c

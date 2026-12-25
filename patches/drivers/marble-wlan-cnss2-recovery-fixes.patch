@@ -34,31 +34,53 @@ index 2785b33..963b100 100644
  int cnss_bus_shutdown_cleanup(struct cnss_plat_data *plat_priv);
  int cnss_bus_check_link_status(struct cnss_plat_data *plat_priv);
  int cnss_bus_recover_link_down(struct cnss_plat_data *plat_priv);
+diff --git a/qcom/opensource/wlan/platform/cnss2/debug.c b/qcom/opensource/wlan/platform/cnss2/debug.c
+index 26842a4..a1da6c4 100644
+--- a/qcom/opensource/wlan/platform/cnss2/debug.c
++++ b/qcom/opensource/wlan/platform/cnss2/debug.c
+@@ -200,6 +200,9 @@ static int cnss_stats_show_state(struct seq_file *s,
+ 		case CNSS_RADIO_OFF:
+ 			seq_puts(s, "RADIO OFF");
+ 			continue;
++		case CNSS_DRIVER_RECOVERY_SHUTDOWN:
++			seq_puts(s, "RECOVERY SHUTDOWN");
++			continue;
+ 		}
+ 
+ 		seq_printf(s, "UNKNOWN-%d", i);
 diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/platform/cnss2/main.c
-index 6053839..49a05ed 100644
+index 6053839..618b441 100644
 --- a/qcom/opensource/wlan/platform/cnss2/main.c
 +++ b/qcom/opensource/wlan/platform/cnss2/main.c
-@@ -1563,7 +1563,10 @@ static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
+@@ -1563,7 +1563,12 @@ static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
  
  	if (test_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state)) {
  		clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
 -		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
-+		if (!test_bit(CNSS_DRIVER_PROBED, &plat_priv->driver_state) ||
-+		    test_bit(CNSS_DRIVER_LOADING, &plat_priv->driver_state) ||
-+		    test_bit(CNSS_DRIVER_IDLE_RESTART, &plat_priv->driver_state))
-+			clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
++		if (!test_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN,
++			      &plat_priv->driver_state)) {
++			clear_bit(CNSS_DRIVER_RECOVERY,
++				  &plat_priv->driver_state);
++			__pm_relax(plat_priv->recovery_ws);
++		}
  	}
  
  	if (test_bit(ENABLE_WALTEST, &plat_priv->ctrl_params.quirks)) {
-@@ -1581,10 +1584,20 @@ static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
+@@ -1581,10 +1586,26 @@ static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
  		ret = cnss_bus_call_driver_probe(plat_priv);
  	}
  
 -	if (ret && test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state))
 +	if (ret && test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state)) {
-+		clear_bit(CNSS_FW_READY, &plat_priv->driver_state);
-+		clear_bit(CNSS_FW_MEM_READY, &plat_priv->driver_state);
++		if (!test_bit(CNSS_DRIVER_PROBED, &plat_priv->driver_state) ||
++		    test_bit(CNSS_DRIVER_LOADING, &plat_priv->driver_state) ||
++		    test_bit(CNSS_DRIVER_IDLE_RESTART,
++			     &plat_priv->driver_state)) {
++			clear_bit(CNSS_FW_READY, &plat_priv->driver_state);
++			clear_bit(CNSS_FW_MEM_READY, &plat_priv->driver_state);
++		}
 +		if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
++			plat_priv->power_up_error = ret;
 +			__pm_relax(plat_priv->recovery_ws);
 +			clear_bit(CNSS_FW_BOOT_RECOVERY,
 +				  &plat_priv->driver_state);
@@ -73,7 +95,7 @@ index 6053839..49a05ed 100644
  
  	cnss_vreg_unvote_type(plat_priv, CNSS_VREG_PRIM);
  
-@@ -1595,6 +1608,12 @@ shutdown:
+@@ -1595,6 +1616,12 @@ shutdown:
  
  	clear_bit(CNSS_FW_READY, &plat_priv->driver_state);
  	clear_bit(CNSS_FW_MEM_READY, &plat_priv->driver_state);
@@ -86,7 +108,7 @@ index 6053839..49a05ed 100644
  
  out:
  	return ret;
-@@ -3621,14 +3640,42 @@ void cnss_recovery_handler(struct cnss_plat_data *plat_priv)
+@@ -3621,14 +3648,42 @@ void cnss_recovery_handler(struct cnss_plat_data *plat_priv)
  	    !test_bit(CNSS_DRIVER_REGISTERED, &plat_priv->driver_state)) {
  		cnss_pr_dbg("Host driver not registered yet, ignore Device Power Up, 0x%lx\n",
  			    plat_priv->driver_state);
@@ -131,7 +153,7 @@ index 6053839..49a05ed 100644
  		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
  	}
  
-@@ -3720,6 +3767,11 @@ static int cnss_do_recovery(struct cnss_plat_data *plat_priv,
+@@ -3720,6 +3775,11 @@ static int cnss_do_recovery(struct cnss_plat_data *plat_priv,
  	case CNSS_REASON_LINK_DOWN:
  		if (!cnss_bus_check_link_status(plat_priv)) {
  			cnss_pr_dbg("Skip link down recovery as link is already up\n");
@@ -143,7 +165,7 @@ index 6053839..49a05ed 100644
  			return 0;
  		}
  
-@@ -3732,6 +3784,9 @@ static int cnss_do_recovery(struct cnss_plat_data *plat_priv,
+@@ -3732,6 +3792,9 @@ static int cnss_do_recovery(struct cnss_plat_data *plat_priv,
  			/* clear recovery bit here to avoid skipping
  			 * the recovery work for RDDM later
  			 */
@@ -153,7 +175,7 @@ index 6053839..49a05ed 100644
  			clear_bit(CNSS_DRIVER_RECOVERY,
  				  &plat_priv->driver_state);
  			return 0;
-@@ -3795,12 +3850,19 @@ self_recovery:
+@@ -3795,12 +3858,19 @@ self_recovery:
  	    !test_bit(CNSS_DRIVER_REGISTERED, &plat_priv->driver_state)) {
  		cnss_pr_dbg("Host driver not registered yet, ignore Device Power Up, 0x%lx\n",
  			    plat_priv->driver_state);
@@ -174,12 +196,18 @@ index 6053839..49a05ed 100644
  
  	return 0;
  }
-@@ -3828,6 +3890,22 @@ static int cnss_driver_recovery_hdlr(struct cnss_plat_data *plat_priv,
+@@ -3828,6 +3898,28 @@ static int cnss_driver_recovery_hdlr(struct cnss_plat_data *plat_priv,
  	}
  
  	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
 +		if (recovery_data->reason == CNSS_REASON_TIMEOUT &&
 +		    !test_bit(CNSS_FW_READY, &plat_priv->driver_state)) {
++			if (work_busy(&plat_priv->recovery_work)) {
++				cnss_pr_dbg("Recovery work still active, ignore timeout (state=0x%lx)\n",
++					    plat_priv->driver_state);
++				ret = -EBUSY;
++				goto out;
++			}
 +			cnss_pr_err("FW boot timed out during recovery, aborting stuck recovery (state=0x%lx)\n",
 +				    plat_priv->driver_state);
 +			set_bit(CNSS_FW_BOOT_RECOVERY,
@@ -197,7 +225,7 @@ index 6053839..49a05ed 100644
  		cnss_pr_err("Recovery is already in progress, driver state 0x%lx\n",
  			    plat_priv->driver_state);
  		/* PCIe link down can happen at any time */
-@@ -3874,6 +3952,17 @@ out:
+@@ -3874,6 +3966,17 @@ out:
  int cnss_self_recovery(struct device *dev,
  		       enum cnss_recovery_reason reason)
  {
@@ -215,7 +243,7 @@ index 6053839..49a05ed 100644
  	cnss_schedule_recovery(dev, reason);
  	return 0;
  }
-@@ -3886,6 +3975,11 @@ void cnss_schedule_recovery(struct device *dev,
+@@ -3886,6 +3989,11 @@ void cnss_schedule_recovery(struct device *dev,
  	struct cnss_recovery_data *data;
  	int gfp = GFP_KERNEL;
  
@@ -227,7 +255,20 @@ index 6053839..49a05ed 100644
  	if (!test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state))
  		cnss_bus_update_status(plat_priv, CNSS_FW_DOWN);
  
-@@ -8202,6 +8296,111 @@ static void cnss_shutdown(struct platform_device *plat_dev)
+@@ -8141,7 +8249,12 @@ static void cnss_remove(struct platform_device *plat_dev)
+ 	cnss_pm_notifier_deinit(plat_priv);
+ 	cnss_unregister_ims_service(plat_priv);
+ 	cnss_unregister_coex_service(plat_priv);
++	cancel_work_sync(&plat_priv->recovery_work);
+ 	cnss_bus_deinit(plat_priv);
++	set_bit(CNSS_IN_REBOOT, &plat_priv->driver_state);
++	if (plat_priv->event_wq)
++		flush_workqueue(plat_priv->event_wq);
++	cancel_work_sync(&plat_priv->recovery_work);
+ 	cnss_misc_deinit(plat_priv);
+ 	cnss_debugfs_destroy(plat_priv);
+ 	cnss_cancel_dms_work(plat_priv);
+@@ -8202,6 +8315,120 @@ static void cnss_shutdown(struct platform_device *plat_dev)
  }
  #endif
  
@@ -268,6 +309,15 @@ index 6053839..49a05ed 100644
 +		cnss_pr_dbg("Skip pci_reset=%u in driver_state=0x%lx\n",
 +			    mode, plat_priv->driver_state);
 +		return -EBUSY;
++	}
++
++	if (!cnss_is_device_powered_on(plat_priv) &&
++	    !test_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN, &plat_priv->driver_state) &&
++	    !test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state) &&
++	    !cnss_bus_is_pci_link_down(plat_priv)) {
++		cnss_pr_dbg("Skip pci_reset=%u: device is powered off (state=0x%lx)\n",
++			    mode, plat_priv->driver_state);
++		return -ENODEV;
 +	}
 +
 +	data = kzalloc(sizeof(*data), GFP_KERNEL);
@@ -339,7 +389,7 @@ index 6053839..49a05ed 100644
  static struct platform_driver cnss_platform_driver = {
  	.probe  = cnss_probe,
  	.remove = cnss_remove,
-@@ -8209,6 +8408,7 @@ static struct platform_driver cnss_platform_driver = {
+@@ -8209,6 +8436,7 @@ static struct platform_driver cnss_platform_driver = {
  	.driver = {
  		.name = "cnss2",
  		.of_match_table = cnss_of_match_table,
@@ -347,8 +397,20 @@ index 6053839..49a05ed 100644
  #ifdef CONFIG_CNSS_ASYNC
  		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
  #endif
+diff --git a/qcom/opensource/wlan/platform/cnss2/main.h b/qcom/opensource/wlan/platform/cnss2/main.h
+index ef63b5e..710bedc 100644
+--- a/qcom/opensource/wlan/platform/cnss2/main.h
++++ b/qcom/opensource/wlan/platform/cnss2/main.h
+@@ -410,6 +410,7 @@ enum cnss_driver_state {
+ 	CNSS_POWERING_ON,
+ 	CNSS_SEC_DOWNLOAD,
+ 	CNSS_RADIO_OFF,
++	CNSS_DRIVER_RECOVERY_SHUTDOWN,
+ };
+ 
+ struct cnss_recovery_data {
 diff --git a/qcom/opensource/wlan/platform/cnss2/pci.c b/qcom/opensource/wlan/platform/cnss2/pci.c
-index 868b689..579fcb9 100644
+index 868b689..ba7b7a1 100644
 --- a/qcom/opensource/wlan/platform/cnss2/pci.c
 +++ b/qcom/opensource/wlan/platform/cnss2/pci.c
 @@ -2166,6 +2166,11 @@ int cnss_pcie_is_device_down(struct cnss_pci_data *pci_priv)
@@ -363,7 +425,50 @@ index 868b689..579fcb9 100644
  int cnss_pci_is_device_down(struct device *dev)
  {
  	struct cnss_pci_data *pci_priv = cnss_get_pci_priv(to_pci_dev(dev));
-@@ -4964,6 +4969,9 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
+@@ -3708,9 +3713,13 @@ int cnss_pci_call_driver_probe(struct cnss_pci_data *pci_priv)
+ 	}
+ 
+ 	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state) &&
+-	    test_bit(CNSS_DRIVER_PROBED, &plat_priv->driver_state)) {
++	    test_bit(CNSS_DRIVER_PROBED, &plat_priv->driver_state) &&
++	    test_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN,
++		     &plat_priv->driver_state)) {
+ 		ret = pci_priv->driver_ops->reinit(pci_priv->pci_dev,
+ 						   pci_priv->pci_device_id);
++		clear_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN,
++			  &plat_priv->driver_state);
+ 		if (ret) {
+ 			cnss_pr_err("Failed to reinit host driver, err = %d\n",
+ 				    ret);
+@@ -3787,10 +3796,16 @@ int cnss_pci_call_driver_remove(struct cnss_pci_data *pci_priv)
+ 	if (test_bit(CNSS_DRIVER_UNLOADING, &plat_priv->driver_state)) {
+ 		pci_priv->driver_ops->remove(pci_priv->pci_dev);
+ 		clear_bit(CNSS_DRIVER_PROBED, &plat_priv->driver_state);
++		clear_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN,
++			  &plat_priv->driver_state);
+ 	} else if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state) &&
+-	    test_bit(CNSS_DRIVER_PROBED, &plat_priv->driver_state)) {
++	    test_bit(CNSS_DRIVER_PROBED, &plat_priv->driver_state) &&
++	    !test_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN,
++		      &plat_priv->driver_state)) {
+ 		complete(&plat_priv->rddm_complete);
+ 		pci_priv->driver_ops->shutdown(pci_priv->pci_dev);
++		set_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN,
++			&plat_priv->driver_state);
+ 	} else if (test_bit(CNSS_DRIVER_IDLE_SHUTDOWN,
+ 			    &plat_priv->driver_state)) {
+ 		ret = pci_priv->driver_ops->idle_shutdown(pci_priv->pci_dev);
+@@ -4310,6 +4325,9 @@ static int cnss_qca6290_shutdown(struct cnss_pci_data *pci_priv)
+ 			CNSS_ASSERT(0);
+ 	}
+ 
++	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state))
++		cnss_del_rddm_timer(pci_priv);
++
+ 	if (!cnss_is_device_powered_on(plat_priv)) {
+ 		cnss_pr_dbg("Device is already powered off, ignore\n");
+ 		goto skip_power_off;
+@@ -4964,6 +4982,9 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
  	if (ret) {
  		cnss_pr_err("Failed to enable PCI device, err = %d\n",
  			    ret);
@@ -373,7 +478,7 @@ index 868b689..579fcb9 100644
  		goto out;
  	}
  
-@@ -4973,8 +4981,13 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
+@@ -4973,8 +4994,13 @@ int cnss_pci_resume_bus(struct cnss_pci_data *pci_priv)
  	pci_set_master(pci_dev);
  
  skip_enable_pci:
@@ -388,7 +493,7 @@ index 868b689..579fcb9 100644
  out:
  	return ret;
  }
-@@ -5083,7 +5096,7 @@ static int cnss_pci_resume(struct device *dev)
+@@ -5083,7 +5109,7 @@ static int cnss_pci_resume(struct device *dev)
  	int ret = 0;
  	struct pci_dev *pci_dev = to_pci_dev(dev);
  	struct cnss_pci_data *pci_priv = cnss_get_pci_priv(pci_dev);
@@ -397,7 +502,7 @@ index 868b689..579fcb9 100644
  
  	if (!pci_priv)
  		goto out;
-@@ -5114,10 +5127,11 @@ static int cnss_pci_resume(struct device *dev)
+@@ -5114,10 +5140,11 @@ static int cnss_pci_resume(struct device *dev)
  
  	ret = cnss_pci_resume_driver(pci_priv);
  

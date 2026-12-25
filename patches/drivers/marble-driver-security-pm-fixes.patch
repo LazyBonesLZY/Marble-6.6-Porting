@@ -911,8 +911,13 @@ index 86eefba3..c7812af5 100644
  	core_data->game.paused = true;
  	mutex_unlock(&core_data->game.lock);
  	cancel_delayed_work_sync(&core_data->gesture_work);
-@@ -2887,6 +2945,7 @@ out:
+@@ -2882,11 +2940,9 @@ out:
+ 	if (core_data->board_data.support_thp_fw) {
+ 		core_data->hw_ops->set_coor_mode(core_data);
  	}
+-	if (core_data->high_report_rate) {
+-		core_data->hw_ops->switch_report_rate(core_data, true);
+-	}
  	/* Also reached from a gesture module's EVT_CANCEL_RESUME reset. */
  	mutex_lock(&core_data->game.lock);
 +	core_data->game.sys_suspended = false;

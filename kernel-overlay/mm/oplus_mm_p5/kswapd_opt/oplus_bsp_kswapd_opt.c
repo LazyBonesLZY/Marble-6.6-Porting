@@ -38,6 +38,8 @@ module_param(kswapd_cpu_mode, uint, 0644);
 static DEFINE_MUTEX(mask_reclaim_lock);
 static DEFINE_STATIC_KEY_FALSE(costly_alloc_mask_reclaim);
 static bool g_mask_reclaim_enabled;
+static bool gfp_hook_registered;
+static bool kopt_exiting;
 static int g_mask_kswapd_reclaim_status;
 static atomic64_t slowpath_orders[NR_PAGE_ORDERS];
 static atomic64_t masked_reclaim_cnt = ATOMIC64_INIT(0);
@@ -129,11 +131,32 @@ static ssize_t mask_reclaim_write(struct file *file, const char __user *buf,
 	if (val != 0 && val != 1)
 		return -EINVAL;
 	mutex_lock(&mask_reclaim_lock);
-	WRITE_ONCE(g_mask_reclaim_enabled, !!val);
-	if (val)
+	if (kopt_exiting) {
+		mutex_unlock(&mask_reclaim_lock);
+		return -ENODEV;
+	}
+	if (val) {
+		if (!gfp_hook_registered) {
+			ret = register_trace_android_vh_customize_alloc_gfp(
+				vh_customize_alloc_gfp, NULL);
+			if (ret) {
+				mutex_unlock(&mask_reclaim_lock);
+				return ret;
+			}
+			gfp_hook_registered = true;
+		}
+		WRITE_ONCE(g_mask_reclaim_enabled, true);
 		static_branch_enable(&costly_alloc_mask_reclaim);
-	else
+	} else {
+		WRITE_ONCE(g_mask_reclaim_enabled, false);
 		static_branch_disable(&costly_alloc_mask_reclaim);
+		if (gfp_hook_registered) {
+			gfp_hook_registered = false;
+			unregister_trace_android_vh_customize_alloc_gfp(
+				vh_customize_alloc_gfp, NULL);
+			tracepoint_synchronize_unregister();
+		}
+	}
 	mutex_unlock(&mask_reclaim_lock);
 	return count;
 }
@@ -331,14 +354,10 @@ static int __init oplus_kswapd_opt_init(void)
 	if (!oplus_mem_proc_dir)
 		return -ENOENT;
 
-	ret = register_trace_android_vh_customize_alloc_gfp(
-		vh_customize_alloc_gfp, NULL);
-	if (ret)
-		return ret;
 	ret = register_trace_android_vh_alloc_pages_slowpath_end(
 		vh_alloc_pages_slowpath_end, NULL);
 	if (ret)
-		goto err_h1;
+		return ret;
 
 	mask_reclaim_entry = proc_create("costly_alloc_mask_reclaim", 0660,
 					 oplus_mem_proc_dir, &mask_reclaim_ops);
@@ -367,9 +386,16 @@ err_proc:
 	proc_remove(mask_reclaim_entry);
 	unregister_trace_android_vh_alloc_pages_slowpath_end(
 		vh_alloc_pages_slowpath_end, NULL);
-err_h1:
-	unregister_trace_android_vh_customize_alloc_gfp(
-		vh_customize_alloc_gfp, NULL);
+	mutex_lock(&mask_reclaim_lock);
+	kopt_exiting = true;
+	WRITE_ONCE(g_mask_reclaim_enabled, false);
+	static_branch_disable(&costly_alloc_mask_reclaim);
+	if (gfp_hook_registered) {
+		gfp_hook_registered = false;
+		unregister_trace_android_vh_customize_alloc_gfp(
+			vh_customize_alloc_gfp, NULL);
+	}
+	mutex_unlock(&mask_reclaim_lock);
 	tracepoint_synchronize_unregister();
 	return ret;
 }
@@ -383,8 +409,16 @@ static void __exit oplus_kswapd_opt_exit(void)
 	proc_remove(mask_reclaim_entry);
 	unregister_trace_android_vh_alloc_pages_slowpath_end(
 		vh_alloc_pages_slowpath_end, NULL);
-	unregister_trace_android_vh_customize_alloc_gfp(
-		vh_customize_alloc_gfp, NULL);
+	mutex_lock(&mask_reclaim_lock);
+	kopt_exiting = true;
+	WRITE_ONCE(g_mask_reclaim_enabled, false);
+	static_branch_disable(&costly_alloc_mask_reclaim);
+	if (gfp_hook_registered) {
+		gfp_hook_registered = false;
+		unregister_trace_android_vh_customize_alloc_gfp(
+			vh_customize_alloc_gfp, NULL);
+	}
+	mutex_unlock(&mask_reclaim_lock);
 	tracepoint_synchronize_unregister();
 }
 

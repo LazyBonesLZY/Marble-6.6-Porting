@@ -256,6 +256,11 @@ static void destroy_hash_stats(struct dpi_hash_stats *hs)
 	hs->count = 0;
 }
 
+static inline bool dpi_ts_expired(u64 now, u64 ts, u64 expire_ns)
+{
+	return now > ts && (now - ts) > expire_ns;
+}
+
 static void update_speed_dir(struct stats_dir *d, u32 len, u64 now)
 {
 	u64 intvl_ns = (u64)max_t(u32, READ_ONCE(s_speed_intvl_ms), 100U) *
@@ -264,12 +269,15 @@ static void update_speed_dir(struct stats_dir *d, u32 len, u64 now)
 
 	d->bytes += len;
 	d->packets++;
-	d->byte_uptime = now;
+	if (now > d->byte_uptime)
+		d->byte_uptime = now;
 	if (!d->speed_uptime) {
 		d->speed_uptime = now;
 		d->last_bytes = d->bytes;
 		return;
 	}
+	if (now <= d->speed_uptime)
+		return;
 	dt = now - d->speed_uptime;
 	if (dt >= intvl_ns) {
 		d->speed = div64_u64((d->bytes - d->last_bytes) * 8ULL *
@@ -582,9 +590,9 @@ static void dpi_handle_match(struct sk_buff *skb, int dir)
 	sk = skb_to_full_sk(skb);
 	if (!sk || !sk_fullsock(sk))
 		return;
-	now = ktime_get_raw_ns();
 
 	spin_lock_bh(&s_dpi_lock);
+	now = ktime_get_raw_ns();
 	sn = find_socket_node(&tuple);
 	if (sn) {
 		if (sn->data.state == DPI_MATCH_STATE_COMPLETE) {
@@ -667,13 +675,15 @@ static void dpi_clear_expired(bool clear_all)
 {
 	struct dpi_socket_node *pos;
 	struct hlist_node *next;
-	u64 now = ktime_get_raw_ns();
+	u64 now;
 	u64 timeout_ns = (u64)READ_ONCE(s_dpi_timeout_ms) * NS_PER_MS;
 	int bkt;
 
 	spin_lock_bh(&s_dpi_lock);
+	now = ktime_get_raw_ns();
 	hash_for_each_safe(s_socket_map, bkt, next, pos, list_node) {
-		if (clear_all || (now - pos->data.update_time) > timeout_ns) {
+		if (clear_all ||
+		    dpi_ts_expired(now, pos->data.update_time, timeout_ns)) {
 			s_socket_count--;
 			hash_del(&pos->list_node);
 			hlist_del_init(&pos->tree_node);
@@ -861,8 +871,8 @@ static bool u32_in_arr(const u32 *arr, u32 n, u32 val)
 static bool stats_valid(u64 now, u64 expire_ns, const struct dpi_if_stats *st,
 			u64 min_speed)
 {
-	if ((now - st->rx.speed_uptime) > expire_ns &&
-	    (now - st->tx.speed_uptime) > expire_ns)
+	if (dpi_ts_expired(now, st->rx.speed_uptime, expire_ns) &&
+	    dpi_ts_expired(now, st->tx.speed_uptime, expire_ns))
 		return false;
 	if (min_speed && st->rx.speed < min_speed && st->tx.speed < min_speed)
 		return false;
@@ -878,9 +888,9 @@ static void fill_speed_item(struct dpi_speed_item *it,
 	it->uid = rn->uid;
 	it->ifidx = (u32)st->if_idx;
 	it->dpi_id = rn->dpi_id;
-	it->rx_speed = ((now - st->rx.speed_uptime) <= expire_ns) ?
+	it->rx_speed = !dpi_ts_expired(now, st->rx.speed_uptime, expire_ns) ?
 		       div64_u64(st->rx.speed, 1000) : 0;
-	it->tx_speed = ((now - st->tx.speed_uptime) <= expire_ns) ?
+	it->tx_speed = !dpi_ts_expired(now, st->tx.speed_uptime, expire_ns) ?
 		       div64_u64(st->tx.speed, 1000) : 0;
 }
 
@@ -940,7 +950,7 @@ static int req_get_speed_common(const struct dpi_request_msg *req, bool all_uid,
 {
 	struct dpi_speed_item *items;
 	struct dpi_result_node *app, *func, *stream, *uidn;
-	u64 now = ktime_get_raw_ns();
+	u64 now;
 	u64 expire_ns = (u64)READ_ONCE(s_speed_expire_ms) * NS_PER_MS;
 	u32 count = 0;
 	int ret;
@@ -950,6 +960,7 @@ static int req_get_speed_common(const struct dpi_request_msg *req, bool all_uid,
 		return COMM_NETLINK_ERR_MEMORY;
 
 	spin_lock_bh(&s_dpi_lock);
+	now = ktime_get_raw_ns();
 	if (all_uid) {
 		hlist_for_each_entry(uidn, &s_uid_result_head, node)
 			collect_result_items(uidn, &req->get_speed, now,

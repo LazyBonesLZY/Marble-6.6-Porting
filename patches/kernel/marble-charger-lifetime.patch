@@ -286,12 +286,27 @@ index 94591a0..69d3bb0 100644
  static struct panel_event_notifier_entry
  		panel_event_notifier_entries[PANEL_EVENT_NOTIFIER_CLIENT_MAX];
  
-@@ -109,6 +111,13 @@ void panel_event_notifier_unregister(void *cookie)
+@@ -97,18 +98,27 @@ void panel_event_notifier_unregister(void *cookie)
+ {
+ 	struct panel_event_notifier_entry *entry = cookie;
+ 
+-	if (!cookie)
++	if (IS_ERR_OR_NULL(cookie))
+ 		return;
+ 
+ 	mutex_lock(&panel_event_notifier_entries_lock);
+ 	entry->panel = NULL;
+ 	entry->handler = NULL;
+ 	entry->pvt_data = NULL;
+ 	entry->tag = PANEL_EVENT_NOTIFICATION_NONE;
+ 	mutex_unlock(&panel_event_notifier_entries_lock);
  }
  EXPORT_SYMBOL(panel_event_notifier_unregister);
  
 +void panel_event_notifier_unregister_sync(void *cookie)
 +{
++	if (IS_ERR_OR_NULL(cookie))
++		return;
 +	panel_event_notifier_unregister(cookie);
 +	synchronize_srcu(&panel_event_srcu);
 +}
