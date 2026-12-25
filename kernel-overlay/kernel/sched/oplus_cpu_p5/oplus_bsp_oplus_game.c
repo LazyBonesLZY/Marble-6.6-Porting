@@ -76,6 +76,8 @@ static void og_release_qos_locked(void)
 			cpufreq_cpu_put(s->pol);
 			s->pol = NULL;
 		}
+		s->min_khz = 0;
+		s->max_khz = 0;
 	}
 }
 

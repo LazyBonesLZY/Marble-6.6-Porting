@@ -127,6 +127,7 @@ static void nl_tp_disable(void)
 	tracepoint_synchronize_unregister();
 	irq_work_sync(&nl_dump_irq_work);
 	cancel_work_sync(&nl_dump_work);
+	atomic_set(&nl_dump_pending, 0);
 	nl_tp_registered = false;
 }
 

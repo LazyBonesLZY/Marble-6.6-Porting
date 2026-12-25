@@ -1150,19 +1150,31 @@ static void fb_publish(void)
 						group_cpus[bit] |= BIT(cpu);
 				}
 			}
-			if (v.until != t->applied.until || v.rescue != t->applied.rescue) {
-				t->applied = v;
-				if (p) {
-					mutex_unlock(&fb_lock);
-					if (!v.until || v.until <= ktime_get_ns())
-						marble_sa_frame_hint(p, 0, false);
-					else if (marble_sa_normal(p))
-						marble_sa_frame_hint(p, v.until, v.rescue);
-					else
-						marble_sa_frame_hint(p, 0, false);
-					put_task_struct(p);
-					mutex_lock(&fb_lock);
-					p = NULL;
+			{
+				struct fb_vote eff = {};
+
+				if (p && v.until && v.until > now && marble_sa_normal(p))
+					eff = v;
+				if (eff.until != t->applied.until || eff.rescue != t->applied.rescue) {
+					bool cleared = false;
+
+					t->applied = eff;
+					if (p) {
+						mutex_unlock(&fb_lock);
+						if (!eff.until || eff.until <= ktime_get_ns() ||
+						    !marble_sa_normal(p)) {
+							marble_sa_frame_hint(p, 0, false);
+							cleared = true;
+						} else {
+							marble_sa_frame_hint(p, eff.until, eff.rescue);
+						}
+						put_task_struct(p);
+						mutex_lock(&fb_lock);
+						p = NULL;
+						if (cleared && t->applied.until == eff.until &&
+						    t->applied.rescue == eff.rescue)
+							t->applied = (struct fb_vote){};
+					}
 				}
 			}
 			if (p)

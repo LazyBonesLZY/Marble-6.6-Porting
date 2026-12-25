@@ -550,9 +550,11 @@ index cca867c..a17d7b8 100644
  
  	if (mvp_prio == WALT_NOT_MVP)
  		return;
-@@ -1638,7 +1702,9 @@ void marble_walt_sa_refresh(struct task_struct *p)
+@@ -1638,7 +1702,11 @@ void marble_walt_sa_refresh(struct task_struct *p)
  	    !marble_sa_normal(p) || !wts->mvp_list.next)
  		goto out;
++	if (!READ_ONCE(marble_p1_ext(p)->ddl_ms))
++		marble_p1_ddl_dequeue(rq, p);
  	prio = walt_get_mvp_task_prio(p);
 -	if (prio == wts->mvp_prio || (prio != WALT_LL_MVP && wts->mvp_prio != WALT_LL_MVP))
 +	if (prio == wts->mvp_prio ||
@@ -561,7 +563,7 @@ index cca867c..a17d7b8 100644
  		goto out;
  	if (!list_empty(&wts->mvp_list))
  		walt_cfs_deactivate_mvp_task(rq, p);
-@@ -1652,12 +1718,32 @@ out:
+@@ -1652,12 +1720,38 @@ out:
  	task_rq_unlock(rq, p, &rf);
  }
  EXPORT_SYMBOL_GPL(marble_walt_sa_refresh);
@@ -573,11 +575,17 @@ index cca867c..a17d7b8 100644
 +
 +	if (!walt_fair_task(p) || !wts->mvp_list.next)
 +		return;
-+	if (!list_empty(&wts->mvp_list))
-+		walt_cfs_deactivate_mvp_task(rq, p);
-+	if (!walt_cfs_mvp_admit(wts, WALT_DDL_MVP, p->se.sum_exec_runtime))
++	if (!walt_cfs_mvp_admit(wts, WALT_DDL_MVP, p->se.sum_exec_runtime)) {
++		if (!list_empty(&wts->mvp_list))
++			marble_p1_ddl_dequeue(rq, p);
 +		return;
++	}
++	if (!list_empty(&wts->mvp_list)) {
++		marble_p1_ux_tl_dequeue(rq, p);
++		walt_cfs_deactivate_mvp_task(rq, p);
++	}
 +	wts->mvp_prio = WALT_DDL_MVP;
++	marble_p1_ux_tl_enqueue(rq, p, WALT_DDL_MVP);
 +	walt_cfs_insert_mvp_task(wrq, wts, true);
 +	if (!wrq->skip_mvp && rq->cfs.h_nr_running > 1)
 +		resched_curr(rq);
@@ -594,7 +602,7 @@ index cca867c..a17d7b8 100644
  	if (!list_empty(&wts->mvp_list) && wts->mvp_list.next)
  		walt_cfs_deactivate_mvp_task(rq, p);
  }
-@@ -1672,6 +1758,9 @@ void walt_cfs_tick(struct rq *rq)
+@@ -1672,6 +1766,9 @@ void walt_cfs_tick(struct rq *rq)
  		return;
  
  	raw_spin_lock(&rq->__lock);
@@ -604,7 +612,7 @@ index cca867c..a17d7b8 100644
  	running_mvp = !list_empty(&wts->mvp_list) && wts->mvp_list.next;
  	changed = walt_cfs_update_mvp_throttle(rq, running_mvp);
  	if (running_mvp)
-@@ -1706,6 +1795,9 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
+@@ -1706,6 +1803,9 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
  	if (unlikely(walt_disabled))
  		return;
  

@@ -127,6 +127,8 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/marble-aw882xx-cali-once.patch"
     git -C modules apply "$repo/patches/drivers/marble-goodix-spi-pm-resume-wait.patch"
     git -C modules apply "$repo/patches/drivers/marble-wlan-cnss2-recovery-fixes.patch"
+    git -C modules apply "$repo/patches/drivers/marble-optfix26-disp-touch-hw.patch"
+    git -C modules apply "$repo/patches/drivers/marble-optfix26-wlan-ipa-rmnet.patch"
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"
@@ -254,6 +256,8 @@ git -C src apply "$repo/patches/kernel/marble-p6-safe-ux-io-freeze.patch"
 git -C src apply "$repo/patches/kernel/marble-p7-oplus-upstream-opt.patch"
 git -C src apply "$repo/patches/kernel/marble-ufs-no-req-polled-poison.patch"
 git -C src apply "$repo/patches/kernel/marble-hv-haptics-kvcalloc.patch"
+git -C src apply "$repo/patches/kernel/marble-overlayfs-zram-fixes.patch"
+git -C src apply "$repo/patches/kernel/marble-optfix26-intree-hw.patch"
 cp "$repo/config/kernels/abi_symbollist.raw" src/
 cat "$repo/config/kernels/marble-devinfo-providers.symbols" >> src/abi_symbollist.raw
 mkdir out

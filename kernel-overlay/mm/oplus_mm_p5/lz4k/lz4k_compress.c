@@ -19,7 +19,7 @@ inline static const BYTE *hashed(
 
 inline static U32 size_bytes_count(U32 u)
 {
-	return ((u + BYTE_MAX) >> BYTE_BITS) + 1; /* (u + BYTE_MAX - 1) / BYTE_MAX; */
+	return (u / BYTE_MAX) + 1;
 }
 
 /* minimum compressd size for non-compressible data */

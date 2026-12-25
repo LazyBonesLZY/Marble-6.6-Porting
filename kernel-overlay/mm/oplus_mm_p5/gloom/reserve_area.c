@@ -130,7 +130,7 @@ void exit_mm_handler(void *data, struct mm_struct *mm)
 
 static inline bool check_parent_is_zygote(struct task_struct *tsk)
 {
-	struct task_struct *t;
+	struct task_struct *t, *gp;
 	bool ret = false;
 
 	rcu_read_lock();
@@ -138,8 +138,9 @@ static inline bool check_parent_is_zygote(struct task_struct *tsk)
 	if (t) {
 		const struct cred *tcred = __task_cred(t);
 
+		gp = rcu_dereference(t->parent);
 		if (!strcmp(t->comm, "main") && (tcred->uid.val == 0) &&
-				(t->parent != NULL) && !strcmp(t->parent->comm, "init"))
+				gp && !strcmp(gp->comm, "init"))
 			ret = true;
 	}
 	rcu_read_unlock();
@@ -206,7 +207,7 @@ void trigger_svm_oom_event(struct va_metadata *data, struct mm_struct *mm,
 	int change_stack = 0;
 	struct rlimit *rlim;
 	unsigned long long current_time_ns;
-	char *svm_oom_msg = NULL;
+	char svm_oom_msg[128];
 	unsigned int uid = (unsigned int)(current_uid().val);
 
 	if (!((READ_ONCE(va_feature) & RESERVE_LOGGING) &&
@@ -216,19 +217,8 @@ void trigger_svm_oom_event(struct va_metadata *data, struct mm_struct *mm,
 				(uid >= THRIDPART_APP_UID_LOW_LIMIT)))
 		return;
 
-	svm_oom_msg = (char*)kmalloc(128, GFP_KERNEL);
-	if (!svm_oom_msg)
-		return;
-
-	if (is_locked) {
-		if (data->va_feature & RESERVE_AREA)
-			res = 1;
-	} else {
-		down_read(&mm->mmap_lock);
-		if (data->va_feature & RESERVE_AREA)
-			res = 1;
-		up_read(&mm->mmap_lock);
-	}
+	if (data->va_feature & RESERVE_AREA)
+		res = 1;
 
 	if ((READ_ONCE(svm_oom_pid) == current->pid) &&
 			time_after_eq((READ_ONCE(svm_oom_jiffies) + 15 * HZ), jiffies)) {
@@ -240,7 +230,7 @@ void trigger_svm_oom_event(struct va_metadata *data, struct mm_struct *mm,
 		change_stack = 1;
 
 	if (change_stack) {
-		len = scnprintf(svm_oom_msg, 128,
+		len = scnprintf(svm_oom_msg, sizeof(svm_oom_msg),
 				"{\"version\":1, \"size\":%ld, \"uid\":%u, \"type\":\"%s,%s,%s\"}",
 				(long)rlim->rlim_cur, uid,
 				(oom ? "oom" : "no_oom"),
@@ -250,7 +240,6 @@ void trigger_svm_oom_event(struct va_metadata *data, struct mm_struct *mm,
 #if IS_ENABLED(CONFIG_OPLUS_FEATURE_CPU_JANKINFO)
 		ohm_action_trig_with_msg(OHM_RLIMIT_MON, svm_oom_msg);
 #endif
-		kfree(svm_oom_msg);
 		return;
 	}
 
@@ -261,7 +250,7 @@ void trigger_svm_oom_event(struct va_metadata *data, struct mm_struct *mm,
 		over_time = 1;
 
 	if (oom || (!change_stack && !res && over_time)) {
-		len = scnprintf(svm_oom_msg, 128,
+		len = scnprintf(svm_oom_msg, sizeof(svm_oom_msg),
 				"{\"version\":1, \"size\":%lu, \"uid\":%u, \"type\":\"%s,%s,%s\"}",
 				0UL, uid,
 				(oom ? "oom" : "no_oom"),
@@ -272,7 +261,6 @@ void trigger_svm_oom_event(struct va_metadata *data, struct mm_struct *mm,
 		ohm_action_trig_with_msg(OHM_SVM_MON, svm_oom_msg);
 #endif
 	}
-	kfree(svm_oom_msg);
 }
 #else
 /* healthinfo optional on Marble 6.6 */

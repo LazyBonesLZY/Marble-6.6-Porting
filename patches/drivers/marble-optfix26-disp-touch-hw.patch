@@ -1,0 +1,1127 @@
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
+index fec1604..2cabdf8 100755
+--- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
+@@ -1568,11 +1568,6 @@ static int aw882xx_codec_probe(aw_snd_soc_codec_t *aw_codec)
+ 		return -EINVAL;
+ 	}
+ 
+-	INIT_DELAYED_WORK(&aw882xx->start_work, aw882xx_startup_work);
+-	INIT_DELAYED_WORK(&aw882xx->interrupt_work, aw882xx_interrupt_work);
+-	INIT_DELAYED_WORK(&aw882xx->dc_work, aw882xx_dc_prot_work);
+-	INIT_DELAYED_WORK(&aw882xx->fw_work, aw882xx_request_firmware);
+-
+ 	aw882xx->codec = aw_codec;
+ #ifndef CONFIG_TARGET_PRODUCT_ZIYI
+ 	aw882xx->spksw_level = 0;
+@@ -1599,9 +1594,15 @@ static void aw882xx_codec_remove(aw_snd_soc_codec_t *aw_codec)
+ 	struct aw882xx *aw882xx =
+ 		aw_componet_codec_ops.codec_get_drvdata(aw_codec);
+ 	aw_dev_info(aw882xx->dev, "enter");
++	cancel_delayed_work_sync(&aw882xx->fw_work);
++	cancel_delayed_work_sync(&aw882xx->start_work);
++	cancel_delayed_work_sync(&aw882xx->dc_work);
++	cancel_delayed_work_sync(&aw882xx->interrupt_work);
+ 	aw882xx_dev_deinit(aw882xx->aw_pa);
+-	destroy_workqueue(aw882xx->work_queue);
+-	aw882xx->work_queue = NULL;
++	if (aw882xx->work_queue) {
++		destroy_workqueue(aw882xx->work_queue);
++		aw882xx->work_queue = NULL;
++	}
+ }
+ #else
+ static int aw882xx_codec_remove(aw_snd_soc_codec_t *aw_codec)
+@@ -1610,9 +1611,15 @@ static int aw882xx_codec_remove(aw_snd_soc_codec_t *aw_codec)
+ 		aw_componet_codec_ops.codec_get_drvdata(aw_codec);
+ 
+ 	aw_dev_info(aw882xx->dev, "enter");
++	cancel_delayed_work_sync(&aw882xx->fw_work);
++	cancel_delayed_work_sync(&aw882xx->start_work);
++	cancel_delayed_work_sync(&aw882xx->dc_work);
++	cancel_delayed_work_sync(&aw882xx->interrupt_work);
+ 	aw882xx_dev_deinit(aw882xx->aw_pa);
+-	destroy_workqueue(aw882xx->work_queue);
+-	aw882xx->work_queue = NULL;
++	if (aw882xx->work_queue) {
++		destroy_workqueue(aw882xx->work_queue);
++		aw882xx->work_queue = NULL;
++	}
+ 	return 0;
+ }
+ #endif
+@@ -2112,6 +2119,13 @@ static int aw882xx_awrw_data_check(struct aw882xx *aw882xx, int *data)
+ 		return -EINVAL;
+ 	}
+ 
++	if (data[AWRW_HDR_REG_NUM] <= 0 ||
++	    data[AWRW_HDR_REG_NUM] > reg_num_max) {
++		aw_dev_err(aw882xx->dev, "reg_num[%d] invalid (max %d)",
++				data[AWRW_HDR_REG_NUM], reg_num_max);
++		return -EINVAL;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -2167,7 +2181,9 @@ static ssize_t aw882xx_awrw_store(struct device *dev,
+ 		return -EINVAL;
+ 	}
+ 
++	mutex_lock(&aw882xx->lock);
+ 	ret = aw882xx_awrw_parse_buf(aw882xx, buf, count);
++	mutex_unlock(&aw882xx->lock);
+ 	if (ret)
+ 		return -EINVAL;
+ 
+@@ -2183,16 +2199,24 @@ static ssize_t aw882xx_awrw_show(struct device *dev,
+ 	int data_len, len = 0;
+ 	char *reg_data = NULL;
+ 
++	mutex_lock(&aw882xx->lock);
+ 	if (packet->status != AWRW_I2C_ST_READ) {
+ 		aw_dev_err(aw882xx->dev, "please write read cmd first");
++		mutex_unlock(&aw882xx->lock);
+ 		return -EINVAL;
+ 	}
+ 
++	if (packet->reg_num == 0) {
++		aw_dev_err(aw882xx->dev, "invalid reg_num 0");
++		ret = -EINVAL;
++		goto exit;
++	}
++
+ 	data_len = AWRW_DATA_BYTES * packet->reg_num;
+ 	reg_data = (char *)kmalloc(data_len, GFP_KERNEL);
+ 	if (reg_data == NULL) {
+ 		aw_dev_err(aw882xx->dev, "memory alloc failed");
+-		ret = -EINVAL;
++		ret = -ENOMEM;
+ 		goto exit;
+ 	}
+ 
+@@ -2206,18 +2230,19 @@ static ssize_t aw882xx_awrw_show(struct device *dev,
+ 			packet->reg_addr, packet->reg_num);
+ 
+ 	for (i = 0; i < data_len; i++) {
+-		len += snprintf(buf + len, PAGE_SIZE - len,
+-			"0x%02x,", reg_data[i]);
+-		aw_dev_dbg(aw882xx->dev, "0x%02x", reg_data[i]);
++		if (len >= PAGE_SIZE - 1)
++			break;
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++			"0x%02x,", (unsigned char)reg_data[i]);
++		aw_dev_dbg(aw882xx->dev, "0x%02x", (unsigned char)reg_data[i]);
+ 	}
+ 
+ 	ret = len;
+ 
+ exit:
+-	if (reg_data)
+-		kfree(reg_data);
+-
++	kfree(reg_data);
+ 	packet->status = AWRW_I2C_ST_NONE;
++	mutex_unlock(&aw882xx->lock);
+ 	return ret;
+ }
+ 
+@@ -2617,6 +2642,11 @@ static int aw882xx_i2c_probe(struct i2c_client *i2c)
+ 	aw882xx->dsm_state = -1;
+ 	aw882xx->widget_pos = -1;
+ 
++	INIT_DELAYED_WORK(&aw882xx->start_work, aw882xx_startup_work);
++	INIT_DELAYED_WORK(&aw882xx->interrupt_work, aw882xx_interrupt_work);
++	INIT_DELAYED_WORK(&aw882xx->dc_work, aw882xx_dc_prot_work);
++	INIT_DELAYED_WORK(&aw882xx->fw_work, aw882xx_request_firmware);
++
+ 	/*aw882xx irq*/
+ 	aw882xx_interrupt_init(aw882xx);
+ 
+@@ -2698,12 +2728,12 @@ static void aw882xx_i2c_remove(struct i2c_client *i2c)
+ 	/*rm attr node*/
+ 	sysfs_remove_group(&i2c->dev.kobj, &aw882xx_attribute_group);
+ 
+-	/*free device resource */
+-	aw882xx_device_remove(aw882xx->aw_pa);
+-
+ 	/*unregister codec*/
+ 	aw882xx->codec_ops->unregister_codec(&i2c->dev);
+ 
++	/*free device resource */
++	aw882xx_device_remove(aw882xx->aw_pa);
++
+ 	/*remove device to total list*/
+ 	mutex_lock(&g_aw882xx_lock);
+ 	g_aw882xx_dev_cnt--;
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_calib.c b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_calib.c
+index f414089..6a1e0a5 100644
+--- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_calib.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_calib.c
+@@ -1575,12 +1575,16 @@ static int aw_cali_misc_release(struct inode *inode, struct file *file)
+ 	return 0;
+ }
+ 
++#define AW_CALI_DSP_MSG_MAX_LEN		(64 * 1024)
++#define AW_CALI_MISC_WRITE_MAX_SIZE	(1024)
++
+ static int aw_cali_misc_params_ptr(struct aw_device *aw_dev, struct ptr_params_data *p_params)
+ {
+ 	int ret = 0;
+ 	char *p_data = NULL;
+ 
+-	if (p_params->data == NULL || (!p_params->len)) {
++	if (p_params->data == NULL || p_params->len <= 0 ||
++	    p_params->len > AW_CALI_DSP_MSG_MAX_LEN) {
+ 		aw_dev_err(aw_dev->dev, "p_params error");
+ 		ret = -EFAULT;
+ 		return ret;
+@@ -1748,6 +1752,11 @@ static int aw_cali_misc_read_dsp(struct aw_device *aw_dev, aw_ioctl_msg_t *msg)
+ 	int data_len = msg->data_len;
+ 	char *data_ptr = NULL;
+ 
++	if (data_len <= 0 || data_len > AW_CALI_DSP_MSG_MAX_LEN) {
++		aw_dev_err(aw_dev->dev, "invalid data_len %d", data_len);
++		return -EINVAL;
++	}
++
+ 	data_ptr = kzalloc(data_len, GFP_KERNEL);
+ 	if (!data_ptr) {
+ 		aw_dev_err(aw_dev->dev, "malloc failed !");
+@@ -1776,6 +1785,11 @@ static int aw_cali_misc_write_dsp(struct aw_device *aw_dev, aw_ioctl_msg_t *msg)
+ 	int data_len = msg->data_len;
+ 	char *data_ptr = NULL;
+ 
++	if (data_len <= 0 || data_len > AW_CALI_DSP_MSG_MAX_LEN) {
++		aw_dev_err(aw_dev->dev, "invalid data_len %d", data_len);
++		return -EINVAL;
++	}
++
+ 	data_ptr = kzalloc(data_len, GFP_KERNEL);
+ 	if (!data_ptr) {
+ 		aw_dev_err(aw_dev->dev, "malloc failed !\n");
+@@ -1799,7 +1813,7 @@ exit:
+ 
+ 
+ static int aw_cali_misc_ops(struct aw_device *aw_dev,
+-			unsigned int cmd, unsigned long arg);
++			unsigned int cmd, unsigned long arg, bool allow_msg);
+ static int aw_cali_misc_ops_msg(struct aw_device *aw_dev, unsigned long arg)
+ {
+ 	aw_ioctl_msg_t ioctl_msg;
+@@ -1817,7 +1831,12 @@ static int aw_cali_misc_ops_msg(struct aw_device *aw_dev, unsigned long arg)
+ 	} else if (ioctl_msg.type == AW_IOCTL_MSG_WR_DSP) {
+ 		return aw_cali_misc_write_dsp(aw_dev, &ioctl_msg);
+ 	} else if (ioctl_msg.type == AW_IOCTL_MSG_IOCTL) {
+-		return aw_cali_misc_ops(aw_dev, ioctl_msg.opcode_id, (unsigned long)ioctl_msg.data_buf);
++		if (ioctl_msg.opcode_id == AW_IOCTL_MSG) {
++			aw_dev_err(aw_dev->dev, "nested AW_IOCTL_MSG rejected");
++			return -EINVAL;
++		}
++		return aw_cali_misc_ops(aw_dev, ioctl_msg.opcode_id,
++					(unsigned long)ioctl_msg.data_buf, false);
+ 	} else {
+ 		aw_dev_err(aw_dev->dev, "unsupported msg type %d", ioctl_msg.type);
+ 		return -EINVAL;
+@@ -1825,7 +1844,7 @@ static int aw_cali_misc_ops_msg(struct aw_device *aw_dev, unsigned long arg)
+ }
+ 
+ static int aw_cali_misc_ops(struct aw_device *aw_dev,
+-			unsigned int cmd, unsigned long arg)
++			unsigned int cmd, unsigned long arg, bool allow_msg)
+ {
+ 	int ret = 0;
+ 
+@@ -1851,6 +1870,11 @@ static int aw_cali_misc_ops(struct aw_device *aw_dev,
+ 		ret = aw_cali_misc_ops_read(aw_dev, cmd, arg);
+ 		break;
+ 	case AW_IOCTL_MSG: {
++		if (!allow_msg) {
++			aw_dev_err(aw_dev->dev, "nested AW_IOCTL_MSG rejected");
++			ret = -EINVAL;
++			break;
++		}
+ 		ret = aw_cali_misc_ops_msg(aw_dev, arg);
+ 	} break;
+ 	default:
+@@ -1873,7 +1897,7 @@ static long aw_cali_misc_unlocked_ioctl(struct file *file,
+ 		return -EINVAL;
+ 	}
+ 	aw_dev = (struct aw_device *)file->private_data;
+-	ret = aw_cali_misc_ops(aw_dev, cmd, arg);
++	ret = aw_cali_misc_ops(aw_dev, cmd, arg, true);
+ 	if (ret)
+ 		return -EINVAL;
+ 
+@@ -1892,7 +1916,7 @@ static long aw_cali_misc_compat_ioctl(struct file *file,
+ 		return -EINVAL;
+ 	}
+ 	aw_dev = (struct aw_device *)file->private_data;
+-	ret = aw_cali_misc_ops(aw_dev, cmd, arg);
++	ret = aw_cali_misc_ops(aw_dev, cmd, arg, true);
+ 	if (ret)
+ 		return -EINVAL;
+ 
+@@ -1926,10 +1950,10 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 			return ret;
+ 		} else {
+ 			for (i = 0; i < ret; i++)
+-				len += snprintf(local_buf+len, sizeof(local_buf)-len,
++				len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+ 							"%s:%d mOhms ", ch_name[i], temp_data[i]);
+ 
+-			len += snprintf(local_buf+len, sizeof(local_buf)-len, "\n");
++			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
+ 		}
+ 	} break;
+ 	case CALI_STR_SHOW_CALI_F0: {
+@@ -1939,10 +1963,10 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 			return ret;
+ 		} else {
+ 			for (i = 0; i < ret; i++)
+-				len += snprintf(local_buf+len, sizeof(local_buf)-len,
++				len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+ 							"%s:%d ", ch_name[i], temp_data[i]);
+ 
+-			len += snprintf(local_buf+len, sizeof(local_buf)-len, "\n");
++			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
+ 		}
+ 	} break;
+ 	case CALI_STR_SHOW_R0: {
+@@ -1952,9 +1976,9 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 			return ret;
+ 		} else {
+ 			for (i = 0; i < ret; i++)
+-				len += snprintf(local_buf+len, sizeof(local_buf)-len,
++				len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+ 							"%s:%d mOhms ", ch_name[i], temp_data[i]);
+-			len += snprintf(local_buf+len, sizeof(local_buf)-len, "\n");
++			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
+ 		}
+ 	} break;
+ 	case CALI_STR_SHOW_TE: {
+@@ -1964,9 +1988,9 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 			return ret;
+ 		} else {
+ 			for (i = 0; i < ret; i++)
+-				len += snprintf(local_buf+len, sizeof(local_buf)-len,
++				len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+ 							"%s:%d ", ch_name[i], temp_data[i]);
+-			len += snprintf(local_buf+len, sizeof(local_buf)-len, "\n");
++			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
+ 		}
+ 	} break;
+ 	case CALI_STR_SHOW_ST: {
+@@ -1976,11 +2000,11 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 			return ret;
+ 		} else {
+ 			for (i = 0; i < ret; i++) {
+-				len += snprintf(local_buf+len, sizeof(local_buf)-len,
++				len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+ 							"%s:R0 %d mOhms Te %d ",
+ 						ch_name[i], temp_data[i << 1], temp_data[(i << 1) + 1]);
+ 			}
+-			len += snprintf(local_buf+len, sizeof(local_buf)-len, "\n");
++			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
+ 		}
+ 	} break;
+ 	case CALI_STR_SHOW_F0: {
+@@ -1990,10 +2014,10 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 			return ret;
+ 		} else {
+ 			for (i = 0; i < ret; i++)
+-				len += snprintf(local_buf+len, sizeof(local_buf)-len,
++				len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+ 							"%s:%d ", ch_name[i], temp_data[i]);
+ 
+-			len += snprintf(local_buf+len, sizeof(local_buf) - len, "\n");
++			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
+ 		}
+ 	} break;
+ 	case CALI_STR_VER: {
+@@ -2003,7 +2027,9 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 				aw_dev_err(aw_dev->dev, "get version failed");
+ 				return -EINVAL;
+ 			}
+-			len += snprintf(local_buf+len, sizeof(local_buf) - len, "\n");
++			if (len >= sizeof(local_buf))
++				len = sizeof(local_buf) - 1;
++			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
+ 		} else {
+ 			aw_dev_err(aw_dev->dev, "get version is NULL");
+ 			return -EINVAL;
+@@ -2012,7 +2038,7 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 	case CALI_STR_DEV_NUM: {
+ 		if (aw_dev->ops.aw_get_dev_num) {
+ 			dev_num = aw_dev->ops.aw_get_dev_num();
+-			len += snprintf(local_buf + len, sizeof(local_buf) - len, "dev_num:%d\n", dev_num);
++			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "dev_num:%d\n", dev_num);
+ 		} else {
+ 			aw_dev_err(aw_dev->dev, "get dev num is NULL");
+ 			return -EINVAL;
+@@ -2027,10 +2053,10 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 			return ret;
+ 		} else {
+ 			for (i = 0; i < ret; i++)
+-				len += snprintf(local_buf + len, sizeof(local_buf)-len,
++				len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+ 						"%s:f0:%d q:%d", ch_name[i], temp_data[i], temp_data1[i]);
+ 
+-			len += snprintf(local_buf+len, sizeof(local_buf) - len, "\n");
++			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
+ 		}
+ 	} break;
+ 	case CALI_STR_SHOW_RE_RANGE: {
+@@ -2040,12 +2066,12 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 			return -EINVAL;
+ 		} else {
+ 			for (i = 0; i < ret; i++)
+-				len += snprintf(local_buf + len, sizeof(local_buf) - len,
++				len += scnprintf(local_buf + len, sizeof(local_buf) - len,
+ 					"%s:re_min:%d re_max:%d ",
+ 					ch_name[i], re_value[RE_MIN_FLAG + i * RE_RANGE_NUM],
+ 					re_value[RE_MAX_FLAG + i * RE_RANGE_NUM]);
+ 
+-		len += snprintf(local_buf + len, sizeof(local_buf) - len, "\n");
++			len += scnprintf(local_buf + len, sizeof(local_buf) - len, "\n");
+ 		}
+ 	} break;
+ 	default: {
+@@ -2060,6 +2086,11 @@ static ssize_t aw_cali_misc_read(struct file *filp, char __user *buf, size_t siz
+ 	} break;
+ 	}
+ 
++	if (len < 0)
++		len = 0;
++	if ((size_t)len > size)
++		len = size;
++
+ 	if (copy_to_user((void __user *)buf, local_buf, len)) {
+ 		aw_dev_err(aw_dev->dev, "copy_to_user error");
+ 		g_msic_wr_flag = CALI_STR_NONE;
+@@ -2081,7 +2112,10 @@ static int aw_cali_misc_switch_dev(struct file *filp, struct aw_device *aw_dev,
+ 	struct aw_device *local_dev = NULL;
+ 
+ 	/* get sel dev str */
+-	sscanf(cmd_buf, "dev_sel:%s", dev_select);
++	if (sscanf(cmd_buf, "dev_sel:%49s", dev_select) != 1) {
++		aw_dev_err(aw_dev->dev, "invalid dev_sel cmd");
++		return -EINVAL;
++	}
+ 
+ 	for (i = 0; i < AW_DEV_CH_MAX; i++) {
+ 		if (strnstr(dev_select,	ch_name[i], strlen(ch_name[i])))
+@@ -2120,7 +2154,12 @@ static ssize_t aw_cali_misc_write(struct file *filp, const char __user *buf, siz
+ 	char *kernel_buf = NULL;
+ 	struct aw_device *aw_dev = (struct aw_device *)filp->private_data;
+ 
+-	aw_dev_info(aw_dev->dev, "enter, write size:%d", (int)size);
++	aw_dev_info(aw_dev->dev, "enter, write size:%zu", size);
++
++	if (!size || size > AW_CALI_MISC_WRITE_MAX_SIZE) {
++		aw_dev_err(aw_dev->dev, "invalid write size:%zu", size);
++		return -EINVAL;
++	}
+ 
+ 	kernel_buf = kzalloc(size + 1, GFP_KERNEL);
+ 	if (kernel_buf == NULL) {
+@@ -2157,8 +2196,15 @@ static ssize_t aw_cali_misc_write(struct file *filp, const char __user *buf, siz
+ 	} break;
+ 	case CALI_STR_SET_RE: {
+ 		/*skip store_re*/
++		size_t cmd_len = strlen(cali_str[CALI_STR_SET_RE]);
++
++		if (size <= cmd_len + 1 || kernel_buf[cmd_len] == '\0') {
++			aw_dev_err(aw_dev->dev, "invalid store_re cmd size %zu", size);
++			ret = -EINVAL;
++			break;
++		}
+ 		ret = aw_cali_svc_set_devs_re_str(aw_dev,
+-				kernel_buf + strlen(cali_str[CALI_STR_SET_RE]) + 1);
++				kernel_buf + cmd_len + 1);
+ 	} break;
+ 	case CALI_STR_DEV_SEL: {
+ 		ret = aw_cali_misc_switch_dev(filp, aw_dev, kernel_buf);
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_device.c b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_device.c
+index 1ac4ef2..9056730 100644
+--- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_device.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx_device.c
+@@ -1096,6 +1096,14 @@ int aw882xx_device_probe(struct aw_device *aw_dev)
+ 
+ int aw882xx_device_remove(struct aw_device *aw_dev)
+ {
++	if (aw_dev == NULL)
++		return 0;
++
++	mutex_lock(&g_dev_lock);
++	if (!list_empty(&aw_dev->list_node))
++		list_del_init(&aw_dev->list_node);
++	mutex_unlock(&g_dev_lock);
++
+ 	aw882xx_monitor_deinit(&aw_dev->monitor_desc);
+ 	aw882xx_cali_deinit(&aw_dev->cali_desc);
+ 	/*aw_afe_deinit();*/
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl.c b/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl.c
+index e88c0d2..60c6c19 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl.c
+@@ -483,6 +483,16 @@ static void dsi_ctrl_post_cmd_transfer_work(struct work_struct *work)
+ 	dsi_ctrl->post_tx_queued = false;
+ }
+ 
++void dsi_ctrl_cancel_post_cmd_tx(struct dsi_ctrl *dsi_ctrl)
++{
++	if (!dsi_ctrl)
++		return;
++
++	if (cancel_work_sync(&dsi_ctrl->post_cmd_tx_work))
++		dsi_ctrl_post_cmd_transfer(dsi_ctrl);
++	dsi_ctrl->post_tx_queued = false;
++}
++
+ static void dsi_ctrl_flush_cmd_dma_queue(struct dsi_ctrl *dsi_ctrl)
+ {
+ 	/*
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl.h b/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl.h
+index bbd4055..f775676 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl.h
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl.h
+@@ -643,6 +643,17 @@ int dsi_ctrl_cmd_transfer(struct dsi_ctrl *dsi_ctrl, struct dsi_cmd_desc *cmd);
+  */
+ void dsi_ctrl_transfer_unprepare(struct dsi_ctrl *dsi_ctrl, u32 flags);
+ 
++/**
++ * dsi_ctrl_cancel_post_cmd_tx() - Cancel pending post command transfer work
++ * @dsi_ctrl:                 DSI controller handle.
++ *
++ * Cancels any pending post command transfer work item. If the work item was
++ * pending and cancelled before execution, completes the post command transfer
++ * cleanup synchronously so command engine state, clocks, and runtime PM
++ * references do not leak.
++ */
++void dsi_ctrl_cancel_post_cmd_tx(struct dsi_ctrl *dsi_ctrl);
++
+ /**
+  * dsi_ctrl_cmd_tx_trigger() - Trigger a deferred command.
+  * @dsi_ctrl:              DSI controller handle.
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+index 16623da..222ad3f 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+@@ -3202,15 +3202,22 @@ static int dsi_display_vid_engine_disable(struct dsi_display *display)
+ 	 * Ensure any queued asynchronous DCS command waits (e.g. M16T 0x51
+ 	 * brightness updates or atomic pre_kickoff transfers) complete before
+ 	 * stopping video timing, preventing a 200 ms DMA timeout race on off.
++	 * Serialize with panel_lock (display_lock -> panel_lock) so concurrent
++	 * backlight/panel commands cannot queue new async work while draining,
++	 * and complete cleanup if cancel_work_sync() cancels pending work.
+ 	 */
++	if (display->panel)
++		mutex_lock(&display->panel->panel_lock);
+ 	display_for_each_ctrl(i, display) {
+ 		ctrl = &display->ctrl[i];
+ 		if (!ctrl->ctrl || !(ctrl->ctrl->post_tx_queued))
+ 			continue;
+-		flush_workqueue(display->post_cmd_tx_workq);
+-		cancel_work_sync(&ctrl->ctrl->post_cmd_tx_work);
+-		ctrl->ctrl->post_tx_queued = false;
++		if (display->post_cmd_tx_workq)
++			flush_workqueue(display->post_cmd_tx_workq);
++		dsi_ctrl_cancel_post_cmd_tx(ctrl->ctrl);
+ 	}
++	if (display->panel)
++		mutex_unlock(&display->panel->panel_lock);
+ 
+ 	m_ctrl = &display->ctrl[display->video_master_idx];
+ 
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+index 07d21a1..aba0f24 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+@@ -789,7 +789,8 @@ int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze)
+ 
+ 	if (doze && dsi_panel_mi_track_doze_dbv(panel) &&
+ 	    (mi->doze_continuous_bl || !mi->doze_request)) {
+-		bool need_bl_sync = mi->doze_hw_active || mi->hbm_active;
++		bool need_bl_sync = mi->doze_hw_active || mi->hbm_active ||
++				    !mi->bl_on;
+ 		u32 cap;
+ 
+ 		if (mi->doze_hw_active) {
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_kms.c b/qcom/opensource/display-drivers/msm/sde/sde_kms.c
+index ee8df70..998d138 100644
+--- a/qcom/opensource/display-drivers/msm/sde/sde_kms.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_kms.c
+@@ -4175,19 +4175,21 @@ static void sde_kms_quiesce_cwb(struct msm_kms *kms, bool removing)
+ 		struct sde_cwb_engine *eng = &to_sde_hw_wb(it.hw)->cwb;
+ 		unsigned long flags;
+ 
+-		if (removing) {
+-			if (READ_ONCE(eng->state.owner))
+-				DRM_WARN("waiting for CWB DMA before domain destruction\n");
+-			wait_event(eng->wait, !READ_ONCE(eng->state.owner));
+-			continue;
+-		}
++		if (removing && READ_ONCE(eng->state.owner))
++			DRM_WARN("waiting for CWB DMA before domain destruction\n");
+ 		if (!wait_event_timeout(eng->wait, !READ_ONCE(eng->state.owner) ||
+ 					READ_ONCE(eng->state.phase) == CWB_QUARANTINED,
+ 					msecs_to_jiffies(DEFAULT_KICKOFF_TIMEOUT_MS))) {
+ 			spin_lock_irqsave(&eng->lock, flags);
+-			if (eng->state.owner)
++			if (eng->state.owner) {
+ 				cwb_timeout(&eng->state, eng->state.owner->seq);
++				if (eng->wb2_stop_required &&
++				    eng->state.phase == CWB_QUARANTINED)
++					sde_hw_ctl_stop_wb2(eng->latch_ctl,
++							    eng->state.owner->seq);
++			}
+ 			spin_unlock_irqrestore(&eng->lock, flags);
++			wake_up_all(&eng->wait);
+ 		}
+ 	}
+ }
+diff --git a/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c b/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
+index 9f25495..6ea64a2 100644
+--- a/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
++++ b/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
+@@ -2691,13 +2691,27 @@ static long process_ack_local_obj(struct file *filp, unsigned int cmd,
+ 	int32_t local_obj = SMCINVOKE_USERSPACE_OBJ_NULL;
+ 	struct smcinvoke_file_data *filp_data = filp->private_data;
+ 
+-	if (_IOC_SIZE(cmd) != sizeof(int32_t))
+-		return -EINVAL;
++	if (cmd == SMCINVOKE_IOCTL_LEGACY_ACK_LOCAL_OBJ) {
++		if (_IOC_SIZE(cmd) != sizeof(int32_t))
++			return -EINVAL;
++		ret = copy_from_user(&local_obj, (void __user *)(uintptr_t)arg,
++				sizeof(int32_t));
++		if (ret)
++			return -EFAULT;
++	} else {
++		s64 local_obj64 = SMCINVOKE_USERSPACE_OBJ_NULL;
+ 
+-	ret = copy_from_user(&local_obj, (void __user *)(uintptr_t)arg,
+-			sizeof(int32_t));
+-	if (ret)
+-		return -EFAULT;
++		if (_IOC_SIZE(cmd) != sizeof(local_obj64))
++			return -EINVAL;
++		ret = copy_from_user(&local_obj64,
++				(void __user *)(uintptr_t)arg,
++				sizeof(local_obj64));
++		if (ret)
++			return -EFAULT;
++		if (local_obj64 < S32_MIN || local_obj64 > S32_MAX)
++			return -EINVAL;
++		local_obj = (int32_t)local_obj64;
++	}
+ 
+ 	mutex_lock(&g_smcinvoke_lock);
+ 	if (UHANDLE_IS_CB_OBJ(local_obj))
+diff --git a/qcom/opensource/synx-kernel-v1/msm/synx/synx.c b/qcom/opensource/synx-kernel-v1/msm/synx/synx.c
+index 3a68582..6d18de7 100644
+--- a/qcom/opensource/synx-kernel-v1/msm/synx/synx.c
++++ b/qcom/opensource/synx-kernel-v1/msm/synx/synx.c
+@@ -1961,6 +1961,7 @@ static int __init synx_init(void)
+ fail:
+ 	device_destroy(synx_dev->class, synx_dev->dev);
+ 	class_destroy(synx_dev->class);
++	cdev_del(&synx_dev->cdev);
+ reg_fail:
+ 	unregister_chrdev_region(synx_dev->dev, 1);
+ alloc_fail:
+@@ -1977,6 +1978,10 @@ static void __exit synx_exit(void)
+ 	cdev_del(&synx_dev->cdev);
+ 	unregister_chrdev_region(synx_dev->dev, 1);
+ 	synx_remove_debugfs_dir(synx_dev);
++	if (synx_dev->work_queue) {
++		destroy_workqueue(synx_dev->work_queue);
++		synx_dev->work_queue = NULL;
++	}
+ 	/* release uncleared error nodes */
+ 	list_for_each_entry_safe(
+ 		err_node, err_node_tmp,
+@@ -1985,6 +1990,7 @@ static void __exit synx_exit(void)
+ 		list_del(&err_node->node);
+ 		kfree(err_node);
+ 	}
++	mutex_destroy(&synx_dev->vtbl_lock);
+ 	mutex_destroy(&synx_dev->dev_table_lock);
+ 	mutex_destroy(&synx_dev->error_lock);
+ 	kfree(synx_dev);
+diff --git a/qcom/opensource/synx-kernel-v1/msm/synx/synx_debugfs.c b/qcom/opensource/synx-kernel-v1/msm/synx/synx_debugfs.c
+index 7d9e6be..10fa076 100644
+--- a/qcom/opensource/synx-kernel-v1/msm/synx/synx_debugfs.c
++++ b/qcom/opensource/synx-kernel-v1/msm/synx/synx_debugfs.c
+@@ -92,8 +92,10 @@ static ssize_t synx_table_read(struct file *file,
+ 		for (i = 0; i < SYNX_MAX_OBJS; i++) {
+ 			synx_data = synx_util_acquire_handle(client, i);
+ 			row = synx_util_obtain_object(synx_data);
+-			if (!row || !row->fence)
++			if (!row || !row->fence) {
++				synx_util_release_handle(synx_data);
+ 				continue;
++			}
+ 
+ 			mutex_lock(&row->obj_lock);
+ 			if (columns & NAME_COLUMN)
+@@ -161,18 +163,21 @@ static ssize_t synx_table_write(struct file *file,
+ 		loff_t *ppos)
+ {
+ 	char *ptr;
+-	char *kbuffer = kzalloc(BUF_SIZE, GFP_KERNEL);
+-	int stat = -1;
++	char *cur;
++	char *kbuffer;
++	size_t copy_len;
+ 
++	kbuffer = kzalloc(BUF_SIZE, GFP_KERNEL);
+ 	if (!kbuffer)
+ 		return -ENOMEM;
+-	stat = copy_from_user(kbuffer, buf, 48);
+-	if (stat != 0) {
++	copy_len = min_t(size_t, count, BUF_SIZE - 1);
++	if (copy_from_user(kbuffer, buf, copy_len)) {
+ 		kfree(kbuffer);
+ 		return -EFAULT;
+ 	}
+-	while ((ptr = strsep(&kbuffer, delim)) != NULL) {
+-		ptr += '\0';
++	kbuffer[copy_len] = '\0';
++	cur = kbuffer;
++	while ((ptr = strsep(&cur, delim)) != NULL) {
+ 		if (strcmp(ptr, "bound\n") == 0)
+ 			columns = columns ^ BOUND_COLUMN;
+ 		else if (strcmp(ptr, "name\n") == 0)
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
+index 18204ef..056cc35 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
+@@ -429,7 +429,7 @@ static int brl_irq_enbale(struct goodix_ts_core *cd, bool enable)
+ 	}
+ 
+ 	if (!enable && atomic_cmpxchg(&cd->irq_enabled, 1, 0)) {
+-		disable_irq_nosync(cd->irq);
++		disable_irq(cd->irq);
+ 		ts_debug("Irq disabled");
+ 		return 0;
+ 	}
+@@ -698,7 +698,7 @@ static int brl_read_config(struct goodix_ts_core *cd, u8 *cfg, int size)
+ 	struct goodix_ts_hw_ops *hw_ops = cd->hw_ops;
+ 	struct goodix_config_head cfg_head;
+ 
+-	if (!cfg || sizeof(cfg_head) > size)
++	if (!cfg || size < (int)sizeof(cfg_head))
+ 		return -EINVAL;
+ 
+ 	cfg_cmd.len = CONFIG_CND_LEN;
+@@ -723,9 +723,10 @@ static int brl_read_config(struct goodix_ts_core *cd, u8 *cfg, int size)
+ 	}
+ 
+ 	cfg_head.cfg_len = le16_to_cpu(cfg_head.cfg_len);
+-	if (cfg_head.cfg_len > misc->fw_buffer_max_len ||
+-		cfg_head.cfg_len > size) {
+-		ts_err("cfg len exceed buffer size %d > %d", cfg_head.cfg_len,
++	if ((size_t)cfg_head.cfg_len + sizeof(cfg_head) > misc->fw_buffer_max_len ||
++	    (size_t)cfg_head.cfg_len + sizeof(cfg_head) > (size_t)size) {
++		ts_err("cfg len exceed buffer size %u + %zu > %d (max %u)",
++			cfg_head.cfg_len, sizeof(cfg_head), size,
+ 			misc->fw_buffer_max_len);
+ 		ret = -EINVAL;
+ 		goto exit;
+@@ -1377,6 +1378,10 @@ static int brld_get_framedata(struct goodix_ts_core *cd,
+ 	unsigned char frame_buf[GOODIX_MAX_FRAMEDATA_LEN];
+ 	unsigned char *cur_ptr;
+ 	unsigned int flag_addr = cd->ic_info.misc.frame_data_addr;
++	size_t frame_offset;
++	size_t copy_len;
++	size_t dst_avail;
++	u16 cur_frame_len;
+ 
+ 	/* clean touch event flag */
+ 	val = 0;
+@@ -1403,6 +1408,13 @@ static int brld_get_framedata(struct goodix_ts_core *cd,
+ 		return ret;
+ 	}
+ 
++	if (cd->ic_info.misc.frame_data_head_len < sizeof(*frame_head) ||
++	    cd->ic_info.misc.frame_data_head_len > sizeof(frame_buf)) {
++		ts_err("invalid frame head len %u",
++		       cd->ic_info.misc.frame_data_head_len);
++		return -EINVAL;
++	}
++
+ 	if (checksum_cmp(frame_buf, cd->ic_info.misc.frame_data_head_len,
+ 			CHECKSUM_MODE_U8_LE)) {
+ 		ts_err("frame head checksum error");
+@@ -1410,17 +1422,43 @@ static int brld_get_framedata(struct goodix_ts_core *cd,
+ 	}
+ 
+ 	frame_head = (struct frame_head *)frame_buf;
+-	if (checksum_cmp(frame_buf, frame_head->cur_frame_len,
++	cur_frame_len = le16_to_cpu(frame_head->cur_frame_len);
++	if (cur_frame_len < sizeof(*frame_head) ||
++	    cur_frame_len > sizeof(frame_buf)) {
++		ts_err("invalid cur_frame_len %u (max %zu)",
++		       cur_frame_len, sizeof(frame_buf));
++		return -EINVAL;
++	}
++	if (checksum_cmp(frame_buf, cur_frame_len,
+ 			CHECKSUM_MODE_U16_LE)) {
+ 		ts_err("frame body checksum error");
+ 		return -EINVAL;
+ 	}
+-	cur_ptr = frame_buf;
+-	cur_ptr += cd->ic_info.misc.frame_data_head_len;
+-	cur_ptr += cd->ic_info.misc.fw_attr_len;
+-	cur_ptr += cd->ic_info.misc.fw_log_len;
+-	memcpy((u8 *)(info->buff + info->used_size), cur_ptr + 8,
+-			cd->ic_info.misc.mutual_struct_len - 8);
++	if (cd->ic_info.misc.mutual_struct_len < 8) {
++		ts_err("invalid mutual_struct_len %u",
++		       cd->ic_info.misc.mutual_struct_len);
++		return -EINVAL;
++	}
++	frame_offset = (size_t)cd->ic_info.misc.frame_data_head_len +
++		       cd->ic_info.misc.fw_attr_len +
++		       cd->ic_info.misc.fw_log_len;
++	copy_len = cd->ic_info.misc.mutual_struct_len - 8;
++	if (frame_offset + 8 + copy_len > sizeof(frame_buf)) {
++		ts_err("framedata slice %zu + %zu exceeds frame_buf %zu",
++		       frame_offset + 8, copy_len, sizeof(frame_buf));
++		return -EINVAL;
++	}
++	if (info->used_size < 0 || info->used_size > TS_RAWDATA_BUFF_MAX)
++		return -EINVAL;
++	dst_avail = (size_t)(TS_RAWDATA_BUFF_MAX - info->used_size) *
++		    sizeof(info->buff[0]);
++	if (copy_len > dst_avail) {
++		ts_err("framedata len %zu exceeds rawdata buff avail %zu",
++		       copy_len, dst_avail);
++		return -EINVAL;
++	}
++	cur_ptr = frame_buf + frame_offset;
++	memcpy((u8 *)(info->buff + info->used_size), cur_ptr + 8, copy_len);
+ 
+ 	return 0;
+ }
+@@ -1434,6 +1472,18 @@ static int brld_get_cap_data(struct goodix_ts_core *cd,
+ 	int size = tx * rx;
+ 	int ret;
+ 
++	mutex_lock(&cd->pm_mutex);
++	if (atomic_read(&cd->suspended) || !cd->power_on) {
++		ts_err("device suspended or powered off, skip cap data");
++		mutex_unlock(&cd->pm_mutex);
++		return -EBUSY;
++	}
++	if (size <= 0 || 2 + 2 * size > TS_RAWDATA_BUFF_MAX) {
++		ts_err("invalid rawdata size tx=%d rx=%d", tx, rx);
++		mutex_unlock(&cd->pm_mutex);
++		return -EINVAL;
++	}
++
+ 	/* disable irq & close esd */
+ 	brl_irq_enbale(cd, false);
+ 	goodix_ts_blocking_notify(NOTIFY_ESD_OFF, NULL);
+@@ -1484,6 +1534,7 @@ exit:
+ 	/* enable irq & esd */
+ 	brl_irq_enbale(cd, true);
+ 	goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
++	mutex_unlock(&cd->pm_mutex);
+ 	return ret;
+ }
+ 
+@@ -1511,6 +1562,18 @@ static int brl_get_capacitance_data(struct goodix_ts_core *cd,
+ 	if (cd->bus->ic_type == IC_TYPE_BERLIN_D)
+ 		return brld_get_cap_data(cd, info);
+ 
++	mutex_lock(&cd->pm_mutex);
++	if (atomic_read(&cd->suspended) || !cd->power_on) {
++		ts_err("device suspended or powered off, skip cap data");
++		mutex_unlock(&cd->pm_mutex);
++		return -EBUSY;
++	}
++	if (size <= 0 || 2 + 2 * size > TS_RAWDATA_BUFF_MAX) {
++		ts_err("invalid rawdata size tx=%d rx=%d", tx, rx);
++		mutex_unlock(&cd->pm_mutex);
++		return -EINVAL;
++	}
++
+ 	/* disable irq & close esd */
+ 	brl_irq_enbale(cd, false);
+ 	goodix_ts_blocking_notify(NOTIFY_ESD_OFF, NULL);
+@@ -1577,6 +1640,7 @@ exit:
+ 	/* enable irq & esd */
+ 	brl_irq_enbale(cd, true);
+ 	goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
++	mutex_unlock(&cd->pm_mutex);
+ 	return ret;
+ }
+ 
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+index 0da083b..3e64191 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -325,23 +325,24 @@ static ssize_t chip_info_show(struct device  *dev,
+ 	struct goodix_ic_info ic_info;
+ 	u8 temp_pid[8] = {0};
+ 	int ret;
+-	int cnt = -EINVAL;
++	int cnt = 0;
+ 
+ 	if (hw_ops->read_version) {
+ 		ret = hw_ops->read_version(cd, &chip_ver);
+ 		if (!ret) {
+ 			memcpy(temp_pid, chip_ver.rom_pid,
+ 					sizeof(chip_ver.rom_pid));
+-			cnt = snprintf(&buf[0], PAGE_SIZE,
++			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
+ 				"rom_pid:%s\nrom_vid:%02x%02x%02x\n",
+ 				temp_pid, chip_ver.rom_vid[0],
+ 				chip_ver.rom_vid[1], chip_ver.rom_vid[2]);
+-			cnt += snprintf(&buf[cnt], PAGE_SIZE,
+-				"patch_pid:%s\npatch_vid:%02x%02x%02x%02x\n",
++			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
++				"patch_pid:%.*s\npatch_vid:%02x%02x%02x%02x\n",
++				(int)sizeof(chip_ver.patch_pid),
+ 				chip_ver.patch_pid, chip_ver.patch_vid[0],
+ 				chip_ver.patch_vid[1], chip_ver.patch_vid[2],
+ 				chip_ver.patch_vid[3]);
+-			cnt += snprintf(&buf[cnt], PAGE_SIZE,
++			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
+ 				"sensorid:%d\n", chip_ver.sensor_id);
+ 		}
+ 	}
+@@ -349,16 +350,16 @@ static ssize_t chip_info_show(struct device  *dev,
+ 	if (hw_ops->get_ic_info) {
+ 		ret = hw_ops->get_ic_info(cd, &ic_info);
+ 		if (!ret) {
+-			cnt += snprintf(&buf[cnt], PAGE_SIZE,
++			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
+ 					"config_id:%x\n",
+ 					ic_info.version.config_id);
+-			cnt += snprintf(&buf[cnt], PAGE_SIZE,
++			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
+ 					"config_version:%x\n",
+ 					ic_info.version.config_version);
+ 		}
+ 	}
+ 
+-	return cnt;
++	return cnt ? cnt : -EINVAL;
+ }
+ 
+ /* Never wake the controller for identity reads. Firmware update notifiers
+@@ -1128,6 +1129,7 @@ static int goodix_apply_report_rate(struct goodix_ts_core *cd, int high)
+ 	struct goodix_game_state *game = &cd->game;
+ 	int ret;
+ 
++	mutex_lock(&cd->pm_mutex);
+ 	mutex_lock(&game->lock);
+ 	if (!game->dir || cd->init_stage != CORE_INIT_STAGE2) {
+ 		ret = -ENODEV;
+@@ -1135,11 +1137,13 @@ static int goodix_apply_report_rate(struct goodix_ts_core *cd, int high)
+ 		   atomic_read(&cd->suspended) || !cd->power_on ||
+ 		   !atomic_read(&cd->irq_enabled)) {
+ 		ret = -EBUSY;
++	} else if (!cd->hw_ops || !cd->hw_ops->switch_report_rate) {
++		ret = -EOPNOTSUPP;
+ 	} else {
+-		ret = goodix_set_cur_value(cd, TOUCH_MODE_REPORT_RATE,
+-					   high ? 1 : 0);
++		ret = cd->hw_ops->switch_report_rate(cd, high ? 1 : 0);
+ 	}
+ 	mutex_unlock(&game->lock);
++	mutex_unlock(&cd->pm_mutex);
+ 	return ret;
+ }
+ 
+@@ -2003,7 +2007,7 @@ static void goodix_ts_procfs_init(struct goodix_ts_core *core_data)
+ 	if (!proc_mkdir("goodix_ts", NULL))
+ 		return;
+ 	proc_entry = proc_create_data("goodix_ts/tp_capacitance_data",
+-			0444, NULL, &rawdata_proc_fops, core_data);
++			0400, NULL, &rawdata_proc_fops, core_data);
+ 	if (!proc_entry)
+ 		ts_err("failed to create proc entry");
+ }
+@@ -3222,10 +3226,27 @@ static int goodix_set_cur_value(void *private, enum touch_mode mode, int value)
+ 	case TOUCH_MODE_NONUI_MODE:
+ 		ts_core->nonui_enabled = value != 0;
+ 		break;
+-	case TOUCH_MODE_REPORT_RATE:
++	case TOUCH_MODE_REPORT_RATE: {
++		int ret;
++
+ 		if (!ts_core->hw_ops || !ts_core->hw_ops->switch_report_rate)
+ 			return -EOPNOTSUPP;
+-		return ts_core->hw_ops->switch_report_rate(ts_core, value);
++		mutex_lock(&ts_core->pm_mutex);
++		mutex_lock(&ts_core->game.lock);
++		if (ts_core->init_stage != CORE_INIT_STAGE2)
++			ret = -ENODEV;
++		else if (ts_core->game.paused || ts_core->game.updating ||
++			 atomic_read(&ts_core->suspended) ||
++			 !ts_core->power_on ||
++			 !atomic_read(&ts_core->irq_enabled))
++			ret = -EBUSY;
++		else
++			ret = ts_core->hw_ops->switch_report_rate(ts_core,
++								  value ? 1 : 0);
++		mutex_unlock(&ts_core->game.lock);
++		mutex_unlock(&ts_core->pm_mutex);
++		return ret;
++	}
+ 	default:
+ 		ts_err("handler got mode %d with value %d, not implemented",
+ 		       mode, value);
+@@ -3454,7 +3475,7 @@ int goodix_ts_stage2_init(struct goodix_ts_core *cd)
+ 	if (!cd->power_wq) {
+ 		ts_err("cannot create power work thread");
+ 		ret = -ENOMEM;
+-		goto exit;
++		goto err_irq;
+ 	}
+ 	INIT_WORK(&cd->resume_work, goodix_resume_work);
+ 	INIT_WORK(&cd->suspend_work, goodix_suspend_work);
+@@ -3467,7 +3488,7 @@ int goodix_ts_stage2_init(struct goodix_ts_core *cd)
+ 		destroy_workqueue(cd->power_wq);
+ 		cd->power_wq = NULL;
+ 		ret = -ENOMEM;
+-		goto exit;
++		goto err_irq;
+ 	}
+ 	INIT_DELAYED_WORK(&cd->gesture_work, goodix_set_gesture_work);
+ #if defined(CONFIG_DRM)
+@@ -3501,6 +3522,11 @@ skip_goodix_ts_irq_setup:
+ 	inspect_module_init();
+ 
+ 	return 0;
++err_irq:
++	if (cd->irq >= 0) {
++		devm_free_irq(&cd->pdev->dev, cd->irq, cd);
++		atomic_set(&cd->irq_enabled, 0);
++	}
+ exit:
+ 	goodix_ts_pen_dev_remove(cd);
+ err_finger:
+@@ -4072,14 +4098,22 @@ static int goodix_ts_remove(struct platform_device *pdev)
+ 	struct goodix_ts_core *core_data = platform_get_drvdata(pdev);
+ 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
+ 	struct goodix_ts_esd *ts_esd = &core_data->ts_esd;
++	bool is_primary = (goodix_get_touch_type(core_data->bus->dev->of_node) ==
++			   PRIMARY_TOUCH_IDX);
+ 
+ 	/* Don't race the asynchronous stage-2 publication or an open writer. */
+ 	wait_for_completion(&core_data->init_done);
+ 	marble_devinfo_unregister(core_data->tp_entry);
+ 	goodix_game_exit(core_data);
+ 	xiaomi_touch_deinit(core_data);
++	if (is_primary)
++		goodix_tools_exit();
++	if (core_data->init_stage >= CORE_INIT_STAGE2) {
++		goodix_ts_sysfs_exit(core_data);
++		if (is_primary)
++			goodix_ts_procfs_exit(core_data);
++	}
+ 	goodix_ts_unregister_notifier(&core_data->ts_notifier);
+-	goodix_tools_exit();
+ 
+ 	if (core_data->init_stage >= CORE_INIT_STAGE2) {
+ 	#if defined(CONFIG_DRM)
+@@ -4102,10 +4136,12 @@ static int goodix_ts_remove(struct platform_device *pdev)
+ 		goodix_ts_set_irq_wake(core_data, false);
+ 		hw_ops->irq_enable(core_data, false);
+ 		synchronize_irq(core_data->irq);
+-	#ifdef GOODIX_SUSPEND_GESTURE_ENABLE
+-		gesture_module_exit();
+-	#endif
+-		inspect_module_exit();
++		if (is_primary) {
++		#ifdef GOODIX_SUSPEND_GESTURE_ENABLE
++			gesture_module_exit();
++		#endif
++			inspect_module_exit();
++		}
+ 		core_module_prob_sate = CORE_MODULE_REMOVED;
+ 		if (atomic_read(&core_data->ts_esd.esd_on))
+ 			goodix_ts_esd_off(core_data);
+@@ -4114,8 +4150,6 @@ static int goodix_ts_remove(struct platform_device *pdev)
+ 		goodix_fw_update_uninit();
+ 		goodix_ts_input_dev_remove(core_data);
+ 		goodix_ts_pen_dev_remove(core_data);
+-		goodix_ts_sysfs_exit(core_data);
+-		goodix_ts_procfs_exit(core_data);
+ 		goodix_ts_power_off(core_data);
+ 	}
+ 	wakeup_source_unregister(core_data->wake_ws);
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
+index 782ba21..fb29f0a 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
+@@ -403,12 +403,20 @@ static int goodix_tools_open(struct inode *inode, struct file *filp)
+ 
+ static int goodix_tools_release(struct inode *inode, struct file *filp)
+ {
++	struct goodix_ts_core *ts_core = goodix_tools_dev->ts_core;
+ 	int ret = 0;
+ 
+ 	/* when the last close this dev node unregister the module */
+-	goodix_tools_dev->ts_core->tools_ctrl_sync = false;
+-	atomic_set(&goodix_tools_dev->in_use, 0);
+-	goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
++	if (ts_core) {
++		mutex_lock(&ts_core->pm_mutex);
++		ts_core->tools_ctrl_sync = false;
++		atomic_set(&goodix_tools_dev->in_use, 0);
++		if (!atomic_read(&ts_core->suspended) && ts_core->power_on)
++			goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
++		mutex_unlock(&ts_core->pm_mutex);
++	} else {
++		atomic_set(&goodix_tools_dev->in_use, 0);
++	}
+ 	ret = goodix_unregister_ext_module(&goodix_tools_dev->module);
+ 	return ret;
+ }
+@@ -487,17 +495,23 @@ int goodix_tools_init(void)
+ 	goodix_tools_dev->module.priority = EXTMOD_PRIO_DBGTOOL;
+ 
+ 	ret = misc_register(&goodix_tools_miscdev);
+-	if (ret)
++	if (ret) {
+ 		ts_err("Debug tools miscdev register failed");
+-	else
++		kfree(goodix_tools_dev);
++		goodix_tools_dev = NULL;
++	} else {
+ 		ts_info("Debug tools miscdev register success");
++	}
+ 
+ 	return ret;
+ }
+ 
+ void goodix_tools_exit(void)
+ {
++	if (!goodix_tools_dev)
++		return;
+ 	misc_deregister(&goodix_tools_miscdev);
+ 	kfree(goodix_tools_dev);
++	goodix_tools_dev = NULL;
+ 	ts_info("Debug tools miscdev exit");
+ }
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/Kbuild b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/Kbuild
+index 6b798ee..c39d8aa 100644
+--- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/Kbuild
++++ b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/Kbuild
+@@ -87,8 +87,7 @@ CDEFINES +=	-DANI_LITTLE_BYTE_ENDIAN \
+ 		-DPTT_SOCK_SVC_ENABLE \
+ 		-Wall\
+ 		-Werror\
+-		-D__linux__ \
+-		-DDEBUG
++		-D__linux__
+ 
+ ifneq (,$(filter $(TARGET_PRODUCT), ziyi))
+ 	CDEFINES += -DCONFIG_TARGET_PRODUCT_ZIYI

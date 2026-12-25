@@ -66,6 +66,7 @@ struct game_thread_stat {
 	u64 last_seen_ns;
 };
 
+static DEFINE_MUTEX(grt_hook_lock);
 static DEFINE_RAW_SPINLOCK(rt_stat_lock);
 static struct game_thread_stat stats[MAX_TRACK_TIDS];
 static pid_t tracked_tgids[MAX_MULTI_TGIDS];
@@ -77,6 +78,7 @@ static u32 rt_num_cfg = 2;
 static pid_t boosted_tids[8];
 static unsigned int boosted_nr;
 static bool hooks_registered;
+static bool grt_exiting;
 
 static struct proc_dir_entry *multi_dir, *rt_num_e, *heavy_e;
 
@@ -173,6 +175,36 @@ static void game_on_stat_runtime(void *unused, struct task_struct *tsk, u64 runt
 	raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
 }
 
+static int grt_sync_hooks(void)
+{
+	bool need;
+	int ret = 0;
+
+	mutex_lock(&grt_hook_lock);
+	need = !grt_exiting &&
+	       (READ_ONCE(primary_tgid) != 0 || READ_ONCE(tracked_tgid_nr) != 0);
+	if (need && !hooks_registered) {
+		ret = register_trace_sched_waking(game_on_sched_waking, NULL);
+		if (ret)
+			goto out;
+		ret = register_trace_sched_stat_runtime(game_on_stat_runtime, NULL);
+		if (ret) {
+			unregister_trace_sched_waking(game_on_sched_waking, NULL);
+			tracepoint_synchronize_unregister();
+			goto out;
+		}
+		hooks_registered = true;
+	} else if (!need && hooks_registered) {
+		hooks_registered = false;
+		unregister_trace_sched_stat_runtime(game_on_stat_runtime, NULL);
+		unregister_trace_sched_waking(game_on_sched_waking, NULL);
+		tracepoint_synchronize_unregister();
+	}
+out:
+	mutex_unlock(&grt_hook_lock);
+	return ret;
+}
+
 static int cmp_by_exec(const void *a, const void *b)
 {
 	const struct game_thread_stat *x = a, *y = b;
@@ -231,6 +263,7 @@ void game_rt_task_on_bind(pid_t game_tgid, pid_t render_tid)
 		memset(stats, 0, sizeof(stats));
 	raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
 	mutex_unlock(&game_rt_boost_lock);
+	grt_sync_hooks();
 }
 
 static void game_rt_try_promote_tid(pid_t tgid, pid_t tid, u64 until_ns,
@@ -408,10 +441,11 @@ static ssize_t grt_write(struct file *file, const char __user *buf, size_t count
 		raw_spin_lock_irqsave(&rt_stat_lock, flags);
 		WRITE_ONCE(multi_task_enabled, val);
 		if (!val) {
-			tracked_tgid_nr = 0;
+			WRITE_ONCE(tracked_tgid_nr, 0);
 			memset(tracked_tgids, 0, sizeof(tracked_tgids));
 		}
 		raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
+		grt_sync_hooks();
 		return count;
 	}
 	if (kstrtou32(strim(text), 10, &val) || val < 1 || val > 8)
@@ -442,21 +476,23 @@ static long grt_ctrl_dispatch(unsigned int cmd, const s64 *data, size_t size)
 	if (cmd == CMD_ID_MULTI_TASK_ENABLE) {
 		WRITE_ONCE(multi_task_enabled, size && data[0] ? 1 : 0);
 		if (!multi_task_enabled) {
-			tracked_tgid_nr = 0;
+			WRITE_ONCE(tracked_tgid_nr, 0);
 			memset(tracked_tgids, 0, sizeof(tracked_tgids));
 		}
 	} else if (cmd == CMD_ID_MULTI_TASK_TGID || cmd == CMD_ID_MULTI_RT_PIDS) {
+		unsigned int nr = 0;
+
 		n = min_t(unsigned int, (unsigned int)size, MAX_MULTI_TGIDS);
-		tracked_tgid_nr = 0;
 		for (i = 0; i < n; i++) {
 			if (data[i] > 0 && data[i] <= PID_MAX_LIMIT)
-				tracked_tgids[tracked_tgid_nr++] = (pid_t)data[i];
+				tracked_tgids[nr++] = (pid_t)data[i];
 		}
-		if (tracked_tgid_nr)
+		WRITE_ONCE(tracked_tgid_nr, nr);
+		if (nr)
 			WRITE_ONCE(multi_task_enabled, 1);
 	}
 	raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
-	return 0;
+	return grt_sync_hooks();
 }
 
 static long grt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -556,16 +592,9 @@ int game_rt_task_init(struct proc_dir_entry *root)
 		goto err_multi;
 	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
-	ret = register_trace_sched_waking(game_on_sched_waking, NULL);
-	if (ret)
-		goto err_multi;
-	ret = register_trace_sched_stat_runtime(game_on_stat_runtime, NULL);
-	if (ret) {
-		unregister_trace_sched_waking(game_on_sched_waking, NULL);
-		tracepoint_synchronize_unregister();
-		goto err_multi;
-	}
-	hooks_registered = true;
+	mutex_lock(&grt_hook_lock);
+	grt_exiting = false;
+	mutex_unlock(&grt_hook_lock);
 	return 0;
 
 err_multi:
@@ -582,12 +611,15 @@ err_rt:
 
 void game_rt_task_exit(void)
 {
+	mutex_lock(&grt_hook_lock);
+	grt_exiting = true;
 	if (hooks_registered) {
+		hooks_registered = false;
 		unregister_trace_sched_stat_runtime(game_on_stat_runtime, NULL);
 		unregister_trace_sched_waking(game_on_sched_waking, NULL);
 		tracepoint_synchronize_unregister();
-		hooks_registered = false;
 	}
+	mutex_unlock(&grt_hook_lock);
 	game_rt_task_clear_hints();
 	multi_dir = heavy_e = rt_num_e = NULL;
 }

@@ -82,6 +82,7 @@ static void fd_probe_clusters_locked(void)
 		pol = cpufreq_cpu_get(cpu);
 		if (!pol)
 			continue;
+		down_read(&pol->rwsem);
 		c = &fd_clusters[fd_nr_clusters];
 		c->valid = true;
 		c->first_cpu = cpumask_first(pol->related_cpus);
@@ -95,6 +96,7 @@ static void fd_probe_clusters_locked(void)
 			cpufreq_for_each_valid_entry(pos, pol->freq_table)
 				nr++;
 		}
+		up_read(&pol->rwsem);
 		c->nr_opps = nr;
 		cpufreq_cpu_put(pol);
 		fd_nr_clusters++;
@@ -122,26 +124,32 @@ static void fd_refine_opps_locked(u64 target_period_ns, bool late)
 		struct fd_cluster_info *c = &fd_clusters[i];
 		struct cpufreq_policy *pol;
 		unsigned long therm, eff_max_khz;
-		unsigned int desired_khz, target_idx;
+		unsigned int desired_khz, resolved_khz;
+		unsigned int pol_cur, pol_max, cpuinfo_max;
+		int idx;
 
 		if (!c->valid)
 			continue;
 		pol = cpufreq_cpu_get(c->first_cpu);
 		if (!pol)
 			continue;
-		c->cur_khz = pol->cur;
-		c->max_khz = pol->max;
+		down_read(&pol->rwsem);
+		pol_cur = pol->cur;
+		pol_max = pol->max;
+		cpuinfo_max = pol->cpuinfo.max_freq;
+		c->cur_khz = pol_cur;
+		c->max_khz = pol_max;
 		therm = arch_scale_thermal_pressure(c->first_cpu);
 		if (therm >= c->cap_orig)
 			eff_max_khz = c->min_khz;
 		else if (c->cap_orig)
-			eff_max_khz = div_u64((u64)pol->cpuinfo.max_freq *
+			eff_max_khz = div_u64((u64)cpuinfo_max *
 					      (c->cap_orig - therm),
 					      c->cap_orig);
 		else
-			eff_max_khz = pol->max;
+			eff_max_khz = pol_max;
 		/* Never exceed policy->max or thermal headroom. */
-		eff_max_khz = min_t(unsigned long, eff_max_khz, pol->max);
+		eff_max_khz = min_t(unsigned long, eff_max_khz, pol_max);
 		eff_max_khz = max_t(unsigned long, eff_max_khz, c->min_khz);
 
 		/* Cluster scaling tailored gently for 4+3+1: Silver/Gold/Prime. */
@@ -150,8 +158,15 @@ static void fd_refine_opps_locked(u64 target_period_ns, bool late)
 			desired_khz = max(desired_khz,
 					  (unsigned int)div_u64((u64)eff_max_khz * (i == 2 ? 90 : 80), 100));
 		desired_khz = clamp_t(unsigned int, desired_khz, c->min_khz, (unsigned int)eff_max_khz);
-		target_idx = cpufreq_driver_resolve_freq(pol, desired_khz);
-		c->rec_khz = clamp_t(unsigned int, target_idx, c->min_khz, (unsigned int)eff_max_khz);
+		resolved_khz = desired_khz;
+		if (pol->freq_table) {
+			idx = cpufreq_frequency_table_target(pol, desired_khz,
+							     CPUFREQ_RELATION_LE);
+			if (idx >= 0)
+				resolved_khz = pol->freq_table[idx].frequency;
+		}
+		up_read(&pol->rwsem);
+		c->rec_khz = clamp_t(unsigned int, resolved_khz, c->min_khz, (unsigned int)eff_max_khz);
 		cpufreq_cpu_put(pol);
 	}
 }

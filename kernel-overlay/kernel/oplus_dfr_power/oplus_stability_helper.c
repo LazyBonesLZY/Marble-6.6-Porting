@@ -123,7 +123,7 @@ static int frk_cmd_recv(struct sk_buff *skb, struct genl_info *info)
 		return -EPERM;
 
 	mutex_lock(&frk_nl_lock);
-	frk_client_portid = info->snd_portid;
+	WRITE_ONCE(frk_client_portid, info->snd_portid);
 	mutex_unlock(&frk_nl_lock);
 	return 0;
 }
@@ -205,7 +205,7 @@ static int send_to_frk(int event_type, size_t len, const int *data)
 	genlmsg_end(skb, head);
 	ret = genlmsg_unicast(&init_net, skb, portid);
 	if (ret == -ECONNREFUSED)
-		frk_client_portid = 0;
+		WRITE_ONCE(frk_client_portid, 0);
 	mutex_unlock(&frk_nl_lock);
 	return ret;
 }
@@ -503,10 +503,14 @@ static void binder_txn_finish_cb(void *data, struct binder_proc *proc,
 	static atomic_t last_node_id = ATOMIC_INIT(-1);
 	struct binder_node *node;
 	struct binder_alloc *alloc;
+	struct binder_work *w;
+	struct binder_transaction *oldest = NULL;
 	struct frk_txn_work *tw;
 	s64 elapsed_ms;
 
 	if (!proc || !t || !t->buffer || !pending_async || sync)
+		return;
+	if (!READ_ONCE(frk_client_portid))
 		return;
 	if (!(t->flags & TF_ONE_WAY))
 		return;
@@ -520,12 +524,25 @@ static void binder_txn_finish_cb(void *data, struct binder_proc *proc,
 	if (!is_system_server_task(proc->tsk))
 		return;
 
-	elapsed_ms = ktime_ms_delta(ktime_get(), t->start_time);
+	/*
+	 * binder_proc_transaction() holds node->lock and proc->inner_lock here.
+	 * Inspect the oldest queued async transaction on node->async_todo
+	 * rather than the newly enqueued @t (whose start_time is ~0 ms old).
+	 */
+	list_for_each_entry(w, &node->async_todo, entry) {
+		if (w->type == BINDER_WORK_TRANSACTION) {
+			oldest = container_of(w, struct binder_transaction, work);
+			break;
+		}
+	}
+	if (!oldest || oldest == t)
+		return;
+
+	elapsed_ms = ktime_ms_delta(ktime_get(), oldest->start_time);
 	if (elapsed_ms <= 50000)
 		return;
-	if (atomic_read(&last_node_id) == node->debug_id)
+	if (atomic_xchg(&last_node_id, node->debug_id) == node->debug_id)
 		return;
-	atomic_set(&last_node_id, node->debug_id);
 
 	if (!txn_work_cache || !frk_wq)
 		return;
@@ -608,13 +625,20 @@ static void lowmem_report_fn(struct work_struct *work)
 {
 	struct task_struct *p;
 	struct sysinfo si;
-	unsigned long anon_pages = global_node_page_state(NR_ANON_MAPPED);
-	unsigned long free_pages = global_zone_page_state(NR_FREE_PAGES);
-	unsigned long avail_pages = si_mem_available();
+	unsigned long anon_pages;
+	unsigned long free_pages;
+	unsigned long avail_pages;
 	unsigned long max_size = 0;
 	pid_t max_pid = 0;
 	int report_type = 3;
 	int payload[6];
+
+	if (!READ_ONCE(frk_client_portid))
+		return;
+
+	anon_pages = global_node_page_state(NR_ANON_MAPPED);
+	free_pages = global_zone_page_state(NR_FREE_PAGES);
+	avail_pages = si_mem_available();
 
 	si_swapinfo(&si);
 	if ((anon_pages + si.totalswap - si.freeswap) > g_wm_anon) {
@@ -680,6 +704,9 @@ static void lowmem_reclaim_cb(void *ignore, int order, gfp_t gfp_flags)
 	long free_no_cma;
 	unsigned long file_pages;
 	s64 now, prev;
+
+	if (!READ_ONCE(frk_client_portid))
+		return;
 
 	if (atomic_inc_return(&lowmem_busy) > 1)
 		goto out;
@@ -795,7 +822,7 @@ void dfr_stability_helper_exit(void)
 		frk_genl_registered = false;
 	}
 	mutex_lock(&frk_nl_lock);
-	frk_client_portid = 0;
+	WRITE_ONCE(frk_client_portid, 0);
 	mutex_unlock(&frk_nl_lock);
 
 	kmem_cache_destroy(txn_work_cache);

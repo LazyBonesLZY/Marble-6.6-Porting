@@ -374,8 +374,8 @@ err_free:
 	return NULL;
 }
 
-static int dns_hook_process_output(struct sk_buff *skb,
-				   const struct nf_hook_state *state)
+static noinline int dns_hook_process_output(struct sk_buff *skb,
+					    const struct nf_hook_state *state)
 {
 	struct dns_query_match *matches;
 	struct sk_buff *rsp;
@@ -499,7 +499,9 @@ static int dns_hook_process_output(struct sk_buff *skb,
 static unsigned int oplus_dns_hook_out(void *priv, struct sk_buff *skb,
 				       const struct nf_hook_state *state)
 {
-	if (!skb || !state)
+	if (!skb || !state || !READ_ONCE(s_dns_hook_enable) ||
+	    likely(!READ_ONCE(s_dns_hook_count)) ||
+	    (skb->mark & DNS_HOOK_MARK_MASK))
 		return NF_ACCEPT;
 	if (dns_hook_process_output(skb, state) == 0) {
 		kfree_skb(skb);

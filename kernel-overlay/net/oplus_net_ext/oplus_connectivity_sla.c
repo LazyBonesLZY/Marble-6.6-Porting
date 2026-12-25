@@ -213,7 +213,7 @@ static bool get_skb_uid_val(struct sk_buff *skb, u32 *uid_out)
 
 	if (!sk || !sk_fullsock(sk))
 		return false;
-	kuid = sock_i_uid(sk);
+	kuid = READ_ONCE(sk->sk_uid);
 	if (!uid_valid(kuid))
 		return false;
 	*uid_out = __kuid_val(kuid);

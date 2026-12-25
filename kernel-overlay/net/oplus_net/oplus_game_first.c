@@ -326,7 +326,7 @@ static bool oplus_game_first_match_sock(struct sock *sk)
 	if (READ_ONCE(sk->android_oem_data1) == DPI_ID_TMGP_SGAME_STREAM_GAME_DATA)
 		return true;
 #endif
-	if (game_uid > 0 && __kuid_val(sock_i_uid(sk)) == (u32)game_uid)
+	if (game_uid > 0 && __kuid_val(READ_ONCE(sk->sk_uid)) == (u32)game_uid)
 		return true;
 	return false;
 }

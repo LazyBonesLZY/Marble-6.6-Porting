@@ -39,7 +39,7 @@
 
 struct qmi_oem_common_msg_v01 {
 	u32 cmd_type;
-	u16 data_len;
+	u32 data_len;
 	u8 data[OEM_COMMON_REQ_MAX_LEN_V01];
 };
 
@@ -605,6 +605,8 @@ static int oem_qmi_probe(struct platform_device *pdev)
 	ret = qmi_handle_init(&ctrl->uim_qmi,
 			      max_t(size_t, sizeof(struct uim_power_up_req_v01), 64),
 			      &uim_lookup_ops, NULL);
+	if (ret == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
 	if (!ret) {
 		ctrl->uim_inited = true;
 		ret = qmi_add_lookup(&ctrl->uim_qmi, UIM_QMI_SERVICE_ID,
@@ -616,6 +618,13 @@ static int oem_qmi_probe(struct platform_device *pdev)
 	ret = qmi_handle_init(&ctrl->oem_qmi,
 			      sizeof(struct qmi_oem_common_resp_v01),
 			      &oem_lookup_ops, NULL);
+	if (ret == -EPROBE_DEFER) {
+		if (ctrl->uim_inited) {
+			qmi_handle_release(&ctrl->uim_qmi);
+			ctrl->uim_inited = false;
+		}
+		return -EPROBE_DEFER;
+	}
 	if (!ret) {
 		ctrl->oem_inited = true;
 		ret = qmi_add_lookup(&ctrl->oem_qmi, OEM_QMI_SERVICE_ID,
@@ -745,5 +754,6 @@ static void __exit oem_qmi_exit(void)
 
 module_init(oem_qmi_init);
 module_exit(oem_qmi_exit);
+MODULE_SOFTDEP("pre: qrtr");
 MODULE_DESCRIPTION("OPlus OEM QMI client bridge (deferred QRTR lookup)");
 MODULE_LICENSE("GPL v2");

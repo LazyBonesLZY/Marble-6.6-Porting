@@ -863,13 +863,32 @@ static ssize_t theia_dev_read(struct file *file, char __user *buf,
 	char out[128];
 	int len, ev;
 
-	ev = atomic_xchg(&g_pending_event, 0);
-	len = snprintf(out, sizeof(out),
-		       "event=%d blank=%d sf_freeze=%lld pwk_press=%lld\n",
-		       ev, READ_ONCE(g_black.blank),
-		       (long long)atomic64_read(&g_sf_freeze_cnt),
-		       (long long)atomic64_read(&g_pwk_press_cnt));
-	return simple_read_from_buffer(buf, count, ppos, out, len);
+	ev = atomic_read(&g_pending_event);
+	len = scnprintf(out, sizeof(out),
+			"event=%d blank=%d sf_freeze=%lld pwk_press=%lld\n",
+			ev, READ_ONCE(g_black.blank),
+			(long long)atomic64_read(&g_sf_freeze_cnt),
+			(long long)atomic64_read(&g_pwk_press_cnt));
+	if (count < (size_t)len)
+		return -EINVAL;
+	if (ev) {
+		ev = atomic_xchg(&g_pending_event, 0);
+		len = scnprintf(out, sizeof(out),
+				"event=%d blank=%d sf_freeze=%lld pwk_press=%lld\n",
+				ev, READ_ONCE(g_black.blank),
+				(long long)atomic64_read(&g_sf_freeze_cnt),
+				(long long)atomic64_read(&g_pwk_press_cnt));
+		if (count < (size_t)len) {
+			atomic_cmpxchg(&g_pending_event, 0, ev);
+			return -EINVAL;
+		}
+	}
+	if (copy_to_user(buf, out, len)) {
+		if (ev)
+			atomic_cmpxchg(&g_pending_event, 0, ev);
+		return -EFAULT;
+	}
+	return len;
 }
 
 static ssize_t theia_dev_write(struct file *file, const char __user *buf,

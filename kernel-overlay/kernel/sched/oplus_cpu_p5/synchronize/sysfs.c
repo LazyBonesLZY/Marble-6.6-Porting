@@ -138,8 +138,8 @@ static ssize_t lk_ctrl_write(struct file *file, const char __user *buf,
 	case LK_CTRL_ENABLE:
 		if (n != 1 || (vals[0] & ~LK_ENABLE_VALID_MASK))
 			return -EINVAL;
-		WRITE_ONCE(g_opt_enable, vals[0]);
-		return (ssize_t)count;
+		ret = locking_opt_set_enable(vals[0]);
+		return ret ? ret : (ssize_t)count;
 	case LK_CTRL_DEBUG:
 		if (n != 1 || (vals[0] & ~LK_DEBUG_VALID_MASK))
 			return -EINVAL;

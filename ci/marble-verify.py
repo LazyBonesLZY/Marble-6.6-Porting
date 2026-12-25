@@ -1,6 +1,7 @@
 """Check the actual arm64 Image banner and all in-tree and external modules."""
 from pathlib import Path
 from hashlib import sha256
+import fnmatch
 import json
 import os
 import shutil
@@ -9,7 +10,14 @@ import subprocess
 
 import sys
 from marble_btf import module_btf_sha256, require_image_btf, require_rootless_btf_config
-from marble_early import compute_depmod, create_early_archive, topological_load_order
+from marble_early import (
+    EXTRA_SOFT_PRE,
+    apply_soft_pre,
+    compute_depmod,
+    create_early_archive,
+    merge_softdep_text,
+    topological_load_order,
+)
 from marble_release import provenance, require_module_release
 from marble_sign import check_signer, sign_all
 
@@ -295,52 +303,89 @@ print("Signed Wi-Fi bytes:", wifi.stat().st_size)
 if not 10_000_000 < wifi.stat().st_size < 20_000_000:
     raise ValueError("Check Wi-Fi debug stripping")
 verified = {name: (by_name[name], digest) for name, digest in signed_hashes.items()}
+# Pure test, KUnit, CoreSight/STM, and debug-only modules excluded from boot auto-load.
+_BOOT_EXCLUDE_PATTERNS = (
+    "kunit*.ko",
+    "*-test.ko",
+    "*_test.ko",
+    "*-test-*.ko",
+    "*_kunit*.ko",
+    "*-kunit*.ko",
+    "coresight*.ko",
+    "stm_*.ko",
+)
+_BOOT_EXCLUDE_EXACT = frozenset({
+    "kheaders.ko",
+    "regmap-ram.ko",
+    "regmap-raw-ram.ko",
+    "lvstest.ko",
+    "ehset.ko",
+    "rdbg.ko",
+    "qcom_iommu_debug.ko",
+    "oplus_bsp_fault_inject.ko",
+    "oplus_bsp_freeze_debug.ko",
+    "oplus_bsp_uprobe.ko",
+    "oplus_wifi_wonder.ko",
+})
+
+
+def _is_boot_excluded(name: str) -> bool:
+    return name in _BOOT_EXCLUDE_EXACT or any(fnmatch.fnmatch(name, pat) for pat in _BOOT_EXCLUDE_PATTERNS)
+
+
 # Full-set depmod verifies zero unresolved symbols across all in-tree + 28 external groups.
 full_meta = compute_depmod(root, release, out / "System.map",
                            [by_name[n] for n in sorted(by_name)],
                            prefix="/vendor/lib/modules/")
-full_soft_pre = {k: list(v) for k, v in full_meta["soft_pre"].items()}
-for before, after in (
-    ("oplus-bsp-storage-io-metrics", "oplus-bsp-fmonitor"),
-    ("oplus-network-data-module", "oplus-game-first"),
-    ("oplus-bsp-lz4k", "zram"),
-    ("oplus-bsp-zstdn-o", "zram"),
-    ("oplus-bsp-mm-osvelte", "oplus-bsp-gloom"),
-    ("oplus-bsp-mm-osvelte", "oplus-bsp-dump-tasks-mm"),
-    ("oplus-bsp-mm-osvelte", "oplus-bsp-kswapd-opt"),
-    ("oplus-bsp-storage-io-metrics", "oplus-bsp-file-record"),
-    ("oplus-bsp-storage-io-metrics", "oplus-bsp-ufs-dbg"),
-    ("sched-walt", "oplus-locking-strategy"),
-    ("sched-walt", "oplus-binder-strategy"),
-    ("sched-walt", "oplus-bsp-task-sched-info"),
-    ("sched-walt", "oplus-bsp-sched-tune"),
-    ("sched-walt", "oplus-bsp-task-overtime"),
-    ("sched-walt", "oplus-bsp-oplus-game"),
-    ("oplus-bsp-sched-assist", "oplus-locking-strategy"),
-    ("oplus-bsp-sched-assist", "oplus-binder-strategy"),
-    ("oplus-bsp-uad", "oplus-bsp-freq-tune-policy"),
-    ("smem", "oplus-bsp-boot-projectinfo"),
-    ("smem", "oplus-bsp-dfr-dump-reason"),
-    ("smem", "oplus-bsp-dfr-qcom-wdog"),
-    ("smem", "oplus-rpmh-statics"),
-    ("oplus-bsp-dfr-keyevent-handler", "oplus-bsp-dfr-combkey-monitor"),
-    ("oplus-mm-kevent", "oplus-mm-kevent-fb"),
-    ("qmi-helpers", "oplus-network-oem-qmi"),
-    ("oplus-network-oem-qmi", "oplus-network-sim-detect"),
-    ("cfg80211", "oplus-wifi-wonder"),
-    ("mac80211", "oplus-wifi-wonder"),
-):
-    lst = full_soft_pre.setdefault(after, [])
-    if before not in lst:
-        lst.append(before)
-full_load = topological_load_order(sorted(by_name), full_meta["deps_map"], full_soft_pre)
+full_soft_pre = apply_soft_pre(full_meta["soft_pre"], EXTRA_SOFT_PRE, by_name)
+full_softdep_text = merge_softdep_text(full_meta["modules.softdep"], full_soft_pre, by_name)
+excluded_mods = sorted(n for n in by_name if _is_boot_excluded(n))
+excluded_set = set(excluded_mods)
+early_names = {Path(p).name for p in early}
+if excluded_set & early_names:
+    raise ValueError(f"Boot-excluded module present in early manifest: {sorted(excluded_set & early_names)}")
+autoload_names = [n for n in sorted(by_name) if n not in excluded_set]
+bad_deps = sorted(
+    (mod, dep)
+    for mod in autoload_names
+    for dep in full_meta["deps_map"].get(mod, ())
+    if dep in excluded_set
+)
+if bad_deps:
+    raise ValueError(f"Auto-loaded modules hard-depend on boot-excluded modules: {bad_deps}")
+excluded_norm = {Path(n).stem.replace("_", "-") for n in excluded_mods}
+autoload_norm = {Path(n).stem.replace("_", "-") for n in autoload_names}
+bad_softdeps = sorted({
+    (mod, dep)
+    for mod in autoload_names
+    for dep in full_soft_pre.get(Path(mod).stem.replace("_", "-"), ())
+    if dep in excluded_norm
+} | {
+    (parts[1], tok.replace("_", "-"))
+    for line in full_softdep_text.splitlines()
+    if len(parts := line.split()) >= 4 and parts[0] == "softdep"
+    and parts[1].replace("_", "-") in autoload_norm
+    for tok in parts[2:]
+    if not tok.endswith(":") and tok.replace("_", "-") in excluded_norm
+})
+if bad_softdeps:
+    raise ValueError(f"Auto-loaded modules softdep on boot-excluded modules: {bad_softdeps}")
+full_load = topological_load_order(autoload_names, full_meta["deps_map"], full_soft_pre)
+blocklist_lines = [
+    "# Pure test, KUnit, CoreSight/STM, and debug-only modules excluded from boot auto-load.",
+    *(f"blocklist {Path(name).stem}" for name in excluded_mods),
+]
 meta_dir = dest / "modules" / "metadata"
 meta_dir.mkdir(parents=True, exist_ok=True)
 (meta_dir / "modules.dep").write_text(full_meta["modules.dep"], encoding="utf-8", newline="\n")
 (meta_dir / "modules.alias").write_text(full_meta["modules.alias"], encoding="utf-8", newline="\n")
-(meta_dir / "modules.softdep").write_text(full_meta["modules.softdep"], encoding="utf-8", newline="\n")
+(meta_dir / "modules.softdep").write_text(full_softdep_text, encoding="utf-8", newline="\n")
 (meta_dir / "modules.load").write_text("\n".join(full_load) + "\n", encoding="utf-8", newline="\n")
-print(f"Verified full depmod across {len(full_load)} signed modules (0 unresolved symbols)")
+(meta_dir / "modules.blocklist").write_text("\n".join(blocklist_lines) + "\n", encoding="utf-8", newline="\n")
+print(
+    f"Verified full depmod across {len(by_name)} signed modules (0 unresolved symbols); "
+    f"curated modules.load={len(full_load)}, modules.blocklist={len(excluded_mods)}"
+)
 
 def _elf_percpu_info(path: Path) -> tuple[int, int]:
     data = path.read_bytes()
@@ -365,6 +410,42 @@ def _elf_percpu_info(path: Path) -> tuple[int, int]:
             return int(sh_size), max(1, int(sh_align))
     return 0, 1
 
+def _sim_percpu_order(seq: list[tuple[int, int, str]]) -> int:
+    off = 0
+    for sz, align, _ in seq:
+        off = (off + align - 1) & ~(align - 1)
+        off += sz
+    return off
+
+
+def _worst_case_percpu_bytes(items: list[tuple[int, int, str]]) -> int:
+    """Simulate true interleaved worst-case alignment padding across arbitrary load orders."""
+    if not items:
+        return 0
+    max_a = max(align for _, align, _ in items)
+    rem = sorted(items, key=lambda x: (-x[1], -(x[0] % max_a), -x[0], x[2]))
+    off = 0
+    while rem:
+        best_idx = max(range(len(rem)), key=lambda i: ((-off) % rem[i][1], rem[i][1], rem[i][0]))
+        best_pad = (-off) % rem[best_idx][1]
+        if best_pad > 0:
+            sz, align, _ = rem.pop(best_idx)
+            off += best_pad + sz
+            continue
+        max_rem_a = max(align for _, align, _ in rem)
+        misaligners = [i for i, (_, align, _) in enumerate(rem) if align < max_rem_a]
+        if misaligners:
+            cand_idx = max(
+                misaligners,
+                key=lambda i: ((-(off + rem[i][0])) % max_rem_a, -rem[i][1], -rem[i][0]),
+            )
+        else:
+            cand_idx = 0
+        sz, align, _ = rem.pop(cand_idx)
+        off = ((off + align - 1) & ~(align - 1)) + sz
+    return off
+
+
 PERCPU_MODULE_RESERVE = 8192
 PERCPU_SAFE_LIMIT = 7168
 pcpu_mods = []
@@ -373,13 +454,17 @@ for ko in sorted((dest / "modules").rglob("*.ko")):
     if sz:
         pcpu_mods.append((sz, align, ko.name))
 pcpu_raw = sum(sz for sz, _, _ in pcpu_mods)
-# Worst-case alignment waste occurs when small-aligned modules precede large-aligned ones.
-cur_off = 0
-for sz, align, _ in sorted(pcpu_mods, key=lambda x: (x[1], x[0])):
-    cur_off = (cur_off + align - 1) & ~(align - 1)
-    cur_off += sz
+pcpu_by_name = {n: (sz, align, n) for sz, align, n in pcpu_mods}
+autoload_pcpu_mods = [pcpu_by_name[n] for n in full_load if n in pcpu_by_name]
+actual_pcpu = _sim_percpu_order(autoload_pcpu_mods)
+cur_off = max(_worst_case_percpu_bytes(pcpu_mods), actual_pcpu)
 top_pcpu = ", ".join(f"{n}={sz}B" for sz, _, n in sorted(pcpu_mods, reverse=True)[:5])
-print(f"Verified static module percpu reserve: {pcpu_raw} B raw, <= {cur_off}/{PERCPU_MODULE_RESERVE} B aligned across {len(pcpu_mods)} modules (top: {top_pcpu})")
+print(
+    f"Verified static module percpu reserve: {pcpu_raw} B raw, "
+    f"{actual_pcpu} B boot-load ({len(autoload_pcpu_mods)} mods), "
+    f"<= {cur_off}/{PERCPU_MODULE_RESERVE} B worst-case interleaved across {len(pcpu_mods)} modules "
+    f"(top: {top_pcpu})"
+)
 if cur_off > PERCPU_SAFE_LIMIT:
     raise RuntimeError(
         f"Static module .data..percpu ({cur_off} B aligned / {pcpu_raw} B raw) exceeds safe limit "

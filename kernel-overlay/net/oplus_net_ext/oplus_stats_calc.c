@@ -177,23 +177,23 @@ static int send_all_stats(u32 pid)
 {
 	struct iface_uid_stats_value *snap = NULL;
 	struct iface_uid_stats *pos;
-	u32 count, copied = 0, chunk_sz, cur_len, data_len, i;
+	u32 alloc_cnt, copied = 0, chunk_sz, cur_len, data_len, i;
 	u8 *buf;
 	int bkt, ret = 0;
 
 	chunk_sz = (u32)clamp_t(int, READ_ONCE(s_upload_size),
 				UPLOAD_MIN_LEN, UPLOAD_MAX_LEN);
 
-	spin_lock_bh(&s_stats_lock);
-	count = s_stats_count;
-	if (count) {
-		snap = kcalloc(count, sizeof(*snap), GFP_ATOMIC);
-		if (!snap) {
-			spin_unlock_bh(&s_stats_lock);
+	alloc_cnt = READ_ONCE(s_stats_count);
+	if (alloc_cnt) {
+		alloc_cnt = min_t(u32, alloc_cnt + 16U, STATS_MAX_ENTRIES);
+		snap = kvcalloc(alloc_cnt, sizeof(*snap), GFP_KERNEL);
+		if (!snap)
 			return -ENOMEM;
-		}
+
+		spin_lock_bh(&s_stats_lock);
 		hash_for_each(s_stats_map, bkt, pos, node) {
-			if (copied < count) {
+			if (copied < alloc_cnt) {
 				struct iface_uid_stats_value *v = &snap[copied++];
 
 				strscpy(v->iface, pos->iface, IFNAMSIZ);
@@ -204,12 +204,12 @@ static int send_all_stats(u32 pid)
 				v->tx_packets = (u64)atomic64_read(&pos->tx_packets);
 			}
 		}
+		spin_unlock_bh(&s_stats_lock);
 	}
-	spin_unlock_bh(&s_stats_lock);
 
 	buf = kmalloc(chunk_sz, GFP_KERNEL);
 	if (!buf) {
-		kfree(snap);
+		kvfree(snap);
 		return -ENOMEM;
 	}
 
@@ -237,7 +237,7 @@ static int send_all_stats(u32 pid)
 
 out:
 	kfree(buf);
-	kfree(snap);
+	kvfree(snap);
 	return ret;
 }
 
@@ -247,7 +247,7 @@ static u32 skb_uid_safe(struct sk_buff *skb)
 
 	if (!sk || !sk_fullsock(sk))
 		return (u32)overflowuid;
-	return __kuid_val(sock_i_uid(sk));
+	return __kuid_val(READ_ONCE(sk->sk_uid));
 }
 
 static unsigned int stats_in_hook(void *priv, struct sk_buff *skb,

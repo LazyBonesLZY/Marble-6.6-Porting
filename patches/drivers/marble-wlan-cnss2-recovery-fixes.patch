@@ -561,17 +561,23 @@ index 5ca1e0b..d393555 100644
  	}
  
  	if (strncmp(buf, wlan_off_str, strlen(wlan_off_str)) == 0) {
-@@ -17881,11 +17886,31 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
+@@ -17881,11 +17886,27 @@ static ssize_t wlan_hdd_state_ctrl_param_write(struct file *filp,
  	hdd_info("is_driver_loaded %d is_driver_recovering %d",
  		 cds_is_driver_loaded(), cds_is_driver_recovering());
  
-+	if (turning_on && cds_is_driver_in_bad_state()) {
-+		hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
-+		if (hdd_ctx && hdd_ctx->parent_dev) {
-+			pr_err("WLAN driver in bad state on ON, triggering PLD recovery\n");
-+			hdd_init_start_completion();
-+			pld_device_self_recovery(hdd_ctx->parent_dev,
-+						 PLD_REASON_DEFAULT);
++	if (turning_on && cds_is_driver_in_bad_state() &&
++	    !cds_is_driver_recovering()) {
++		struct osif_driver_sync *driver_sync;
++
++		if (!osif_driver_sync_op_start(&driver_sync)) {
++			hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
++			if (hdd_ctx && hdd_ctx->parent_dev) {
++				pr_err("WLAN driver in bad state on ON, triggering PLD recovery\n");
++				hdd_init_start_completion();
++				pld_device_self_recovery(hdd_ctx->parent_dev,
++							 PLD_REASON_DEFAULT);
++			}
++			osif_driver_sync_op_stop(driver_sync);
 +		}
 +	}
 +
@@ -580,16 +586,6 @@ index 5ca1e0b..d393555 100644
  				msecs_to_jiffies(HDD_WLAN_START_WAIT_TIME));
  		if (!rc) {
  			pr_err("Timed-out!!");
-+			if (turning_on && cds_is_driver_recovering()) {
-+				hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
-+				if (hdd_ctx && hdd_ctx->parent_dev) {
-+					pr_err("Stuck in recovery on ON, retrying PLD recovery\n");
-+					hdd_init_start_completion();
-+					pld_device_self_recovery(
-+						hdd_ctx->parent_dev,
-+						PLD_REASON_DEFAULT);
-+				}
-+			}
  			ret = -EINVAL;
  			return ret;
  		}

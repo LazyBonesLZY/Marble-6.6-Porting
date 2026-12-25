@@ -9,6 +9,111 @@ from tempfile import TemporaryDirectory
 
 _META_FILES = ("modules.dep", "modules.alias", "modules.softdep", "modules.load")
 
+EXTRA_SOFT_PRE = (
+    ("oplus-bsp-storage-io-metrics", "oplus-bsp-fmonitor"),
+    ("oplus-network-data-module", "oplus-game-first"),
+    ("oplus-bsp-lz4k", "zram"),
+    ("oplus-bsp-zstdn-o", "zram"),
+    ("oplus-bsp-mm-osvelte", "oplus-bsp-gloom"),
+    ("oplus-bsp-mm-osvelte", "oplus-bsp-dump-tasks-mm"),
+    ("oplus-bsp-mm-osvelte", "oplus-bsp-kswapd-opt"),
+    ("oplus-bsp-storage-io-metrics", "oplus-bsp-file-record"),
+    ("oplus-bsp-storage-io-metrics", "oplus-bsp-ufs-dbg"),
+    ("sched-walt", "oplus-locking-strategy"),
+    ("sched-walt", "oplus-binder-strategy"),
+    ("sched-walt", "oplus-bsp-task-sched-info"),
+    ("sched-walt", "oplus-bsp-sched-tune"),
+    ("sched-walt", "oplus-bsp-task-overtime"),
+    ("sched-walt", "oplus-bsp-oplus-game"),
+    ("oplus-bsp-sched-assist", "oplus-locking-strategy"),
+    ("oplus-bsp-sched-assist", "oplus-binder-strategy"),
+    ("oplus-bsp-uad", "oplus-bsp-freq-tune-policy"),
+    ("smem", "oplus-bsp-boot-projectinfo"),
+    ("smem", "oplus-bsp-dfr-dump-reason"),
+    ("smem", "oplus-bsp-dfr-qcom-wdog"),
+    ("smem", "oplus-rpmh-statics"),
+    ("oplus-bsp-dfr-keyevent-handler", "oplus-bsp-dfr-combkey-monitor"),
+    ("oplus-mm-kevent", "oplus-mm-kevent-fb"),
+    ("qmi-helpers", "oplus-network-oem-qmi"),
+    ("qrtr", "oplus-network-oem-qmi"),
+    ("oplus-network-oem-qmi", "oplus-network-sim-detect"),
+    ("cfg80211", "oplus-wifi-wonder"),
+    ("mac80211", "oplus-wifi-wonder"),
+)
+
+
+def apply_soft_pre(base_soft_pre, extra_pairs, present_names):
+    """Merge extra (before, after) softdep pre: edges for modules present in the set."""
+    norm_present = {Path(n).stem.replace("_", "-") for n in present_names}
+    merged = {k: list(v) for k, v in base_soft_pre.items()}
+    for before, after in extra_pairs:
+        b = before.replace("_", "-")
+        a = after.replace("_", "-")
+        if b in norm_present and a in norm_present:
+            lst = merged.setdefault(a, [])
+            if b not in lst:
+                lst.append(b)
+    return merged
+
+
+def merge_softdep_text(base_text, soft_pre, present_names):
+    """Emit modules.softdep text with all in-set soft_pre entries merged without duplicates."""
+    norm_to_stem = {Path(n).stem.replace("_", "-"): Path(n).stem for n in present_names}
+    raw_lines = base_text.splitlines()
+    existing_by_mod = {}
+    for raw_line in raw_lines:
+        parts = raw_line.split()
+        if len(parts) >= 4 and parts[0] == "softdep" and "pre:" in parts:
+            norm_mod = parts[1].replace("_", "-")
+            pre_start = parts.index("pre:") + 1
+            pre_end = pre_start
+            while pre_end < len(parts) and not parts[pre_end].endswith(":"):
+                pre_end += 1
+            existing_by_mod.setdefault(norm_mod, set()).update(
+                tok.replace("_", "-") for tok in parts[pre_start:pre_end]
+            )
+
+    out_lines = []
+    handled = set()
+    for raw_line in raw_lines:
+        parts = raw_line.split()
+        if len(parts) < 3 or parts[0] != "softdep":
+            out_lines.append(raw_line)
+            continue
+        norm_mod = parts[1].replace("_", "-")
+        if norm_mod in handled:
+            out_lines.append(raw_line)
+            continue
+        existing_norm = existing_by_mod.get(norm_mod, set())
+        missing = [
+            norm_to_stem[d]
+            for d in dict.fromkeys(soft_pre.get(norm_mod, ()))
+            if d in norm_to_stem and d not in existing_norm
+        ]
+        if missing:
+            if "pre:" in parts:
+                pre_start = parts.index("pre:") + 1
+                pre_end = pre_start
+                while pre_end < len(parts) and not parts[pre_end].endswith(":"):
+                    pre_end += 1
+                parts = parts[:pre_end] + missing + parts[pre_end:]
+            else:
+                parts = parts[:2] + ["pre:"] + missing + parts[2:]
+            out_lines.append(" ".join(parts))
+        else:
+            out_lines.append(raw_line)
+        handled.add(norm_mod)
+
+    for norm_mod in sorted(soft_pre):
+        if norm_mod in handled or norm_mod not in norm_to_stem:
+            continue
+        deps = [norm_to_stem[d] for d in dict.fromkeys(soft_pre[norm_mod]) if d in norm_to_stem]
+        if deps:
+            mod_tok = norm_to_stem[norm_mod].replace("-", "_")
+            out_lines.append(f"softdep {mod_tok} pre: {' '.join(deps)}")
+
+    return "\n".join(out_lines) + ("\n" if out_lines else "")
+
 
 def _depmod_bin():
     for candidate in (shutil.which("depmod"), "/usr/sbin/depmod", "/sbin/depmod"):
@@ -184,14 +289,7 @@ def create_early_archive(workspace, output, paths, verified, release, system_map
         [source_files[f"early/lib/modules/{n}"] for n in ordered_names],
         prefix="/lib/modules/",
     )
-    early_soft_pre = {k: list(v) for k, v in meta["soft_pre"].items()}
-    for before, after in (
-        ("oplus-bsp-storage-io-metrics", "oplus-bsp-fmonitor"),
-        ("oplus-network-data-module", "oplus-game-first"),
-    ):
-        lst = early_soft_pre.setdefault(after, [])
-        if before not in lst:
-            lst.append(before)
+    early_soft_pre = apply_soft_pre(meta["soft_pre"], EXTRA_SOFT_PRE, ordered_names)
     load_order = topological_load_order(ordered_names, meta["deps_map"], early_soft_pre)
     idx = {name: i for i, name in enumerate(load_order)}
     for before, after in (
@@ -252,7 +350,7 @@ def create_early_archive(workspace, output, paths, verified, release, system_map
     meta_payloads = {
         "modules.dep": meta["modules.dep"],
         "modules.alias": meta["modules.alias"],
-        "modules.softdep": meta["modules.softdep"],
+        "modules.softdep": merge_softdep_text(meta["modules.softdep"], early_soft_pre, ordered_names),
         "modules.load": "\n".join(load_order) + "\n",
     }
 

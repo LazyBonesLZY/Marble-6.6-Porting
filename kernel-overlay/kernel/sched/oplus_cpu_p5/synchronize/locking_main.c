@@ -8,6 +8,7 @@
 
 #include <linux/marble_sa.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/sched.h>
 #include <linux/tracepoint.h>
@@ -19,7 +20,168 @@ unsigned int g_opt_enable;
 unsigned int g_opt_debug;
 bool g_opt_ready;
 
-module_param_named(locking_enable, g_opt_enable, uint, 0660);
+static DEFINE_MUTEX(lk_hook_lock);
+static bool lk_initialized;
+static bool lk_exiting;
+static bool lk_lstat_hooked;
+static bool lk_mutex_hooked;
+static bool lk_rwsem_hooked;
+static bool lk_futex_hooked;
+static bool lk_sched_hooked;
+
+static int locking_opt_sync_hooks_locked(void)
+{
+	unsigned int en = READ_ONCE(g_opt_enable);
+	bool rel = krn_reliab_enabled();
+	bool need_lstat = lk_initialized && !lk_exiting &&
+			  ((en & (LK_MONITOR_ENABLE | LK_OSQ_ENABLE)) || rel);
+	bool need_mutex = lk_initialized && !lk_exiting &&
+			  (en & (LK_OSQ_ENABLE | LK_MONITOR_ENABLE));
+	bool need_rwsem = lk_initialized && !lk_exiting &&
+			  (en & (LK_OSQ_ENABLE | LK_MONITOR_ENABLE | LK_RWSEM_ENABLE));
+	bool need_futex = lk_initialized && !lk_exiting &&
+			  (en & (LK_FUTEX_ENABLE | LK_MONITOR_ENABLE));
+	bool need_sched = lk_initialized && !lk_exiting &&
+			  (en & LK_SCHED_ENABLE);
+	bool need_sync = false;
+	int ret = 0;
+
+	if (need_lstat && !lk_lstat_hooked) {
+		ret = kern_lstat_register_hooks();
+		if (ret)
+			return ret;
+		lk_lstat_hooked = true;
+	} else if (!need_lstat && lk_lstat_hooked) {
+		lk_lstat_hooked = false;
+		kern_lstat_unregister_hooks();
+		need_sync = true;
+	}
+
+	if (need_mutex && !lk_mutex_hooked) {
+		ret = register_mutex_vendor_hooks();
+		if (ret)
+			goto out_sync;
+		lk_mutex_hooked = true;
+	} else if (!need_mutex && lk_mutex_hooked) {
+		lk_mutex_hooked = false;
+		unregister_mutex_vendor_hooks();
+		need_sync = true;
+	}
+
+	if (need_rwsem && !lk_rwsem_hooked) {
+		ret = register_rwsem_vendor_hooks();
+		if (ret)
+			goto out_sync;
+		lk_rwsem_hooked = true;
+	} else if (!need_rwsem && lk_rwsem_hooked) {
+		lk_rwsem_hooked = false;
+		unregister_rwsem_vendor_hooks();
+		need_sync = true;
+	}
+
+	if (need_futex && !lk_futex_hooked) {
+		ret = register_futex_vendor_hooks();
+		if (ret)
+			goto out_sync;
+		lk_futex_hooked = true;
+	} else if (!need_futex && lk_futex_hooked) {
+		lk_futex_hooked = false;
+		unregister_futex_vendor_hooks();
+		need_sync = true;
+	}
+
+	if (need_sched && !lk_sched_hooked) {
+		ret = sched_assist_locking_init();
+		if (ret)
+			goto out_sync;
+		lk_sched_hooked = true;
+	} else if (!need_sched && lk_sched_hooked) {
+		lk_sched_hooked = false;
+		sched_assist_locking_exit();
+		need_sync = true;
+	}
+
+out_sync:
+	if (need_sync)
+		tracepoint_synchronize_unregister();
+	return ret;
+}
+
+int locking_opt_sync_hooks(void)
+{
+	int ret;
+
+	mutex_lock(&lk_hook_lock);
+	ret = locking_opt_sync_hooks_locked();
+	mutex_unlock(&lk_hook_lock);
+	return ret;
+}
+
+int locking_opt_set_enable(unsigned int mask)
+{
+	unsigned int old;
+	int ret;
+
+	if (mask & ~LK_ENABLE_VALID_MASK)
+		return -EINVAL;
+
+	mutex_lock(&lk_hook_lock);
+	if (lk_exiting) {
+		mutex_unlock(&lk_hook_lock);
+		return -ENODEV;
+	}
+	old = READ_ONCE(g_opt_enable);
+	WRITE_ONCE(g_opt_enable, mask);
+	ret = locking_opt_sync_hooks_locked();
+	if (ret) {
+		WRITE_ONCE(g_opt_enable, old);
+		locking_opt_sync_hooks_locked();
+	}
+	mutex_unlock(&lk_hook_lock);
+	return ret;
+}
+
+static int lk_enable_param_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret;
+
+	ret = kstrtouint(val, 0, &v);
+	if (ret)
+		return ret;
+	if (v & ~LK_ENABLE_VALID_MASK)
+		return -EINVAL;
+
+	mutex_lock(&lk_hook_lock);
+	if (lk_exiting) {
+		mutex_unlock(&lk_hook_lock);
+		return -ENODEV;
+	}
+	if (!lk_initialized) {
+		WRITE_ONCE(g_opt_enable, v);
+		mutex_unlock(&lk_hook_lock);
+		return 0;
+	}
+	{
+		unsigned int old = READ_ONCE(g_opt_enable);
+
+		WRITE_ONCE(g_opt_enable, v);
+		ret = locking_opt_sync_hooks_locked();
+		if (ret) {
+			WRITE_ONCE(g_opt_enable, old);
+			locking_opt_sync_hooks_locked();
+		}
+	}
+	mutex_unlock(&lk_hook_lock);
+	return ret;
+}
+
+static const struct kernel_param_ops lk_enable_param_ops = {
+	.set = lk_enable_param_set,
+	.get = param_get_uint,
+};
+
+module_param_cb(locking_enable, &lk_enable_param_ops, &g_opt_enable, 0660);
 MODULE_PARM_DESC(locking_enable,
 		 "Opt-in locking feature bitmask (default 0 = disabled)");
 module_param_named(locking_debug, g_opt_debug, uint, 0660);
@@ -81,29 +243,9 @@ static int __init locking_opt_init(void)
 	if (ret)
 		goto err_futex_free;
 
-	ret = kern_lstat_register_hooks();
-	if (ret)
-		goto err_sa_free;
-
-	ret = register_mutex_vendor_hooks();
-	if (ret)
-		goto err_lstat_hooks;
-
-	ret = register_rwsem_vendor_hooks();
-	if (ret)
-		goto err_mutex_hooks;
-
-	ret = register_futex_vendor_hooks();
-	if (ret)
-		goto err_rwsem_hooks;
-
-	ret = sched_assist_locking_init();
-	if (ret)
-		goto err_futex_hooks;
-
 	ret = kern_lstat_create_procs();
 	if (ret)
-		goto err_sa_hooks;
+		goto err_sa_free;
 
 	ret = lk_sysfs_init();
 	if (ret)
@@ -113,25 +255,30 @@ static int __init locking_opt_init(void)
 	if (ret)
 		goto err_sysfs;
 
+	mutex_lock(&lk_hook_lock);
+	lk_exiting = false;
+	lk_initialized = true;
+	ret = locking_opt_sync_hooks_locked();
+	if (ret) {
+		lk_exiting = true;
+		lk_initialized = false;
+		locking_opt_sync_hooks_locked();
+		mutex_unlock(&lk_hook_lock);
+		goto err_reliab;
+	}
+	mutex_unlock(&lk_hook_lock);
+
 	smp_store_release(&g_opt_ready, true);
 	pr_info("loaded (default g_opt_enable=0x%x)\n", READ_ONCE(g_opt_enable));
 	return 0;
 
+err_reliab:
+	krn_reliab_remove_procs();
+	krn_reliab_exit();
 err_sysfs:
 	lk_sysfs_exit();
 err_lstat_procs:
 	kern_lstat_remove_procs();
-err_sa_hooks:
-	sched_assist_locking_exit();
-err_futex_hooks:
-	unregister_futex_vendor_hooks();
-err_rwsem_hooks:
-	unregister_rwsem_vendor_hooks();
-err_mutex_hooks:
-	unregister_mutex_vendor_hooks();
-err_lstat_hooks:
-	kern_lstat_unregister_hooks();
-	tracepoint_synchronize_unregister();
 err_sa_free:
 	sched_assist_locking_free();
 err_futex_free:
@@ -156,13 +303,12 @@ static void __exit locking_opt_exit(void)
 	lk_sysfs_exit();
 	kern_lstat_remove_procs();
 
-	/* 3. Unregister all hooks/tracepoints and wait for active probes. */
-	sched_assist_locking_exit();
-	unregister_futex_vendor_hooks();
-	unregister_rwsem_vendor_hooks();
-	unregister_mutex_vendor_hooks();
-	kern_lstat_unregister_hooks();
-	tracepoint_synchronize_unregister();
+	/* 3. Unregister any lazily-activated hooks/tracepoints and sync. */
+	mutex_lock(&lk_hook_lock);
+	lk_exiting = true;
+	lk_initialized = false;
+	locking_opt_sync_hooks_locked();
+	mutex_unlock(&lk_hook_lock);
 
 	/* 4. Final cleanup and free memory. */
 	krn_reliab_exit();

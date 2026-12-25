@@ -10,8 +10,10 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/sched/mm.h>
+#include <linux/sched/task.h>
 #include <linux/sched/task_stack.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 
 #define OPLUS_BT_MAX_DEPTH	16
 #define OPLUS_PATH_NAME_LEN	256
@@ -46,21 +48,38 @@ static void ubt_print_addr(struct task_struct *task, struct mm_struct *mm,
 
 void dump_userspace_backtrace(struct task_struct *task)
 {
-	struct mm_struct *mm;
-	struct pt_regs *regs;
+	struct mm_struct *mm = NULL;
+	struct pt_regs regs_snap;
 	unsigned long fp, next_fp, lr;
 	char *pathbuf;
 	int depth;
+	bool valid = false;
 
 	if (!task || (task->flags & PF_KTHREAD))
 		return;
 
-	regs = task_pt_regs(task);
-	if (!regs || !user_mode(regs))
-		return;
+	/*
+	 * put_task_stack() is not exported to loadable GKI modules on 6.6.
+	 * Holding task_lock(task) while task->mm != NULL serializes against
+	 * exit_mm() (which acquires task_lock(current) before clearing mm and
+	 * before do_task_dead()/put_task_stack() frees the vmap stack).
+	 * Snapshot pt_regs with copy_from_kernel_nofault() and take an mm ref
+	 * before unlocking so task->stack is never touched after task_unlock().
+	 */
+	task_lock(task);
+	if (task->mm && !(task->flags & PF_KTHREAD) && task_stack_page(task)) {
+		struct pt_regs *regs = task_pt_regs(task);
 
-	mm = get_task_mm(task);
-	if (!mm)
+		if (regs &&
+		    !copy_from_kernel_nofault(&regs_snap, regs, sizeof(regs_snap)) &&
+		    user_mode(&regs_snap)) {
+			mm = task->mm;
+			mmget(mm);
+			valid = true;
+		}
+	}
+	task_unlock(task);
+	if (!valid)
 		return;
 
 	pathbuf = kmalloc(OPLUS_PATH_NAME_LEN, GFP_KERNEL);
@@ -75,11 +94,11 @@ void dump_userspace_backtrace(struct task_struct *task)
 		return;
 	}
 
-	ubt_print_addr(task, mm, regs->pc, 0, pathbuf);
-	ubt_print_addr(task, mm, regs->regs[30], 1, pathbuf);
+	ubt_print_addr(task, mm, regs_snap.pc, 0, pathbuf);
+	ubt_print_addr(task, mm, regs_snap.regs[30], 1, pathbuf);
 	mmap_read_unlock(mm);
 
-	fp = regs->regs[29];
+	fp = regs_snap.regs[29];
 	for (depth = 2; depth < OPLUS_BT_MAX_DEPTH; depth++) {
 		unsigned long frame[2];
 

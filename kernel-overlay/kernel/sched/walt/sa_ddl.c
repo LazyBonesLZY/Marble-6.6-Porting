@@ -111,10 +111,17 @@ static int sa_ddl_set(pid_t nr, u64 ddl_ms, bool process)
 	} else {
 		rcu_read_lock();
 		for_each_thread(p, t) {
+			struct marble_p1_task_ext *ext;
+			bool had_ddl;
+
 			if (!marble_sa_normal(t))
 				continue;
-			WRITE_ONCE(marble_p1_ext(t)->ddl_ms, (u16)ddl_ms);
-			if (!ddl_ms)
+			ext = marble_p1_ext(t);
+			had_ddl = READ_ONCE(ext->ddl_ms) != 0 ||
+				  (READ_ONCE(ext->ddl_active) &
+				   (MSA_DDL_QUEUED | MSA_DDL_EXPIRED));
+			WRITE_ONCE(ext->ddl_ms, (u16)ddl_ms);
+			if (!ddl_ms && had_ddl)
 				marble_walt_sa_refresh_deferred(t);
 		}
 		rcu_read_unlock();

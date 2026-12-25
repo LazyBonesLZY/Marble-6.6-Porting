@@ -12,6 +12,7 @@
 #include <linux/dcache.h>
 #include <linux/fs.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -28,6 +29,7 @@
 #define FMON_PATH_STACK_SIZE	256
 
 static DEFINE_SPINLOCK(fmon_lock);
+static DEFINE_MUTEX(fmon_switch_lock);
 static char *pfilter_buf;
 static char *pfilter_front;
 static char *pfilter_back;
@@ -237,6 +239,7 @@ static ssize_t uswitch_write(struct file *file, const char __user *buf,
 	char str[8];
 	unsigned int val;
 	size_t n = min_t(size_t, count, sizeof(str) - 1);
+	int ret = 0;
 
 	if (!count)
 		return -EINVAL;
@@ -247,8 +250,34 @@ static ssize_t uswitch_write(struct file *file, const char __user *buf,
 	if (kstrtouint(strim(str), 10, &val))
 		return -EINVAL;
 
-	WRITE_ONCE(g_unlink_switch, val ? 1 : 0);
-	return count;
+	mutex_lock(&fmon_switch_lock);
+	if (val) {
+		if (!fmon_tp_registered) {
+			if (!tp_f2fs_unlink)
+				tp_f2fs_unlink = oplus_find_tracepoint("f2fs_unlink_enter");
+			if (!tp_f2fs_unlink) {
+				ret = -ENOENT;
+			} else {
+				ret = tracepoint_probe_register(tp_f2fs_unlink,
+								cb_f2fs_unlink_enter,
+								NULL);
+				if (!ret)
+					fmon_tp_registered = true;
+			}
+		}
+		if (!ret)
+			WRITE_ONCE(g_unlink_switch, 1);
+	} else {
+		WRITE_ONCE(g_unlink_switch, 0);
+		if (fmon_tp_registered) {
+			tracepoint_probe_unregister(tp_f2fs_unlink,
+						    cb_f2fs_unlink_enter, NULL);
+			tracepoint_synchronize_unregister();
+			fmon_tp_registered = false;
+		}
+	}
+	mutex_unlock(&fmon_switch_lock);
+	return ret ? ret : (ssize_t)count;
 }
 
 static const struct proc_ops unlink_switch_fops = {
@@ -300,16 +329,8 @@ static int __init oplus_fmonitor_init(void)
 	}
 
 	tp_f2fs_unlink = oplus_find_tracepoint("f2fs_unlink_enter");
-	if (tp_f2fs_unlink) {
-		ret = tracepoint_probe_register(tp_f2fs_unlink,
-						cb_f2fs_unlink_enter, NULL);
-		if (!ret)
-			fmon_tp_registered = true;
-		else
-			pr_warn("failed to register f2fs_unlink_enter probe: %d\n", ret);
-	} else {
+	if (!tp_f2fs_unlink)
 		pr_warn("f2fs_unlink_enter tracepoint not found\n");
-	}
 
 	pr_info("initialized\n");
 	return 0;
@@ -331,17 +352,21 @@ err_free:
 
 static void __exit oplus_fmonitor_exit(void)
 {
+	proc_remove(fmon_dir);
+	fmon_dir = NULL;
+	fmon_filter = NULL;
+	fmon_remove = NULL;
+	fmon_switch = NULL;
+
+	mutex_lock(&fmon_switch_lock);
+	WRITE_ONCE(g_unlink_switch, 0);
 	if (fmon_tp_registered) {
 		tracepoint_probe_unregister(tp_f2fs_unlink,
 					    cb_f2fs_unlink_enter, NULL);
 		tracepoint_synchronize_unregister();
 		fmon_tp_registered = false;
 	}
-	proc_remove(fmon_dir);
-	fmon_dir = NULL;
-	fmon_filter = NULL;
-	fmon_remove = NULL;
-	fmon_switch = NULL;
+	mutex_unlock(&fmon_switch_lock);
 
 	kfree(remove_buf);
 	kfree(pfilter_back);

@@ -134,7 +134,7 @@ static void lp_log_wakeup_pkt(struct sk_buff *skb, bool is_v6, bool is_out)
 
 	sk = skb_to_full_sk(skb);
 	if (sk && sk_fullsock(sk))
-		sk_uid = __kuid_val(sock_i_uid(sk));
+		sk_uid = __kuid_val(READ_ONCE(sk->sk_uid));
 	sk_pid = lp_lookup_pid_by_sport(is_out ? sport : dport);
 
 	pr_info("data_wakeup_hook: ts_ms=%llu in=%u proto=%d port=[%u:%u] uid=%u pid=%u fin=%u rst=%u\n",

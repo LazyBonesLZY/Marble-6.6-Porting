@@ -113,6 +113,8 @@ struct proc_dir_entry *lk_proc_create_dir(const char *path, umode_t mode);
 bool lk_has_ux_waiter(const void *lock);
 void krn_reliab_record_wait(int wait_kind, u32 active_waiters);
 bool krn_reliab_enabled(void);
+int locking_opt_set_enable(unsigned int mask);
+int locking_opt_sync_hooks(void);
 
 /* Subsystem lifecycle (strict exit order in locking_main.c). */
 int mutex_osq_alloc(void);

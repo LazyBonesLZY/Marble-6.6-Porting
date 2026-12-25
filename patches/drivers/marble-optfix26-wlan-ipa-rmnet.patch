@@ -1,0 +1,913 @@
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_memdump.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_memdump.c
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_memdump.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_memdump.c
+@@ -35,7 +35,7 @@
+ 
+ #define PROCFS_DRIVER_DUMP_DIR "debugdriver"
+ #define PROCFS_DRIVER_DUMP_NAME "driverdump"
+-#define PROCFS_DRIVER_DUMP_PERM 0444
++#define PROCFS_DRIVER_DUMP_PERM 0440
+ 
+ #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 17, 0))
+ /*
+@@ -76,6 +76,7 @@
+ 		qdf_mem_free(hdd_ctx->driver_dump_mem);
+ 		hdd_ctx->driver_dump_mem = NULL;
+ 	}
++	hdd_ctx->driver_dump_size = 0;
+ }
+ 
+ 
+@@ -99,7 +100,7 @@
+ 	int status;
+ 	QDF_STATUS qdf_status;
+ 	struct hdd_context *hdd_ctx;
+-	size_t no_of_bytes_read = 0;
++	ssize_t ret;
+ 
+ 	hdd_ctx = memdump_get_file_data(file);
+ 
+@@ -115,7 +116,7 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (!count ||
++	if (!count || (*pos > 0 && !hdd_ctx->driver_dump_mem) ||
+ 	    (hdd_ctx->driver_dump_size && *pos >= hdd_ctx->driver_dump_size)) {
+ 		mutex_unlock(&hdd_ctx->memdump_lock);
+ 		hdd_debug("No more data to copy");
+@@ -133,6 +134,7 @@
+ 			}
+ 		}
+ 
++		hdd_ctx->driver_dump_size = 0;
+ 		qdf_status = qdf_state_info_dump_all(hdd_ctx->driver_dump_mem,
+ 						DRIVER_MEM_DUMP_SIZE,
+ 						&hdd_ctx->driver_dump_size);
+@@ -145,31 +147,22 @@
+ 		if (qdf_status != QDF_STATUS_SUCCESS)
+ 			hdd_err("Error in dump driver information, status %d",
+ 				qdf_status);
++		if (hdd_ctx->driver_dump_size > DRIVER_MEM_DUMP_SIZE)
++			hdd_ctx->driver_dump_size = DRIVER_MEM_DUMP_SIZE;
+ 		hdd_debug("driver_dump_size: %d", hdd_ctx->driver_dump_size);
+ 	}
+ 
+-	if (count > hdd_ctx->driver_dump_size - *pos)
+-		no_of_bytes_read = hdd_ctx->driver_dump_size - *pos;
+-	else
+-		no_of_bytes_read = count;
+-
+-	if (copy_to_user(buf, hdd_ctx->driver_dump_mem + *pos,
+-					no_of_bytes_read)) {
+-		hdd_err("copy to user space failed");
+-		mutex_unlock(&hdd_ctx->memdump_lock);
+-		return -EFAULT;
+-	}
+-
+-	/* offset(pos) should be updated here based on the copy done */
+-	*pos += no_of_bytes_read;
++	ret = simple_read_from_buffer(buf, count, pos,
++				      hdd_ctx->driver_dump_mem,
++				      hdd_ctx->driver_dump_size);
+ 
+ 	/* Entire driver memory dump copy completed */
+-	if (*pos >= hdd_ctx->driver_dump_size)
++	if (ret >= 0 && *pos >= hdd_ctx->driver_dump_size)
+ 		hdd_driver_mem_cleanup();
+ 
+ 	mutex_unlock(&hdd_ctx->memdump_lock);
+ 
+-	return no_of_bytes_read;
++	return ret;
+ }
+ 
+ /**
+@@ -212,10 +205,12 @@
+  */
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0))
+ static const struct proc_ops driver_dump_fops = {
++	.proc_open = nonseekable_open,
+ 	.proc_read = hdd_driver_memdump_read,
+ };
+ #else
+ static const struct file_operations driver_dump_fops = {
++	.open = nonseekable_open,
+ 	.read = hdd_driver_memdump_read,
+ };
+ #endif
+diff --git a/qcom/opensource/wlan/platform/cnss2/pci.c b/qcom/opensource/wlan/platform/cnss2/pci.c
+--- a/qcom/opensource/wlan/platform/cnss2/pci.c
++++ b/qcom/opensource/wlan/platform/cnss2/pci.c
+@@ -1129,21 +1129,31 @@
+ #endif /* CONFIG_MHI_BUS_MISC */
+ 
+ static void cnss_mhi_process_sfr(struct image_info *rddm_image,
+-				 struct file_info *info)
++				 struct file_info *info, bool in_panic)
+ {
+ 	struct mhi_buf *mhi_buf = rddm_image->mhi_buf;
+-	u8 *sfr_buf, *file_offset = info->file_offset;
++	u8 *sfr_buf, *dst, *file_offset = info->file_offset;
+ 	u32 file_size = info->file_size;
+ 	u32 rem_seg_len = info->rem_seg_len;
+ 	u32 seg_idx = info->seg_idx;
+ 
+-	sfr_buf = kzalloc(file_size + 1, GFP_KERNEL);
++	if (!file_size || file_size >= SZ_1M) {
++		cnss_pr_err("invalid SFR file size %u\n", file_size);
++		return;
++	}
++
++	sfr_buf = kzalloc(file_size + 1, in_panic ? GFP_ATOMIC : GFP_KERNEL);
+ 	if (!sfr_buf)
+ 		return;
++	dst = sfr_buf;
+ 
+ 	while (file_size) {
+ 		/* file offset starting from seg base */
+ 		if (!rem_seg_len) {
++			if (seg_idx >= rddm_image->entries) {
++				cnss_pr_err("invalid size for SFR file\n");
++				goto err;
++			}
+ 			file_offset = mhi_buf[seg_idx].buf;
+ 			if (file_size > mhi_buf[seg_idx].len)
+ 				rem_seg_len = mhi_buf[seg_idx].len;
+@@ -1152,16 +1162,16 @@
+ 		}
+ 
+ 		if (file_size <= rem_seg_len) {
+-			memcpy(sfr_buf, file_offset, file_size);
++			memcpy(dst, file_offset, file_size);
+ 			break;
+ 		}
+ 
+-		memcpy(sfr_buf, file_offset, rem_seg_len);
+-		sfr_buf += rem_seg_len;
++		memcpy(dst, file_offset, rem_seg_len);
++		dst += rem_seg_len;
+ 		file_size -= rem_seg_len;
+ 		rem_seg_len = 0;
+ 		seg_idx++;
+-		if (seg_idx == rddm_image->entries) {
++		if (seg_idx >= rddm_image->entries) {
+ 			cnss_pr_err("invalid size for SFR file\n");
+ 			goto err;
+ 		}
+@@ -1210,19 +1220,25 @@
+ 	return 0;
+ }
+ 
+-static void cnss_mhi_dump_sfr(struct cnss_pci_data *pci_priv)
++static void cnss_mhi_dump_sfr(struct cnss_pci_data *pci_priv, bool in_panic)
+ {
+ 	struct image_info *rddm_image = pci_priv->mhi_ctrl->rddm_image;
+-	struct mhi_buf *mhi_buf = rddm_image->mhi_buf;
+-	struct rddm_header *rddm_header =
+-		(struct rddm_header *)mhi_buf->buf;
++	struct mhi_buf *mhi_buf;
++	struct rddm_header *rddm_header;
+ 	struct rddm_table_info *table_info;
+ 	struct file_info info;
+ 	u32 table_size, n;
+ 
++	if (!rddm_image || !rddm_image->entries || !rddm_image->mhi_buf ||
++	    !rddm_image->mhi_buf[0].buf || rddm_image->mhi_buf[0].len < 8)
++		return;
++
++	mhi_buf = rddm_image->mhi_buf;
++	rddm_header = (struct rddm_header *)mhi_buf->buf;
+ 	memset(&info, 0, sizeof(info));
+ 
+ 	if (rddm_header->header_size > sizeof(*rddm_header) ||
++	    rddm_header->header_size > mhi_buf[0].len ||
+ 	    rddm_header->header_size < 8) {
+ 		cnss_pr_err("invalid reported header size %u\n",
+ 			    rddm_header->header_size);
+@@ -1241,8 +1257,8 @@
+ 		table_info = &rddm_header->table_info[n];
+ 
+ 		if (!strcmp(table_info->file_name, "Q6-SFR.bin")) {
+-			    info.file_size = table_info->size;
+-			    cnss_mhi_process_sfr(rddm_image, &info);
++			info.file_size = table_info->size;
++			cnss_mhi_process_sfr(rddm_image, &info, in_panic);
+ 			return;
+ 		}
+ 
+@@ -5782,9 +5798,11 @@
+ 	if (cnss_pci_get_auto_suspended(pci_priv) &&
+ 	    !pci_priv->qmi_send_usage_count)
+ 		ret = cnss_pci_resume_bus(pci_priv);
+-	pci_priv->qmi_send_usage_count++;
+-	cnss_pr_buf("Increased QMI send usage count to %d\n",
+-		    pci_priv->qmi_send_usage_count);
++	if (!ret) {
++		pci_priv->qmi_send_usage_count++;
++		cnss_pr_buf("Increased QMI send usage count to %d\n",
++			    pci_priv->qmi_send_usage_count);
++	}
+ 	mutex_unlock(&pci_priv->bus_lock);
+ 
+ 	return ret;
+@@ -7828,7 +7846,7 @@
+ 
+ 	if (plat_priv->qdss_mem_seg_len)
+ 		cnss_pci_dump_qdss_reg(pci_priv);
+-	cnss_mhi_dump_sfr(pci_priv);
++	cnss_mhi_dump_sfr(pci_priv, in_panic);
+ 
+ 	if (!dump_seg) {
+ 		cnss_pr_warn("FW image dump collection not setup");
+diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/platform/cnss2/main.c
+--- a/qcom/opensource/wlan/platform/cnss2/main.c
++++ b/qcom/opensource/wlan/platform/cnss2/main.c
+@@ -4111,6 +4111,9 @@
+ {
+ 	struct cnss_plat_data *plat_priv = cnss_bus_dev_to_plat_priv(dev);
+ 
++	if (!plat_priv)
++		return -ENODEV;
++
+ 	if (!test_bit(CNSS_QMI_WLFW_CONNECTED, &plat_priv->driver_state))
+ 		return 0;
+ 
+@@ -4121,6 +4124,9 @@
+ int cnss_qmi_send_put(struct device *dev)
+ {
+ 	struct cnss_plat_data *plat_priv = cnss_bus_dev_to_plat_priv(dev);
++
++	if (!plat_priv)
++		return -ENODEV;
+ 
+ 	if (!test_bit(CNSS_QMI_WLFW_CONNECTED, &plat_priv->driver_state))
+ 		return 0;
+diff --git a/qcom/opensource/wlan/platform/cnss2/genl.c b/qcom/opensource/wlan/platform/cnss2/genl.c
+--- a/qcom/opensource/wlan/platform/cnss2/genl.c
++++ b/qcom/opensource/wlan/platform/cnss2/genl.c
+@@ -69,9 +69,10 @@
+ 	cnss_pr_info("Received XDUMP_SUBCMD_BT_ARRIVAL: wl_over_bt: %d, bt_over_wl %d\n",
+ 		     bt_cap->wl_over_bt, bt_cap->bt_over_wl);
+ 
+-	cnss_driver_event_post(plat_priv,
+-			       CNSS_DRIVER_EVENT_XDUMP_BT_ARRIVAL,
+-			       0, bt_cap);
++	if (cnss_driver_event_post(plat_priv,
++				   CNSS_DRIVER_EVENT_XDUMP_BT_ARRIVAL,
++				   0, bt_cap))
++		kfree(bt_cap);
+ }
+ 
+ /**
+@@ -103,6 +104,11 @@
+ 				    struct nlattr **attrs)
+ {
+ 	s32 result;
++
++	if (!attrs[CNSS_GENL_ATTR_XDUMP_RESULT]) {
++		cnss_pr_err("No CNSS_GENL_ATTR_XDUMP_RESULT\n");
++		return;
++	}
+ 
+ 	result = nla_get_s32(attrs[CNSS_GENL_ATTR_XDUMP_RESULT]);
+ 	cnss_pr_info("Received XDUMP_SUBCMD_WL_OVER_BT_RESP: result %d\n",
+@@ -162,6 +168,7 @@
+ 	},
+ 	{
+ 		.cmd = CNSS_GENL_CMD_XDUMP,
++		.flags = GENL_ADMIN_PERM,
+ 		.doit = cnss_genl_process_xdump,
+ 		.policy = cnss_genl_xdump_policy,
+ 		.maxattr = CNSS_GENL_ATTR_XDUMP_MAX,
+diff --git a/qcom/opensource/wlan/platform/cnss_utils/cnss_plat_ipc_qmi.c b/qcom/opensource/wlan/platform/cnss_utils/cnss_plat_ipc_qmi.c
+--- a/qcom/opensource/wlan/platform/cnss_utils/cnss_plat_ipc_qmi.c
++++ b/qcom/opensource/wlan/platform/cnss_utils/cnss_plat_ipc_qmi.c
+@@ -506,6 +506,7 @@
+ 	if (req_msg->seg_index != fd->seg_index) {
+ 		cnss_plat_ipc_err("File %s transfer segment failure\n", fd->name);
+ 		complete(&fd->complete);
++		return;
+ 	}
+ 
+ 	resp = vzalloc(sizeof(*resp));
+@@ -1042,6 +1043,9 @@
+ 	if (!svc->svc_hdl)
+ 		return;
+ 
++	idr_init(&svc->file_idr);
++	mutex_init(&svc->file_idr_lock);
++
+ retry:
+ 	ret = qmi_handle_init(svc->svc_hdl,
+ 			      CNSS_PLAT_IPC_QMI_MAX_MSG_SIZE_V01,
+@@ -1070,14 +1074,13 @@
+ 	}
+ 
+ 	cnss_plat_ipc_info("CNSS Platform IPC QMI Service is started\n");
+-	idr_init(&svc->file_idr);
+-	mutex_init(&svc->file_idr_lock);
+ 	return;
+ 
+ release_svc_hdl:
+ 	qmi_handle_release(svc->svc_hdl);
+ free_svc_hdl:
+ 	kfree(svc->svc_hdl);
++	svc->svc_hdl = NULL;
+ }
+ 
+ /**
+diff --git a/qcom/opensource/wlan/platform/cnss_prealloc/cnss_prealloc.c b/qcom/opensource/wlan/platform/cnss_prealloc/cnss_prealloc.c
+--- a/qcom/opensource/wlan/platform/cnss_prealloc/cnss_prealloc.c
++++ b/qcom/opensource/wlan/platform/cnss_prealloc/cnss_prealloc.c
+@@ -1062,7 +1062,7 @@
+ 			if (!cnss_pools[i].pool_ptrs) {
+ 				pr_err("%s mempool table is null\n",
+ 				       cnss_pools[i].name);
+-				break;
++				continue;
+ 			}
+ 			spin_lock_irqsave(&pool_table_lock, irq_flags);
+ 			ret = wcnss_free_pool_table_slot(cnss_pools[i],
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/hif_runtime_pm.c b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/hif_runtime_pm.c
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/hif_runtime_pm.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/hif_runtime_pm.c
+@@ -1589,7 +1589,7 @@
+ 	 */
+ 	if (rpm_ctx->prevent_suspend_cnt == 0 &&
+ 	    rpm_ctx->runtime_timer_expires > 0) {
+-		qdf_timer_free(&rpm_ctx->runtime_timer);
++		qdf_timer_stop(&rpm_ctx->runtime_timer);
+ 		rpm_ctx->runtime_timer_expires = 0;
+ 	}
+ 
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/qdf/linux/src/qdf_event.c b/qcom/opensource/wlan/qca-wifi-host-cmn/qdf/linux/src/qdf_event.c
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/qdf/linux/src/qdf_event.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/qdf/linux/src/qdf_event.c
+@@ -254,7 +254,7 @@
+ 	if (qdf_list_empty(&qdf_wait_event_list))
+ 		return;
+ 
+-	qdf_spin_lock(&qdf_wait_event_lock);
++	qdf_spin_lock_irqsave(&qdf_wait_event_lock);
+ 	qdf_list_peek_front(&qdf_wait_event_list,
+ 			    &list_node);
+ 
+@@ -273,7 +273,7 @@
+ 		if (!QDF_IS_STATUS_SUCCESS(status))
+ 			break;
+ 	}
+-	qdf_spin_unlock(&qdf_wait_event_lock);
++	qdf_spin_unlock_irqrestore(&qdf_wait_event_lock);
+ }
+ qdf_export_symbol(qdf_complete_wait_events);
+ 
+@@ -315,9 +315,9 @@
+ 
+ 	event_node->pevent = event;
+ 
+-	qdf_spin_lock(&qdf_wait_event_lock);
++	qdf_spin_lock_irqsave(&qdf_wait_event_lock);
+ 	status = qdf_list_insert_back(&qdf_wait_event_list, &event_node->node);
+-	qdf_spin_unlock(&qdf_wait_event_lock);
++	qdf_spin_unlock_irqrestore(&qdf_wait_event_lock);
+ 
+ 	if (QDF_STATUS_SUCCESS != status) {
+ 		qdf_err("Failed to insert event into tracking list");
+@@ -344,9 +344,9 @@
+ 		status = QDF_STATUS_E_FAULT;
+ 
+ list_remove:
+-	qdf_spin_lock(&qdf_wait_event_lock);
++	qdf_spin_lock_irqsave(&qdf_wait_event_lock);
+ 	qdf_list_remove_node(&qdf_wait_event_list, &event_node->node);
+-	qdf_spin_unlock(&qdf_wait_event_lock);
++	qdf_spin_unlock_irqrestore(&qdf_wait_event_lock);
+ 
+ free_node:
+ 	qdf_mem_free(event_node);
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li_rx.c b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li_rx.c
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li_rx.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li_rx.c
+@@ -48,9 +48,9 @@
+ 			qdf_nbuf_t nbuf, struct hal_rx_msdu_metadata msdu_info)
+ {
+ 	if ((qdf_nbuf_is_sa_valid(nbuf) &&
+-	    (msdu_info.sa_idx > wlan_cfg_get_max_ast_idx(soc->wlan_cfg_ctx))) ||
++	    (msdu_info.sa_idx >= wlan_cfg_get_max_ast_idx(soc->wlan_cfg_ctx))) ||
+ 	    (!qdf_nbuf_is_da_mcbc(nbuf) && qdf_nbuf_is_da_valid(nbuf) &&
+-	     (msdu_info.da_idx > wlan_cfg_get_max_ast_idx(soc->wlan_cfg_ctx))))
++	     (msdu_info.da_idx >= wlan_cfg_get_max_ast_idx(soc->wlan_cfg_ctx))))
+ 		return false;
+ 
+ 	return true;
+@@ -944,9 +944,6 @@
+ 		}
+ 	}
+ 
+-	if (qdf_likely(peer))
+-		dp_peer_unref_delete(peer, DP_MOD_ID_RX);
+-
+ 	if (dp_rx_enable_eol_data_check(soc) && rx_bufs_used) {
+ 		if (quota) {
+ 			num_pending =
+@@ -957,24 +954,34 @@
+ 			if (num_pending) {
+ 				DP_STATS_INC(soc, rx.hp_oos2, 1);
+ 
+-				if (!hif_exec_should_yield(scn, intr_id))
++				if (!hif_exec_should_yield(scn, intr_id)) {
++					if (qdf_likely(peer))
++						dp_peer_unref_delete(peer,
++								     DP_MOD_ID_RX);
+ 					goto more_data;
++				}
+ 
+ 				if (qdf_unlikely(near_full)) {
+ 					DP_STATS_INC(soc, rx.near_full, 1);
++					if (qdf_likely(peer))
++						dp_peer_unref_delete(peer,
++								     DP_MOD_ID_RX);
+ 					goto more_data;
+ 				}
+ 			}
+ 		}
+ 
+-		if (vdev && vdev->osif_fisa_flush)
++		if (peer && vdev && vdev->osif_fisa_flush)
+ 			vdev->osif_fisa_flush(soc, reo_ring_num);
+ 
+-		if (vdev && vdev->osif_gro_flush && rx_ol_pkt_cnt) {
++		if (peer && vdev && vdev->osif_gro_flush && rx_ol_pkt_cnt) {
+ 			vdev->osif_gro_flush(vdev->osif_vdev,
+ 					     reo_ring_num);
+ 		}
+ 	}
++
++	if (qdf_likely(peer))
++		dp_peer_unref_delete(peer, DP_MOD_ID_RX);
+ 
+ 	/* Update histogram statistics by looping through pdev's */
+ 	DP_RX_HIST_STATS_PER_PDEV();
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ce/ce_service_srng.c b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ce/ce_service_srng.c
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ce/ce_service_srng.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ce/ce_service_srng.c
+@@ -194,6 +194,7 @@
+ 		src_desc = hal_srng_src_get_next_reaped(scn->hal_soc,
+ 				src_ring->srng_ctx);
+ 		if (!src_desc) {
++			hal_srng_access_end(scn->hal_soc, src_ring->srng_ctx);
+ 			Q_TARGET_ACCESS_END(scn);
+ 			return QDF_STATUS_E_INVAL;
+ 		}
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_rx_defrag.c b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_rx_defrag.c
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_rx_defrag.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_rx_defrag.c
+@@ -1910,8 +1910,8 @@
+ 			now_ms + pdev->soc->rx.defrag.timeout_ms;
+ 
+ 		dp_rx_defrag_waitlist_add(peer, tid);
++		qdf_spin_unlock_bh(&rx_tid->tid_lock);
+ 		dp_peer_unref_delete(peer, DP_MOD_ID_RX_ERR);
+-		qdf_spin_unlock_bh(&rx_tid->tid_lock);
+ 
+ 		return QDF_STATUS_SUCCESS;
+ 	}
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_qmi_service.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_qmi_service.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_qmi_service.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_qmi_service.c
+@@ -2353,7 +2353,7 @@
+ 	{
+ 		.type = QMI_INDICATION,
+ 		.msg_id = QMI_IPA_INSTALL_UL_FIREWALL_RULES_IND_V01,
+-		.ei = ipa3_install_fltr_rule_req_msg_data_v01_ei,
++		.ei = ipa3_configure_ul_firewall_rules_ind_msg_data_v01_ei,
+ 		.decoded_size = sizeof(
+ 			struct ipa_configure_ul_firewall_rules_ind_msg_v01),
+ 		.fn = ipa3_q6_clnt_install_firewall_rules_ind_cb,
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c
+@@ -1372,6 +1372,10 @@
+ 
+ 	if (wwan_ptr->device_status == WWAN_DEVICE_ACTIVE) {
+ 		wwan_ptr->device_status = WWAN_DEVICE_INACTIVE;
++		if (ipa3_rmnet_res.ipa_napi_enable) {
++			napi_disable(&wwan_ptr->napi);
++			ipa3_ctx->rmnet_napi_enable = false;
++		}
+ 		/* do not close wwan port once up,  this causes
+ 		 * remote side to hang if tried to open again
+ 		 */
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_interrupts.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_interrupts.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_interrupts.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_interrupts.c
+@@ -88,15 +88,15 @@
+ 
+ static bool ipa3_is_valid_ep(u32 ep_suspend_data, u8 ep_reg_idx)
+ {
+-	u32 bmsk = 1;
+-	u32 i = 0;
++	u32 i;
+ 	u32 reg_add = ep_reg_idx << 5;
+-
+-	for (i = 0; i < ipa3_ctx->ipa_num_pipes; i++) {
+-		if ((ep_suspend_data & bmsk) &&
++	u32 max_pipes = min_t(u32, ipa3_ctx->ipa_num_pipes,
++			      ARRAY_SIZE(ipa3_ctx->ep));
++
++	for (i = 0; i < 32 && (i + reg_add) < max_pipes; i++) {
++		if ((ep_suspend_data & BIT(i)) &&
+ 			(ipa3_ctx->ep[i + reg_add].valid))
+ 			return true;
+-		bmsk = bmsk << 1;
+ 	}
+ 	return false;
+ }
+@@ -615,6 +615,8 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	spin_lock_init(&suspend_wa_lock);
++
+ 	/*
+ 	 * NOTE:
+ 	 *
+@@ -646,7 +648,6 @@
+ 		else
+ 			IPADBG("IPA IRQ wakeup enabled irq=%d\n", ipa_irq);
+ 	}
+-	spin_lock_init(&suspend_wa_lock);
+ 	return 0;
+ }
+ 
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_uc_holb_monitor.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_uc_holb_monitor.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_uc_holb_monitor.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_uc_holb_monitor.c
+@@ -186,6 +186,7 @@
+ 	client_idx = ipa3_get_holb_client_idx_by_ch(gsi_ch);
+ 	if (client_idx == -EINVAL) {
+ 		IPAERR("Invalid client with GSI chan %d\n", gsi_ch);
++		mutex_unlock(&ipa3_ctx->uc_ctx.holb_monitor.uc_holb_lock);
+ 		return client_idx;
+ 	}
+ 
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c
+@@ -2985,7 +2985,7 @@
+ 		atomic_set(&sys->common_sys->page_avilable, 0);
+ 		tasklet_schedule(&sys->common_sys->tasklet_find_freepage);
+ 		++ipa3_ctx->stats.num_sort_tasklet_sched[stats_i];
+-		spin_lock(&ipa3_ctx->notifier_lock);
++		spin_lock_bh(&ipa3_ctx->notifier_lock);
+ 		if(ipa3_ctx->ipa_rmnet_notifier_enabled &&
+ 		   !ipa3_ctx->free_page_task_scheduled) {
+ 				atomic_inc(&ipa3_ctx->stats.num_free_page_task_scheduled);
+@@ -2999,7 +2999,7 @@
+ 				}
+ 				ipa3_ctx->free_page_task_scheduled = true;
+ 			}
+-			spin_unlock(&ipa3_ctx->notifier_lock);
++			spin_unlock_bh(&ipa3_ctx->notifier_lock);
+ 	}
+ 	return NULL;
+ }
+@@ -3009,13 +3009,12 @@
+ 	struct ipa_notifier_block_data *ipa_notifier_block;
+ 	if (fn_ptr == NULL)
+ 		return -EFAULT;
+-	spin_lock(&ipa3_ctx->notifier_lock);
+-	ipa_notifier_block = (struct ipa_notifier_block_data *)kzalloc(sizeof(struct ipa_notifier_block_data), GFP_KERNEL);
++	ipa_notifier_block = kzalloc(sizeof(*ipa_notifier_block), GFP_KERNEL);
+ 	if (ipa_notifier_block == NULL) {
+ 		IPAWANERR("Buffer threshold notifier failure\n");
+-		spin_unlock(&ipa3_ctx->notifier_lock);
+ 		return -EFAULT;
+ 	}
++	spin_lock_bh(&ipa3_ctx->notifier_lock);
+ 	ipa_notifier_block->ipa_rmnet_notifier.notifier_call = fn_ptr;
+ 	list_add(&ipa_notifier_block->entry, &ipa3_ctx->notifier_block_list_head);
+ 	raw_notifier_chain_register(ipa3_ctx->ipa_rmnet_notifier_list_internal,
+@@ -3023,7 +3022,7 @@
+ 	IPAWANERR("Registered noifier for buffer threshold\n");
+ 
+ 	ipa3_ctx->ipa_rmnet_notifier_enabled = true;
+-	spin_unlock(&ipa3_ctx->notifier_lock);
++	spin_unlock_bh(&ipa3_ctx->notifier_lock);
+ 	return 0;
+ }
+ EXPORT_SYMBOL(ipa_register_notifier);
+@@ -3033,7 +3032,7 @@
+ 	struct ipa_notifier_block_data *ipa_notifier_block, *temp;
+ 	if (fn_ptr == NULL)
+ 		return -EFAULT;
+-	spin_lock(&ipa3_ctx->notifier_lock);
++	spin_lock_bh(&ipa3_ctx->notifier_lock);
+ 	/* Find the client pointer, unregister and remove from the list */
+ 	list_for_each_entry_safe(ipa_notifier_block, temp, &ipa3_ctx->notifier_block_list_head, entry) {
+ 		if (ipa_notifier_block->ipa_rmnet_notifier.notifier_call == fn_ptr) {
+@@ -3042,11 +3041,11 @@
+ 			list_del(&ipa_notifier_block->entry);
+ 			kfree(ipa_notifier_block);
+ 			IPAWANERR("Client removed from list and unregistered succesfully\n");
+-			spin_unlock(&ipa3_ctx->notifier_lock);
++			spin_unlock_bh(&ipa3_ctx->notifier_lock);
+ 			return 0;
+ 		}
+ 	}
+-	spin_unlock(&ipa3_ctx->notifier_lock);
++	spin_unlock_bh(&ipa3_ctx->notifier_lock);
+ 	IPAWANERR("Unable to find the client in the list\n");
+ 	return 0;
+ }
+@@ -3158,7 +3157,7 @@
+ 	if (rx_len_cached <= IPA_DEFAULT_SYS_YELLOW_WM) {
+ 		if (sys->ep->client == IPA_CLIENT_APPS_WAN_CONS) {
+ 			IPA_STATS_INC_CNT(ipa3_ctx->stats.wan_rx_empty);
+-			spin_lock(&ipa3_ctx->notifier_lock);
++			spin_lock_bh(&ipa3_ctx->notifier_lock);
+ 			if (ipa3_ctx->ipa_rmnet_notifier_enabled
+ 				&& !ipa3_ctx->buff_below_thresh_for_def_pipe_notified) {
+ 				atomic_inc(&ipa3_ctx->stats.num_buff_below_thresh_for_def_pipe_notified);
+@@ -3167,11 +3166,11 @@
+ 				ipa3_ctx->buff_above_thresh_for_def_pipe_notified = false;
+ 				ipa3_ctx->buff_below_thresh_for_def_pipe_notified = true;
+ 			}
+-			spin_unlock(&ipa3_ctx->notifier_lock);
++			spin_unlock_bh(&ipa3_ctx->notifier_lock);
+ 		}
+ 		else if (sys->ep->client == IPA_CLIENT_APPS_WAN_COAL_CONS) {
+ 			IPA_STATS_INC_CNT(ipa3_ctx->stats.wan_rx_empty_coal);
+-			spin_lock(&ipa3_ctx->notifier_lock);
++			spin_lock_bh(&ipa3_ctx->notifier_lock);
+ 			if (ipa3_ctx->ipa_rmnet_notifier_enabled
+ 				&& !ipa3_ctx->buff_below_thresh_for_coal_pipe_notified) {
+ 				atomic_inc(&ipa3_ctx->stats.num_buff_below_thresh_for_coal_pipe_notified);
+@@ -3180,7 +3179,7 @@
+ 				ipa3_ctx->buff_above_thresh_for_coal_pipe_notified = false;
+ 				ipa3_ctx->buff_below_thresh_for_coal_pipe_notified = true;
+ 			}
+-			spin_unlock(&ipa3_ctx->notifier_lock);
++			spin_unlock_bh(&ipa3_ctx->notifier_lock);
+ 		}
+ 		else if (sys->ep->client == IPA_CLIENT_APPS_LAN_CONS)
+ 			IPA_STATS_INC_CNT(ipa3_ctx->stats.lan_rx_empty);
+@@ -3188,7 +3187,7 @@
+ 			IPA_STATS_INC_CNT(ipa3_ctx->stats.lan_rx_empty_coal);
+ 		else if (sys->ep->client == IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_CONS) {
+ 			IPA_STATS_INC_CNT(ipa3_ctx->stats.rmnet_ll_rx_empty);
+-			spin_lock(&ipa3_ctx->notifier_lock);
++			spin_lock_bh(&ipa3_ctx->notifier_lock);
+ 			if (ipa3_ctx->ipa_rmnet_notifier_enabled
+ 				&& !ipa3_ctx->buff_below_thresh_for_ll_pipe_notified) {
+ 				atomic_inc(&ipa3_ctx->stats.num_buff_below_thresh_for_ll_pipe_notified);
+@@ -3197,7 +3196,7 @@
+ 				ipa3_ctx->buff_above_thresh_for_ll_pipe_notified = false;
+ 				ipa3_ctx->buff_below_thresh_for_ll_pipe_notified = true;
+ 			}
+-			spin_unlock(&ipa3_ctx->notifier_lock);
++			spin_unlock_bh(&ipa3_ctx->notifier_lock);
+ 		}
+ 		else
+ 			WARN_ON(1);
+@@ -3205,7 +3204,7 @@
+ 
+ 	if (rx_len_cached >= IPA_BUFF_THRESHOLD_HIGH) {
+ 		if (sys->ep->client == IPA_CLIENT_APPS_WAN_CONS) {
+-			spin_lock(&ipa3_ctx->notifier_lock);
++			spin_lock_bh(&ipa3_ctx->notifier_lock);
+ 			if(ipa3_ctx->ipa_rmnet_notifier_enabled &&
+ 				!ipa3_ctx->buff_above_thresh_for_def_pipe_notified) {
+ 				atomic_inc(&ipa3_ctx->stats.num_buff_above_thresh_for_def_pipe_notified);
+@@ -3214,9 +3213,9 @@
+ 				ipa3_ctx->buff_above_thresh_for_def_pipe_notified = true;
+ 				ipa3_ctx->buff_below_thresh_for_def_pipe_notified = false;
+ 			}
+-			spin_unlock(&ipa3_ctx->notifier_lock);
++			spin_unlock_bh(&ipa3_ctx->notifier_lock);
+ 		} else if (sys->ep->client == IPA_CLIENT_APPS_WAN_COAL_CONS) {
+-			spin_lock(&ipa3_ctx->notifier_lock);
++			spin_lock_bh(&ipa3_ctx->notifier_lock);
+ 			if(ipa3_ctx->ipa_rmnet_notifier_enabled &&
+ 				!ipa3_ctx->buff_above_thresh_for_coal_pipe_notified) {
+ 				atomic_inc(&ipa3_ctx->stats.num_buff_above_thresh_for_coal_pipe_notified);
+@@ -3225,9 +3224,9 @@
+ 				ipa3_ctx->buff_above_thresh_for_coal_pipe_notified = true;
+ 				ipa3_ctx->buff_below_thresh_for_coal_pipe_notified = false;
+ 			}
+-			spin_unlock(&ipa3_ctx->notifier_lock);
++			spin_unlock_bh(&ipa3_ctx->notifier_lock);
+ 		} else if (sys->ep->client == IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_CONS) {
+-			spin_lock(&ipa3_ctx->notifier_lock);
++			spin_lock_bh(&ipa3_ctx->notifier_lock);
+ 			if(ipa3_ctx->ipa_rmnet_notifier_enabled &&
+ 				!ipa3_ctx->buff_above_thresh_for_ll_pipe_notified) {
+ 				atomic_inc(&ipa3_ctx->stats.num_buff_above_thresh_for_ll_pipe_notified);
+@@ -3236,7 +3235,7 @@
+ 				ipa3_ctx->buff_above_thresh_for_ll_pipe_notified = true;
+ 				ipa3_ctx->buff_below_thresh_for_ll_pipe_notified = false;
+ 			}
+-			spin_unlock(&ipa3_ctx->notifier_lock);
++			spin_unlock_bh(&ipa3_ctx->notifier_lock);
+ 		}
+ 	}
+ 
+@@ -4560,16 +4559,16 @@
+ 			metadata, *(u32 *)rx_skb->cb);
+ 	IPADBG_LOW("ucp: %d\n", *(u8 *)(rx_skb->cb + 4));
+ 
+-	spin_lock(&ipa3_ctx->disconnect_lock);
++	spin_lock_bh(&ipa3_ctx->disconnect_lock);
+ 	if (likely((!atomic_read(&ep->disconnect_in_progress)) &&
+ 				ep->valid && ep->client_notify)) {
+ 		client_notify = ep->client_notify;
+ 		client_priv = ep->priv;
+-		spin_unlock(&ipa3_ctx->disconnect_lock);
++		spin_unlock_bh(&ipa3_ctx->disconnect_lock);
+ 		client_notify(client_priv, IPA_RECEIVE,
+ 				(unsigned long)(rx_skb));
+ 	} else {
+-		spin_unlock(&ipa3_ctx->disconnect_lock);
++		spin_unlock_bh(&ipa3_ctx->disconnect_lock);
+ 		dev_kfree_skb_any(rx_skb);
+ 	}
+ 
+@@ -4793,14 +4792,14 @@
+ 
+ 	client_notify = 0;
+ 
+-	spin_lock(&ipa3_ctx->disconnect_lock);
++	spin_lock_bh(&ipa3_ctx->disconnect_lock);
+ 	if (ep->valid && ep->client_notify &&
+ 		likely((!atomic_read(&ep->disconnect_in_progress)))) {
+ 
+ 		client_notify = ep->client_notify;
+ 		client_priv   = ep->priv;
+ 	}
+-	spin_unlock(&ipa3_ctx->disconnect_lock);
++	spin_unlock_bh(&ipa3_ctx->disconnect_lock);
+ 
+ 	if ( client_notify ) {
+ 
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_client.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_client.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_client.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_client.c
+@@ -1640,9 +1640,9 @@
+ 		IPA_ACTIVE_CLIENTS_INC_EP(ipa3_get_client_mapping(clnt_hdl));
+ 
+ 	/* Set the disconnect in progress flag to avoid calling cb.*/
+-	spin_lock(&ipa3_ctx->disconnect_lock);
++	spin_lock_bh(&ipa3_ctx->disconnect_lock);
+ 	atomic_set(&ep->disconnect_in_progress, 1);
+-	spin_unlock(&ipa3_ctx->disconnect_lock);
++	spin_unlock_bh(&ipa3_ctx->disconnect_lock);
+ 
+ 
+ 	gsi_res = gsi_dealloc_channel(ep->gsi_chan_hdl);
+@@ -1663,9 +1663,9 @@
+ 	if (!ep->keep_ipa_awake)
+ 		IPA_ACTIVE_CLIENTS_DEC_EP(ipa3_get_client_mapping(clnt_hdl));
+ 
+-	spin_lock(&ipa3_ctx->disconnect_lock);
++	spin_lock_bh(&ipa3_ctx->disconnect_lock);
+ 	memset(&ipa3_ctx->ep[clnt_hdl], 0, sizeof(struct ipa3_ep_context));
+-	spin_unlock(&ipa3_ctx->disconnect_lock);
++	spin_unlock_bh(&ipa3_ctx->disconnect_lock);
+ 
+ 	IPADBG("exit\n");
+ 	return 0;
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_wdi3_i.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_wdi3_i.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_wdi3_i.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_wdi3_i.c
+@@ -614,7 +614,7 @@
+ 	memset(&wlan_ctrl_ready_req, 0,
+ 			sizeof(struct ipa_wlan_opt_dp_set_wlan_ctrl_ready_req_msg_v01));
+ 
+-	spin_lock(&ipa3_ctx->disconnect_lock);
++	spin_lock_bh(&ipa3_ctx->disconnect_lock);
+ 	if (ipa3_ctx->ep[ipa_ep_idx_rx].valid && ipa3_ctx->ep[ipa_ep_idx_tx].valid
+ 		&& !atomic_read(&ipa3_ctx->ep[ipa_ep_idx_rx].disconnect_in_progress)
+ 		&& !atomic_read(&ipa3_ctx->ep[ipa_ep_idx_tx].disconnect_in_progress)) {
+@@ -625,7 +625,7 @@
+ 		wlan_ctrl_ready_req.dest_apps_endp_id =
+ 			ipa_get_ep_mapping(IPA_CLIENT_APPS_LAN_CONS);
+ 	}
+-	spin_unlock(&ipa3_ctx->disconnect_lock);
++	spin_unlock_bh(&ipa3_ctx->disconnect_lock);
+ 	if (ipa3_ctx->ep[ipa_ep_idx_rx].valid && ipa3_ctx->ep[ipa_ep_idx_tx].valid
+ 		&& !atomic_read(&ipa3_ctx->ep[ipa_ep_idx_rx].disconnect_in_progress)
+ 		&& !atomic_read(&ipa3_ctx->ep[ipa_ep_idx_tx].disconnect_in_progress)
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c b/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c
+@@ -962,7 +962,7 @@
+ 		max_k = gsihal_get_bit_map_array_size();
+ 		for (k = 0; k < max_k; k++) {
+ 			ch = gsihal_read_reg_nk(GSI_INTER_EE_n_SRC_GSI_CH_IRQ_k, ee, k);
+-			gsihal_write_reg_nk(GSI_INTER_EE_n_SRC_GSI_CH_IRQ_k, ee, k, ch);
++			gsihal_write_reg_nk(GSI_INTER_EE_n_SRC_GSI_CH_IRQ_CLR_k, ee, k, ch);
+ 
+ 			for (i = 0; i < GSI_STTS_REG_BITS; i++) {
+ 				if ((1 << i) & ch) {
+@@ -974,7 +974,7 @@
+ 		}
+ 	} else {
+ 		ch = gsihal_read_reg_n(GSI_INTER_EE_n_SRC_GSI_CH_IRQ, ee);
+-		gsihal_write_reg_n(GSI_INTER_EE_n_SRC_GSI_CH_IRQ, ee, ch);
++		gsihal_write_reg_n(GSI_INTER_EE_n_SRC_GSI_CH_IRQ_CLR, ee, ch);
+ 
+ 		for (i = 0; i < GSI_STTS_REG_BITS; i++) {
+ 			if ((1 << i) & ch) {
+diff --git a/qcom/opensource/datarmnet/core/rmnet_config.c b/qcom/opensource/datarmnet/core/rmnet_config.c
+--- a/qcom/opensource/datarmnet/core/rmnet_config.c
++++ b/qcom/opensource/datarmnet/core/rmnet_config.c
+@@ -201,6 +201,9 @@
+ 	int err = 0;
+ 	u16 mux_id;
+ 
++	if (!tb[IFLA_LINK])
++		return -EINVAL;
++
+ 	real_dev = __dev_get_by_index(src_net, nla_get_u32(tb[IFLA_LINK]));
+ 	if (!real_dev || !dev)
+ 		return -ENODEV;
+@@ -429,6 +432,9 @@
+ 	u16 mux_id;
+ 	u32 data_format;
+ 	int rc = 0;
++
++	if (!tb[IFLA_LINK])
++		return -EINVAL;
+ 
+ 	real_dev = __dev_get_by_index(dev_net(dev),
+ 				      nla_get_u32(tb[IFLA_LINK]));
+diff --git a/qcom/opensource/datarmnet/core/rmnet_map_command.c b/qcom/opensource/datarmnet/core/rmnet_map_command.c
+--- a/qcom/opensource/datarmnet/core/rmnet_map_command.c
++++ b/qcom/opensource/datarmnet/core/rmnet_map_command.c
+@@ -363,6 +363,7 @@
+ 		if (new_node->priority <= curr->priority) {
+ 			list_add_tail_rcu(&new_node->list, &curr->list);
+ 			inserted = true;
++			break;
+ 		}
+ 	}
+ 
+@@ -410,6 +411,7 @@
+ 		if (new_node->priority <= curr->priority) {
+ 			list_add_tail_rcu(&new_node->list, &curr->list);
+ 			inserted = true;
++			break;
+ 		}
+ 	}
+ 
+diff --git a/qcom/opensource/datarmnet/core/rmnet_descriptor.c b/qcom/opensource/datarmnet/core/rmnet_descriptor.c
+--- a/qcom/opensource/datarmnet/core/rmnet_descriptor.c
++++ b/qcom/opensource/datarmnet/core/rmnet_descriptor.c
+@@ -916,7 +916,7 @@
+ 			goto skip_frags;
+ 
+ 		if (!rmnet_frag_pull(frag_desc, port, hdr_len)) {
+-			kfree(head_skb);
++			kfree_skb(head_skb);
+ 			return NULL;
+ 		}
+ 	} else {
+diff --git a/qcom/opensource/datarmnet/core/rmnet_ctl_client.c b/qcom/opensource/datarmnet/core/rmnet_ctl_client.c
+--- a/qcom/opensource/datarmnet/core/rmnet_ctl_client.c
++++ b/qcom/opensource/datarmnet/core/rmnet_ctl_client.c
+@@ -90,7 +90,7 @@
+ 			skb->protocol = htons(ETH_P_MAP);
+ 			client->hooks.ctl_dl_client_hook(skb);
+ 		} else {
+-			kfree(skb);
++			kfree_skb(skb);
+ 		}
+ 
+ 		rcu_read_unlock();
+diff --git a/qcom/opensource/datarmnet-ext/perf/rmnet_perf_main.c b/qcom/opensource/datarmnet-ext/perf/rmnet_perf_main.c
+--- a/qcom/opensource/datarmnet-ext/perf/rmnet_perf_main.c
++++ b/qcom/opensource/datarmnet-ext/perf/rmnet_perf_main.c
+@@ -400,7 +400,7 @@
+ DATARMNETb14e52a504)goto DATARMNETb042feb7e2;DATARMNETb14e52a504=
+ DATARMNET31ff8cdc40();if(DATARMNETb14e52a504){pr_err(
+ "\x25\x73\x28\x29\x3a\x20\x46\x61\x69\x6c\x65\x64\x20\x74\x6f\x20\x72\x65\x67\x69\x73\x74\x65\x72\x20\x67\x65\x6e\x65\x72\x69\x63\x20\x6e\x65\x74\x6c\x69\x6e\x6b\x20\x66\x61\x6d\x69\x6c\x79" "\n"
+-,__func__);goto DATARMNET321a78afb9;}DATARMNET49c17a32bc();DATARMNET321a78afb9:
++,__func__);goto DATARMNET321a78afb9;}DATARMNET49c17a32bc();return 0;DATARMNET321a78afb9:
+ DATARMNET4b5170a1ef();DATARMNETb042feb7e2:DATARMNET38bb6f2b7a();
+ DATARMNET27d4697979:return DATARMNETb14e52a504;}static void __exit 
+ DATARMNETa343229e33(void){DATARMNET41e8cc085c();DATARMNET8e1548cd2e();
+diff --git a/qcom/opensource/datarmnet-ext/aps/rmnet_aps_main.c b/qcom/opensource/datarmnet-ext/aps/rmnet_aps_main.c
+--- a/qcom/opensource/datarmnet-ext/aps/rmnet_aps_main.c
++++ b/qcom/opensource/datarmnet-ext/aps/rmnet_aps_main.c
+@@ -237,8 +237,8 @@
+ ,DATARMNETaa568481cf->DATARMNET54338da2ff.DATARMNETbb588401ec,
+ DATARMNETfef55eaf9a);DATARMNET8f197b20f6=rcu_dereference(DATARMNETaa568481cf->
+ DATARMNET8f197b20f6);if(DATARMNET8f197b20f6){rcu_assign_pointer(
+-DATARMNETaa568481cf->DATARMNET8f197b20f6,NULL);kfree_rcu(DATARMNETaa568481cf->
+-DATARMNET8f197b20f6,DATARMNET28bfe9e6ad);}kfree_rcu(DATARMNETaa568481cf,
++DATARMNETaa568481cf->DATARMNET8f197b20f6,NULL);kfree_rcu(DATARMNET8f197b20f6,
++DATARMNET28bfe9e6ad);}kfree_rcu(DATARMNETaa568481cf,
+ DATARMNET28bfe9e6ad);}static void DATARMNET9ac8a34003(void){struct 
+ DATARMNET6fd48c33f6*DATARMNETaa568481cf,*DATARMNET0386f6f82a;
+ list_for_each_entry_safe(DATARMNETaa568481cf,DATARMNET0386f6f82a,&

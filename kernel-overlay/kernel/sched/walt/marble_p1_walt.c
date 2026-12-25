@@ -391,21 +391,26 @@ static int msa_refresh_cpu_offline(unsigned int cpu)
 	return 0;
 }
 
-static bool msa_try_enqueue_refresh(struct msa_refresh_cpu *q,
-				    unsigned int cpu, struct task_struct *p)
+static bool msa_try_enqueue_refresh(struct msa_refresh_cpu *tq,
+				    unsigned int dst_cpu, struct task_struct *p,
+				    bool remote)
 {
 	bool queued = false;
 
-	raw_spin_lock(&q->lock);
-	if (q->online && cpu_online(cpu) &&
-	    q->head - q->tail < MSA_REFRESH_RING) {
+	raw_spin_lock(&tq->lock);
+	if (tq->online && cpu_online(dst_cpu) &&
+	    tq->head - tq->tail < MSA_REFRESH_RING) {
 		if (refcount_inc_not_zero(&p->usage)) {
-			q->ring[q->head % MSA_REFRESH_RING] = p;
-			q->head++;
+			tq->ring[tq->head % MSA_REFRESH_RING] = p;
+			tq->head++;
+			if (remote)
+				irq_work_queue_on(&tq->work, dst_cpu);
+			else
+				irq_work_queue(&tq->work);
 			queued = true;
 		}
 	}
-	raw_spin_unlock(&q->lock);
+	raw_spin_unlock(&tq->lock);
 	return queued;
 }
 
@@ -428,8 +433,7 @@ void marble_walt_sa_refresh_deferred(struct task_struct *p)
 	local_irq_save(flags);
 	this_cpu = smp_processor_id();
 	q = this_cpu_ptr(rq_pcpu);
-	if (msa_try_enqueue_refresh(q, this_cpu, p)) {
-		irq_work_queue(&q->work);
+	if (msa_try_enqueue_refresh(q, this_cpu, p, false)) {
 		queued = true;
 	} else if (!READ_ONCE(q->online)) {
 		for_each_online_cpu(dst_cpu) {
@@ -440,8 +444,7 @@ void marble_walt_sa_refresh_deferred(struct task_struct *p)
 			tq = per_cpu_ptr(rq_pcpu, dst_cpu);
 			if (!READ_ONCE(tq->online))
 				continue;
-			if (msa_try_enqueue_refresh(tq, dst_cpu, p)) {
-				irq_work_queue_on(&tq->work, dst_cpu);
+			if (msa_try_enqueue_refresh(tq, dst_cpu, p, true)) {
 				queued = true;
 				break;
 			}

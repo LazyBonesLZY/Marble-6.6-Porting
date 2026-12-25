@@ -42,6 +42,7 @@ struct diag_sample {
 
 struct diag_cpu_buf {
 	unsigned int idx;
+	unsigned int cur_freq_khz;
 	struct diag_sample samples[DIAG_MAX_SAMPLES];
 };
 
@@ -69,7 +70,6 @@ static struct tracepoint *tp_sched_stat;
 static struct tracepoint *tp_cpu_freq;
 static bool diag_tp_registered;
 static bool diag_freq_registered;
-static DEFINE_PER_CPU(unsigned int, diag_cur_freq_khz);
 
 static unsigned int diag_interval_s = 30;
 static unsigned int pm_qos_debug_flag;
@@ -77,8 +77,10 @@ static unsigned int pm_qos_debug_flag;
 static void diag_cpu_freq_probe(void *unused, unsigned int frequency,
 				unsigned int cpu_id)
 {
-	if (cpu_id < nr_cpu_ids)
-		WRITE_ONCE(per_cpu(diag_cur_freq_khz, cpu_id), frequency);
+	struct diag_cpu_buf *bufs = READ_ONCE(cpu_bufs);
+
+	if (bufs && cpu_id < nr_cpu_ids)
+		WRITE_ONCE(bufs[cpu_id].cur_freq_khz, frequency);
 }
 
 static u64 diag_get_power(int cpu, unsigned int freq_khz)
@@ -109,11 +111,12 @@ static u64 diag_get_power(int cpu, unsigned int freq_khz)
 static void diag_sched_runtime_probe(void *unused, struct task_struct *tsk,
 				     u64 runtime, u64 vruntime)
 {
+	struct diag_cpu_buf *bufs = READ_ONCE(cpu_bufs);
 	int cpu;
 	unsigned int idx;
 	struct diag_sample *s;
 
-	if (!tsk || !cpu_bufs)
+	if (!tsk || !bufs)
 		return;
 	if (!READ_ONCE(pm_qos_debug_flag))
 		return;
@@ -122,16 +125,16 @@ static void diag_sched_runtime_probe(void *unused, struct task_struct *tsk,
 	if (cpu < 0 || cpu >= nr_cpu_ids)
 		return;
 
-	idx = cpu_bufs[cpu].idx % DIAG_MAX_SAMPLES;
-	s = &cpu_bufs[cpu].samples[idx];
+	idx = bufs[cpu].idx % DIAG_MAX_SAMPLES;
+	s = &bufs[cpu].samples[idx];
 	s->pid = tsk->pid;
 	s->tgid = tsk->tgid;
 	s->runtime_ns = runtime;
 	s->jiff = jiffies;
-	s->freq_khz = READ_ONCE(per_cpu(diag_cur_freq_khz, cpu));
+	s->freq_khz = READ_ONCE(bufs[cpu].cur_freq_khz);
 	s->little_core = arch_scale_cpu_capacity(cpu) < SCHED_CAPACITY_SCALE;
 	strscpy(s->comm, tsk->comm, sizeof(s->comm));
-	WRITE_ONCE(cpu_bufs[cpu].idx, idx + 1);
+	WRITE_ONCE(bufs[cpu].idx, idx + 1);
 }
 
 static int diag_stat_cmp(const void *a, const void *b)
@@ -148,20 +151,22 @@ static int diag_stat_cmp(const void *a, const void *b)
 
 static void diag_accumulate_and_log(void)
 {
+	struct diag_cpu_buf *bufs = smp_load_acquire(&cpu_bufs);
+	struct diag_task_stat *stats = smp_load_acquire(&task_stats);
 	unsigned long cutoff = jiffies - DIAG_WINDOW_S * HZ;
 	unsigned int count = 0;
 	int cpu, i, j;
 	char ws_buf[DIAG_WS_BUF_LEN];
 
-	if (!cpu_bufs || !task_stats)
+	if (!bufs || !stats)
 		return;
 
 	mutex_lock(&diag_stat_lock);
-	memset(task_stats, 0, DIAG_MAX_TASKS * sizeof(*task_stats));
+	memset(stats, 0, DIAG_MAX_TASKS * sizeof(*stats));
 
 	for_each_possible_cpu(cpu) {
 		for (i = 0; i < DIAG_MAX_SAMPLES; i++) {
-			struct diag_sample *s = &cpu_bufs[cpu].samples[i];
+			struct diag_sample *s = &bufs[cpu].samples[i];
 			struct diag_task_stat *ts = NULL;
 			u64 pwr;
 
@@ -169,15 +174,15 @@ static void diag_accumulate_and_log(void)
 				continue;
 
 			for (j = 0; j < count; j++) {
-				if (task_stats[j].pid == s->pid) {
-					ts = &task_stats[j];
+				if (stats[j].pid == s->pid) {
+					ts = &stats[j];
 					break;
 				}
 			}
 			if (!ts) {
 				if (count >= DIAG_MAX_TASKS)
 					continue;
-				ts = &task_stats[count++];
+				ts = &stats[count++];
 				ts->pid = s->pid;
 				ts->tgid = s->tgid;
 				strscpy(ts->comm, s->comm, sizeof(ts->comm));
@@ -191,12 +196,12 @@ static void diag_accumulate_and_log(void)
 		}
 	}
 
-	sort(task_stats, count, sizeof(*task_stats), diag_stat_cmp, NULL);
+	sort(stats, count, sizeof(*stats), diag_stat_cmp, NULL);
 	for (i = 0; i < min_t(unsigned int, count, DIAG_TOP_PRINT); i++) {
 		pr_info("top[%d] %s pid=%d tgid=%d energy=%llu lcore=%llu rt_ms=%llu\n",
-			i, task_stats[i].comm, task_stats[i].pid, task_stats[i].tgid,
-			task_stats[i].energy_proxy, task_stats[i].lcore_energy,
-			div_u64(task_stats[i].runtime_ns, NSEC_PER_MSEC));
+			i, stats[i].comm, stats[i].pid, stats[i].tgid,
+			stats[i].energy_proxy, stats[i].lcore_energy,
+			div_u64(stats[i].runtime_ns, NSEC_PER_MSEC));
 	}
 	mutex_unlock(&diag_stat_lock);
 
@@ -225,16 +230,21 @@ static int diag_pm_event(struct notifier_block *nb, unsigned long event, void *u
 {
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
+		mutex_lock(&diag_toggle_lock);
 		WRITE_ONCE(diag_suspended, true);
 		timer_delete_sync(&diag_timer);
 		cancel_work_sync(&diag_work);
+		mutex_unlock(&diag_toggle_lock);
 		break;
 	case PM_POST_SUSPEND:
-		if (READ_ONCE(diag_unloading))
-			break;
-		WRITE_ONCE(diag_suspended, false);
-		if (READ_ONCE(pm_qos_debug_flag))
-			mod_timer(&diag_timer, jiffies + READ_ONCE(diag_interval_s) * HZ);
+		mutex_lock(&diag_toggle_lock);
+		if (!READ_ONCE(diag_unloading)) {
+			WRITE_ONCE(diag_suspended, false);
+			if (READ_ONCE(pm_qos_debug_flag))
+				mod_timer(&diag_timer,
+					  jiffies + READ_ONCE(diag_interval_s) * HZ);
+		}
+		mutex_unlock(&diag_toggle_lock);
 		break;
 	default:
 		break;
@@ -272,6 +282,36 @@ static ssize_t pm_qos_flag_show(struct kobject *kobj,
 	return sysfs_emit(buf, "%u\n", READ_ONCE(pm_qos_debug_flag));
 }
 
+static int diag_ensure_buffers_locked(void)
+{
+	struct diag_cpu_buf *bufs;
+	struct diag_task_stat *stats;
+
+	if (cpu_bufs && task_stats)
+		return 0;
+
+	bufs = cpu_bufs;
+	if (!bufs) {
+		bufs = vzalloc(array_size(nr_cpu_ids, sizeof(*bufs)));
+		if (!bufs)
+			return -ENOMEM;
+	}
+
+	stats = task_stats;
+	if (!stats) {
+		stats = vzalloc(DIAG_MAX_TASKS * sizeof(*stats));
+		if (!stats) {
+			if (!cpu_bufs)
+				vfree(bufs);
+			return -ENOMEM;
+		}
+	}
+
+	smp_store_release(&cpu_bufs, bufs);
+	smp_store_release(&task_stats, stats);
+	return 0;
+}
+
 static ssize_t pm_qos_flag_store(struct kobject *kobj,
 				 struct kobj_attribute *attr,
 				 const char *buf, size_t count)
@@ -283,34 +323,55 @@ static ssize_t pm_qos_flag_store(struct kobject *kobj,
 		return -EINVAL;
 
 	mutex_lock(&diag_toggle_lock);
-	WRITE_ONCE(pm_qos_debug_flag, val);
 	if (val) {
+		bool freq_newly_registered = false;
+
+		if (READ_ONCE(diag_unloading)) {
+			ret = -ENODEV;
+			goto out_unlock;
+		}
+		ret = diag_ensure_buffers_locked();
+		if (ret)
+			goto out_unlock;
+
 		if (!diag_freq_registered && tp_cpu_freq) {
 			int cpu;
 
 			for_each_possible_cpu(cpu)
-				WRITE_ONCE(per_cpu(diag_cur_freq_khz, cpu), 0);
+				WRITE_ONCE(cpu_bufs[cpu].cur_freq_khz, 0);
 			if (!tracepoint_probe_register(tp_cpu_freq,
 						       diag_cpu_freq_probe, NULL)) {
 				diag_freq_registered = true;
+				freq_newly_registered = true;
 				for_each_possible_cpu(cpu) {
 					unsigned int freq = cpufreq_quick_get(cpu);
 
 					if (freq)
-						cmpxchg(&per_cpu(diag_cur_freq_khz, cpu), 0, freq);
+						cmpxchg(&cpu_bufs[cpu].cur_freq_khz, 0, freq);
 				}
 			}
 		}
 		if (!diag_tp_registered && tp_sched_stat) {
 			ret = tracepoint_probe_register(tp_sched_stat,
 							diag_sched_runtime_probe, NULL);
-			if (!ret)
-				diag_tp_registered = true;
+			if (ret) {
+				if (freq_newly_registered && diag_freq_registered) {
+					tracepoint_probe_unregister(tp_cpu_freq,
+								    diag_cpu_freq_probe, NULL);
+					diag_freq_registered = false;
+					tracepoint_synchronize_unregister();
+				}
+				goto out_unlock;
+			}
+			diag_tp_registered = true;
 		}
+		WRITE_ONCE(pm_qos_debug_flag, val);
 		if (!READ_ONCE(diag_suspended) && !READ_ONCE(diag_unloading))
 			mod_timer(&diag_timer, jiffies + READ_ONCE(diag_interval_s) * HZ);
 	} else {
+		WRITE_ONCE(pm_qos_debug_flag, 0);
 		timer_delete_sync(&diag_timer);
+		cancel_work_sync(&diag_work);
 		if (diag_tp_registered) {
 			tracepoint_probe_unregister(tp_sched_stat,
 						    diag_sched_runtime_probe, NULL);
@@ -323,6 +384,7 @@ static ssize_t pm_qos_flag_store(struct kobject *kobj,
 		}
 		tracepoint_synchronize_unregister();
 	}
+out_unlock:
 	mutex_unlock(&diag_toggle_lock);
 	return ret ? ret : (ssize_t)count;
 }
@@ -344,16 +406,6 @@ int pm_power_diag_init(void)
 {
 	int ret;
 
-	cpu_bufs = vzalloc(array_size(nr_cpu_ids, sizeof(*cpu_bufs)));
-	if (!cpu_bufs)
-		return -ENOMEM;
-
-	task_stats = vzalloc(DIAG_MAX_TASKS * sizeof(*task_stats));
-	if (!task_stats) {
-		ret = -ENOMEM;
-		goto err_cpu_bufs;
-	}
-
 	tp_sched_stat = oplus_find_tracepoint("sched_stat_runtime");
 	tp_cpu_freq = oplus_find_tracepoint("cpu_frequency");
 
@@ -362,7 +414,7 @@ int pm_power_diag_init(void)
 	diag_pm_nb.notifier_call = diag_pm_event;
 	ret = register_pm_notifier(&diag_pm_nb);
 	if (ret)
-		goto err_tp;
+		return ret;
 	diag_pm_registered = true;
 
 	ret = sysfs_create_group(kernel_kobj, &power_diag_group);
@@ -375,25 +427,12 @@ int pm_power_diag_init(void)
 err_pm:
 	unregister_pm_notifier(&diag_pm_nb);
 	diag_pm_registered = false;
-err_tp:
-	if (diag_tp_registered) {
-		tracepoint_probe_unregister(tp_sched_stat,
-					    diag_sched_runtime_probe, NULL);
-		tracepoint_synchronize_unregister();
-		diag_tp_registered = false;
-	}
-	vfree(task_stats);
-	task_stats = NULL;
-err_cpu_bufs:
-	vfree(cpu_bufs);
-	cpu_bufs = NULL;
 	return ret;
 }
 
 void pm_power_diag_exit(void)
 {
 	WRITE_ONCE(diag_unloading, true);
-	WRITE_ONCE(diag_suspended, true);
 
 	if (diag_sysfs_added) {
 		sysfs_remove_group(kernel_kobj, &power_diag_group);
@@ -403,6 +442,10 @@ void pm_power_diag_exit(void)
 		unregister_pm_notifier(&diag_pm_nb);
 		diag_pm_registered = false;
 	}
+
+	mutex_lock(&diag_toggle_lock);
+	WRITE_ONCE(diag_suspended, true);
+	WRITE_ONCE(pm_qos_debug_flag, 0);
 	timer_delete_sync(&diag_timer);
 	cancel_work_sync(&diag_work);
 	if (diag_tp_registered) {
@@ -420,4 +463,5 @@ void pm_power_diag_exit(void)
 	vfree(cpu_bufs);
 	task_stats = NULL;
 	cpu_bufs = NULL;
+	mutex_unlock(&diag_toggle_lock);
 }

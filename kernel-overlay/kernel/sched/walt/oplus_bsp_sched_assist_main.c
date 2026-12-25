@@ -157,6 +157,8 @@ static long msa_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 
 	if ((entry != UX && entry != UX_APP) || (cmd != CMD_UX_READ && cmd != CMD_UX_WRITE))
 		return -ENOTTY;
+	if (entry == UX && !msa_privileged())
+		return -EPERM;
 	if (copy_from_user(args, (void __user *)arg, _IOC_SIZE(cmd)))
 		return -EFAULT;
 	if (!READ_ONCE(msa_live) || !marble_walt_sa_ready())
@@ -714,7 +716,13 @@ static int __init msa_init(void)
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
 		struct proc_dir_entry *node;
 		bool app = i == UX_APP || i == IM_APP;
-		umode_t mode = app ? 0666 :
+		/*
+		 * CAP_SYS_NICE daemons (e.g. mediaserver) have SELinux access
+		 * on ux_task/im_flag but lack GID 1000 (system); msa_read,
+		 * msa_write, and msa_ioctl enforce msa_privileged() on every op.
+		 */
+		bool open_dac = app || i == UX || i == IM;
+		umode_t mode = open_dac ? 0666 :
 			       ((i == UX_TIMELINE || i == IM_FLAG_STATS) ? 0440 : 0660);
 
 		node = proc_create_data(names[i], mode, i >= AUDIO_ENABLE ? audio : dir,

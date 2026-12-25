@@ -11,6 +11,7 @@
 #include <linux/irq.h>
 #include <linux/irqdesc.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/suspend.h>
@@ -22,6 +23,9 @@
 
 static DEFINE_MUTEX(irq_hook_lock);
 static struct proc_dir_entry *irq_hook_proc;
+static struct notifier_block irq_pm_nb;
+static bool irq_pm_registered;
+static bool irq_in_suspend;
 static bool irq_hook_on = true;
 static bool irq_tp_registered;
 
@@ -68,6 +72,34 @@ static void irq_tp_disable(void)
 	irq_tp_registered = false;
 }
 
+static int irq_hook_pm_event(struct notifier_block *nb, unsigned long event,
+			     void *unused)
+{
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		mutex_lock(&irq_hook_lock);
+		irq_in_suspend = true;
+		if (irq_hook_on) {
+			int ret = irq_tp_enable();
+
+			if (ret)
+				pr_warn_ratelimited("failed to register irq_handler_entry on suspend: %d\n",
+						    ret);
+		}
+		mutex_unlock(&irq_hook_lock);
+		break;
+	case PM_POST_SUSPEND:
+		mutex_lock(&irq_hook_lock);
+		irq_in_suspend = false;
+		irq_tp_disable();
+		mutex_unlock(&irq_hook_lock);
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
 static int irq_hook_show(struct seq_file *seq, void *v)
 {
 	seq_printf(seq, "%d\n", READ_ONCE(irq_hook_on));
@@ -100,12 +132,17 @@ static ssize_t irq_hook_write(struct file *file, const char __user *buff,
 
 	mutex_lock(&irq_hook_lock);
 	if (val && !irq_hook_on) {
-		ret = irq_tp_enable();
-		if (!ret)
-			irq_hook_on = true;
+		if (!irq_pm_registered) {
+			ret = -ENODEV;
+		} else {
+			if (irq_in_suspend)
+				ret = irq_tp_enable();
+			if (!ret)
+				WRITE_ONCE(irq_hook_on, true);
+		}
 	} else if (!val && irq_hook_on) {
 		irq_tp_disable();
-		irq_hook_on = false;
+		WRITE_ONCE(irq_hook_on, false);
 	}
 	mutex_unlock(&irq_hook_lock);
 
@@ -125,10 +162,13 @@ int pm_irq_wakeup_hook_init(void)
 	struct proc_dir_entry *dir = pm_get_oplus_lpm_dir();
 	int ret;
 
-	ret = irq_tp_enable();
-	if (ret) {
-		pr_warn("failed to register irq_handler_entry tracepoint: %d\n", ret);
-		irq_hook_on = false;
+	irq_pm_nb.notifier_call = irq_hook_pm_event;
+	ret = register_pm_notifier(&irq_pm_nb);
+	if (!ret) {
+		irq_pm_registered = true;
+	} else {
+		pr_warn("failed to register pm notifier: %d\n", ret);
+		WRITE_ONCE(irq_hook_on, false);
 	}
 
 	if (dir) {
@@ -144,8 +184,14 @@ void pm_irq_wakeup_hook_exit(void)
 	proc_remove(irq_hook_proc);
 	irq_hook_proc = NULL;
 
+	if (irq_pm_registered) {
+		unregister_pm_notifier(&irq_pm_nb);
+		irq_pm_registered = false;
+	}
+
 	mutex_lock(&irq_hook_lock);
+	irq_in_suspend = false;
 	irq_tp_disable();
-	irq_hook_on = false;
+	WRITE_ONCE(irq_hook_on, false);
 	mutex_unlock(&irq_hook_lock);
 }

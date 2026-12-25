@@ -57,6 +57,7 @@ struct sb_async_slot {
 
 static DEFINE_RAW_SPINLOCK(sb_async_lock);
 static struct sb_async_slot sb_async_tbl[1U << SB_ASYNC_BITS][SB_ASYNC_WAYS];
+static atomic_t sb_async_active = ATOMIC_INIT(0);
 
 static void sb_async_unset_pid(struct pid *pid, u64 start_time, u8 cnt)
 {
@@ -117,6 +118,7 @@ static bool sb_async_grant(struct task_struct *task, u8 prio, u8 depth)
 		slot->pid = NULL;
 		slot->count = 0;
 		slot->used = false;
+		atomic_dec(&sb_async_active);
 	}
 	if (!slot || slot->count >= 15) {
 		raw_spin_unlock_irqrestore(&sb_async_lock, flags);
@@ -126,6 +128,7 @@ static bool sb_async_grant(struct task_struct *task, u8 prio, u8 depth)
 	if (!slot->used) {
 		slot->pid = tpid;
 		slot->used = true;
+		atomic_inc(&sb_async_active);
 		keep_ref = true;
 	}
 	slot->start_time = task->start_time;
@@ -161,6 +164,9 @@ static void sb_async_release(struct task_struct *task, bool drain_all)
 	u8 to_unset = 0;
 	int i;
 
+	if (!atomic_read(&sb_async_active))
+		return;
+
 	rcu_read_lock();
 	tpid = rcu_dereference(task->thread_pid);
 	if (!tpid) {
@@ -180,6 +186,7 @@ static void sb_async_release(struct task_struct *task, bool drain_all)
 			bucket[i].used = false;
 			rel_pid = bucket[i].pid;
 			bucket[i].pid = NULL;
+			atomic_dec(&sb_async_active);
 		} else if (bucket[i].count > 0) {
 			to_unset = 1;
 			bucket[i].count--;
@@ -187,6 +194,7 @@ static void sb_async_release(struct task_struct *task, bool drain_all)
 				bucket[i].used = false;
 				rel_pid = bucket[i].pid;
 				bucket[i].pid = NULL;
+				atomic_dec(&sb_async_active);
 			}
 		}
 		break;
@@ -541,6 +549,7 @@ void sa_binder_async_exit(void)
 		while (n-- > 0)
 			sb_async_unset_pid(batch[n].pid, batch[n].start_time, batch[n].count);
 	}
+	atomic_set(&sb_async_active, 0);
 }
 
 struct proc_dir_entry *marble_sa_binder_proc_dir(void)

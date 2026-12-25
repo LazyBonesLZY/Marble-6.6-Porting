@@ -5,6 +5,7 @@
  * and generic netlink family "apps_monitor".
  */
 
+#include <linux/atomic.h>
 #include <linux/capability.h>
 #include <linux/cred.h>
 #include <linux/ip.h>
@@ -91,6 +92,15 @@ struct rtt_params {
 	u64 rtt_poor_count;
 	u64 rtt_bad_count;
 	u64 rtt_total_count;
+};
+
+struct atomic_rtt_params {
+	atomic64_t rtt_exce_count;
+	atomic64_t rtt_good_count;
+	atomic64_t rtt_fair_count;
+	atomic64_t rtt_poor_count;
+	atomic64_t rtt_bad_count;
+	atomic64_t rtt_total_count;
 };
 
 struct rtt_params_thred {
@@ -214,7 +224,7 @@ static DEFINE_RWLOCK(s_power_lock);
 static int s_apps_num;
 static bool s_unloading;
 static struct monitor_app_params s_apps_table[MONITOR_APPS_NUM_MAX];
-static struct rtt_params s_dev_table[IFACE_NUM_MAX];
+static struct atomic_rtt_params s_dev_table[IFACE_NUM_MAX];
 static struct rtt_params_thred s_rtt_thred = {
 	DEFAULT_RTT_EXCE_THRED,
 	DEFAULT_RTT_GOOD_THRED,
@@ -307,6 +317,21 @@ static void update_rtt_bucket(struct rtt_params *p, int rtt)
 	p->rtt_total_count++;
 }
 
+static void update_dev_rtt_bucket(struct atomic_rtt_params *p, int rtt)
+{
+	if (rtt <= (int)READ_ONCE(s_rtt_thred.rtt_exce_thred))
+		atomic64_inc(&p->rtt_exce_count);
+	else if (rtt <= (int)READ_ONCE(s_rtt_thred.rtt_good_thred))
+		atomic64_inc(&p->rtt_good_count);
+	else if (rtt <= (int)READ_ONCE(s_rtt_thred.rtt_fair_thred))
+		atomic64_inc(&p->rtt_fair_count);
+	else if (rtt <= (int)READ_ONCE(s_rtt_thred.rtt_poor_thred))
+		atomic64_inc(&p->rtt_poor_count);
+	else
+		atomic64_inc(&p->rtt_bad_count);
+	atomic64_inc(&p->rtt_total_count);
+}
+
 static void record_rtt(int if_idx, int rtt, struct sock *sk)
 {
 	u32 sk_uid;
@@ -315,10 +340,16 @@ static void record_rtt(int if_idx, int rtt, struct sock *sk)
 	if (rtt <= 0 || !sk || !sk_fullsock(sk) ||
 	    if_idx < 0 || if_idx >= IFACE_NUM_MAX)
 		return;
-	sk_uid = __kuid_val(sock_i_uid(sk));
+	if (!READ_ONCE(s_apps_nl_pid) || !READ_ONCE(s_rtt_report_enable))
+		return;
+
+	update_dev_rtt_bucket(&s_dev_table[if_idx], rtt);
+
+	if (!READ_ONCE(s_apps_num))
+		return;
+	sk_uid = __kuid_val(READ_ONCE(sk->sk_uid));
 
 	write_lock_bh(&s_apps_lock);
-	update_rtt_bucket(&s_dev_table[if_idx], rtt);
 	for (i = 0; i < s_apps_num; i++) {
 		if ((u32)s_apps_table[i].app_uid == sk_uid) {
 			update_rtt_bucket(&s_apps_table[i].app_rtt[if_idx], rtt);
@@ -385,17 +416,39 @@ static int report_apps_rtt(int if_idx)
 static int report_dev_rtt(void)
 {
 	struct rtt_params snap[IFACE_NUM_MAX];
-	int ret;
+	int i, ret;
 
-	read_lock_bh(&s_apps_lock);
-	memcpy(snap, s_dev_table, sizeof(snap));
-	read_unlock_bh(&s_apps_lock);
+	for (i = 0; i < IFACE_NUM_MAX; i++) {
+		snap[i].rtt_exce_count =
+			(u64)atomic64_xchg(&s_dev_table[i].rtt_exce_count, 0);
+		snap[i].rtt_good_count =
+			(u64)atomic64_xchg(&s_dev_table[i].rtt_good_count, 0);
+		snap[i].rtt_fair_count =
+			(u64)atomic64_xchg(&s_dev_table[i].rtt_fair_count, 0);
+		snap[i].rtt_poor_count =
+			(u64)atomic64_xchg(&s_dev_table[i].rtt_poor_count, 0);
+		snap[i].rtt_bad_count =
+			(u64)atomic64_xchg(&s_dev_table[i].rtt_bad_count, 0);
+		snap[i].rtt_total_count =
+			(u64)atomic64_xchg(&s_dev_table[i].rtt_total_count, 0);
+	}
 
 	ret = apps_nl_send(APPS_MONITOR_REPORT_DEV_RTT, snap, sizeof(snap));
-	if (!ret) {
-		write_lock_bh(&s_apps_lock);
-		memset(s_dev_table, 0, sizeof(s_dev_table));
-		write_unlock_bh(&s_apps_lock);
+	if (ret) {
+		for (i = 0; i < IFACE_NUM_MAX; i++) {
+			atomic64_add((s64)snap[i].rtt_exce_count,
+				     &s_dev_table[i].rtt_exce_count);
+			atomic64_add((s64)snap[i].rtt_good_count,
+				     &s_dev_table[i].rtt_good_count);
+			atomic64_add((s64)snap[i].rtt_fair_count,
+				     &s_dev_table[i].rtt_fair_count);
+			atomic64_add((s64)snap[i].rtt_poor_count,
+				     &s_dev_table[i].rtt_poor_count);
+			atomic64_add((s64)snap[i].rtt_bad_count,
+				     &s_dev_table[i].rtt_bad_count);
+			atomic64_add((s64)snap[i].rtt_total_count,
+				     &s_dev_table[i].rtt_total_count);
+		}
 	}
 	return ret;
 }
@@ -568,7 +621,7 @@ static void power_update_app_info(struct sock *sk, const struct sk_buff *skb,
 		return;
 	if (!READ_ONCE(s_app_monitor_enable))
 		return;
-	uid = __kuid_val(sock_i_uid(sk));
+	uid = __kuid_val(READ_ONCE(sk->sk_uid));
 	if (uid < 10000)
 		return;
 
@@ -872,7 +925,7 @@ static int apps_nl_handle(struct sk_buff *skb, struct genl_info *info)
 			return -EINVAL;
 		write_lock_bh(&s_apps_lock);
 		reset_apps_table_locked();
-		s_apps_num = (int)n;
+		WRITE_ONCE(s_apps_num, (int)n);
 		for (i = 0; i < n; i++)
 			s_apps_table[i].app_uid = (int)d[i + 1];
 		write_unlock_bh(&s_apps_lock);
@@ -887,10 +940,10 @@ static int apps_nl_handle(struct sk_buff *skb, struct genl_info *info)
 		if (d[0] != 4)
 			return -EINVAL;
 		write_lock_bh(&s_apps_lock);
-		s_rtt_thred.rtt_exce_thred = d[1];
-		s_rtt_thred.rtt_good_thred = d[2];
-		s_rtt_thred.rtt_fair_thred = d[3];
-		s_rtt_thred.rtt_poor_thred = d[4];
+		WRITE_ONCE(s_rtt_thred.rtt_exce_thred, d[1]);
+		WRITE_ONCE(s_rtt_thred.rtt_good_thred, d[2]);
+		WRITE_ONCE(s_rtt_thred.rtt_fair_thred, d[3]);
+		WRITE_ONCE(s_rtt_thred.rtt_poor_thred, d[4]);
 		write_unlock_bh(&s_apps_lock);
 		return 0;
 	}

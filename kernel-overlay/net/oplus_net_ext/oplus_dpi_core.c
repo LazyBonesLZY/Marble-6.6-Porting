@@ -510,7 +510,7 @@ static bool get_skb_uid_safe(struct sk_buff *skb, u32 *out_uid)
 
 	if (!sk || !sk_fullsock(sk))
 		return false;
-	kuid = sock_i_uid(sk);
+	kuid = READ_ONCE(sk->sk_uid);
 	if (!uid_valid(kuid))
 		return false;
 	*out_uid = __kuid_val(kuid);
@@ -535,6 +535,9 @@ u64 oplus_dpi_get_skb_id(struct sk_buff *skb, int dir, int in_dev)
 			return READ_ONCE(sk->android_oem_data1);
 #endif
 	}
+
+	if (!READ_ONCE(s_socket_count))
+		return 0;
 
 	(void)in_dev;
 	nh_off = skb_network_offset(skb);

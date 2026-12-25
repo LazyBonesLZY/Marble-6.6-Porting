@@ -1,0 +1,133 @@
+From: Marble 6.6 Porting <marble@local>
+Subject: [PATCH] overlayfs, zram: fix built-in overlayfs cred/fh crashes and expose OPlus zram compressors
+
+1. Built-in fs/overlayfs/ (matching kernel-overlay/fs/oplus_overlayfs/):
+   - Initialize ofs->config.override_creds = ovl_override_creds_def in
+     ovl_init_fs_context() so default mounts honor override_creds=on.
+   - Use ovl_revert_creds() instead of raw revert_creds(old_cred) in
+     ovl_mmap(), ovl_copyfile(), and ovl_ensure_verity_loaded() to avoid
+     revert_creds(NULL) panics when override_creds=off.
+   - Guard fh->buf with (fh ? fh->buf : NULL) in ovl_set_origin().
+
+2. ZRAM compressor discovery & module ordering:
+   - Expose "lz4k" and "zstdn_o" in zcomp.c backends[] when enabled.
+   - Declare MODULE_SOFTDEP("pre: ...") in zram_drv.c so on-demand
+     modprobe zram preloads oplus_bsp_lz4k / oplus_bsp_zstdn_o.
+
+3. Page allocator PF_MEMALLOC swap-out highatomic fallback:
+   - In mm/page_alloc.c rmqueue_buddy(), allow order-0 ALLOC_NO_WATERMARKS
+     (PF_MEMALLOC / __GFP_MEMALLOC) allocations to tap MIGRATE_HIGHATOMIC
+     as a last resort when all non-highatomic buddy freelists are empty,
+     preventing ZRAM/kcompressd/direct-reclaim swap-out failures while
+     free pages sit reserved in MIGRATE_HIGHATOMIC.
+
+---
+ drivers/block/zram/zcomp.c    | 6 ++++++
+ drivers/block/zram/zram_drv.c | 7 +++++++
+ fs/overlayfs/copy_up.c        | 3 ++-
+ fs/overlayfs/file.c           | 4 ++--
+ fs/overlayfs/namei.c          | 2 +-
+ fs/overlayfs/params.c         | 1 +
+ mm/page_alloc.c               | 1 +
+ 7 files changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/block/zram/zcomp.c b/drivers/block/zram/zcomp.c
+--- a/drivers/block/zram/zcomp.c
++++ b/drivers/block/zram/zcomp.c
+@@ -35,6 +35,12 @@ static const char * const backends[] = {
+ #ifdef CONFIG_CRYPTO_OPLUS_ZSTDN
+ 	"zstdn",
+ #endif
++#if IS_ENABLED(CONFIG_OPLUS_FEATURE_LZ4K)
++	"lz4k",
++#endif
++#if IS_ENABLED(CONFIG_OPLUS_FEATURE_ZSTDN_O)
++	"zstdn_o",
++#endif
+ };
+ 
+ static void zcomp_strm_free(struct zcomp_strm *zstrm)
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -2592,3 +2592,10 @@ MODULE_PARM_DESC(num_devices, "Number of pre-created zram devices");
+ MODULE_LICENSE("Dual BSD/GPL");
+ MODULE_AUTHOR("Nitin Gupta <ngupta@vflare.org>");
+ MODULE_DESCRIPTION("Compressed RAM Block Device");
++#if IS_ENABLED(CONFIG_OPLUS_FEATURE_LZ4K) && IS_ENABLED(CONFIG_OPLUS_FEATURE_ZSTDN_O)
++MODULE_SOFTDEP("pre: oplus_bsp_lz4k oplus_bsp_zstdn_o");
++#elif IS_ENABLED(CONFIG_OPLUS_FEATURE_LZ4K)
++MODULE_SOFTDEP("pre: oplus_bsp_lz4k");
++#elif IS_ENABLED(CONFIG_OPLUS_FEATURE_ZSTDN_O)
++MODULE_SOFTDEP("pre: oplus_bsp_zstdn_o");
++#endif
+diff --git a/fs/overlayfs/copy_up.c b/fs/overlayfs/copy_up.c
+--- a/fs/overlayfs/copy_up.c
++++ b/fs/overlayfs/copy_up.c
+@@ -444,7 +444,8 @@ static int ovl_set_origin(struct ovl_fs *ofs, struct dentry *lower,
+ 	/*
+ 	 * Do not fail when upper doesn't support xattrs.
+ 	 */
+-	err = ovl_check_setxattr(ofs, upper, OVL_XATTR_ORIGIN, fh->buf,
++	err = ovl_check_setxattr(ofs, upper, OVL_XATTR_ORIGIN,
++				 fh ? fh->buf : NULL,
+ 				 fh ? fh->fb.len : 0, 0);
+ 	kfree(fh);
+ 
+diff --git a/fs/overlayfs/file.c b/fs/overlayfs/file.c
+--- a/fs/overlayfs/file.c
++++ b/fs/overlayfs/file.c
+@@ -534,7 +534,7 @@ static int ovl_mmap(struct file *file, struct vm_area_struct *vma)
+ 	old_cred = ovl_override_creds(file_inode(file)->i_sb);
+ 	ret = security_mmap_backing_file(vma, realfile, user_file);
+ 	if (ret) {
+-		revert_creds(old_cred);
++		ovl_revert_creds(file_inode(file)->i_sb, old_cred);
+ 		return ret;
+ 	}
+ 	ret = call_mmap(vma->vm_file, vma);
+@@ -639,7 +639,7 @@ static loff_t ovl_copyfile(struct file *file_in, loff_t pos_in,
+ 	if (unlikely(inode_in->i_sb != inode_out->i_sb)) {
+ 		old_cred = ovl_override_creds(inode_in->i_sb);
+ 		ret = rw_verify_area(READ, real_in.file, &pos_in, len);
+-		revert_creds(old_cred);
++		ovl_revert_creds(inode_in->i_sb, old_cred);
+ 		if (unlikely(ret)) {
+ 			fdput(real_in);
+ 			fdput(real_out);
+diff --git a/fs/overlayfs/namei.c b/fs/overlayfs/namei.c
+--- a/fs/overlayfs/namei.c
++++ b/fs/overlayfs/namei.c
+@@ -940,7 +940,7 @@ int ovl_ensure_verity_loaded(struct dentry *dentry)
+ 		if (err == 0)
+ 			ovl_set_flag(OVL_VERIFIED_DIGEST, inode);
+ 
+-		revert_creds(old_cred);
++		ovl_revert_creds(dentry->d_sb, old_cred);
+ 	}
+ 
+ 	ovl_inode_unlock(inode);
+diff --git a/fs/overlayfs/params.c b/fs/overlayfs/params.c
+--- a/fs/overlayfs/params.c
++++ b/fs/overlayfs/params.c
+@@ -727,6 +727,7 @@ int ovl_init_fs_context(struct fs_context *fc)
+ 	ofs->config.nfs_export		= ovl_nfs_export_def;
+ 	ofs->config.xino		= ovl_xino_def();
+ 	ofs->config.metacopy		= ovl_metacopy_def;
++	ofs->config.override_creds	= ovl_override_creds_def;
+ 
+ 	fc->s_fs_info		= ofs;
+ 	fc->fs_private		= ctx;
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -3013,8 +3013,9 @@ struct page *rmqueue_buddy(struct zone *preferred_zone, struct zone *zone,
+ 			 * high-order atomic allocation in the future.
+ 			 */
+ 			if (!page &&
+ 			    ((alloc_flags & ALLOC_OOM) ||
++			     (!order && (alloc_flags & ALLOC_NO_WATERMARKS)) ||
+ 			     (alloc_flags & ALLOC_MASK_ATOMIC) == ALLOC_MASK_ATOMIC))
+ 				page = __rmqueue_smallest(zone, order, MIGRATE_HIGHATOMIC);
+ 
+ 			if (!page) {

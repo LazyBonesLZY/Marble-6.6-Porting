@@ -137,6 +137,30 @@ static void pcu_calc_deltas(const struct pcu_task_info *curr, int total)
 	g_pcu.rank_num = cnt;
 }
 
+static int pcu_ensure_buffers_locked(void)
+{
+	if (g_pcu.curr_tasks && g_pcu.last_tasks && g_pcu.rank_tasks)
+		return 0;
+
+	if (!g_pcu.curr_tasks)
+		g_pcu.curr_tasks = vzalloc(TASK_INFO_MEM_SIZE);
+	if (!g_pcu.last_tasks)
+		g_pcu.last_tasks = vzalloc(TASK_INFO_MEM_SIZE);
+	if (!g_pcu.rank_tasks)
+		g_pcu.rank_tasks = vzalloc(TASK_INFO_MEM_SIZE);
+
+	if (!g_pcu.curr_tasks || !g_pcu.last_tasks || !g_pcu.rank_tasks) {
+		vfree(g_pcu.rank_tasks);
+		vfree(g_pcu.last_tasks);
+		vfree(g_pcu.curr_tasks);
+		g_pcu.rank_tasks = NULL;
+		g_pcu.last_tasks = NULL;
+		g_pcu.curr_tasks = NULL;
+		return -ENOMEM;
+	}
+	return 0;
+}
+
 static int procs_cpu_usage_show(struct seq_file *m, void *v)
 {
 	struct task_struct *p, *t;
@@ -152,6 +176,10 @@ static int procs_cpu_usage_show(struct seq_file *m, void *v)
 	if (g_pcu.last_num > 0 && window_ns < MIN_WINDOW_NS) {
 		mutex_unlock(&g_pcu.lock);
 		return -EAGAIN;
+	}
+	if (pcu_ensure_buffers_locked()) {
+		mutex_unlock(&g_pcu.lock);
+		return -ENOMEM;
 	}
 
 	g_pcu.last_win_start = now;
@@ -219,13 +247,6 @@ static const struct proc_ops procs_cpu_usage_fops = {
 int pm_procs_load_init(void)
 {
 	mutex_init(&g_pcu.lock);
-	g_pcu.curr_tasks = vzalloc(TASK_INFO_MEM_SIZE);
-	g_pcu.last_tasks = vzalloc(TASK_INFO_MEM_SIZE);
-	g_pcu.rank_tasks = vzalloc(TASK_INFO_MEM_SIZE);
-	if (!g_pcu.curr_tasks || !g_pcu.last_tasks || !g_pcu.rank_tasks) {
-		pm_procs_load_exit();
-		return -ENOMEM;
-	}
 
 	oplus_power_dir = proc_mkdir("oplus_power", NULL);
 	if (!oplus_power_dir) {

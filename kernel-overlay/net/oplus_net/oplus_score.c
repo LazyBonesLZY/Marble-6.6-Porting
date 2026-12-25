@@ -111,6 +111,8 @@ static int oplus_score_uplink_num;
 static int oplus_score_downlink_num;
 static int oplus_score_enable_flag = 1;
 static u32 oplus_score_foreground_uid[FOREGROUND_UID_MAX_NUM];
+static DEFINE_MUTEX(oplus_score_uid_lock);
+static u32 s_fg_uid_evict_idx;
 static bool s_has_fg_uid;
 static bool s_score_unloading;
 static u32 oplus_score_user_pid;
@@ -152,6 +154,10 @@ enum score_msg_type_et {
 	OPLUS_SCORE_MSG_CLEAR_LINK,
 	OPLUS_SCORE_MSG_CONFIG,
 	OPLUS_SCORE_MSG_REPORT_NETWORK_SCORE,
+	OPLUS_SCORE_MSG_ADD_UID,
+	OPLUS_SCORE_MSG_REMOVE_UID,
+	OPLUS_SCORE_MSG_ADD_DPIID,
+	OPLUS_SCORE_MSG_REMOVE_DPIID,
 	__OPLUS_SCORE_MSG_MAX,
 };
 #define OPLUS_SCORE_MSG_MAX	(__OPLUS_SCORE_MSG_MAX - 1)
@@ -738,21 +744,9 @@ static const struct nf_hook_ops oplus_score_netfilter_ops[] = {
 	},
 };
 
-static void oplus_score_apply_foreground_uids(const u32 *uids, int num)
+static void oplus_score_reset_link_counters(void)
 {
-	bool any = false;
 	int i;
-
-	if (num <= 0 || num > FOREGROUND_UID_MAX_NUM)
-		return;
-	for (i = 0; i < FOREGROUND_UID_MAX_NUM; i++) {
-		u32 u = (i < num) ? uids[i] : 0;
-
-		WRITE_ONCE(oplus_score_foreground_uid[i], u);
-		if (u)
-			any = true;
-	}
-	WRITE_ONCE(s_has_fg_uid, any);
 
 	spin_lock_bh(&uplink_score_lock);
 	for (i = 0; i < MAX_LINK_NUM; i++) {
@@ -771,9 +765,113 @@ static void oplus_score_apply_foreground_uids(const u32 *uids, int num)
 		downlink_score_info[i].downlink_nodata_count = 0;
 	}
 	spin_unlock_bh(&downlink_score_lock);
+}
+
+static void oplus_score_apply_foreground_uids(const u32 *uids, int num)
+{
+	bool any = false;
+	int i;
+
+	if (num <= 0 || num > FOREGROUND_UID_MAX_NUM)
+		return;
+
+	mutex_lock(&oplus_score_uid_lock);
+	for (i = 0; i < FOREGROUND_UID_MAX_NUM; i++) {
+		u32 u = (i < num) ? uids[i] : 0;
+
+		WRITE_ONCE(oplus_score_foreground_uid[i], u);
+		if (u)
+			any = true;
+	}
+	s_fg_uid_evict_idx = 0;
+	WRITE_ONCE(s_has_fg_uid, any);
+	mutex_unlock(&oplus_score_uid_lock);
+
+	oplus_score_reset_link_counters();
 
 	if (any)
 		oplus_score_maybe_arm_timer();
+}
+
+static void oplus_score_add_foreground_uids(const u32 *uids, u32 num)
+{
+	bool any = false, added = false;
+	u32 i;
+	int j;
+
+	if (!num || num > FOREGROUND_UID_MAX_NUM)
+		return;
+
+	mutex_lock(&oplus_score_uid_lock);
+	for (i = 0; i < num; i++) {
+		u32 u = uids[i];
+		int empty = -1;
+		bool exists = false;
+
+		if (!u)
+			continue;
+		for (j = 0; j < FOREGROUND_UID_MAX_NUM; j++) {
+			u32 cur = oplus_score_foreground_uid[j];
+
+			if (cur == u) {
+				exists = true;
+				break;
+			}
+			if (!cur && empty < 0)
+				empty = j;
+		}
+		if (exists)
+			continue;
+		if (empty < 0) {
+			empty = (int)(s_fg_uid_evict_idx % FOREGROUND_UID_MAX_NUM);
+			s_fg_uid_evict_idx++;
+		}
+		WRITE_ONCE(oplus_score_foreground_uid[empty], u);
+		added = true;
+	}
+	for (j = 0; j < FOREGROUND_UID_MAX_NUM; j++) {
+		if (oplus_score_foreground_uid[j]) {
+			any = true;
+			break;
+		}
+	}
+	WRITE_ONCE(s_has_fg_uid, any);
+	mutex_unlock(&oplus_score_uid_lock);
+
+	if (added)
+		oplus_score_reset_link_counters();
+	if (any)
+		oplus_score_maybe_arm_timer();
+}
+
+static void oplus_score_remove_foreground_uids(const u32 *uids, u32 num)
+{
+	bool any = false;
+	u32 i;
+	int j;
+
+	if (!num || num > FOREGROUND_UID_MAX_NUM)
+		return;
+
+	mutex_lock(&oplus_score_uid_lock);
+	for (i = 0; i < num; i++) {
+		u32 u = uids[i];
+
+		if (!u)
+			continue;
+		for (j = 0; j < FOREGROUND_UID_MAX_NUM; j++) {
+			if (oplus_score_foreground_uid[j] == u)
+				WRITE_ONCE(oplus_score_foreground_uid[j], 0);
+		}
+	}
+	for (j = 0; j < FOREGROUND_UID_MAX_NUM; j++) {
+		if (oplus_score_foreground_uid[j]) {
+			any = true;
+			break;
+		}
+	}
+	WRITE_ONCE(s_has_fg_uid, any);
+	mutex_unlock(&oplus_score_uid_lock);
 }
 
 static void oplus_score_add_link_idx(u32 link_index)
@@ -975,6 +1073,29 @@ static int oplus_score_netlink_rcv_msg(struct sk_buff *skb, struct genl_info *in
 		WRITE_ONCE(oplus_score_debug, (int)oplus_score_param_info.score_debug);
 		spin_unlock_bh(&uplink_score_lock);
 		return 0;
+	case OPLUS_SCORE_MSG_ADD_UID:
+	case OPLUS_SCORE_MSG_REMOVE_UID: {
+		const u32 *data;
+		u32 num;
+
+		if (nla_len(nla) < sizeof(u32))
+			return -EINVAL;
+		data = nla_data(nla);
+		num = data[0];
+		if (!num || num > FOREGROUND_UID_MAX_NUM ||
+		    nla_len(nla) < (num + 1) * sizeof(u32))
+			return -EINVAL;
+		if (nla_type(nla) == OPLUS_SCORE_MSG_ADD_UID)
+			oplus_score_add_foreground_uids(&data[1], num);
+		else
+			oplus_score_remove_foreground_uids(&data[1], num);
+		return 0;
+	}
+	case OPLUS_SCORE_MSG_ADD_DPIID:
+	case OPLUS_SCORE_MSG_REMOVE_DPIID:
+		if (nla_len(nla) < 2 * sizeof(u32))
+			return -EINVAL;
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -1065,6 +1186,7 @@ static void oplus_score_param_init(void)
 	oplus_score_downlink_num = 0;
 	oplus_score_enable_flag = 1;
 	oplus_score_user_pid = 0;
+	s_fg_uid_evict_idx = 0;
 	s_has_fg_uid = false;
 	s_score_unloading = false;
 	memset(oplus_score_foreground_uid, 0, sizeof(oplus_score_foreground_uid));

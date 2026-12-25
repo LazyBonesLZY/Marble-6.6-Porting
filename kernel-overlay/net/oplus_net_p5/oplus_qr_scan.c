@@ -110,7 +110,7 @@ static bool qr_match_uid(struct sk_buff *skb)
 
 	if (!sk || !sk_fullsock(sk) || !target)
 		return false;
-	return __kuid_val(sock_i_uid(sk)) == target;
+	return __kuid_val(READ_ONCE(sk->sk_uid)) == target;
 }
 
 static bool qr_extract_tcp_payload(struct sk_buff *skb, bool is_v6,
@@ -183,7 +183,8 @@ static bool qr_extract_tcp_payload(struct sk_buff *skb, bool is_v6,
 	return true;
 }
 
-static unsigned int qr_nf_handle(struct sk_buff *skb, bool is_v6, bool is_tx)
+static noinline unsigned int qr_nf_handle(struct sk_buff *skb, bool is_v6,
+					  bool is_tx)
 {
 	char buf[QR_MAX_SCAN_BYTES + 1];
 	struct in6_addr v6_s = {}, v6_d = {};
@@ -261,24 +262,36 @@ static unsigned int qr_nf_handle(struct sk_buff *skb, bool is_v6, bool is_tx)
 static unsigned int qr_v4_out(void *priv, struct sk_buff *skb,
 			      const struct nf_hook_state *state)
 {
+	if (!skb || likely(!READ_ONCE(qr_check_enabled)) ||
+	    READ_ONCE(qr_unloading))
+		return NF_ACCEPT;
 	return qr_nf_handle(skb, false, true);
 }
 
 static unsigned int qr_v6_out(void *priv, struct sk_buff *skb,
 			      const struct nf_hook_state *state)
 {
+	if (!skb || likely(!READ_ONCE(qr_check_enabled)) ||
+	    READ_ONCE(qr_unloading))
+		return NF_ACCEPT;
 	return qr_nf_handle(skb, true, true);
 }
 
 static unsigned int qr_v4_in(void *priv, struct sk_buff *skb,
 			     const struct nf_hook_state *state)
 {
+	if (!skb || likely(!READ_ONCE(qr_check_enabled)) ||
+	    READ_ONCE(qr_unloading))
+		return NF_ACCEPT;
 	return qr_nf_handle(skb, false, false);
 }
 
 static unsigned int qr_v6_in(void *priv, struct sk_buff *skb,
 			     const struct nf_hook_state *state)
 {
+	if (!skb || likely(!READ_ONCE(qr_check_enabled)) ||
+	    READ_ONCE(qr_unloading))
+		return NF_ACCEPT;
 	return qr_nf_handle(skb, true, false);
 }
 

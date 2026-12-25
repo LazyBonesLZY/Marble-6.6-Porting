@@ -360,19 +360,6 @@ index 300c46b..f20336b 100644
  			goto release_mutex;
  		}
  
-diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/ecm_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/ecm_ipa.c
-index feaa6da..db55f3e 100644
---- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/ecm_ipa.c
-+++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/ecm_ipa.c
-@@ -1379,7 +1379,7 @@ static ssize_t ecm_ipa_debugfs_atomic_read
- 
- static void ecm_ipa_debugfs_init(struct ecm_ipa_dev *ecm_ipa_ctx)
- {
--	const mode_t flags_read_write = 0666;
-+	const mode_t flags_read_write = 0600;
- 	const mode_t flags_read_only = 0444;
- 	struct dentry *file;
- 
 diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/rndis_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/rndis_ipa.c
 index c7538f2..d9e48be 100644
 --- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_clients/rndis_ipa.c
@@ -1035,51 +1022,6 @@ index 0807cb9..782ba21 100644
  		ts_err("buffer too long:%d > %d", length, MAX_BUF_LENGTH);
  		return -EINVAL;
  	}
-diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c
-index 0246add..717e163 100644
---- a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c
-+++ b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/ath_procfs.c
-@@ -96,6 +96,10 @@ static ssize_t ath_procfs_diag_read_legacy(struct file *file,
- 	struct hif_target_info *tgt_info;
- 
- 	hif_hdl = get_hif_hdl_from_file(file);
-+	if (!hif_hdl || count > PAGE_SIZE)
-+		return -EINVAL;
-+	if (!count)
-+		return 0;
- 	scn = HIF_GET_SOFTC(hif_hdl);
- 
- 	read_buffer = qdf_mem_malloc(count);
-@@ -171,6 +175,8 @@ static ssize_t ath_procfs_diag_write_legacy(struct file *file,
- 	struct hif_target_info *tgt_info;
- 
- 	hif_hdl = get_hif_hdl_from_file(file);
-+	if (!hif_hdl || count < sizeof(uint32_t) || count > PAGE_SIZE)
-+		return -EINVAL;
- 	scn = HIF_GET_SOFTC(hif_hdl);
- 
- 	write_buffer = qdf_mem_malloc(count);
-@@ -334,8 +340,10 @@ static ssize_t ath_procfs_diag_read_ext(struct file *file, char __user *buf,
- 	struct hif_softc *scn;
- 	struct hif_target_info *tgt_info;
- 
--	if (!hif_hdl)
-+	if (!hif_hdl || count > PAGE_SIZE)
- 		return -EINVAL;
-+	if (!count)
-+		return 0;
- 
- 	read_buffer = qdf_mem_malloc(count);
- 	if (!read_buffer)
-@@ -400,7 +408,7 @@ static ssize_t ath_procfs_diag_write_ext(struct file *file,
- 	struct hif_softc *scn;
- 	struct hif_target_info *tgt_info;
- 
--	if (!hif_hdl)
-+	if (!hif_hdl || !count || count > PAGE_SIZE)
- 		return -EINVAL;
- 
- 	scn = HIF_GET_SOFTC(hif_hdl);
 diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_sysfs_dcm.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_sysfs_dcm.c
 index 53fd611..994e5ff 100644
 --- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_sysfs_dcm.c

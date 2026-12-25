@@ -41,6 +41,7 @@ static DEFINE_RAW_SPINLOCK(caller_name_lock);
 static char caller_function_name[KSYM_SYMBOL_LEN];
 
 static atomic_t dump_reason_saved = ATOMIC_INIT(0);
+static struct dump_info *cached_smem_dump_info;
 static struct dump_info fallback_dump_info;
 static unsigned long dump_stack_entries[MAX_STACK_DEPTH];
 static char dump_stack_syms[MAX_STACK_DEPTH][MAX_SYMBOL_LEN];
@@ -177,8 +178,7 @@ void save_dump_reason_to_smem(char *info, char *function_name)
 	if (atomic_cmpxchg(&dump_reason_saved, 0, 1) != 0)
 		return;
 
-	dp_info = oplus_smem_get_checked(SMEM_DUMP_INFO,
-					 sizeof(struct dump_info), NULL);
+	dp_info = READ_ONCE(cached_smem_dump_info);
 	if (!dp_info) {
 		dp_info = &fallback_dump_info;
 		pr_debug("SMEM item %u unavailable; recording to in-memory fallback\n",
@@ -308,6 +308,9 @@ static int __init oplus_dfr_dump_reason_init(void)
 
 	atomic_set(&dump_reason_saved, 0);
 	memset(&fallback_dump_info, 0, sizeof(fallback_dump_info));
+	WRITE_ONCE(cached_smem_dump_info,
+		   oplus_smem_get_checked(SMEM_DUMP_INFO,
+					  sizeof(struct dump_info), NULL));
 
 	ret = oplus_dump_device_info_init();
 	if (ret) {
@@ -351,6 +354,7 @@ err_device_info:
 static void __exit oplus_dfr_dump_reason_exit(void)
 {
 	atomic_notifier_chain_unregister(&panic_notifier_list, &panic_block);
+	WRITE_ONCE(cached_smem_dump_info, NULL);
 	if (minidump_rus_entry) {
 		remove_proc_entry("minidump_rus", NULL);
 		minidump_rus_entry = NULL;

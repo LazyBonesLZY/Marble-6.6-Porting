@@ -233,10 +233,10 @@ static void obs_record_target(const struct binder_proc *proc)
 	spin_lock_irqsave(&obs_state_lock, flags);
 	if (obs_target.proc != proc || obs_target.pid != proc->pid ||
 	    obs_target.start_time != start_time) {
-		obs_target.proc = proc;
-		obs_target.pid = proc->pid;
+		WRITE_ONCE(obs_target.proc, proc);
+		WRITE_ONCE(obs_target.pid, proc->pid);
 		obs_target.start_time = start_time;
-		obs_target.bg_thread_pid = 0;
+		WRITE_ONCE(obs_target.bg_thread_pid, 0);
 		obs_proc_track_update_locked(proc, proc->pid, 0);
 		updated = true;
 	}
@@ -248,13 +248,14 @@ static void obs_record_target(const struct binder_proc *proc)
 
 static bool obs_proc_matches_target(const struct binder_proc *proc)
 {
-	u64 start_time = obs_proc_start_time(proc);
+	u64 start_time;
 	unsigned long flags;
 	bool match;
 
-	if (!proc)
+	if (!proc || READ_ONCE(obs_target.proc) != proc)
 		return false;
 
+	start_time = obs_proc_start_time(proc);
 	spin_lock_irqsave(&obs_state_lock, flags);
 	match = obs_target.proc == proc && obs_target.pid == proc->pid &&
 		obs_target.start_time == start_time;
@@ -270,14 +271,15 @@ static void obs_maybe_record_bg_thread(const struct binder_proc *proc,
 	unsigned long flags;
 	pid_t recorded = 0;
 
-	if (!task || READ_ONCE(proc->requested_threads_started) != OBS_BG_THREAD_ORDER)
+	if (!task || READ_ONCE(obs_target.bg_thread_pid) ||
+	    READ_ONCE(proc->requested_threads_started) != OBS_BG_THREAD_ORDER)
 		return;
 
 	spin_lock_irqsave(&obs_state_lock, flags);
 	if (obs_target.proc == proc && obs_target.pid == proc->pid &&
 	    obs_target.start_time == start_time &&
 	    !obs_target.bg_thread_pid) {
-		obs_target.bg_thread_pid = task->pid;
+		WRITE_ONCE(obs_target.bg_thread_pid, task->pid);
 		obs_proc_track_update_locked(proc, proc->pid, task->pid);
 		recorded = task->pid;
 	}
@@ -371,7 +373,12 @@ static void obs_vh_trans_proc_txn_finish(void *unused, struct binder_proc *proc,
 	int scanned = 0;
 	u64 now;
 
-	if (!proc || !t || !obs_proc_matches_target(proc))
+	if (!proc || !t || READ_ONCE(obs_target.proc) != proc)
+		return;
+	if ((!READ_ONCE(obs_control_enable) || !READ_ONCE(obs_status_record)) &&
+	    (!binder_th_task || READ_ONCE(obs_target.bg_thread_pid)))
+		return;
+	if (!obs_proc_matches_target(proc))
 		return;
 
 	if (binder_th_task)
@@ -420,6 +427,8 @@ static void obs_vh_trans_txn_received(void *unused, struct binder_transaction *t
 				      struct binder_thread *thread, uint32_t cmd)
 {
 	if (!proc || !thread || !thread->task)
+		return;
+	if (READ_ONCE(obs_target.proc) != proc || READ_ONCE(obs_target.bg_thread_pid))
 		return;
 	if (!obs_proc_matches_target(proc))
 		return;
@@ -554,7 +563,15 @@ void oplus_trans_ctrl_unregister_hooks(void)
 
 void oplus_trans_ctrl_cleanup(void)
 {
+	unsigned long flags;
+
 	cancel_work_sync(&obs_init_work);
+	spin_lock_irqsave(&obs_state_lock, flags);
+	WRITE_ONCE(obs_target.proc, NULL);
+	WRITE_ONCE(obs_target.pid, 0);
+	obs_target.start_time = 0;
+	WRITE_ONCE(obs_target.bg_thread_pid, 0);
+	spin_unlock_irqrestore(&obs_state_lock, flags);
 	kfree(obs_proc_pool);
 	obs_proc_pool = NULL;
 	kfree(obs_bg_pool);

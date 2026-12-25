@@ -11,6 +11,7 @@
 #include <linux/irq_work.h>
 #include <linux/marble_sa.h>
 #include <linux/math64.h>
+#include <linux/mutex.h>
 #include <linux/pid.h>
 #include <linux/proc_fs.h>
 #include <linux/sched/signal.h>
@@ -37,7 +38,12 @@ struct gcl_cpu_state {
 	bool idle;
 };
 
+static DEFINE_MUTEX(gcl_hook_lock);
 static DEFINE_RAW_SPINLOCK(gcl_lock);
+static bool gcl_load_hooks_on;
+static bool gcl_sched_hook_on;
+static bool gcl_exiting;
+static int gcl_sync_hooks(void);
 static struct gcl_cpu_state gcl_cpus[NR_CPUS];
 static u64 gcl_snap_ts;
 static u32 gcl_busy_pct[NR_CPUS];
@@ -366,6 +372,7 @@ void game_cpu_load_on_bind(pid_t game_tgid)
 		gcl_cpus[cpu].max_freq = max_f[cpu];
 	}
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
+	gcl_sync_hooks();
 }
 
 void game_cpu_load_on_frame(u64 period_ns)
@@ -470,6 +477,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf, size_t count
 		if (kstrtou32(strim(text), 10, &val) || val > 1)
 			return -EINVAL;
 		WRITE_ONCE(ctb_enable, val);
+		gcl_sync_hooks();
 	} else if (node == GCL_CT_EXPIRE) {
 		if (kstrtou32(strim(text), 10, &val) || val < 10 || val > 100)
 			return -EINVAL;
@@ -675,13 +683,20 @@ static long tlt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		}
 		rcu_read_unlock();
 	} else if (cmd == CMD_ID_TLT_REMOVE_TASK) {
+		rcu_read_lock();
 		for (i = 0; i < info.size; i++) {
-			pid_t tid = (pid_t)info.data[i];
+			pid_t req_tid = (pid_t)info.data[i], tid;
+			struct task_struct *t;
 
+			if (req_tid <= 0)
+				continue;
+			t = find_task_by_vpid(req_tid);
+			tid = t ? task_pid_nr(t) : req_tid;
 			for (j = 0; j < TLT_MAX_TASKS; j++)
 				if (tlt_slots[j].tid == tid)
 					memset(&tlt_slots[j], 0, sizeof(tlt_slots[j]));
 		}
+		rcu_read_unlock();
 	} else if (cmd == CMD_ID_TLT_READ_LOAD) {
 		cnt = 0;
 		for (j = 0; j < TLT_MAX_TASKS && cnt + 1 < TLT_DATA_LEN; j++) {
@@ -694,6 +709,9 @@ static long tlt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		info.size = cnt;
 	}
 	raw_spin_unlock_irqrestore(&tlt_lock, flags);
+
+	if (cmd == CMD_ID_TLT_STATE_CHANGE)
+		return gcl_sync_hooks();
 
 	if (cmd == CMD_ID_TLT_READ_LOAD &&
 	    copy_to_user((void __user *)arg, &info, sizeof(info)))
@@ -736,7 +754,62 @@ static struct ctl_table game_fs_ctl_table[] = {
 };
 
 static struct proc_dir_entry *gcl_e, *gamt_e, *chb_dir, *hfs_e, *tlt_e, *tt_e;
-static bool gcl_hooks_on;
+
+static int gcl_sync_hooks(void)
+{
+	bool need_load, need_sched, need_sync = false;
+	int ret = 0;
+
+	mutex_lock(&gcl_hook_lock);
+	need_load = !gcl_exiting && READ_ONCE(gcl_game_tgid) != 0;
+	need_sched = !gcl_exiting &&
+		     (READ_ONCE(tlt_enabled) ||
+		      (READ_ONCE(ctb_enable) && READ_ONCE(gcl_game_tgid) != 0));
+
+	if (need_load && !gcl_load_hooks_on) {
+		ret = register_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
+		if (ret)
+			goto out;
+		ret = register_trace_android_vh_cpu_idle_exit(gcl_idle_exit, NULL);
+		if (ret) {
+			unregister_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
+			tracepoint_synchronize_unregister();
+			goto out;
+		}
+		ret = register_trace_android_vh_cpufreq_fast_switch(gcl_fast_switch, NULL);
+		if (ret) {
+			unregister_trace_android_vh_cpu_idle_exit(gcl_idle_exit, NULL);
+			unregister_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
+			tracepoint_synchronize_unregister();
+			goto out;
+		}
+		gcl_load_hooks_on = true;
+	} else if (!need_load && gcl_load_hooks_on) {
+		gcl_load_hooks_on = false;
+		unregister_trace_android_vh_cpufreq_fast_switch(gcl_fast_switch, NULL);
+		unregister_trace_android_vh_cpu_idle_exit(gcl_idle_exit, NULL);
+		unregister_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
+		need_sync = true;
+	}
+
+	if (need_sched && !gcl_sched_hook_on) {
+		ret = register_trace_sched_switch(game_on_sched_switch, NULL);
+		if (ret)
+			goto out_sync;
+		gcl_sched_hook_on = true;
+	} else if (!need_sched && gcl_sched_hook_on) {
+		gcl_sched_hook_on = false;
+		unregister_trace_sched_switch(game_on_sched_switch, NULL);
+		need_sync = true;
+	}
+
+out_sync:
+	if (need_sync)
+		tracepoint_synchronize_unregister();
+out:
+	mutex_unlock(&gcl_hook_lock);
+	return ret;
+}
 
 int game_cpu_load_init(struct proc_dir_entry *root)
 {
@@ -795,31 +868,11 @@ int game_cpu_load_init(struct proc_dir_entry *root)
 	if (!hfs_sysctl_hdr)
 		goto err;
 
-	ret = register_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
-	if (ret)
-		goto err_sys;
-	ret = register_trace_android_vh_cpu_idle_exit(gcl_idle_exit, NULL);
-	if (ret)
-		goto err_ie;
-	ret = register_trace_android_vh_cpufreq_fast_switch(gcl_fast_switch, NULL);
-	if (ret)
-		goto err_ix;
-	ret = register_trace_sched_switch(game_on_sched_switch, NULL);
-	if (ret)
-		goto err_fs;
-	gcl_hooks_on = true;
+	mutex_lock(&gcl_hook_lock);
+	gcl_exiting = false;
+	mutex_unlock(&gcl_hook_lock);
 	return 0;
 
-err_fs:
-	unregister_trace_android_vh_cpufreq_fast_switch(gcl_fast_switch, NULL);
-err_ix:
-	unregister_trace_android_vh_cpu_idle_exit(gcl_idle_exit, NULL);
-err_ie:
-	unregister_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
-	tracepoint_synchronize_unregister();
-err_sys:
-	unregister_sysctl_table(hfs_sysctl_hdr);
-	hfs_sysctl_hdr = NULL;
 err:
 	proc_remove(tt_e);
 	proc_remove(tlt_e);
@@ -857,14 +910,22 @@ void game_cpu_load_exit(void)
 	}
 	/* Parent /proc/game_opt root is already recursively removed by oplus_bsp_game_opt_main.c */
 	tt_e = tlt_e = hfs_e = chb_dir = gamt_e = gcl_e = NULL;
-	if (gcl_hooks_on) {
-		unregister_trace_sched_switch(game_on_sched_switch, NULL);
-		unregister_trace_android_vh_cpufreq_fast_switch(gcl_fast_switch, NULL);
-		unregister_trace_android_vh_cpu_idle_exit(gcl_idle_exit, NULL);
-		unregister_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
+	mutex_lock(&gcl_hook_lock);
+	gcl_exiting = true;
+	if (gcl_sched_hook_on || gcl_load_hooks_on) {
+		if (gcl_sched_hook_on) {
+			gcl_sched_hook_on = false;
+			unregister_trace_sched_switch(game_on_sched_switch, NULL);
+		}
+		if (gcl_load_hooks_on) {
+			gcl_load_hooks_on = false;
+			unregister_trace_android_vh_cpufreq_fast_switch(gcl_fast_switch, NULL);
+			unregister_trace_android_vh_cpu_idle_exit(gcl_idle_exit, NULL);
+			unregister_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
+		}
 		tracepoint_synchronize_unregister();
-		gcl_hooks_on = false;
 	}
+	mutex_unlock(&gcl_hook_lock);
 	hrtimer_cancel(&tt_timer);
 	irq_work_sync(&tt_irq_work);
 	cancel_work_sync(&tt_sig_work);

@@ -152,6 +152,7 @@ static DEFINE_SPINLOCK(obs_ux_lock);
 static DEFINE_HASHTABLE(obs_ux_ht, OBS_UX_BITS);
 static struct obs_ux_entry *obs_ux_pool;
 static unsigned int obs_ux_next;
+static atomic_t obs_ux_active = ATOMIC_INIT(0);
 
 static DEFINE_SPINLOCK(obs_node_lock);
 static DEFINE_HASHTABLE(obs_node_ht, OBS_NODE_BITS);
@@ -160,22 +161,26 @@ static struct obs_node_entry *obs_node_pool;
 static struct obs_thrnode_entry *obs_thrnode_pool;
 static unsigned int obs_node_next;
 static unsigned int obs_thrnode_next;
+static atomic_t obs_thrnode_active = ATOMIC_INIT(0);
 
 static DEFINE_SPINLOCK(obs_txn_lock);
 static DEFINE_HASHTABLE(obs_txn_ht, OBS_TXN_BITS);
 static struct obs_txn_entry *obs_txn_pool;
 static unsigned int obs_txn_next;
+static atomic_t obs_txn_active = ATOMIC_INIT(0);
 
 static DEFINE_SPINLOCK(obs_sync_lock);
 static DEFINE_HASHTABLE(obs_sync_ht, OBS_SYNC_BITS);
 static struct obs_sync_entry *obs_sync_pool;
 static unsigned int obs_sync_next;
 static struct obs_insert_slot obs_insert_limit[OBS_INSERT_SLOTS];
+static atomic_t obs_sync_active = ATOMIC_INIT(0);
 
 static DEFINE_SPINLOCK(obs_inh_lock);
 static DEFINE_HASHTABLE(obs_inh_ht, OBS_INH_BITS);
 static struct obs_inh_entry *obs_inh_pool;
 static unsigned int obs_inh_count;
+static atomic_t obs_inh_active = ATOMIC_INIT(0);
 
 static atomic64_t stat_last_async_ux_hit;
 static atomic64_t stat_async_after_pending_hit;
@@ -262,6 +267,7 @@ static void obs_ux_remove_slot_locked(struct obs_ux_entry *e)
 	e->start_time = 0;
 	e->enable = 0;
 	e->comm[0] = '\0';
+	atomic_dec(&obs_ux_active);
 }
 
 int obs_ux_flag_set(pid_t pid, int enable)
@@ -352,6 +358,7 @@ int obs_ux_flag_set(pid_t pid, int enable)
 		e->used = true;
 		e->pid = gpid;
 		hash_add(obs_ux_ht, &e->node, (u32)gpid);
+		atomic_inc(&obs_ux_active);
 	}
 	e->tgid = tgid;
 	e->start_time = start_time;
@@ -419,7 +426,7 @@ int obs_ux_flag_get_task(struct task_struct *task)
 	unsigned long flags;
 	int enable = 0;
 
-	if (!task || !obs_ux_pool)
+	if (!task || !obs_ux_pool || !atomic_read(&obs_ux_active))
 		return 0;
 
 	spin_lock_irqsave(&obs_ux_lock, flags);
@@ -572,6 +579,7 @@ static bool obs_inh_grant(struct task_struct *task, u8 prio, u8 depth)
 				hash_del(&s->node);
 				s->used = false;
 				obs_inh_count--;
+				atomic_dec(&obs_inh_active);
 				stale_put[n_put++] = s->pid_ref;
 				s->pid_ref = NULL;
 			}
@@ -600,6 +608,7 @@ static bool obs_inh_grant(struct task_struct *task, u8 prio, u8 depth)
 	e->pid_ref = pid_ref;
 	hash_add(obs_inh_ht, &e->node, (u32)e->tid);
 	obs_inh_count++;
+	atomic_inc(&obs_inh_active);
 	/* Hold obs_inh_lock across set_inherit_ux so concurrent release sees it. */
 	marble_sa_set_inherit_ux(task, MSA_INH_BINDER_ASYNC, prio, depth);
 	spin_unlock_irqrestore(&obs_inh_lock, flags);
@@ -616,7 +625,7 @@ static void obs_inh_release(struct task_struct *task)
 	struct pid *to_put = NULL;
 	unsigned long flags;
 
-	if (!task || !obs_inh_pool)
+	if (!task || !obs_inh_pool || !atomic_read(&obs_inh_active))
 		return;
 
 	spin_lock_irqsave(&obs_inh_lock, flags);
@@ -630,6 +639,7 @@ static void obs_inh_release(struct task_struct *task)
 		to_put = e->pid_ref;
 		e->pid_ref = NULL;
 		obs_inh_count--;
+		atomic_dec(&obs_inh_active);
 	}
 	spin_unlock_irqrestore(&obs_inh_lock, flags);
 
@@ -678,6 +688,8 @@ update_node:
 	obs_thrnode_next = (obs_thrnode_next + 1) % OBS_THRNODE_MAX;
 	if (te->used)
 		hash_del(&te->node);
+	else
+		atomic_inc(&obs_thrnode_active);
 	te->used = true;
 	te->tid = task->pid;
 	hash_add(obs_thrnode_ht, &te->node, (u32)task->pid);
@@ -698,7 +710,8 @@ static void obs_node_clear_task(struct task_struct *task)
 	const struct binder_node *bnode = NULL;
 	unsigned long flags;
 
-	if (!task || !obs_node_pool || !obs_thrnode_pool)
+	if (!task || !obs_node_pool || !obs_thrnode_pool ||
+	    !atomic_read(&obs_thrnode_active))
 		return;
 
 	spin_lock_irqsave(&obs_node_lock, flags);
@@ -709,6 +722,7 @@ static void obs_node_clear_task(struct task_struct *task)
 			te->used = false;
 			te->tid = 0;
 			te->bnode = NULL;
+			atomic_dec(&obs_thrnode_active);
 			break;
 		}
 	}
@@ -787,6 +801,8 @@ static void obs_txn_put(const struct binder_transaction *t, u8 prio, u8 depth, u
 	obs_txn_next = (obs_txn_next + 1) % OBS_TXN_MAX;
 	if (e->used)
 		hash_del(&e->node);
+	else
+		atomic_inc(&obs_txn_active);
 	e->used = true;
 	e->txn = t;
 	hash_add(obs_txn_ht, &e->node, (unsigned long)t);
@@ -805,7 +821,7 @@ static bool obs_txn_take(const struct binder_transaction *t, u8 *prio, u8 *depth
 	unsigned long flags;
 	bool found = false;
 
-	if (!t || !obs_txn_pool)
+	if (!t || !obs_txn_pool || !atomic_read(&obs_txn_active))
 		return false;
 
 	spin_lock_irqsave(&obs_txn_lock, flags);
@@ -819,6 +835,7 @@ static bool obs_txn_take(const struct binder_transaction *t, u8 *prio, u8 *depth
 			e->used = false;
 			e->txn = NULL;
 			e->debug_id = 0;
+			atomic_dec(&obs_txn_active);
 			found = true;
 			break;
 		}
@@ -848,6 +865,8 @@ static void obs_sync_mark(const struct binder_transaction *t)
 	obs_sync_next = (obs_sync_next + 1) % OBS_SYNC_MAX;
 	if (e->used)
 		hash_del(&e->node);
+	else
+		atomic_inc(&obs_sync_active);
 	e->used = true;
 	e->txn = t;
 	e->debug_id = t->debug_id;
@@ -859,12 +878,13 @@ static void obs_sync_unmark(const struct binder_transaction *t)
 {
 	struct obs_sync_entry *e;
 	unsigned long flags;
-	u64 now = sched_clock();
+	u64 now;
 	int i;
 
-	if (!t || !obs_sync_pool)
+	if (!t || !obs_sync_pool || !atomic_read(&obs_sync_active))
 		return;
 
+	now = sched_clock();
 	spin_lock_irqsave(&obs_sync_lock, flags);
 	hash_for_each_possible(obs_sync_ht, e, node, (unsigned long)t) {
 		if (e->used && e->txn == t) {
@@ -872,15 +892,17 @@ static void obs_sync_unmark(const struct binder_transaction *t)
 			e->used = false;
 			e->txn = NULL;
 			e->debug_id = 0;
+			atomic_dec(&obs_sync_active);
 			break;
 		}
 	}
 	for (i = 0; i < OBS_INSERT_SLOTS; i++) {
-		if (obs_insert_limit[i].debug_id == t->debug_id ||
-		    (obs_insert_limit[i].debug_id &&
+		if (obs_insert_limit[i].debug_id &&
+		    (obs_insert_limit[i].debug_id == t->debug_id ||
 		     now - obs_insert_limit[i].ts_ns > OBS_INSERT_LIMIT_TTL_NS)) {
 			obs_insert_limit[i].debug_id = 0;
 			obs_insert_limit[i].ts_ns = 0;
+			atomic_dec(&obs_sync_active);
 		}
 	}
 	spin_unlock_irqrestore(&obs_sync_lock, flags);
@@ -1034,6 +1056,7 @@ static void obs_vh_binder_special_task(void *unused, struct binder_transaction *
 		    now - obs_insert_limit[i].ts_ns > OBS_INSERT_LIMIT_TTL_NS) {
 			obs_insert_limit[i].debug_id = 0;
 			obs_insert_limit[i].ts_ns = 0;
+			atomic_dec(&obs_sync_active);
 		}
 		if (!obs_insert_limit[i].debug_id && slot < 0)
 			slot = i;
@@ -1063,8 +1086,11 @@ static void obs_vh_binder_special_task(void *unused, struct binder_transaction *
 	if (target) {
 		list_add_tail(&w->entry, &target->entry);
 		*enqueue_task = false;
-		obs_insert_limit[slot].debug_id = t->debug_id;
-		obs_insert_limit[slot].ts_ns = now;
+		if (t->debug_id) {
+			obs_insert_limit[slot].debug_id = t->debug_id;
+			obs_insert_limit[slot].ts_ns = now;
+			atomic_inc(&obs_sync_active);
+		}
 		spin_unlock_irqrestore(&obs_sync_lock, flags);
 		atomic64_inc(&stat_sync_insert_hit);
 		obs_sched_trace(OBS_LOG_SYSTRACE_LVL0, "sync_ins", proc->pid, t->debug_id);
@@ -1113,6 +1139,11 @@ static void obs_vh_binder_proc_txn_finish(void *unused, struct binder_proc *proc
 		}
 		return;
 	}
+
+	if (!READ_ONCE(obs_set_async_ux_after_pending) &&
+	    !READ_ONCE(obs_set_last_async_ux) &&
+	    !READ_ONCE(obs_get_random_binder_task))
+		return;
 
 	is_ux = obs_sender_async_ux(current, &prio, &depth);
 	if (!is_ux)
@@ -1275,6 +1306,11 @@ int oplus_binder_sched_init(void)
 	obs_txn_next = 0;
 	obs_sync_next = 0;
 	obs_inh_count = 0;
+	atomic_set(&obs_ux_active, 0);
+	atomic_set(&obs_thrnode_active, 0);
+	atomic_set(&obs_txn_active, 0);
+	atomic_set(&obs_sync_active, 0);
+	atomic_set(&obs_inh_active, 0);
 	memset(obs_insert_limit, 0, sizeof(obs_insert_limit));
 
 	obs_ux_pool = kcalloc(OBS_UX_MAX, sizeof(*obs_ux_pool), GFP_KERNEL);
@@ -1336,6 +1372,11 @@ void oplus_binder_sched_cleanup(void)
 		obs_inh_count = 0;
 	}
 
+	atomic_set(&obs_ux_active, 0);
+	atomic_set(&obs_thrnode_active, 0);
+	atomic_set(&obs_txn_active, 0);
+	atomic_set(&obs_sync_active, 0);
+	atomic_set(&obs_inh_active, 0);
 	marble_sa_clear_all_binder_ux_flag();
 	kfree(obs_inh_pool);
 	obs_inh_pool = NULL;

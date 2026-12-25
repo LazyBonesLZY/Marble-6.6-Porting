@@ -27,7 +27,7 @@ struct oplus_cust_config_inf {
 	unsigned char DownloadTime[DOWNLOADTIME_BUF_SIZE];
 	unsigned int rpmb_enable;
 	unsigned int rpmb_key_provisioned;
-	unsigned char OplusCamera[OPLUSCAMERA_BUF_SIZE];
+	/* OplusCamera[25600] omitted: unused in read-only in-memory fallback */
 };
 
 typedef struct oplus_cust_config_inf TOplusCustConfigInf;

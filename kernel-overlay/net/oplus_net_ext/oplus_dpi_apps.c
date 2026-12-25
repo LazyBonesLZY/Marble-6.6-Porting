@@ -19,6 +19,7 @@
 #include <linux/timekeeping.h>
 #include <linux/timer.h>
 #include <linux/udp.h>
+#include <net/sock.h>
 
 #include "oplus_data_module.h"
 
@@ -83,11 +84,22 @@ static void wzry_save_top_delay(u64 *arr, u64 val)
 
 static void wzry_nf_record(struct sk_buff *skb, int dir)
 {
+	struct sock *sk;
+	u32 game_uid;
 	u64 now_ns, gap;
 
-	if (!skb || !READ_ONCE(s_wzry_active) ||
-	    !READ_ONCE(oplus_tmgp_sgame_uid))
+	if (!skb || !READ_ONCE(s_wzry_active))
 		return;
+	game_uid = READ_ONCE(oplus_tmgp_sgame_uid);
+	if (!game_uid)
+		return;
+	sk = skb_to_full_sk(skb);
+	if (sk && sk_fullsock(sk)) {
+		if (__kuid_val(READ_ONCE(sk->sk_uid)) != game_uid)
+			return;
+	} else if (dir) {
+		return;
+	}
 	if (oplus_dpi_get_skb_id(skb, dir, 0) !=
 	    DPI_ID_TMGP_SGAME_STREAM_GAME_DATA)
 		return;

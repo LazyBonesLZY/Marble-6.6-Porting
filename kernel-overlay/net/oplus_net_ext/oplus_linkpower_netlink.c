@@ -57,16 +57,40 @@ static int lp_nl_handle(struct sk_buff *skb, struct genl_info *info)
 	WRITE_ONCE(s_lp_pid, info->snd_portid);
 
 	attr_type = nla_type(nla);
-	if (attr_type > NETLINK_ID_SK_PID_HOOK_BEGIN &&
-	    attr_type < NETLINK_ID_SK_PID_HOOK_END)
+	switch (attr_type) {
+	case NETLINK_REQUEST_SK_PORT_AND_PID:
 		return lp_sk_pid_hook_nlmsg(nla);
-	if (attr_type > NETLINK_ID_QRTR_HOOK_BEGIN &&
-	    attr_type < NETLINK_ID_QRTR_HOOK_END)
+	case NETLINK_REQUEST_QRTR_WAKEUP:
 		return lp_qrtr_hook_nlmsg(nla);
-	if (attr_type > NETLINK_ID_HBA_PROXY_QCOM_BEGIN &&
-	    attr_type < NETLINK_ID_HBA_PROXY_QCOM_END)
-		return -EOPNOTSUPP;
-	return -EINVAL;
+	/*
+	 * ColorOS 17 LinkPower / OAppNetControl / HeartbeatTracker control and
+	 * telemetry requests whose optional kernel hooks are inactive on
+	 * Marble. All callers are asynchronous fire-and-forget, so accept
+	 * known request IDs cleanly instead of returning NLMSG_ERROR.
+	 */
+	case NETLINK_REQUEST_CLOSE_SK_FOR_PROC:
+	case NETLINK_REQUEST_START_MONITOR_PUSH_SOCK:
+	case NETLINK_REQUEST_STOP_MONITOR_PUSH_SOCK:
+	case NETLINK_REQUEST_MONITOR_SKCONNECT:
+	case NETLINK_REQUEST_SKCONNECT_INFO:
+	case NETLINK_REQUEST_SET_PID_WHITE_FILTER:
+	case NETLINK_REQUEST_DELETE_PID_WHITE_FILTER:
+	case NETLINK_REQUEST_SET_DUAL_CHANNEL_WHITE_FILTER:
+	case NETLINK_REQUEST_DELETE_DUAL_CHANNEL_WHITE_FILTER:
+	case NETLINK_REQUEST_HBA_ESTABLISH:
+	case NETLINK_REQUEST_HBA_PAUSE:
+	case NETLINK_REQUEST_HBA_RESUME:
+	case NETLINK_REQUEST_HBA_STOP:
+	case NETLINK_REQUEST_HBA_SEND_NOW:
+	case NETLINK_REQUEST_HBA_DELETE:
+	case NETLINK_REQUEST_CCCI_WAKEUP:
+	case NETLINK_REQUEST_HBA_ESTABLISH_QCOM:
+	case NETLINK_REQUEST_IRQ_DATA_WAKEUP:
+	case NETLINK_REQUEST_QCOM_HW_IRQ_WAKEUP:
+		return 0;
+	default:
+		return -EINVAL;
+	}
 }
 
 static const struct genl_ops s_lp_genl_ops[] = {

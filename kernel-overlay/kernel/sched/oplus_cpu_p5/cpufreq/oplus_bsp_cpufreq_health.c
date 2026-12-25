@@ -289,7 +289,7 @@ static void och_fast_switch_cb(void *unused, struct cpufreq_policy *pol,
 {
 	struct oplus_och_state *st;
 	unsigned long flags;
-	unsigned int freq, i;
+	unsigned int freq, idx, i;
 
 	if (!pol || !target_freq)
 		return;
@@ -299,10 +299,15 @@ static void och_fast_switch_cb(void *unused, struct cpufreq_policy *pol,
 	freq = *target_freq;
 	raw_spin_lock_irqsave(&st->stat_lock, flags);
 	och_update_limits_locked(st, pol);
-	for (i = 0; i < st->nr_opps; i++) {
-		if (st->freq_khz[i] == freq) {
-			st->hit_count[i]++;
-			break;
+	idx = READ_ONCE(pol->cached_resolved_idx);
+	if (idx < st->nr_opps && st->freq_khz[idx] == freq) {
+		st->hit_count[idx]++;
+	} else {
+		for (i = 0; i < st->nr_opps; i++) {
+			if (st->freq_khz[i] == freq) {
+				st->hit_count[i]++;
+				break;
+			}
 		}
 	}
 	raw_spin_unlock_irqrestore(&st->stat_lock, flags);

@@ -430,8 +430,18 @@ static void vh_should_alloc_pages_retry(void *unused, gfp_t gfp_mask, int order,
 static void vh_unreserve_highatomic_bypass(void *unused, bool force, struct zone *zone,
 					   bool *skip_unreserve)
 {
-	if (!force && zone->nr_reserved_highatomic <= (SZ_16M >> PAGE_SHIFT))
-		*skip_unreserve = true;
+	unsigned long reserved;
+	long free_pages;
+
+	if (force || !zone || !skip_unreserve)
+		return;
+	reserved = READ_ONCE(zone->nr_reserved_highatomic);
+	if (reserved > (SZ_8M >> PAGE_SHIFT))
+		return;
+	free_pages = (long)zone_page_state(zone, NR_FREE_PAGES) - (long)reserved;
+	if (free_pages <= (long)min_wmark_pages(zone))
+		return;
+	*skip_unreserve = true;
 }
 
 static unsigned long ux_total_pool_pages(void)

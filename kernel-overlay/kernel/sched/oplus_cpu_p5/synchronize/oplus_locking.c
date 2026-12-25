@@ -234,9 +234,17 @@ static ssize_t reliab_enable_write(struct file *file, const char __user *buf,
 			return ret;
 		}
 		WRITE_ONCE(reliab_enabled, true);
+		ret = locking_opt_sync_hooks();
+		if (ret) {
+			WRITE_ONCE(reliab_enabled, false);
+			reliab_remove_subnodes_locked();
+			mutex_unlock(&reliab_ctrl_lock);
+			return ret;
+		}
 	} else if (!val && reliab_enabled) {
 		WRITE_ONCE(reliab_enabled, false);
 		reliab_remove_subnodes_locked();
+		locking_opt_sync_hooks();
 	}
 	mutex_unlock(&reliab_ctrl_lock);
 	return (ssize_t)count;

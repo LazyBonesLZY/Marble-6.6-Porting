@@ -13,6 +13,7 @@
 #include <linux/export.h>
 #include <linux/irq_work.h>
 #include <linux/math64.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <linux/module.h>
@@ -28,11 +29,15 @@
 #define MAX_CLUSTER_PARAMETERS	5
 #define MARBLE_EFF_CLUSTERS	3
 
+struct eff_cpu_stats {
+	u64 resolve_cnt;
+	u64 adjust_cnt;
+};
+
 static int debug_mode;
 module_param(debug_mode, int, 0664);
 
 static int affect_mode;
-module_param(affect_mode, int, 0664);
 
 /* { affect_freq1, affect_thres1, affect_freq2, affect_thres2, mask_freq } */
 static int cluster0_effiency[MAX_CLUSTER_PARAMETERS];
@@ -44,8 +49,10 @@ module_param_array(cluster1_effiency, int, NULL, 0664);
 static int cluster2_effiency[MAX_CLUSTER_PARAMETERS];
 module_param_array(cluster2_effiency, int, NULL, 0664);
 
-static DEFINE_PER_CPU(atomic64_t, eff_resolve_cnt);
-static DEFINE_PER_CPU(atomic64_t, eff_adjust_cnt);
+static DEFINE_MUTEX(eff_hook_lock);
+static struct eff_cpu_stats __percpu *eff_stats;
+static bool eff_ready;
+static bool eff_exiting;
 static bool eff_hooked;
 static struct proc_dir_entry *eff_dir;
 static struct proc_dir_entry *eff_status_entry;
@@ -200,20 +207,68 @@ static void eff_on_resolve_freq(void *unused, struct cpufreq_policy *policy,
 {
 	unsigned int adj;
 
-	if (!policy || !target_freq)
+	if (!policy || !target_freq || unlikely(!eff_stats))
 		return;
-	atomic64_inc(raw_cpu_ptr(&eff_resolve_cnt));
+	this_cpu_inc(eff_stats->resolve_cnt);
 
 	if (!READ_ONCE(affect_mode))
 		return;
 	adj = oplus_cpufreq_effiency_adjust(policy, *target_freq);
 	if (adj != *target_freq) {
 		*target_freq = adj;
-		atomic64_inc(raw_cpu_ptr(&eff_adjust_cnt));
+		this_cpu_inc(eff_stats->adjust_cnt);
 		if (READ_ONCE(debug_mode))
 			eff_defer_debug_log(policy->cpu, old_target_freq, adj);
 	}
 }
+
+static int eff_sync_hook_locked(void)
+{
+	bool need = eff_ready && !eff_exiting && READ_ONCE(affect_mode) != 0;
+	int ret;
+
+	if (need && !eff_hooked) {
+		ret = register_trace_android_vh_cpufreq_resolve_freq(
+			eff_on_resolve_freq, NULL);
+		if (ret)
+			return ret;
+		eff_hooked = true;
+	} else if (!need && eff_hooked) {
+		eff_hooked = false;
+		unregister_trace_android_vh_cpufreq_resolve_freq(
+			eff_on_resolve_freq, NULL);
+		tracepoint_synchronize_unregister();
+	}
+	return 0;
+}
+
+static int eff_affect_mode_set(const char *val, const struct kernel_param *kp)
+{
+	int v, old, ret;
+
+	ret = kstrtoint(val, 0, &v);
+	if (ret)
+		return ret;
+
+	mutex_lock(&eff_hook_lock);
+	if (eff_exiting) {
+		mutex_unlock(&eff_hook_lock);
+		return -ENODEV;
+	}
+	old = READ_ONCE(affect_mode);
+	WRITE_ONCE(affect_mode, v);
+	ret = eff_sync_hook_locked();
+	if (ret)
+		WRITE_ONCE(affect_mode, old);
+	mutex_unlock(&eff_hook_lock);
+	return ret;
+}
+
+static const struct kernel_param_ops eff_affect_mode_ops = {
+	.set = eff_affect_mode_set,
+	.get = param_get_int,
+};
+module_param_cb(affect_mode, &eff_affect_mode_ops, &affect_mode, 0664);
 
 static int eff_status_show(struct seq_file *m, void *unused)
 {
@@ -225,9 +280,13 @@ static int eff_status_show(struct seq_file *m, void *unused)
 	    !uid_eq(current_uid(), KUIDT_INIT(1000)))
 		return -EPERM;
 
-	for_each_possible_cpu(cpu) {
-		rcnt += (u64)atomic64_read(&per_cpu(eff_resolve_cnt, cpu));
-		acnt += (u64)atomic64_read(&per_cpu(eff_adjust_cnt, cpu));
+	if (likely(eff_stats)) {
+		for_each_possible_cpu(cpu) {
+			const struct eff_cpu_stats *s = per_cpu_ptr(eff_stats, cpu);
+
+			rcnt += READ_ONCE(s->resolve_cnt);
+			acnt += READ_ONCE(s->adjust_cnt);
+		}
 	}
 
 	seq_printf(m, "affect_mode=%d debug_mode=%d resolves=%llu adjusts=%llu\n",
@@ -292,13 +351,15 @@ static void eff_cleanup(void)
 	proc_remove(eff_dir);
 	eff_status_entry = NULL;
 	eff_dir = NULL;
-	if (eff_hooked) {
-		unregister_trace_android_vh_cpufreq_resolve_freq(eff_on_resolve_freq, NULL);
-		tracepoint_synchronize_unregister();
-		eff_hooked = false;
-	}
+	mutex_lock(&eff_hook_lock);
+	eff_exiting = true;
+	eff_ready = false;
+	eff_sync_hook_locked();
+	mutex_unlock(&eff_hook_lock);
 	irq_work_sync(&eff_dbg_irq_work);
 	cancel_work_sync(&eff_dbg_work);
+	free_percpu(eff_stats);
+	eff_stats = NULL;
 }
 
 static void __exit eff_exit(void)
@@ -310,23 +371,32 @@ static int __init eff_init(void)
 {
 	int ret;
 
-	eff_dir = proc_mkdir("oplus_cpufreq_effiency", NULL);
-	if (!eff_dir)
+	eff_stats = alloc_percpu(struct eff_cpu_stats);
+	if (!eff_stats)
 		return -ENOMEM;
+
+	eff_dir = proc_mkdir("oplus_cpufreq_effiency", NULL);
+	if (!eff_dir) {
+		free_percpu(eff_stats);
+		eff_stats = NULL;
+		return -ENOMEM;
+	}
 	eff_status_entry = proc_create_single("status", 0440, eff_dir, eff_status_show);
 	if (!eff_status_entry) {
-		proc_remove(eff_dir);
-		eff_dir = NULL;
+		eff_cleanup();
 		return -ENOMEM;
 	}
 	proc_set_user(eff_status_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
-	ret = register_trace_android_vh_cpufreq_resolve_freq(eff_on_resolve_freq, NULL);
+	mutex_lock(&eff_hook_lock);
+	eff_exiting = false;
+	eff_ready = true;
+	ret = eff_sync_hook_locked();
+	mutex_unlock(&eff_hook_lock);
 	if (ret) {
 		eff_cleanup();
 		return ret;
 	}
-	eff_hooked = true;
 	return 0;
 }
 

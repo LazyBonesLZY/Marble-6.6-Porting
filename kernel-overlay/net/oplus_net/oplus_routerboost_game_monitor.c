@@ -96,7 +96,7 @@ static void detect_game_stream_info(struct sk_buff *skb)
 	if (!sk || !sk_fullsock(sk))
 		return;
 
-	uid = __kuid_val(sock_i_uid(sk));
+	uid = __kuid_val(READ_ONCE(sk->sk_uid));
 	if (uid != target_uid)
 		return;
 
@@ -162,7 +162,7 @@ static void routerboost_mark_game_skb(struct sk_buff *skb, bool is_v6)
 	sk = skb_to_full_sk(skb);
 	if (!sk || !sk_fullsock(sk))
 		return;
-	if (__kuid_val(sock_i_uid(sk)) != target_uid)
+	if (__kuid_val(READ_ONCE(sk->sk_uid)) != target_uid)
 		return;
 
 	dst = skb_dst(skb);
