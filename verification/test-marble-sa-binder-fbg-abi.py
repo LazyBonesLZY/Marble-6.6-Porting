@@ -184,7 +184,8 @@ def check_static_invariants() -> None:
 
     kcomp_c = (REPO / "kernel-overlay/drivers/block/zram/hybridswap/kcompressd.c").read_text()
     assert "static bool g_kcomp_enable = true;" in kcomp_c
-    assert "static unsigned int nr_kcompressd = 2;" in kcomp_c
+    assert "static unsigned int nr_kcompressd = 4;" in kcomp_c
+    assert "#define KCOMP_DEFAULT_QUEUE_SIZE\t2048U" in kcomp_c
     assert "bio_iter_iovec(bio, bio->bi_iter)" in kcomp_c
     # Typed kfifo prevents 8-byte partial-write corruption on 24B struct kcomp_work -> CFI panic.
     assert "DECLARE_KFIFO_PTR(fifo, struct kcomp_work);" in kcomp_c
@@ -377,6 +378,32 @@ def check_static_invariants() -> None:
     wlog_h = (REPO / "kernel-overlay/net/oplus_net_p5/wonder/wonder_log.h").read_text()
     wmac_c = (REPO / "kernel-overlay/net/oplus_net_p5/wonder/mac80211.c").read_text()
     assert "wonder_err_rl(" in wlog_h and "wonder_err_rl(" in wmac_c
+
+    # OptFix27 MM & Networking invariants
+    assert "if (!lru_gen_enabled()) {\n\t\tret = register_classic_lru_hooks();" not in memload_c
+    assert "ret = register_classic_lru_hooks();" in memload_c
+    assert "register_trace_android_vh_folio_add_file_rmap(" in memload_c
+    assert "unregister_trace_android_vh_folio_add_file_rmap(" in memload_c
+    assert "register_trace_android_vh_folio_remove_rmap(" in memload_c
+    assert "unregister_trace_android_vh_folio_remove_rmap(" in memload_c
+    assert "*success = false;" in memload_c and "folio_lru_gen(folio) >= 0" in memload_c
+    assert "atomic_long_sub_floor0(" in memload_c
+    assert "for (tries = 0; tries < cnt; tries++)" in kcomp_c
+    assert "current_is_kswapd() || (current->flags & PF_MEMALLOC)" in uxm_c
+    assert "high_wmark_pages(zone)" in uxm_c and "ux_normal_zone_above_high()" in uxm_c
+    assert "atomic_inc(&ux_shrinking);" in uxm_c and "atomic_dec(&ux_shrinking);" in uxm_c
+    fc_p = (REPO / "patches/kernel/marble-mm-fault-control.patch").read_text()
+    assert '+	{ "kswapd_debug", 0644, debug_show, debug_set, CAP_SYS_ADMIN },' in fc_p
+    stats_c = (REPO / "kernel-overlay/net/oplus_net_ext/oplus_stats_calc.c").read_text()
+    assert "OPLUS_STATS_CALC_MSG_SET_ENABLED," in stats_c
+    assert ".policy = s_stats_genl_policy," in stats_c
+    assert "READ_ONCE(s_stats_enable)" in stats_c
+    p4_net = (REPO / "patches/kernel/marble-p4-net.patch").read_text()
+    assert "OPLUS_SYNC_DYNAMIC_MCC_ONOFF_SET," in p4_net
+    assert "OPLUS_SYNC_DYNAMIC_MCC_QUOTA_SET," in p4_net
+    opt27_mn = (REPO / "patches/kernel/marble-optfix27-mm-net.patch").read_text()
+    assert "if (!info->send_nl_msg)" in opt27_mn
+    assert "kobject_uevent(idletimer_tg_kobj, KOBJ_ADD);" in opt27_mn
 
 
 def run_host_c_tests() -> None:

@@ -1,5 +1,5 @@
 diff --git a/net/Kconfig b/net/Kconfig
-index 615bdeae..24a56620 100644
+index 615bdea..24a5662 100644
 --- a/net/Kconfig
 +++ b/net/Kconfig
 @@ -537,4 +537,35 @@ config OPLUS_FEATURE_NET_SCORE
@@ -39,7 +39,7 @@ index 615bdeae..24a56620 100644
 +
  endif   # if NET
 diff --git a/net/Makefile b/net/Makefile
-index 28590d76..82c70075 100644
+index 28590d7..82c7007 100644
 --- a/net/Makefile
 +++ b/net/Makefile
 @@ -82,3 +82,4 @@ obj-$(CONFIG_MPTCP)		+= mptcp/
@@ -48,10 +48,10 @@ index 28590d76..82c70075 100644
  obj-y				+= oplus_net/
 +obj-y				+= oplus_net_ext/
 diff --git a/net/wireless/oplus_wificapcenter.c b/net/wireless/oplus_wificapcenter.c
-index ea9df15..2bf3484 100644
+index ea9df15..75ff950 100644
 --- a/net/wireless/oplus_wificapcenter.c
 +++ b/net/wireless/oplus_wificapcenter.c
-@@ -1,110 +1,496 @@
+@@ -1,110 +1,515 @@
  // SPDX-License-Identifier: GPL-2.0-only
 -/* Read-only subset of OPlus WCC v1, backed by cfg80211 on Marble. */
 +/* OPlus WCC v1 capability queries, backed by cfg80211 on Marble (QCA6490). */
@@ -92,6 +92,9 @@ index ea9df15..2bf3484 100644
 +
 +	OPLUS_ASYNC_MSG_BASE,
 +	OPLUS_SAMPLE_ASYNC_GET,
++
++	OPLUS_SYNC_DYNAMIC_MCC_ONOFF_SET,
++	OPLUS_SYNC_DYNAMIC_MCC_QUOTA_SET,
 +
 +	__OPLUS_WIFI_CAP_CENTER_MSG_MAX,
 +};
@@ -563,6 +566,22 @@ index ea9df15..2bf3484 100644
 +		if (nla_len(attr) && nla_len(attr) != sizeof(u32))
 +			return -EINVAL;
 +		return wcc_handle_avoid_channels(info);
++	case OPLUS_SYNC_DYNAMIC_MCC_ONOFF_SET: {
++		s32 res = -EOPNOTSUPP;
++
++		if (nla_len(attr) != sizeof(u32))
++			return -EINVAL;
++		return wcc_send_reply(info, OPLUS_SYNC_DYNAMIC_MCC_ONOFF_SET,
++				      &res, sizeof(res));
++	}
++	case OPLUS_SYNC_DYNAMIC_MCC_QUOTA_SET: {
++		s32 res = -EOPNOTSUPP;
++
++		if (nla_len(attr) != 2 * sizeof(u32))
++			return -EINVAL;
++		return wcc_send_reply(info, OPLUS_SYNC_DYNAMIC_MCC_QUOTA_SET,
++				      &res, sizeof(res));
++	}
 +	default:
 +		return -EINVAL;
 +	}
@@ -574,12 +593,12 @@ index ea9df15..2bf3484 100644
 +	int rem;
 +
 +	if (!info || !info->genlhdr || !info->snd_portid)
-+		return -EINVAL;
+ 		return -EINVAL;
+-	if (wcc_portid != info->snd_portid)
 +	attr = genlmsg_data(info->genlhdr);
 +	rem = genlmsg_len(info->genlhdr);
 +	if (!nla_ok(attr, rem) || rem != nla_total_size(nla_len(attr)))
- 		return -EINVAL;
--	if (wcc_portid != info->snd_portid)
++		return -EINVAL;
 +
 +	if (nla_type(attr) == OPLUS_WIFI_CAP_CENTER_NOTIFY_PID) {
 +		if (nla_len(attr) && nla_len(attr) != sizeof(u32))
@@ -607,7 +626,7 @@ index ea9df15..2bf3484 100644
  	{
  		.cmd = OPLUS_WIFI_CAP_CENTER_SYNC_CMD,
  		.flags = GENL_ADMIN_PERM,
-@@ -112,27 +498,62 @@ static const struct genl_ops wcc_ops[] = {
+@@ -112,27 +517,62 @@ static const struct genl_ops wcc_ops[] = {
  	},
  };
  

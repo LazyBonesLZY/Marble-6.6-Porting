@@ -1,0 +1,338 @@
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+index 222ad3f..ed56ad3 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+@@ -7356,6 +7356,100 @@ int dsi_display_get_modes_helper(struct dsi_display *display,
+ 	return rc;
+ }
+ 
++static u64 marble_oplus_resolve_bit_clk(struct dsi_display *display,
++					const struct dsi_display_mode *mode,
++					bool use_active_cfg)
++{
++	struct dsi_host_common_cfg *host_cfg;
++	struct dsi_mode_info timing;
++	u64 h_period, v_period, bit_rate, bit_rate_per_lane, byte_clk_rate;
++	u32 lanes = 0, bpp;
++	u32 bits_per_symbol = 16, num_of_symbols = 7;
++
++	if (!display || !mode)
++		return 0;
++
++	if (mode->timing.clk_rate_hz)
++		return mode->timing.clk_rate_hz;
++	if (mode->priv_info && mode->priv_info->clk_rate_hz)
++		return mode->priv_info->clk_rate_hz;
++	if (use_active_cfg && display->config.bit_clk_rate_hz)
++		return display->config.bit_clk_rate_hz;
++	if (!display->panel)
++		return 0;
++
++	host_cfg = &display->panel->host_config;
++	if (host_cfg->data_lanes & DSI_DATA_LANE_0)
++		lanes++;
++	if (host_cfg->data_lanes & DSI_DATA_LANE_1)
++		lanes++;
++	if (host_cfg->data_lanes & DSI_DATA_LANE_2)
++		lanes++;
++	if (host_cfg->data_lanes & DSI_DATA_LANE_3)
++		lanes++;
++	if (host_cfg->split_link.enabled)
++		lanes = host_cfg->split_link.lanes_per_sublink;
++	if (!lanes)
++		return 0;
++
++	bpp = dsi_pixel_format_to_bpp(host_cfg->dst_format);
++	if (!bpp)
++		return 0;
++
++	timing = mode->timing;
++	if (mode->priv_info) {
++		if (!timing.dsc && mode->priv_info->dsc_enabled &&
++		    mode->priv_info->dsc.pclk_per_line > 0) {
++			timing.dsc_enabled = true;
++			timing.dsc = &mode->priv_info->dsc;
++		}
++		if (!timing.vdc && mode->priv_info->vdc_enabled &&
++		    mode->priv_info->vdc.pclk_per_line > 0) {
++			timing.vdc_enabled = true;
++			timing.vdc = &mode->priv_info->vdc;
++		}
++	}
++
++	if (display->panel->panel_mode == DSI_OP_CMD_MODE &&
++	    mode->priv_info && mode->priv_info->min_dsi_clk_hz &&
++	    mode->priv_info->dsi_transfer_time_us && timing.refresh_rate) {
++		u64 min_clk = mode->priv_info->min_dsi_clk_hz;
++		u32 frame_time_us = mult_frac(1000, 1000, timing.refresh_rate);
++
++		if (host_cfg->phy_type == DSI_PHY_TYPE_CPHY) {
++			min_clk *= bits_per_symbol;
++			do_div(min_clk, num_of_symbols);
++		}
++		bit_rate = min_clk * frame_time_us;
++		do_div(bit_rate, mode->priv_info->dsi_transfer_time_us);
++		bit_rate *= lanes;
++	} else {
++		h_period = dsi_h_total_dce(&timing);
++		if (!use_active_cfg && display->ctrl_count > 1)
++			do_div(h_period, display->ctrl_count);
++		v_period = DSI_V_TOTAL(&timing);
++		if (!h_period || !v_period || !timing.refresh_rate)
++			return 0;
++		bit_rate = h_period * v_period * timing.refresh_rate * bpp;
++	}
++
++	if (host_cfg->phy_type == DSI_PHY_TYPE_DPHY) {
++		bit_rate_per_lane = bit_rate;
++		do_div(bit_rate_per_lane, lanes);
++		byte_clk_rate = DIV_ROUND_CLOSEST_ULL(bit_rate_per_lane, 8);
++		byte_clk_rate = (byte_clk_rate + 1) & ~BIT(0);
++		return byte_clk_rate * 8;
++	}
++
++	do_div(bit_rate, bits_per_symbol);
++	bit_rate *= num_of_symbols;
++	bit_rate_per_lane = bit_rate;
++	do_div(bit_rate_per_lane, lanes);
++	byte_clk_rate = bit_rate_per_lane;
++	do_div(byte_clk_rate, num_of_symbols);
++	return byte_clk_rate * num_of_symbols;
++}
++
+ int dsi_display_get_modes(struct dsi_display *display,
+ 			  struct dsi_display_mode **out_modes)
+ {
+@@ -7412,8 +7506,14 @@ int dsi_display_get_modes(struct dsi_display *display,
+ 	if (rc)
+ 		goto error;
+ 
+-	if (display_mode_count)
+-		marble_oplus_display_mode(display, &display->modes[0].timing);
++	if (display_mode_count) {
++		struct dsi_mode_info timing = display->modes[0].timing;
++
++		timing.clk_rate_hz = marble_oplus_resolve_bit_clk(display,
++								  &display->modes[0],
++								  false);
++		marble_oplus_display_mode(display, &timing);
++	}
+ exit:
+ 	*out_modes = display->modes;
+ 	rc = 0;
+@@ -7940,6 +8040,7 @@ int dsi_display_set_mode(struct dsi_display *display,
+ 			adj_mode.priv_info->clk_rate_hz);
+ 
+ 	memcpy(display->panel->cur_mode, &adj_mode, sizeof(adj_mode));
++	timing.clk_rate_hz = marble_oplus_resolve_bit_clk(display, &adj_mode, true);
+ 	marble_oplus_display_mode(display, &timing);
+ 	dsi_display_mi_notify(display, DSI_DISPLAY_MI_FPS, timing.refresh_rate);
+ error:
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+index cf84769..f895505 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display_oplus_compat.c
+@@ -436,20 +436,32 @@ static struct kobj_attribute panel_id_attr = __ATTR_RO(panel_id);
+ static ssize_t dynamic_dsi_clock_show(struct kobject *kobj,
+ 				      struct kobj_attribute *attr, char *buf)
+ {
++	struct dsi_panel *panel;
+ 	unsigned long flags;
+ 	u64 clk = 0;
+ 	bool bound;
+ 
+-	spin_lock_irqsave(&oplus_display_state_lock, flags);
++	mutex_lock(&oplus_display_lifecycle);
+ 	bound = oplus_primary != NULL;
+ 	if (bound) {
+ 		clk = READ_ONCE(oplus_primary->dyn_bit_clk);
+ 		if (!clk)
+ 			clk = READ_ONCE(oplus_primary->cached_clk_rate);
+-		if (!clk && oplus_primary_timing.valid)
+-			clk = oplus_primary_timing.clock_hz;
++		if (!clk && oplus_primary->panel) {
++			panel = oplus_primary->panel;
++			mutex_lock(&panel->panel_lock);
++			if (panel->cur_mode)
++				clk = panel->cur_mode->timing.clk_rate_hz;
++			mutex_unlock(&panel->panel_lock);
++		}
++		if (!clk) {
++			spin_lock_irqsave(&oplus_display_state_lock, flags);
++			if (oplus_primary_timing.valid)
++				clk = oplus_primary_timing.clock_hz;
++			spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++		}
+ 	}
+-	spin_unlock_irqrestore(&oplus_display_state_lock, flags);
++	mutex_unlock(&oplus_display_lifecycle);
+ 
+ 	if (!bound)
+ 		return -ENODEV;
+diff --git a/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_debug.c b/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_debug.c
+index 3dd365a..350fb6e 100644
+--- a/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_debug.c
++++ b/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_debug.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/debugfs.h>
+ #include "msm_cvp_debug.h"
+ #include "msm_cvp_common.h"
+@@ -562,6 +563,7 @@ static const struct file_operations inst_info_fops = {
+ struct dentry *msm_cvp_debugfs_init_inst(struct msm_cvp_inst *inst,
+ 		struct dentry *parent)
+ {
++	static atomic_t inst_debugfs_id = ATOMIC_INIT(0);
+ 	struct dentry *dir = NULL, *info = NULL;
+ 	char debugfs_name[MAX_DEBUGFS_NAME];
+ 	struct cvp_core_inst_pair *idata = NULL;
+@@ -570,7 +572,8 @@ struct dentry *msm_cvp_debugfs_init_inst(struct msm_cvp_inst *inst,
+ 		dprintk(CVP_ERR, "Invalid params, inst: %pK\n", inst);
+ 		goto exit;
+ 	}
+-	snprintf(debugfs_name, MAX_DEBUGFS_NAME, "inst_%pK", inst);
++	snprintf(debugfs_name, MAX_DEBUGFS_NAME, "inst_%u",
++			(unsigned int)atomic_inc_return(&inst_debugfs_id));
+ 
+ 	idata = kzalloc(sizeof(*idata), GFP_KERNEL);
+ 	if (!idata) {
+diff --git a/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c b/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
+index 6ea64a2..695f4ae 100644
+--- a/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
++++ b/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
+@@ -1718,9 +1718,9 @@ static void process_tzcb_req(void *buf, size_t buf_len, struct file **arr_filp)
+ 	if (!srvr_info || srvr_info->state == SMCINVOKE_SERVER_STATE_DEFUNCT) {
+ 		/* ret equals Object_ERROR_DEFUNCT, at this point go to out */
+ 		if (!srvr_info)
+-			pr_err("server is invalid\n");
++			pr_err_ratelimited("server is invalid\n");
+ 		else {
+-			pr_err("server is defunct, state= %d tzhandle = %d\n",
++			pr_err_ratelimited("server is defunct, state= %d tzhandle = %d\n",
+ 					srvr_info->state, cb_req->hdr.tzhandle);
+ 		}
+ 		mutex_unlock(&g_smcinvoke_lock);
+@@ -1810,7 +1810,7 @@ out:
+ 		} else if (!srvr_info ||
+ 			srvr_info->state == SMCINVOKE_SERVER_STATE_DEFUNCT) {
+ 			cb_req->result = OBJECT_ERROR_DEFUNCT;
+-			pr_err("server invalid, res: %d\n", cb_req->result);
++			pr_err_ratelimited("server invalid, res: %d\n", cb_req->result);
+ 		} else {
+ 			pr_err("%s: unexpected event happened, ret:%d\n", __func__, ret);
+ 			cb_req->result = OBJECT_ERROR_ABORT;
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+index 3e64191..9786bea 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -321,42 +321,78 @@ static ssize_t chip_info_show(struct device  *dev,
+ {
+ 	struct goodix_ts_core *cd = dev_get_drvdata(dev);
+ 	struct goodix_ts_hw_ops *hw_ops = cd->hw_ops;
+-	struct goodix_fw_version chip_ver;
+-	struct goodix_ic_info ic_info;
++	struct goodix_fw_version chip_ver = {};
++	struct goodix_ic_info ic_info = {};
+ 	u8 temp_pid[8] = {0};
++	bool has_ver = false;
++	bool has_ic = false;
++	bool use_cached;
+ 	int ret;
+ 	int cnt = 0;
+ 
+-	if (hw_ops->read_version) {
+-		ret = hw_ops->read_version(cd, &chip_ver);
+-		if (!ret) {
+-			memcpy(temp_pid, chip_ver.rom_pid,
+-					sizeof(chip_ver.rom_pid));
+-			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
+-				"rom_pid:%s\nrom_vid:%02x%02x%02x\n",
+-				temp_pid, chip_ver.rom_vid[0],
+-				chip_ver.rom_vid[1], chip_ver.rom_vid[2]);
+-			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
+-				"patch_pid:%.*s\npatch_vid:%02x%02x%02x%02x\n",
+-				(int)sizeof(chip_ver.patch_pid),
+-				chip_ver.patch_pid, chip_ver.patch_vid[0],
+-				chip_ver.patch_vid[1], chip_ver.patch_vid[2],
+-				chip_ver.patch_vid[3]);
+-			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
+-				"sensorid:%d\n", chip_ver.sensor_id);
+-		}
++	mutex_lock(&cd->pm_mutex);
++	mutex_lock(&cd->game.lock);
++	use_cached = atomic_read(&cd->suspended) || !cd->power_on ||
++		     cd->game.updating;
++	if (use_cached) {
++		chip_ver = cd->fw_version;
++		ic_info = cd->ic_info;
+ 	}
++	mutex_unlock(&cd->game.lock);
+ 
+-	if (hw_ops->get_ic_info) {
+-		ret = hw_ops->get_ic_info(cd, &ic_info);
+-		if (!ret) {
+-			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
+-					"config_id:%x\n",
+-					ic_info.version.config_id);
+-			cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
+-					"config_version:%x\n",
+-					ic_info.version.config_version);
++	if (use_cached) {
++		has_ver = chip_ver.rom_pid[0] || chip_ver.patch_pid[0];
++		has_ic = ic_info.length != 0;
++	} else {
++		if (hw_ops && hw_ops->read_version) {
++			ret = hw_ops->read_version(cd, &chip_ver);
++			if (!ret && (chip_ver.rom_pid[0] ||
++				     chip_ver.patch_pid[0])) {
++				has_ver = true;
++			} else {
++				mutex_lock(&cd->game.lock);
++				chip_ver = cd->fw_version;
++				mutex_unlock(&cd->game.lock);
++				has_ver = chip_ver.rom_pid[0] ||
++					  chip_ver.patch_pid[0];
++			}
+ 		}
++
++		if (hw_ops && hw_ops->get_ic_info) {
++			ret = hw_ops->get_ic_info(cd, &ic_info);
++			if (!ret && ic_info.length != 0) {
++				has_ic = true;
++			} else if (cd->ic_info.length != 0) {
++				ic_info = cd->ic_info;
++				has_ic = true;
++			}
++		}
++	}
++	mutex_unlock(&cd->pm_mutex);
++
++	if (has_ver) {
++		memcpy(temp_pid, chip_ver.rom_pid, sizeof(chip_ver.rom_pid));
++		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
++			"rom_pid:%s\nrom_vid:%02x%02x%02x\n",
++			temp_pid, chip_ver.rom_vid[0],
++			chip_ver.rom_vid[1], chip_ver.rom_vid[2]);
++		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
++			"patch_pid:%.*s\npatch_vid:%02x%02x%02x%02x\n",
++			(int)sizeof(chip_ver.patch_pid),
++			chip_ver.patch_pid, chip_ver.patch_vid[0],
++			chip_ver.patch_vid[1], chip_ver.patch_vid[2],
++			chip_ver.patch_vid[3]);
++		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
++			"sensorid:%d\n", chip_ver.sensor_id);
++	}
++
++	if (has_ic) {
++		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
++				"config_id:%x\n",
++				ic_info.version.config_id);
++		cnt += scnprintf(buf + cnt, PAGE_SIZE - cnt,
++				"config_version:%x\n",
++				ic_info.version.config_version);
+ 	}
+ 
+ 	return cnt ? cnt : -EINVAL;

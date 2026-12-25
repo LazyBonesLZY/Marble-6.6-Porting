@@ -123,6 +123,20 @@ static inline void atomic_long_dec_floor0(atomic_long_t *v)
 		;
 }
 
+static inline void atomic_long_sub_floor0(atomic_long_t *v, long delta)
+{
+	long cur = atomic_long_read(v);
+
+	if (delta <= 0)
+		return;
+	while (cur > 0) {
+		long next = cur > delta ? cur - delta : 0;
+
+		if (atomic_long_try_cmpxchg(v, &cur, next))
+			break;
+	}
+}
+
 static inline void record_max(atomic_long_t *max_v, long val)
 {
 	long cur = atomic_long_read(max_v);
@@ -405,6 +419,14 @@ static void vh_update_page_mapcount(void *unused, struct page *page,
 	unsigned int thr;
 	struct folio *folio;
 
+	/*
+	 * Always clear *success before any early return: mm/rmap.c reuses the
+	 * same local bool across subpage iterations of a large folio.
+	 */
+	*success = false;
+	if (lru_gen_enabled() || !atomic_read(&mapcount_protect_ready))
+		return;
+
 	*success = true;
 	if (inc_size) {
 		mapcount = atomic_inc_return(&page->_mapcount);
@@ -416,9 +438,6 @@ static void vh_update_page_mapcount(void *unused, struct page *page,
 			*first_mapping = (mapcount < 0);
 	}
 
-	if (lru_gen_enabled() || !atomic_read(&mapcount_protect_ready))
-		return;
-
 	thr = READ_ONCE(mapcount_threshold);
 	if (!thr || (mapcount + (inc_size ? 1 : 2)) != (int)thr)
 		return;
@@ -426,6 +445,10 @@ static void vh_update_page_mapcount(void *unused, struct page *page,
 	folio = page_folio(page);
 	if (!folio_test_lru(folio) || folio_test_unevictable(folio))
 		return;
+#ifdef CONFIG_LRU_GEN
+	if (folio_lru_gen(folio) >= 0)
+		return;
+#endif
 
 	file = folio_is_file_lru(folio) ? 1 : 0;
 	if (inc_size) {
@@ -437,6 +460,58 @@ static void vh_update_page_mapcount(void *unused, struct page *page,
 	}
 }
 
+/*
+ * Linux 6.6 mm/rmap.c skips android_vh_update_page_mapcount for order-0
+ * folios (!folio_test_large). Track order-0 non-anon (file & shmem) threshold
+ * crossings symmetrically via folio_add_file_rmap / folio_remove_rmap so
+ * nr_mapped_multiple stays accurate after MGLRU is disabled at runtime.
+ */
+static void vh_folio_add_file_rmap(void *unused, struct folio *folio,
+				   struct page *page, int nr_pages, int level)
+{
+	unsigned int thr;
+	int file;
+	long v;
+
+	if (lru_gen_enabled() || !atomic_read(&mapcount_protect_ready) || !folio)
+		return;
+	if (folio_test_large(folio) || !folio_test_lru(folio) ||
+	    folio_test_unevictable(folio))
+		return;
+#ifdef CONFIG_LRU_GEN
+	if (folio_lru_gen(folio) >= 0)
+		return;
+#endif
+	thr = READ_ONCE(mapcount_threshold);
+	if (!thr || folio_mapcount(folio) != (int)thr - 1)
+		return;
+	file = folio_is_file_lru(folio) ? 1 : 0;
+	v = atomic_long_inc_return(&nr_mapped_multiple[file]);
+	record_max(&max_nr_mapped_multiple[file], v);
+}
+
+static void vh_folio_remove_rmap(void *unused, struct folio *folio,
+				 struct page *page, int nr_pages, int level)
+{
+	unsigned int thr;
+	int file;
+
+	if (lru_gen_enabled() || !atomic_read(&mapcount_protect_ready) || !folio)
+		return;
+	if (folio_test_large(folio) || folio_test_anon(folio) ||
+	    !folio_test_lru(folio) || folio_test_unevictable(folio))
+		return;
+#ifdef CONFIG_LRU_GEN
+	if (folio_lru_gen(folio) >= 0)
+		return;
+#endif
+	thr = READ_ONCE(mapcount_threshold);
+	if (!thr || folio_mapcount(folio) != (int)thr - 1)
+		return;
+	file = folio_is_file_lru(folio) ? 1 : 0;
+	atomic_long_dec_floor0(&nr_mapped_multiple[file]);
+}
+
 static void vh_add_page_to_lrulist(void *unused, struct folio *folio,
 				   bool compound, enum lru_list lru)
 {
@@ -444,14 +519,21 @@ static void vh_add_page_to_lrulist(void *unused, struct folio *folio,
 	int file;
 	long v;
 
-	if (lru_gen_enabled() || !atomic_read(&mapcount_protect_ready) || !folio ||
+	/*
+	 * mm_inline.h invokes this only for classic LRU lists (after
+	 * lru_gen_add_folio() returns false), including drain_evictable() when
+	 * MGLRU turns off at runtime. Do not skip on lru_gen_enabled() so
+	 * ON->OFF and OFF->ON migrations remain paired with vh_del_page_from_lrulist.
+	 */
+	if (!atomic_read(&mapcount_protect_ready) || !folio ||
 	    lru == LRU_UNEVICTABLE)
 		return;
 	thr = READ_ONCE(mapcount_threshold);
 	if (!thr || folio_mapcount(folio) < (int)thr)
 		return;
 	file = folio_is_file_lru(folio) ? 1 : 0;
-	v = atomic_long_inc_return(&nr_mapped_multiple[file]);
+	v = atomic_long_add_return(folio_nr_pages(folio),
+				   &nr_mapped_multiple[file]);
 	record_max(&max_nr_mapped_multiple[file], v);
 }
 
@@ -461,14 +543,20 @@ static void vh_del_page_from_lrulist(void *unused, struct folio *folio,
 	unsigned int thr;
 	int file;
 
-	if (lru_gen_enabled() || !atomic_read(&mapcount_protect_ready) || !folio ||
+	/*
+	 * Invoked only for classic LRU removals (including fill_evictable()
+	 * after lru_gen_enabled() flips true); always decrement so OFF->ON
+	 * drains nr_mapped_multiple cleanly back to zero.
+	 */
+	if (!atomic_read(&mapcount_protect_ready) || !folio ||
 	    lru == LRU_UNEVICTABLE)
 		return;
 	thr = READ_ONCE(mapcount_threshold);
 	if (!thr || folio_mapcount(folio) < (int)thr)
 		return;
 	file = folio_is_file_lru(folio) ? 1 : 0;
-	atomic_long_dec_floor0(&nr_mapped_multiple[file]);
+	atomic_long_sub_floor0(&nr_mapped_multiple[file],
+			       folio_nr_pages(folio));
 }
 
 static void vh_do_traversal_lruvec(void *unused, struct lruvec *lruvec)
@@ -735,6 +823,14 @@ static int __init register_classic_lru_hooks(void)
 		vh_update_page_mapcount, NULL);
 	if (ret)
 		goto err_mp1;
+	ret = register_trace_android_vh_folio_add_file_rmap(
+		vh_folio_add_file_rmap, NULL);
+	if (ret)
+		goto err_mp1a;
+	ret = register_trace_android_vh_folio_remove_rmap(
+		vh_folio_remove_rmap, NULL);
+	if (ret)
+		goto err_mp1b;
 	ret = register_trace_android_vh_add_page_to_lrulist(
 		vh_add_page_to_lrulist, NULL);
 	if (ret)
@@ -758,6 +854,12 @@ err_mp3:
 	unregister_trace_android_vh_add_page_to_lrulist(
 		vh_add_page_to_lrulist, NULL);
 err_mp2:
+	unregister_trace_android_vh_folio_remove_rmap(
+		vh_folio_remove_rmap, NULL);
+err_mp1b:
+	unregister_trace_android_vh_folio_add_file_rmap(
+		vh_folio_add_file_rmap, NULL);
+err_mp1a:
 	unregister_trace_android_vh_update_page_mapcount(
 		vh_update_page_mapcount, NULL);
 err_mp1:
@@ -790,6 +892,10 @@ static void unregister_classic_lru_hooks(void)
 		vh_del_page_from_lrulist, NULL);
 	unregister_trace_android_vh_add_page_to_lrulist(
 		vh_add_page_to_lrulist, NULL);
+	unregister_trace_android_vh_folio_remove_rmap(
+		vh_folio_remove_rmap, NULL);
+	unregister_trace_android_vh_folio_add_file_rmap(
+		vh_folio_add_file_rmap, NULL);
 	unregister_trace_android_vh_update_page_mapcount(
 		vh_update_page_mapcount, NULL);
 	unregister_trace_android_vh_page_referenced_check_bypass(
@@ -813,12 +919,15 @@ static int __init oplus_memload_opt_init(void)
 	WRITE_ONCE(mapcount_protected_high[0], (total / 10) >> 1);
 	WRITE_ONCE(mapcount_protected_high[1], (total / 10) >> 1);
 
-	/* Skip classic-LRU-only hooks when MGLRU is active. */
-	if (!lru_gen_enabled()) {
-		ret = register_classic_lru_hooks();
-		if (ret)
-			return ret;
-	}
+	/*
+	 * Always register classic-LRU hooks: ColorOS init.oplus.nandswap.sh
+	 * disables MGLRU at runtime after module init. Every classic hook
+	 * early-returns while lru_gen_enabled() is true (or is only invoked
+	 * for classic LRU lists by mm_inline.h).
+	 */
+	ret = register_classic_lru_hooks();
+	if (ret)
+		return ret;
 
 	/* mapped_protect shared/debug hooks */
 	ret = register_trace_android_vh_page_should_be_protected(
@@ -848,15 +957,19 @@ static int __init oplus_memload_opt_init(void)
 	if (ret)
 		goto err_mg2;
 
-	if (classic_lru_hooks_registered) {
+	if (!lru_gen_enabled()) {
 		do {
+			long v0, v1;
+
 			atomic_long_set(&nr_mapped_multiple_debug[0], 0);
 			atomic_long_set(&nr_mapped_multiple_debug[1], 0);
 			do_traversal_all_lruvec();
-			atomic_long_set(&nr_mapped_multiple[0],
-					atomic_long_read(&nr_mapped_multiple_debug[0]));
-			atomic_long_set(&nr_mapped_multiple[1],
-					atomic_long_read(&nr_mapped_multiple_debug[1]));
+			v0 = atomic_long_read(&nr_mapped_multiple_debug[0]);
+			v1 = atomic_long_read(&nr_mapped_multiple_debug[1]);
+			atomic_long_set(&nr_mapped_multiple[0], v0);
+			atomic_long_set(&nr_mapped_multiple[1], v1);
+			record_max(&max_nr_mapped_multiple[0], v0);
+			record_max(&max_nr_mapped_multiple[1], v1);
 		} while (++retry < RETRY_GET_MAPCOUNT &&
 			 (atomic_long_read(&nr_mapped_multiple[0]) == 0 &&
 			  atomic_long_read(&nr_mapped_multiple[1]) == 0));

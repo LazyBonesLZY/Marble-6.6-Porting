@@ -35,6 +35,7 @@
 enum {
 	OPLUS_STATS_CALC_MSG_UNSPEC,
 	OPLUS_STATS_CALC_MSG_GET_ALL,
+	OPLUS_STATS_CALC_MSG_SET_ENABLED,
 	__OPLUS_STATS_CALC_MSG_MAX,
 };
 #define OPLUS_STATS_CALC_MSG_MAX (__OPLUS_STATS_CALC_MSG_MAX - 1)
@@ -74,6 +75,9 @@ static const u8 s_upload_magic[8] = {
 
 static DEFINE_SPINLOCK(s_stats_lock);
 static DEFINE_HASHTABLE(s_stats_map, 8);
+static int s_stats_enable = 1;
+static int s_stats_enable_min;
+static int s_stats_enable_max = 1;
 static int s_debug;
 static u32 s_stats_count;
 static int s_upload_size = UPLOAD_MAX_LEN;
@@ -253,7 +257,7 @@ static u32 skb_uid_safe(struct sk_buff *skb)
 static unsigned int stats_in_hook(void *priv, struct sk_buff *skb,
 				  const struct nf_hook_state *state)
 {
-	if (skb && skb->dev)
+	if (READ_ONCE(s_stats_enable) && skb && skb->dev)
 		add_iface_uid_stats(skb->dev->name, skb_uid_safe(skb),
 				    skb->len, 1);
 	return NF_ACCEPT;
@@ -262,7 +266,7 @@ static unsigned int stats_in_hook(void *priv, struct sk_buff *skb,
 static unsigned int stats_out_hook(void *priv, struct sk_buff *skb,
 				   const struct nf_hook_state *state)
 {
-	if (skb && skb->dev)
+	if (READ_ONCE(s_stats_enable) && skb && skb->dev)
 		add_iface_uid_stats(skb->dev->name, skb_uid_safe(skb),
 				    skb->len, 0);
 	return NF_ACCEPT;
@@ -311,10 +315,34 @@ static int stats_genl_rcv(struct sk_buff *skb, struct genl_info *info)
 	if (!nla_ok(nla, rem))
 		return -EINVAL;
 
-	if (nla_type(nla) == OPLUS_STATS_CALC_MSG_GET_ALL)
+	switch (nla_type(nla)) {
+	case OPLUS_STATS_CALC_MSG_GET_ALL:
 		return send_all_stats(info->snd_portid);
-	return -EINVAL;
+	case OPLUS_STATS_CALC_MSG_SET_ENABLED: {
+		u32 enabled;
+
+		if (nla_len(nla) == sizeof(u8))
+			enabled = nla_get_u8(nla);
+		else if (nla_len(nla) == sizeof(u32))
+			enabled = nla_get_u32(nla);
+		else
+			return -EINVAL;
+		WRITE_ONCE(s_stats_enable, enabled ? 1 : 0);
+		return 0;
+	}
+	default:
+		return -EINVAL;
+	}
 }
+
+static const struct nla_policy
+s_stats_genl_policy[OPLUS_STATS_CALC_MSG_MAX + 1] = {
+	[OPLUS_STATS_CALC_MSG_GET_ALL] = { .type = NLA_UNSPEC },
+	[OPLUS_STATS_CALC_MSG_SET_ENABLED] = {
+		.type = NLA_BINARY,
+		.len = sizeof(u32),
+	},
+};
 
 static const struct genl_ops s_stats_genl_ops[] = {
 	{
@@ -329,12 +357,22 @@ static struct genl_family s_stats_genl_family = {
 	.version = OPLUS_STATS_CALC_FAMILY_VERSION,
 	.module = THIS_MODULE,
 	.maxattr = OPLUS_STATS_CALC_MSG_MAX,
+	.policy = s_stats_genl_policy,
 	.ops = s_stats_genl_ops,
 	.n_ops = ARRAY_SIZE(s_stats_genl_ops),
 	.resv_start_op = OPLUS_STATS_CALC_CMD_MAX + 1,
 };
 
 static struct ctl_table s_stats_sysctl_table[] = {
+	{
+		.procname = "enable",
+		.data = &s_stats_enable,
+		.maxlen = sizeof(s_stats_enable),
+		.mode = 0644,
+		.proc_handler = proc_dointvec_minmax,
+		.extra1 = &s_stats_enable_min,
+		.extra2 = &s_stats_enable_max,
+	},
 	{
 		.procname = "debug",
 		.data = &s_debug,

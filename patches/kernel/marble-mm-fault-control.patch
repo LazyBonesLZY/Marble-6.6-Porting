@@ -496,7 +496,7 @@ index 84c9f43..7d53b87 100644
 +	{ "process_reclaim_min_adj", 0644, reclaim_adj_show, reclaim_adj_set, CAP_SYS_ADMIN },
 +#endif
 +	{ "kswapd_nice", 0660, kswapd_nice_show, kswapd_nice_set, CAP_SYS_NICE },
-+	{ "kswapd_debug", 0660, debug_show, debug_set, CAP_SYS_ADMIN },
++	{ "kswapd_debug", 0644, debug_show, debug_set, CAP_SYS_ADMIN },
 +	{ "swappiness_para", 0644, para_show, para_set, CAP_SYS_ADMIN },
 +	{ "dynamic_swappiness", 0644, dynamic_show, dynamic_set, CAP_SYS_ADMIN },
 +	/* Android init delegates just these two nodes to the system group. */

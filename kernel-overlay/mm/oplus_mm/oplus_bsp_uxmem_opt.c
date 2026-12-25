@@ -44,6 +44,7 @@ extern void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags
 #define UXMEM_POOL_MAX_ORDER	1U
 #define KMALLOC_MAX_PAGES	8U
 #define NUM_ORDERS		2
+#define UX_SHRINK_BACKOFF_MS	5000U
 
 enum pool_migratetype {
 	POOL_MT_UNMOVABLE = 0,
@@ -73,6 +74,7 @@ static struct task_struct *fill_tsk;
 static DECLARE_WAIT_QUEUE_HEAD(fill_wq);
 static atomic_t fill_flag = ATOMIC_INIT(0);
 static unsigned long fill_backoff_until;
+static atomic_t ux_shrinking = ATOMIC_INIT(0);
 static atomic_long_t ux_alloc_hits = ATOMIC_LONG_INIT(0);
 static atomic_long_t ux_alloc_fails = ATOMIC_LONG_INIT(0);
 static bool ux_pool_enabled;
@@ -124,7 +126,27 @@ static bool fill_in_backoff(void)
 {
 	unsigned long until = READ_ONCE(fill_backoff_until);
 
-	return until && time_before(jiffies, until);
+	return (until && time_before(jiffies, until)) ||
+	       atomic_read(&ux_shrinking) > 0;
+}
+
+static bool ux_normal_zone_above_high(void)
+{
+	pg_data_t *pgdat;
+	struct zone *zone;
+	long free_pages;
+
+	if (!node_online(0))
+		return false;
+	pgdat = NODE_DATA(0);
+	if (!pgdat)
+		return false;
+	zone = &pgdat->node_zones[ZONE_NORMAL];
+	if (!populated_zone(zone))
+		return false;
+	free_pages = (long)zone_page_state(zone, NR_FREE_PAGES) -
+		     (long)READ_ONCE(zone->nr_reserved_highatomic);
+	return free_pages > (long)high_wmark_pages(zone);
 }
 
 static void wakeup_fillthread(void)
@@ -292,6 +314,8 @@ static int ux_fillthread_fn(void *unused)
 			for (j = 0; j < POOL_MT_SIZE && !kthread_should_stop(); j++) {
 				while (READ_ONCE(pool->count[j]) < READ_ONCE(pool->high[j]) &&
 				       READ_ONCE(fillthread_enabled) &&
+				       !fill_in_backoff() &&
+				       ux_normal_zone_above_high() &&
 				       !marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF) &&
 				       !kthread_should_stop() && !freezing(current)) {
 					if (pool_fill_one(pool, j) < 0) {
@@ -367,6 +391,14 @@ static void vh_free_unref_page_bypass(void *unused, struct page *page, int order
 	if (*bypass || in_interrupt() || !READ_ONCE(ux_pool_enabled) || fill_in_backoff() ||
 	    migratetype < 0 || migratetype >= POOL_MT_SIZE)
 		return;
+	/*
+	 * Never hijack pages freed by kswapd/direct reclaim/shrinkers or while
+	 * the screen is off; only recycle surplus pages when ZONE_NORMAL is
+	 * comfortably above WMARK_HIGH so refill never fights kswapd reclaim.
+	 */
+	if (current_is_kswapd() || (current->flags & PF_MEMALLOC) ||
+	    current->reclaim_state || marble_osvelte_test_scene(MM_SCENE_DISPLAY_OFF))
+		return;
 	if (unlikely(PageHWPoison(page) || PageReserved(page) ||
 		     page_count(page) != 0 || PageCompound(page)))
 		return;
@@ -376,8 +408,9 @@ static void vh_free_unref_page_bypass(void *unused, struct page *page, int order
 	zone = page_zone(page);
 	if (zone_idx(zone) != ZONE_NORMAL || is_migrate_cma_page(page))
 		return;
-	free_pages = zone_page_state(zone, NR_FREE_PAGES) - zone->nr_reserved_highatomic;
-	if (free_pages <= (long)zone->_watermark[WMARK_LOW])
+	free_pages = (long)zone_page_state(zone, NR_FREE_PAGES) -
+		     (long)READ_ONCE(zone->nr_reserved_highatomic);
+	if (free_pages <= (long)high_wmark_pages(zone))
 		return;
 	if (READ_ONCE(pools[idx]->count[migratetype]) >= READ_ONCE(pools[idx]->high[migratetype]))
 		return;
@@ -502,8 +535,9 @@ static unsigned long ux_shrink_scan(struct shrinker *s,
 	if (fill_tsk && current == fill_tsk)
 		return 0;
 
-	/* Pause background refill for 500ms so fillthread never fights direct/kswapd reclaim. */
-	WRITE_ONCE(fill_backoff_until, jiffies + msecs_to_jiffies(500));
+	/* Pause background/free-bypass refill so reclaim never fights refill. */
+	atomic_inc(&ux_shrinking);
+	WRITE_ONCE(fill_backoff_until, jiffies + msecs_to_jiffies(UX_SHRINK_BACKOFF_MS));
 	critical = ux_mem_pressure_critical();
 
 	for (i = NUM_ORDERS - 1; i >= 0 && freed < to_scan; i--) {
@@ -538,6 +572,7 @@ static unsigned long ux_shrink_scan(struct shrinker *s,
 			}
 		}
 	}
+	atomic_dec(&ux_shrinking);
 	if (freed)
 		atomic_long_add(freed, &ux_shrink_freed);
 	return freed;

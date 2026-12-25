@@ -1,0 +1,20 @@
+diff --git a/net/netfilter/xt_IDLETIMER.c b/net/netfilter/xt_IDLETIMER.c
+index 82d08b4..218ffd8 100644
+--- a/net/netfilter/xt_IDLETIMER.c
++++ b/net/netfilter/xt_IDLETIMER.c
+@@ -394,8 +394,13 @@ static int idletimer_tg_create_v1(struct idletimer_tg_info_v1 *info)
+ 		goto out_free_attr;
+ 	}
+ 
+-	/*  notify userspace  */
+-	kobject_uevent(idletimer_tg_kobj,KOBJ_ADD);
++	/*
++	 * Notify userspace on timer creation only when Android netd netlink
++	 * notifications (--send_nl_msg) are not used; netd parses every
++	 * xt_idletimer uevent for INTERFACE/STATE/TIME_NS/UID.
++	 */
++	if (!info->send_nl_msg)
++		kobject_uevent(idletimer_tg_kobj, KOBJ_ADD);
+ 
+ 	list_add(&info->timer->entry, &idletimer_tg_list);
+ 	pr_debug("timer type value is %u\n", info->timer_type);

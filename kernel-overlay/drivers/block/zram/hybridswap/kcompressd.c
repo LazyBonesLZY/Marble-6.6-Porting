@@ -27,7 +27,7 @@
 
 #include "kcompressd.h"
 
-#define KCOMP_DEFAULT_QUEUE_SIZE	1024U
+#define KCOMP_DEFAULT_QUEUE_SIZE	2048U
 #define KCOMP_MAX_WORKERS		4U
 
 struct kcomp_work {
@@ -46,7 +46,7 @@ struct kcomp_worker {
 
 static bool g_kcomp_enable = true;
 module_param_named(kcompressd_enable, g_kcomp_enable, bool, 0644);
-static unsigned int nr_kcompressd = 2;
+static unsigned int nr_kcompressd = 4;
 module_param(nr_kcompressd, uint, 0444);
 static unsigned int queue_size_per_kcompressd = KCOMP_DEFAULT_QUEUE_SIZE;
 module_param(queue_size_per_kcompressd, uint, 0444);
@@ -197,11 +197,11 @@ static int kcompressd_fn(void *data)
 
 int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb)
 {
-	unsigned int cnt;
-	unsigned int idx;
-	struct kcomp_worker *w;
+	unsigned int cnt, start, tries;
+	struct kcomp_worker *w = NULL;
 	struct kcomp_work item;
 	unsigned long flags;
+	bool queued = false;
 	int ret = 0;
 
 	if (!bio || !cb)
@@ -228,25 +228,36 @@ int schedule_bio_write(void *mem, struct bio *bio, kcompress_cb_t cb)
 		goto out_inflight;
 	}
 
-	idx = (unsigned int)atomic_inc_return(&kcomp_rr) % cnt;
-	w = &kcomp_workers[idx];
+	start = (unsigned int)atomic_inc_return(&kcomp_rr) % cnt;
 	bio_get(bio);
 	item.mem = mem;
 	item.bio = bio;
 	item.cb = cb;
 
-	spin_lock_irqsave(&w->lock, flags);
-	if (!atomic_read(&kcomp_ready) || atomic_read(&kcomp_pause_cnt) ||
-	    !kfifo_put(&w->fifo, item)) {
+	for (tries = 0; tries < cnt; tries++) {
+		w = &kcomp_workers[(start + tries) % cnt];
+		spin_lock_irqsave(&w->lock, flags);
+		if (!atomic_read(&kcomp_ready) || atomic_read(&kcomp_pause_cnt)) {
+			spin_unlock_irqrestore(&w->lock, flags);
+			bio_put(bio);
+			ret = -EAGAIN;
+			goto out_inflight;
+		}
+		if (kfifo_put(&w->fifo, item)) {
+			atomic_inc(&kcomp_pending);
+			atomic_set(&w->active, 1);
+			spin_unlock_irqrestore(&w->lock, flags);
+			queued = true;
+			break;
+		}
 		spin_unlock_irqrestore(&w->lock, flags);
+	}
+	if (!queued) {
 		bio_put(bio);
 		atomic64_inc(&kcomp_dropped);
 		ret = -ENOSPC;
 		goto out_inflight;
 	}
-	atomic_inc(&kcomp_pending);
-	atomic_set(&w->active, 1);
-	spin_unlock_irqrestore(&w->lock, flags);
 
 	atomic64_inc(&kcomp_queued);
 	wake_up_interruptible(&w->wq);

@@ -87,6 +87,33 @@ required = {Path(r["path"]).name for entries in layout.values() for r in entries
             if r["path"].endswith(".ko") and r.get("payload_sha256")}
 if len(required) != 441:
     raise ValueError("Unexpected historical module manifest")
+# Non-Marble / bare-metal-incompatible modules disabled in kernel config:
+# ptp_kvm.ko (-ENODEV on bare metal), synaptics_tcm_* & fts_touch_spi.ko (Marble is Goodix GT9916S-only).
+_PRUNED_HISTORICAL_MODULES = frozenset({
+    "ptp_kvm.ko",
+    "fts_touch_spi.ko",
+    "synaptics_tcm_spi.ko",
+    "synaptics_tcm_core_module.ko",
+    "synaptics_tcm_reflash.ko",
+})
+if not _PRUNED_HISTORICAL_MODULES <= required:
+    raise ValueError(f"Unexpected pruned historical modules: {sorted(_PRUNED_HISTORICAL_MODULES - required)}")
+required -= _PRUNED_HISTORICAL_MODULES
+_DISABLED_NON_MARBLE_CONFIGS = (
+    "CONFIG_PTP_1588_CLOCK_KVM",
+    "CONFIG_TOUCHSCREEN_ST_FTS_V521_SPI",
+    "CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_S3907",
+    "CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_SPI",
+    "CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_CORE",
+    "CONFIG_TOUCHSCREEN_SYNAPTICS_TCM_REFLASH",
+)
+cfg_lines = (out / ".config").read_text().splitlines()
+unexpected_cfg = [
+    line for line in cfg_lines
+    if any(line.startswith(f"{sym}=") for sym in _DISABLED_NON_MARBLE_CONFIGS)
+]
+if unexpected_cfg:
+    raise ValueError(f"Non-Marble/failing modules unexpectedly enabled in .config: {unexpected_cfg}")
 # Shared ColorOS additions are built from source, not historical payload hashes.
 ufs_module = "oplus_bsp_storage_io_metrics.ko"
 if "CONFIG_OPLUS_FEATURE_STORAGE_IO_METRICS=m" not in (out / ".config").read_text().splitlines():
@@ -342,6 +369,8 @@ full_softdep_text = merge_softdep_text(full_meta["modules.softdep"], full_soft_p
 excluded_mods = sorted(n for n in by_name if _is_boot_excluded(n))
 excluded_set = set(excluded_mods)
 early_names = {Path(p).name for p in early}
+if _PRUNED_HISTORICAL_MODULES & early_names:
+    raise ValueError(f"Pruned non-Marble module present in early manifest: {sorted(_PRUNED_HISTORICAL_MODULES & early_names)}")
 if excluded_set & early_names:
     raise ValueError(f"Boot-excluded module present in early manifest: {sorted(excluded_set & early_names)}")
 autoload_names = [n for n in sorted(by_name) if n not in excluded_set]
