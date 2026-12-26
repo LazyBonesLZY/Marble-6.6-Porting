@@ -1313,21 +1313,10 @@ index 0b6cce8..461ab0f 100644
  		wakeup_source_unregister(port->geni_wake);
  		port->geni_wake = NULL;
 diff --git a/drivers/usb/typec/ucsi/ucsi_qti_glink.c b/drivers/usb/typec/ucsi/ucsi_qti_glink.c
-index 263e1f9..23dfbb1 100644
+index 263e1f9..8a4a6e1 100644
 --- a/drivers/usb/typec/ucsi/ucsi_qti_glink.c
 +++ b/drivers/usb/typec/ucsi/ucsi_qti_glink.c
-@@ -259,7 +259,9 @@ static int handle_ucsi_notify(struct ucsi_dev *udev, void *data, size_t len)
- 	ucsi_log(udev, "notify:", UCSI_CCI, (u8 *)&cci, sizeof(cci));
- 
- 	if (test_bit(CMD_PENDING, &udev->flags) &&
--		cci & (UCSI_CCI_ACK_COMPLETE | UCSI_CCI_COMMAND_COMPLETE)) {
-+		cci & (UCSI_CCI_ACK_COMPLETE | UCSI_CCI_COMMAND_COMPLETE |
-+		       UCSI_CCI_BUSY | UCSI_CCI_RESET_COMPLETE |
-+		       UCSI_CCI_CANCEL_COMPLETE)) {
- 		pr_debug("received ack\n");
- 		complete(&udev->sync_write_ack);
- 	}
-@@ -346,8 +348,14 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+@@ -346,8 +346,14 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
  	reinit_completion(&udev->write_ack);
  
  	if (sync) {
@@ -1343,7 +1332,7 @@ index 263e1f9..23dfbb1 100644
  	}
  
  	rc = pmic_glink_write(udev->client, &ucsi_buf,
-@@ -363,6 +371,9 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+@@ -363,6 +369,9 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
  		pr_err("timed out\n");
  		rc = -ETIMEDOUT;
  		goto out;
@@ -1353,7 +1342,7 @@ index 263e1f9..23dfbb1 100644
  	} else {
  		rc = 0;
  	}
-@@ -374,6 +385,9 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+@@ -374,6 +383,9 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
  			pr_err("timed out for sync_write_ack\n");
  			rc = -ETIMEDOUT;
  			goto out;
@@ -1363,7 +1352,7 @@ index 263e1f9..23dfbb1 100644
  		} else {
  			rc = 0;
  		}
-@@ -507,6 +521,11 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
+@@ -507,6 +519,11 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
  
  	pr_debug("read offset %s len %zu\n", offset_to_name(offset), val_len);
  	reinit_completion(&udev->read_ack);
@@ -1375,7 +1364,7 @@ index 263e1f9..23dfbb1 100644
  	rc = pmic_glink_write(udev->client, &ucsi_buf,
  					sizeof(ucsi_buf));
  	if (rc < 0) {
-@@ -520,6 +539,9 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
+@@ -520,6 +537,9 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
  		pr_err("timed out\n");
  		rc = -ETIMEDOUT;
  		goto out;
@@ -1385,7 +1374,7 @@ index 263e1f9..23dfbb1 100644
  	} else {
  		rc = 0;
  	}
-@@ -618,6 +640,10 @@ static void ucsi_qti_state_cb(void *priv, enum pmic_glink_state state)
+@@ -618,6 +638,10 @@ static void ucsi_qti_state_cb(void *priv, enum pmic_glink_state state)
  
  	switch (state) {
  	case PMIC_GLINK_STATE_DOWN:

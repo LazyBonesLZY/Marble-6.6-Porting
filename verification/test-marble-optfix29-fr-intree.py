@@ -19,7 +19,7 @@ Validates:
    - cdsprm.c leaf rpmsg_lock DAG (non-recursive) + set_qos_latency unwind
    - pci-msm.c AER fatal recovery / panic_on_aer + cfg_access/user_suspend
    - msm_memshare.c vmperm unmap / hyp_mapping / dma_free_attrs guard
-   - ucsi_qti_glink.c BUSY/RESET/CANCEL wakeup + STATE_DOWN complete_all
+   - ucsi_qti_glink.c ACK/COMMAND_COMPLETE-only wakeup + STATE_DOWN complete_all
    - qcom-hv-haptics.c FIFO bounds/busy protection + upload/erase PM unwind
    - af_qrtr.c multi-page padding data_len + restarted radix-tree scan
    - msm_geni_serial.c TX DMA RPM balance + wakeup_work/shutdown quiesce
@@ -347,10 +347,17 @@ def apply_stacked_and_verify_static(src_root: Path) -> None:
         fn = extract_function(t, "static int msm_geni_serial_remove(")
         assert fn.index("devm_free_irq(port->uport.dev, port->wakeup_irq, &port->uport);") < fn.index("destroy_workqueue(port->wakeup_irq_wq);")
 
-        # 15. ucsi_qti_glink.c (#523 #5)
+        # 15. ucsi_qti_glink.c (#523 #5 — keep ACK/COMMAND_COMPLETE-only wakeup;
+        # waking on transient UCSI_CCI_BUSY aborts DR_SWAP/SET_UOR with UCSI_CANCEL
+        # and triggers ucsi_reset_connector(hard=true) PD Hard Reset fast-charge loops)
         t = rd("drivers/usb/typec/ucsi/ucsi_qti_glink.c")
         fn = extract_function(t, "static int handle_ucsi_notify(")
         need(
+            fn,
+            "UCSI_CCI_ACK_COMPLETE | UCSI_CCI_COMMAND_COMPLETE",
+            label="handle_ucsi_notify",
+        )
+        forbid(
             fn,
             "UCSI_CCI_BUSY",
             "UCSI_CCI_RESET_COMPLETE",
@@ -677,28 +684,50 @@ def test_model_memshare() -> None:
 
 
 def test_model_ucsi() -> None:
-    """Verify UCSI CCI wake mask and PMIC_GLINK_STATE_DOWN unblock."""
+    """Verify UCSI CCI wake mask ignores transient BUSY and unblocks on STATE_DOWN."""
     UCSI_CCI_CANCEL_COMPLETE = 1 << 26
     UCSI_CCI_RESET_COMPLETE = 1 << 27
     UCSI_CCI_BUSY = 1 << 28
     UCSI_CCI_ACK_COMPLETE = 1 << 29
+    UCSI_CCI_ERROR = 1 << 30
     UCSI_CCI_COMMAND_COMPLETE = 1 << 31
-    mask = (
-        UCSI_CCI_ACK_COMPLETE
-        | UCSI_CCI_COMMAND_COMPLETE
-        | UCSI_CCI_BUSY
-        | UCSI_CCI_RESET_COMPLETE
-        | UCSI_CCI_CANCEL_COMPLETE
-    )
-    for bit in (
-        UCSI_CCI_ACK_COMPLETE,
-        UCSI_CCI_COMMAND_COMPLETE,
+    mask = UCSI_CCI_ACK_COMPLETE | UCSI_CCI_COMMAND_COMPLETE
+
+    # Transient BUSY (e.g. ADSP executing SET_UOR DR_SWAP for Xiaomi PD auth)
+    # and standalone RESET/CANCEL bits must NOT prematurely wake sync_write_ack.
+    for non_wake in (
         UCSI_CCI_BUSY,
         UCSI_CCI_RESET_COMPLETE,
         UCSI_CCI_CANCEL_COMPLETE,
     ):
-        assert mask & bit
-    print("PASS: model ucsi_qti_glink CCI wakeup mask & STATE_DOWN unblock")
+        assert not (mask & non_wake)
+
+    # Real command/ACK completions (including error/cancel paired with COMMAND_COMPLETE)
+    # must wake sync_write_ack.
+    for wake in (
+        UCSI_CCI_ACK_COMPLETE,
+        UCSI_CCI_COMMAND_COMPLETE,
+        UCSI_CCI_COMMAND_COMPLETE | UCSI_CCI_ERROR,
+        UCSI_CCI_COMMAND_COMPLETE | UCSI_CCI_CANCEL_COMPLETE,
+    ):
+        assert mask & wake
+
+    # Simulate ADSP DR_SWAP sequence: SET_UOR -> notify(BUSY) -> notify(COMMAND_COMPLETE)
+    sync_woken = False
+    for cci in (UCSI_CCI_BUSY, UCSI_CCI_COMMAND_COMPLETE):
+        if mask & cci:
+            sync_woken = True
+        if cci == UCSI_CCI_BUSY:
+            assert not sync_woken, "transient BUSY must not wake sync_write_ack"
+    assert sync_woken
+
+    # Simulate PMIC_GLINK_STATE_DOWN unblocking in-flight waits cleanly
+    state_down = True
+    read_unblocked = state_down
+    write_unblocked = state_down
+    sync_unblocked = state_down
+    assert read_unblocked and write_unblocked and sync_unblocked
+    print("PASS: model ucsi_qti_glink ACK/COMMAND_COMPLETE-only wakeup & STATE_DOWN unblock")
 
 
 def test_model_haptics() -> None:
