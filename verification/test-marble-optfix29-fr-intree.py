@@ -291,6 +291,16 @@ def apply_stacked_and_verify_static(src_root: Path) -> None:
         forbid(fn, 'panic("Timedout waiting for M3 ACK")', label="mhi_pm_suspend")
         need(fn, 'MHI_ERR(dev, "Timed out waiting for M3 ACK\\n");', "return -EIO;", label="mhi_pm_suspend")
 
+        timeout = fn[fn.index("/* Serialize with a late M3 event"):]
+        order = [timeout.index(s) for s in (
+            "write_lock_irq(&mhi_cntrl->pm_lock)", "if (new_state == MHI_PM_M3_ENTER)",
+            "mhi_tryset_pm_state(mhi_cntrl, MHI_PM_SYS_ERR_DETECT)",
+            "write_unlock_irq(&mhi_cntrl->pm_lock)", "if (recover)",
+            "mhi_pm_sys_err_handler(mhi_cntrl)", "if (new_state != MHI_PM_M3)",
+            "mhi_notify(itr->mhi_dev, MHI_CB_LPM_ENTER)",
+        )]
+        assert order == sorted(order), "M3 timeout must claim recovery once, outside lock, unless ACK won"
+
         # 11 & 12. drivers/pci/controller/pci-msm.c (#525 #2 & #3 + #527)
         t = rd("drivers/pci/controller/pci-msm.c")
         fn = extract_function(t, "static void msm_handle_error_source(")

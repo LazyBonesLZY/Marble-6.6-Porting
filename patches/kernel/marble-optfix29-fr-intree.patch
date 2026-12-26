@@ -1,16 +1,38 @@
 diff --git a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
-index 07ff1ec..1843241 100644
+index 07ff1ec..3854798 100644
 --- a/drivers/bus/mhi/host/pm.c
 +++ b/drivers/bus/mhi/host/pm.c
-@@ -989,7 +989,7 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
+@@ -988,10 +988,26 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
+ 				 msecs_to_jiffies(mhi_cntrl->timeout_ms));
  
  	if (!ret) {
- 		mhi_debug_reg_dump(mhi_cntrl);
+-		mhi_debug_reg_dump(mhi_cntrl);
 -		panic("Timedout waiting for M3 ACK");
-+		MHI_ERR(dev, "Timed out waiting for M3 ACK\n");
- 		return -EIO;
- 	} else if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
+-		return -EIO;
+-	} else if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
++		bool recover = false;
++
++		/* Serialize with a late M3 event and with other SYS_ERR reporters. */
++		write_lock_irq(&mhi_cntrl->pm_lock);
++		new_state = mhi_cntrl->pm_state;
++		if (new_state == MHI_PM_M3_ENTER) {
++			new_state = mhi_tryset_pm_state(mhi_cntrl, MHI_PM_SYS_ERR_DETECT);
++			recover = new_state == MHI_PM_SYS_ERR_DETECT;
++		}
++		write_unlock_irq(&mhi_cntrl->pm_lock);
++
++		if (recover) {
++			MHI_ERR(dev, "Timed out waiting for M3 ACK\n");
++			mhi_debug_reg_dump(mhi_cntrl);
++			mhi_pm_sys_err_handler(mhi_cntrl);
++		}
++		if (new_state != MHI_PM_M3)
++			return -EIO;
++	}
++	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
  		MHI_ERR(dev,
+ 			"Did not enter M3 state, MHI state: %s, PM state: %s\n",
+ 			mhi_state_str(mhi_cntrl->dev_state),
 diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-haptics.c
 index 0309f57..6e73313 100644
 --- a/drivers/input/misc/qcom-hv-haptics.c
