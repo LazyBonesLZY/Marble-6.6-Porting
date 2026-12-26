@@ -1,12 +1,13 @@
 diff --git a/qcom/opensource/display-drivers/msm/Kbuild b/qcom/opensource/display-drivers/msm/Kbuild
-index 068e418..bbab8a5 100644
+index 068e418..24cf220 100644
 --- a/qcom/opensource/display-drivers/msm/Kbuild
 +++ b/qcom/opensource/display-drivers/msm/Kbuild
-@@ -270,6 +270,7 @@ msm_drm-$(CONFIG_DRM_MSM_DSI) += dsi/dsi_phy.o \
+@@ -270,6 +270,8 @@ msm_drm-$(CONFIG_DRM_MSM_DSI) += dsi/dsi_phy.o \
  
  ifeq ($(MARBLE_LEGACY_ALS),y)
  CFLAGS_dsi/dsi_display_mi.o += -DMARBLE_LEGACY_ALS
 +CFLAGS_dsi/dsi_panel.o += -DMARBLE_LEGACY_ALS
++CFLAGS_dsi/dsi_panel_mi.o += -DMARBLE_LEGACY_ALS
  msm_drm-y += dsi/dsi_display_legacy_als.o
  endif
  
@@ -195,3 +196,38 @@ index 67f94ae..f4b1763 100644
  	return rc;
  }
  
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+index e13866e..69bc014 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+@@ -17,6 +17,9 @@
+ #include "dsi_panel.h"
+ #include "dsi_panel_mi.h"
+ #include "dsi_panel_mi_alpha.h"
++#ifdef MARBLE_LEGACY_ALS
++#include "dsi_display_legacy_als.h"
++#endif
+ #include "sde_connector.h"
+ #include "sde_trace.h"
+ 
+@@ -474,6 +477,7 @@ bool dsi_panel_mi_set_backlight(struct dsi_panel *panel, u32 *bl_lvl)
+ 		if (!dsi_panel_mi_tx_with_dbv(panel, hbm ? DSI_CMD_SET_MI_HBM_ON :
+ 				DSI_CMD_SET_MI_HBM_OFF, dbv)) {
+ 			mi->hbm_active = hbm;
++			*bl_lvl = dbv;
+ 			return true;
+ 		}
+ 
+@@ -1133,6 +1137,12 @@ int dsi_panel_mi_set_lhbm(struct dsi_panel *panel, u32 nits)
+ 	}
+ 
+ 	mi->lhbm_nits = nits;
++#ifdef MARBLE_LEGACY_ALS
++	if (!nits && !mi->doze && mi->last_bl_lvl)
++		dsi_legacy_als_backlight(panel, mi->hbm_active ?
++				mi->last_bl_lvl - panel->bl_config.bl_max_level / 2 - 1 :
++				dsi_panel_mi_normal_dbv(panel));
++#endif
+ 	if (mi->doze && dsi_panel_mi_aod_als_supported(panel)) {
+ 		/* Local HBM rewrites the doze DBV independently of the ALS. */
+ 		mi->aod_als_dbv = 0;

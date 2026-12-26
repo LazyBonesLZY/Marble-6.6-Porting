@@ -113,6 +113,8 @@ def check_static_invariants() -> None:
     assert "if (!free_swap_is_ok() || !free_zram_is_ok())" in rec
     assert 'strncmp(current->comm, "hybridswapd:"' in rec
     assert "*swappiness = READ_ONCE(oplus_swapd_swappiness);" in rec
+    assert "#ifdef CONFIG_PSI\n\t\t   current->in_memstall &&\n#endif" in rec
+    assert "READ_ONCE(current->in_memstall)" not in rec
     assert "MSA_IM_SF" in rec
     assert 'proc_create("dynamic_direct_swappiness",\n\t\t\t\t\t\t    0660, oplus_mem_proc_dir,' in rec
     assert "proc_set_user(dyn_direct_swap_entry, GLOBAL_ROOT_UID,\n\t\t\t\t      KGIDT_INIT(1000));" in rec
@@ -201,6 +203,7 @@ typedef int32_t pid_t;
 #define PF_MEMALLOC 0x00000800U
 #define PF_KTHREAD 0x00200000U
 #define PF_EXITING 0x00000004U
+#define CONFIG_PSI 1
 #define BIT(n) (1U << (n))
 #define MSA_IM_SF BIT(1)
 #define MM_SCENE_CAMERA 1
@@ -253,6 +256,7 @@ struct walt_task_struct {{
 struct task_struct {{
     char comm[TASK_COMM_LEN];
     unsigned int flags;
+    unsigned in_memstall:1;
     int prio;
     bool is_fg_ux;
     void *reclaim_state, *mm;
@@ -440,10 +444,11 @@ int main(void) {{
     mock_node_pages[NR_ACTIVE_FILE] = 300UL << 8;
     mock_node_pages[NR_INACTIVE_FILE] = 256UL << 8;
 
-    /* __perform_reclaim sets PF_MEMALLOC, then try_to_free_pages installs sc. */
+    /* __perform_reclaim sets PF_MEMALLOC + psi_memstall_enter(), then try_to_free_pages installs sc. */
     struct task_struct *scanning[] = {{ &t_sf, &t_ux, &t_bg, &t_sf_stale }};
     for (size_t i = 0; i < ARRAY_SIZE(scanning); i++) {{
         scanning[i]->flags |= PF_MEMALLOC;
+        scanning[i]->in_memstall = 1;
         scanning[i]->reclaim_state = scanning[i];
         scanning[i]->mm = scanning[i];
     }}
@@ -476,10 +481,40 @@ int main(void) {{
     vh_tune_swappiness(NULL, &sw);
     assert(sw == oplus_direct_swappiness);
 
-    /* PF_MEMALLOC by itself is not a direct reclaim scan. */
+    /* Proactive memory.reclaim / lru_gen (reclaim_state != NULL, in_memstall == 0)
+     * must preserve explicit proactive swappiness (e.g. 200 or 1) unchanged.
+     */
     mock_node_pages[NR_INACTIVE_FILE] = 512UL << 8;
+    struct task_struct t_proactive_ux = {{
+        .comm = "CachedAppOpt",
+        .flags = PF_MEMALLOC,
+        .in_memstall = 0,
+        .prio = 120,
+        .is_fg_ux = true,
+        .wts = {{ .sa_generation = 7, .sa_im = 0 }},
+    }};
+    t_proactive_ux.reclaim_state = &t_proactive_ux;
+    t_proactive_ux.mm = &t_proactive_ux;
+    current_mock = &t_proactive_ux;
+    sw = 200;
+    vh_tune_swappiness(NULL, &sw);
+    assert(sw == 200);
+
+    struct task_struct t_proactive_bg = t_proactive_ux;
+    t_proactive_bg.is_fg_ux = false;
+    t_proactive_bg.flags = 0;
+    current_mock = &t_proactive_bg;
+    sw = 200;
+    vh_tune_swappiness(NULL, &sw);
+    assert(sw == 200);
+    sw = 1;
+    vh_tune_swappiness(NULL, &sw);
+    assert(sw == 1);
+
+    /* PF_MEMALLOC by itself is not a direct reclaim scan. */
     current_mock = &t_memalloc;
     t_memalloc.mm = &t_memalloc;
+    t_memalloc.in_memstall = 1;
     sw = 60;
     vh_tune_swappiness(NULL, &sw);
     assert(sw == 60);

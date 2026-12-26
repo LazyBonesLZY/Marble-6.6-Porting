@@ -853,10 +853,15 @@ static void vh_tune_swappiness(void *unused, int *swappiness)
 	} else if (!strncmp(current->comm, "hybridswapd:",
 			    sizeof("hybridswapd:") - 1)) {
 		*swappiness = READ_ONCE(oplus_swapd_swappiness);
-	} else if (current->reclaim_state && current->mm &&
+	} else if (
+#ifdef CONFIG_PSI
+		   current->in_memstall &&
+#endif
+		   current->reclaim_state && current->mm &&
 		   !(current->flags & (PF_KTHREAD | PF_EXITING))) {
 		/* __perform_reclaim() sets PF_MEMALLOC before try_to_free_pages().
-		 * A live reclaim_state, not absence of that flag, identifies a scan.
+		 * True direct-reclaim stalls enter psi_memstall_enter() (in_memstall=1),
+		 * whereas proactive memory.reclaim / lru_gen scans leave in_memstall=0.
 		 */
 		struct dynamic_direct_swap_cfg dcfg = read_dyn_direct_swap();
 		unsigned long nr_inactive_file =

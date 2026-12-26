@@ -13,7 +13,9 @@ als_src = (dsi / "dsi_display_legacy_als.c").read_text()
 disp_src = (dsi / "dsi_display.c").read_text()
 panel_src = (dsi / "dsi_panel.c").read_text()
 mi_src = (dsi / "dsi_panel_mi.c").read_text()
-assert "CFLAGS_dsi/dsi_panel.o += -DMARBLE_LEGACY_ALS" in (dsi.parent / "Kbuild").read_text()
+kbuild_src = (dsi.parent / "Kbuild").read_text()
+assert "CFLAGS_dsi/dsi_panel.o += -DMARBLE_LEGACY_ALS" in kbuild_src
+assert "CFLAGS_dsi/dsi_panel_mi.o += -DMARBLE_LEGACY_ALS" in kbuild_src
 
 m_ioctl = re.search(
     r"static long als_ioctl\([^\n]+\)\s*\{(?P<body>.*?)\n\}",
@@ -54,8 +56,8 @@ def function(src, signature):
     return src[start:src.index("\n}", start) + 2]
 
 
-# Keep the real ABI, registration, queue, notification and DCS write code.
-# Only the kernel primitives, MI adjustment and physical transport are mocked.
+# Keep the real ABI, registration, queue, notification, MI HBM/LHBM and DCS write code.
+# Only the kernel primitives and physical DSI transport are mocked.
 shim = r"""
 #include <assert.h>
 #include <errno.h>
@@ -65,25 +67,62 @@ shim = r"""
 #include "dsi_display_legacy_als_abi.h"
 typedef __u32 u32;
 typedef __u16 u16;
+typedef __u8 u8;
 typedef int wait_queue_head_t;
 struct list_head { int dummy; };
 struct mutex { int dummy; };
 struct file { void *private_data; int minor; };
 struct mipi_dsi_device { unsigned long mode_flags; };
+struct dsi_display_mode_priv_info { int dummy; };
+struct dsi_display_mode { struct dsi_display_mode_priv_info *priv_info; };
+enum dsi_panel_mi_doze {
+    DSI_PANEL_MI_DOZE_OFF,
+    DSI_PANEL_MI_DOZE_LBM,
+    DSI_PANEL_MI_DOZE_HBM,
+};
+enum dsi_cmd_set_type {
+    DSI_CMD_SET_MI_BL_SYNC_ON,
+    DSI_CMD_SET_MI_BL_SYNC_OFF,
+    DSI_CMD_SET_MI_HBM_ON,
+    DSI_CMD_SET_MI_HBM_OFF,
+    DSI_CMD_SET_MI_LHBM_HLPM_WHITE_1000NIT,
+    DSI_CMD_SET_MI_LHBM_NORMAL_WHITE_1000NIT,
+    DSI_CMD_SET_MI_LHBM_OFF_TO_HLPM,
+    DSI_CMD_SET_MI_LHBM_OFF_TO_LLPM,
+    DSI_CMD_SET_MI_LHBM_OFF_TO_HBM,
+    DSI_CMD_SET_MI_LHBM_OFF_TO_NORMAL,
+};
+struct dsi_panel_mi {
+    bool doze, hbm_active, hbm_reg53, lhbm, aod_als_applying;
+    bool doze_continuous_bl, doze_hw_active, doze_fallback_active;
+    bool gamma_pending, bl_sync, lhbm_white_valid;
+    u32 lhbm_nits, last_bl_lvl, last_normal_bl_lvl, doze_request;
+    u32 aod_als_dbv, aod_als_ceiling, bl_on, dbv_skip[2], bl_sync_threshold;
+    u32 doze_hbm_dbv, doze_lbm_dbv;
+    u32 lhbm_alpha_max, lhbm_alpha_or, lhbm_df_min, lhbm_b2_min;
+    enum dsi_panel_mi_doze doze_active;
+    const u16 *lhbm_alpha;
+    size_t lhbm_alpha_size;
+    u8 lhbm_white[6];
+};
 struct dsi_panel {
     const char *name;
     int panel_mode;
     bool panel_initialized;
+    struct dsi_display_mode *cur_mode;
     struct mipi_dsi_device mipi_device;
-    struct { bool lp_mode, bl_inverted_dbv; u32 brightness; } bl_config;
-    struct { bool doze, hbm_active; u32 lhbm_nits; } mi;
+    struct { bool lp_mode, bl_inverted_dbv; u32 brightness, bl_max_level, bl_min_level; } bl_config;
+    struct dsi_panel_mi mi;
 };
 struct dsi_display { struct dsi_panel *panel; };
 enum dsi_display_mi_state { DSI_DISPLAY_MI_POWER, DSI_DISPLAY_MI_FPS, DSI_DISPLAY_MI_DBV };
 enum { SDE_MODE_DPMS_ON, SDE_MODE_DPMS_LP1, SDE_MODE_DPMS_LP2, SDE_MODE_DPMS_OFF = 5 };
 #define DSI_OP_VIDEO_MODE 0
 #define MIPI_DSI_MODE_LPM 1
+#define MIPI_DCS_SET_DISPLAY_BRIGHTNESS 0x51
 #define MARBLE_LEGACY_ALS 1
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#define max(a, b) ((a) > (b) ? (a) : (b))
 #define swab16 __builtin_bswap16
 #define DSI_ERR(...) ((void)0)
 #define unlikely(x) (x)
@@ -105,16 +144,54 @@ static struct als_client *listeners[3];
 #define list_for_each_entry(c, head, link) \
     for (int i = 0; i < 3 && ((c) = listeners[i]); ++i)
 static u32 sent;
+static enum dsi_cmd_set_type last_cmd_set;
+static u32 last_cmd_dbv;
 static int write_error;
 static int mipi_dsi_dcs_set_display_brightness(struct mipi_dsi_device *dsi, u32 dbv)
 {
     sent = dbv;
     return write_error;
 }
-static bool dsi_panel_mi_set_backlight(struct dsi_panel *panel, u32 *dbv)
+static int dsi_panel_tx_cmd_set(struct dsi_panel *panel, enum dsi_cmd_set_type type)
 {
-    return panel->mi.lhbm_nits != 0;
+    (void)panel;
+    last_cmd_set = type;
+    return write_error;
 }
+static int dsi_panel_mi_tx_with_dbv(struct dsi_panel *panel,
+    enum dsi_cmd_set_type type, u32 dbv)
+{
+    last_cmd_dbv = dbv;
+    return dsi_panel_tx_cmd_set(panel, type);
+}
+static void dsi_panel_mi_update_param(struct dsi_panel *panel,
+    enum dsi_cmd_set_type type, u8 reg, u32 val)
+{
+    (void)panel;
+    (void)type;
+    if (reg == MIPI_DCS_SET_DISPLAY_BRIGHTNESS)
+        last_cmd_dbv = val;
+}
+static int dsi_panel_mi_update_cmd_set(struct dsi_panel *panel,
+    enum dsi_cmd_set_type type, u8 reg, const u8 *val, size_t len)
+{
+    (void)panel;
+    (void)type;
+    (void)reg;
+    (void)val;
+    (void)len;
+    return 0;
+}
+static bool dsi_panel_mi_has_doze(struct dsi_panel *panel) { (void)panel; return false; }
+static bool dsi_panel_mi_track_doze_dbv(struct dsi_panel *panel) { return panel != NULL; }
+static int dsi_panel_mi_exit_hw_doze(struct dsi_panel *panel) { (void)panel; return 0; }
+static u32 dsi_panel_mi_clamp_continuous_doze_dbv(struct dsi_panel *panel, u32 b) { (void)panel; return b; }
+static u32 dsi_panel_mi_continuous_doze_dbv(struct dsi_panel *panel) { return panel->mi.last_bl_lvl; }
+static enum dsi_panel_mi_doze dsi_panel_mi_doze_target(struct dsi_panel *panel) { (void)panel; return DSI_PANEL_MI_DOZE_LBM; }
+static int dsi_panel_mi_set_doze(struct dsi_panel *panel, bool doze) { panel->mi.doze = doze; return 0; }
+static bool dsi_panel_mi_aod_als_supported(struct dsi_panel *panel) { (void)panel; return false; }
+static void dsi_panel_mi_update_gamma(struct dsi_panel *panel) { panel->mi.gamma_pending = false; }
+static void dsi_panel_mi_queue_dimming(struct dsi_panel *panel) { (void)panel; }
 """
 
 actual = "\n".join([
@@ -129,6 +206,11 @@ actual = "\n".join([
     function(als_src, "static void publish_power_locked("),
     function(als_src, "void dsi_legacy_als_backlight("),
     function(als_src, "void dsi_legacy_als_notify("),
+    function(mi_src, "bool dsi_panel_mi_set_backlight("),
+    function(mi_src, "static u32 dsi_panel_mi_normal_dbv("),
+    function(mi_src, "static int dsi_panel_mi_lhbm_on("),
+    function(mi_src, "static int dsi_panel_mi_lhbm_off("),
+    function(mi_src, "int dsi_panel_mi_set_lhbm("),
     function(panel_src, "static int dsi_panel_update_backlight("),
 ])
 
@@ -150,8 +232,15 @@ static void expect(struct als_client *client, u32 type, u32 value)
 int main(void)
 {
     struct als_client als = {0}, old = {0}, late = {0};
-    struct dsi_panel p = { .name = "xiaomi 36 0d 0b video mode dsc dsi panel",
-        .panel_initialized = true, .bl_config = { .bl_inverted_dbv = true } };
+    struct dsi_display_mode_priv_info priv = {0};
+    struct dsi_display_mode mode = { .priv_info = &priv };
+    struct dsi_panel p = {
+        .name = "xiaomi 36 0d 0b video mode dsc dsi panel",
+        .panel_initialized = true,
+        .cur_mode = &mode,
+        .bl_config = { .bl_inverted_dbv = true, .bl_max_level = 4095, .bl_min_level = 1 },
+        .mi = { .hbm_reg53 = true, .lhbm = true },
+    };
     struct dsi_display display = { &p };
     struct dsi_panel secondary = p;
     primary = &display;
@@ -205,16 +294,62 @@ int main(void)
     expect(&als, 0, 0);
     expect(&als, 7, 0);
     expect(&als, 1, 300);
-    p.mi.lhbm_nits = 1000;
-    assert(!dsi_panel_update_backlight(&p, 900));
-    p.mi.lhbm_nits = 0;
+    assert(!dsi_panel_mi_set_lhbm(&p, 1000));
+    assert(!dsi_panel_update_backlight(&p, 900) && als.head == als.tail);
+    assert(!dsi_panel_mi_set_lhbm(&p, 0));
+    expect(&als, 1, 900);
     assert(!dsi_panel_update_backlight(&secondary, 900) && als.head == als.tail);
-    p.mi.hbm_active = true;
-    assert(!dsi_panel_update_backlight(&p, 300));
+
+    /* Real hbm_reg53 HBM entry must publish translated 0..2047 DBV (never 2048..4095). */
+    assert(!dsi_panel_update_backlight(&p, 2348) && p.mi.hbm_active);
+    assert(last_cmd_set == DSI_CMD_SET_MI_HBM_ON && last_cmd_dbv == 300);
     expect(&als, 7, 1);
     expect(&als, 1, 300);
-    p.mi.hbm_active = false;
-    assert(!dsi_panel_update_backlight(&p, 8) && sent == 0x0800);
+    assert(!dsi_panel_update_backlight(&p, 4095) && sent == swab16(2047));
+    expect(&als, 1, 2047);
+    assert(!dsi_panel_update_backlight(&p, 8) && !p.mi.hbm_active);
+    assert(last_cmd_set == DSI_CMD_SET_MI_HBM_OFF && last_cmd_dbv == 8);
+    expect(&als, 7, 0);
+    expect(&als, 1, 8);
+    /* Direct jump from normal straight to max HBM (4095 -> HBM=1, BACKLIGHT=2047). */
+    assert(!dsi_panel_update_backlight(&p, 4095) && p.mi.hbm_active);
+    assert(last_cmd_set == DSI_CMD_SET_MI_HBM_ON && last_cmd_dbv == 2047);
+    expect(&als, 7, 1);
+    expect(&als, 1, 2047);
+    assert(!dsi_panel_update_backlight(&p, 8) && !p.mi.hbm_active);
+    expect(&als, 7, 0);
+    expect(&als, 1, 8);
+    assert(!dsi_panel_update_backlight(&p, 12) && sent == 0x0c00);
+    expect(&als, 1, 12);
+
+    /* AOD FOD wake: lhbm_nits=1000 spans NOLP + POWER_ON, then lhbm_off delivers 300. */
+    dsi_legacy_als_notify(primary, DSI_DISPLAY_MI_POWER, SDE_MODE_DPMS_LP1);
+    expect(&als, 0, 1);
+    p.mi.doze = true;
+    assert(!dsi_panel_update_backlight(&p, 152));
+    assert(!dsi_panel_mi_set_lhbm(&p, 1000) && p.mi.lhbm_nits == 1000);
+    p.mi.doze = false;
+    assert(!dsi_panel_update_backlight(&p, 300) && als.head == als.tail);
+    dsi_legacy_als_notify(primary, DSI_DISPLAY_MI_POWER, SDE_MODE_DPMS_ON);
+    expect(&als, 0, 0);
+    assert(als.head == als.tail);
+    assert(!dsi_panel_mi_set_lhbm(&p, 0) && !p.mi.lhbm_nits);
+    expect(&als, 7, 0);
+    expect(&als, 1, 300);
+
+    /* OFF FOD wake directly into sunlight HBM (2348 -> HBM=1, BACKLIGHT=300 on finger lift). */
+    dsi_legacy_als_notify(primary, DSI_DISPLAY_MI_POWER, SDE_MODE_DPMS_OFF);
+    expect(&als, 0, 5);
+    expect(&als, 1, 0);
+    assert(!dsi_panel_mi_set_lhbm(&p, 1000));
+    assert(!dsi_panel_update_backlight(&p, 2348) && als.head == als.tail);
+    dsi_legacy_als_notify(primary, DSI_DISPLAY_MI_POWER, SDE_MODE_DPMS_ON);
+    expect(&als, 0, 0);
+    assert(als.head == als.tail);
+    assert(!dsi_panel_mi_set_lhbm(&p, 0) && p.mi.hbm_active);
+    expect(&als, 7, 1);
+    expect(&als, 1, 300);
+    assert(!dsi_panel_update_backlight(&p, 8) && !p.mi.hbm_active);
     expect(&als, 7, 0);
     expect(&als, 1, 8);
 
