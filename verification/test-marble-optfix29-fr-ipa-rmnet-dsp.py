@@ -55,18 +55,8 @@ PATCHED_FILES = (
     "qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c",
 )
 
-PRIOR_FILES = (
-    "qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c",
-    "qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c",
-    "qcom/opensource/audio-kernel/asoc/msm_common.c",
-    "qcom/opensource/audio-kernel/asoc/msm_common.h",
-    "qcom/opensource/audio-kernel/dsp/audio_prm.c",
-    "qcom/opensource/audio-kernel/ipc/audio-pkt.c",
-    "qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c",
-    "qcom/opensource/bt-kernel/slimbus/btfm_slim.c",
-    "qcom/opensource/bt-kernel/slimbus/btfm_slim.h",
-    "qcom/opensource/bt-kernel/slimbus/btfm_slim_codec.c",
-)
+# Stage every input of the prerequisite, including deferred-probe fixes.
+PRIOR_FILES = tuple(re.findall(r"^diff --git a/(\S+) b/\1$", PRIOR_PATCH.read_text(), re.M))
 
 
 def extract_function(text: str, marker: str) -> str:

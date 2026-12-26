@@ -6,8 +6,8 @@ intermittent voice-call audio/BT driver fixes.
 Validates:
 1. Repo wiring: patches/drivers/marble-optfix29-voice-audio-bt.patch and
    ci/marble-sources.sh (applied after marble-optfix28-wifi-drv.patch).
-2. Static & lock-ordering invariants across all 10 patched driver files
-   (audio_prm.c, audio-pkt.c, swr-mstr-ctrl.c, aw882xx.c, btfm_slim.{h,c},
+2. Static & lock-ordering invariants across all 11 patched driver files
+   (audio_prm.c, audio-pkt.c, swr-mstr-ctrl.c, swr-haptics.c, aw882xx.c, btfm_slim.{h,c},
    btfm_slim_codec.c, msm_common.{h,c}, lpass-cdc-tx-macro.c).
 3. Executable host state-machine models for all 6 confirmed voice-call fixes:
    - Rank #1a/b: prm_gpr_send_pkt() & audio_pkt_write() bounded -EBUSY/-EAGAIN
@@ -209,6 +209,12 @@ def verify_applied_modules(modules_root: Path) -> None:
     )
     forbid(swrm_rres, "return 0;", "return IRQ_NONE;", label="swrm_runtime_resume")
 
+    irq = extract_function(swrm, "static irqreturn_t swrm_wakeup_interrupt(")
+    assert irq.index("masked_here = true;") < irq.index("swrm_pm_runtime_get_sync(")
+    assert irq.index("else if (masked_here)") < irq.index("swrm_rearm_wake_irq(") < irq.index("swrm_unlock_sleep(")
+    rearm = extract_function(swrm, "static void swrm_rearm_wake_irq(")
+    need(rearm, "swrm->dev_up && swrm->state == SWR_MSTR_DOWN", "if (data && irqd_irq_disabled(data))",
+         "enable_irq(swrm->wake_irq);", label="swrm_rearm_wake_irq")
     swrm_conn = extract_function(swrm, "static int swrm_connect_port(")
     need(
         swrm_conn,
@@ -505,6 +511,16 @@ def model_swrm_pm() -> None:
                 return EIO
             return 0
 
+        def wake_irq(self, ssr: bool = False) -> int:
+            masked_here = not self.wake_irq_disabled
+            self.wake_irq_disabled = True
+            ret = self.swrm_pm_runtime_get_sync()
+            if ret >= 0:
+                self.usage_count -= 1
+            elif masked_here and not ssr and self.state == SWR_MSTR_DOWN:
+                self.wake_irq_disabled = False
+            return ret
+
         def connect_port(self, fail_port_lookup: bool = False) -> int:
             pm_got = False
             if self.num_port == 0:
@@ -593,6 +609,19 @@ def model_swrm_pm() -> None:
         assert d.runtime_error == 0
         assert d.hw_core_clk_en == 0 and d.aud_core_clk_en == 0 and d.clk_ref_count == 0
         assert not d.wake_irq_disabled
+
+        # INV: failed IRQ-initiated resume only rolls back its own mask on a live bus.
+        for fail_clock in (False, True):
+            for masked, ssr in itertools.product((False, True), repeat=2):
+                irq = SwrmDev(is_always_on=is_always_on)
+                irq.fail_hw_core, irq.fail_clk = not fail_clock, fail_clock
+                irq.wake_irq_disabled = masked
+                assert irq.wake_irq(ssr) == EBUSY
+                assert irq.usage_count == 0 and irq.wake_irq_disabled == (masked or ssr)
+                if not irq.wake_irq_disabled:
+                    irq.fail_hw_core = irq.fail_clk = False
+                    assert irq.wake_irq() == 0 and irq.state == SWR_MSTR_UP
+                    assert irq.wake_irq_disabled and irq.usage_count == 0
 
         # 3. Recovery on next attempt succeeds cleanly
         d.fail_clk = False
