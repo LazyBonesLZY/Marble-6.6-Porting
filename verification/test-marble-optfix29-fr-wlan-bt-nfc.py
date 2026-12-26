@@ -5,13 +5,13 @@ Full-Review Slice 3 (Out-of-Tree QCA6490 WLAN + CNSS + BTPower + NXP-NCI NFC/eSE
 
 Validates:
 1. Patch contract & stacked apply-check:
-   - patches/drivers/marble-optfix29-fr-wlan-bt-nfc.patch touches ONLY the 12
+   - patches/drivers/marble-optfix29-fr-wlan-bt-nfc.patch touches ONLY the 13
      approved Slice 3 module files, has zero DEFINE_PER_CPU, and applies cleanly
      (--whitespace=error-all) stacked AFTER marble-optfix29-voice-audio-bt.patch.
-2. Static & lock-ordering invariants across all 12 patched driver files:
+2. Static & lock-ordering invariants across all 13 patched driver files:
    - #4  wlan_hdd_hostapd.c: sap_lock unlocked on stop_ap error path.
    - #5  wlan_hdd_power.c: reinit_completion(&mc_sus_event_var), atomic
-         MC_SUSPEND_EVENT_MASK timeout recovery + scheduler_resume(), and
+         locked MC_SUSPEND_EVENT_MASK cancellation and resume, and
          gated hdd_resume_wlan() / ucfg_ipa_resume() unwind.
    - #6  dp_reo.c: pre-submit reo_cmd alloc, reo_cmd_lock across hal_reo_send_cmd
          + TAILQ_INSERT_TAIL, error free, and soc->hal_soc fix at status ring.
@@ -38,6 +38,7 @@ Validates:
 from __future__ import annotations
 
 import argparse
+import itertools
 import re
 import shutil
 import subprocess
@@ -66,6 +67,7 @@ PATCHED_FILES = (
     "nxp/opensource/driver/nfc/i2c_drv.c",
     "nxp/opensource/driver/nfc/common.c",
     "nxp/opensource/driver/nfc/ese_cold_reset.c",
+    "qcom/opensource/wlan/qca-wifi-host-cmn/scheduler/src/scheduler_core.c",
 )
 
 
@@ -169,6 +171,17 @@ def verify_static_on_tree(mod_root: Path) -> None:
         "scheduler_set_event_mask(MC_SUSPEND_EVENT);"
     ), "reinit_completion must precede scheduler_set_event_mask"
     forbid(susp, "goto resume_tx;", label="__wlan_hdd_cfg80211_suspend_wlan")
+
+    timeout = susp[susp.index("struct scheduler_ctx *sched_ctx = scheduler_get_context();"):
+                   susp.index('hdd_err("Failed to stop mc thread")')]
+    assert "wait_for_completion_timeout" not in timeout
+    assert timeout.index("qdf_spin_lock(&sched_ctx->sch_thread_lock)") < timeout.index(
+        "qdf_atomic_test_and_clear_bit(") < timeout.index("qdf_event_set(&sched_ctx->resume_sch_event)") < timeout.index(
+        "qdf_spin_unlock(&sched_ctx->sch_thread_lock)")
+    mc = extract_function((mod_root / PATCHED_FILES[12]).read_text(), "static void scheduler_thread_process_queues(")
+    assert mc.index("qdf_spin_lock(&sch_ctx->sch_thread_lock)") < mc.index("qdf_atomic_test_and_clear_bit(") < mc.index(
+        "qdf_event_reset(&sch_ctx->resume_sch_event)") < mc.index("sch_ctx->hdd_callback()") < mc.rindex(
+        "qdf_spin_unlock(&sch_ctx->sch_thread_lock)") < mc.index("qdf_wait_single_event(")
 
     # --- #15: wlan_cm_roam_offload_event.c ---
     roam = (mod_root / PATCHED_FILES[2]).read_text()
@@ -288,6 +301,14 @@ def verify_static_on_tree(mod_root: Path) -> None:
         ".release = bt_release,",
         label="btpower.c (#9)",
     )
+    handoff = extract_function(btp, "static void btpower_handoff_grant(")
+    need(handoff, "NO_GRANT_FOR_ANY_SS", "!btpower_send_sig_to_client(&uwb_client_pid, &info,", "next = UWB_HAS_GRANT;",
+         "!btpower_send_sig_to_client(&bt_client_pid, &info,", "next = BT_HAS_GRANT;",
+         "btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);", label="grant handoff")
+    access = extract_function(btp, "int btpower_access_ctrl(")
+    forbid(access, "reftask_", label="grant PID migration")
+    need(access, "btpower_handoff_grant(grant_pending);", label="grant PID migration")
+    assert extract_function(btp, "int power_disable (").count("btpower_handoff_grant(grant_pending);") == 2
     vreg_en = extract_function(btp, "static int vreg_enable(")
     need(vreg_en, "rc = vreg_configure(vreg, false);", "if (rc < 0)", label="vreg_enable")
     bt_regs = extract_function(btp, "static int bt_regulators_pwr(")
@@ -344,7 +365,7 @@ def verify_static_on_tree(mod_root: Path) -> None:
     ), "rsp_pending must be armed BEFORE send_ese_cmd()"
     need(cr_ioctl, "wait_event_interruptible_timeout(", "ret = (ret == 0) ? -ETIMEDOUT : ret;", label="ese_cold_reset_ioctl")
 
-    print("PASS: all static & lock-ordering invariants across all 12 files")
+    print("PASS: all static & lock-ordering invariants across all 13 files")
 
 
 def run_apply_check(modules_dir: Path) -> None:
@@ -389,64 +410,22 @@ def run_apply_check(modules_dir: Path) -> None:
 
 def model_wlan_hdd_power_suspend() -> None:
     """#5: Model MC scheduler suspend race + unwind symmetry across all failure points."""
-    # Case 1: Normal suspend -> MC consumes mask, resets resume_event, completes var, sleeps.
-    for scenario in ("normal", "timeout_before_mc", "timeout_after_mc_consumed_before_cb", "timeout_after_cb"):
-        mc_event_mask = True
-        mc_sus_comp = 1  # Simulate stale completion from prior cycle!
-        resume_event = False
-        mc_blocked = False
-
-        # reinit_completion clears stale completion
-        mc_sus_comp = 0
-        if scenario == "normal":
-            mc_event_mask = False
-            resume_event = False
-            mc_sus_comp += 1
-            mc_blocked = True
-            rc = 1 if mc_sus_comp > 0 else 0
-            assert rc > 0
-            mc_sus_comp -= 1
-            # Resume later
-            resume_event = True
-            mc_blocked = not resume_event
-            assert not mc_blocked and mc_sus_comp == 0
-        elif scenario == "timeout_before_mc":
-            rc = 0  # wait_for_completion_timeout timed out
-            was_set = mc_event_mask
-            mc_event_mask = False
-            assert was_set is True
-            # MC later wakes, sees mc_event_mask == False -> never blocks
-            assert not mc_blocked
-        elif scenario == "timeout_after_mc_consumed_before_cb":
-            # MC already test_and_clear'd mask, hasn't called cb yet
-            mc_event_mask = False
-            rc = 0
-            was_set = mc_event_mask
-            mc_event_mask = False
-            assert was_set is False
-            # MC runs: reset resume_event, complete mc_sus_event_var, waits on resume_event
-            resume_event = False
-            mc_sus_comp += 1
-            # Suspend thread waits for mc_sus_event_var -> consumes it AFTER reset, then calls scheduler_resume()
-            assert mc_sus_comp == 1
-            mc_sus_comp -= 1
-            resume_event = True
-            # MC enters wait_single_event(&resume_event) -> sees resume_event == True -> does NOT deadlock!
-            mc_blocked = not resume_event
-            assert not mc_blocked and mc_sus_comp == 0
-        elif scenario == "timeout_after_cb":
-            mc_event_mask = False
-            resume_event = False
-            mc_sus_comp += 1
-            mc_blocked = True
-            rc = 0
-            was_set = mc_event_mask
-            assert was_set is False
-            assert mc_sus_comp == 1
-            mc_sus_comp -= 1
-            resume_event = True
-            mc_blocked = not resume_event
-            assert not mc_blocked and mc_sus_comp == 0
+    # MC claim/reset/ack and HDD cancellation now share one critical section.
+    # Exercise both lock orders, including resume before MC actually waits.
+    for first, shutdown in itertools.product(("mc", "timeout"), (False, True)):
+        pending, ack, waiting, resumed = True, False, False, False
+        for actor in (first, "mc" if first == "timeout" else "timeout"):
+            claimed, pending = pending, False
+            if actor == "mc" and claimed:
+                if not shutdown:
+                    resumed = False
+                    waiting = True
+                ack = True
+            elif actor == "timeout" and not claimed:
+                assert ack, "MC consumed the event without publishing its reset"
+                resumed = True
+        assert not waiting or resumed
+        assert ack == (first == "mc")
 
     # Unwind symmetry check across every failure point
     for fail_at in ("ipa", "mc", "rx_thread", "dp_txrx", "mon", "hdd_suspend", "none"):

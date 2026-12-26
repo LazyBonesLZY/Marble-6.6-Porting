@@ -500,7 +500,7 @@ index 5890e70..ce29369 100644
  		 * NFC process doesn't know about cold reset command
  		 * being sent as it was initiated by eSE process
 diff --git a/qcom/opensource/bt-kernel/pwr/btpower.c b/qcom/opensource/bt-kernel/pwr/btpower.c
-index c621f8d..e0f0858 100644
+index c621f8d..1843546 100644
 --- a/qcom/opensource/bt-kernel/pwr/btpower.c
 +++ b/qcom/opensource/bt-kernel/pwr/btpower.c
 @@ -47,6 +47,10 @@
@@ -514,7 +514,7 @@ index c621f8d..e0f0858 100644
  
  #ifdef CONFIG_BT_HW_SECURE_DISABLE
  #include "linux/smcinvoke_object.h"
-@@ -415,6 +419,91 @@ static bool probe_finished;
+@@ -415,6 +419,92 @@ static bool probe_finished;
  static struct fmdOperationStruct fmdStruct;
  char *default_crash_reason = "Crash reason not found";
  
@@ -530,7 +530,7 @@ index c621f8d..e0f0858 100644
 +static bool bt_gpio_resetb_requested;
 +static bool bt_gpio_debug_requested;
 +
-+static void btpower_send_sig_to_client(struct pid **pid_slot,
++static int btpower_send_sig_to_client(struct pid **pid_slot,
 +				       struct kernel_siginfo *siginfo,
 +				       const char *client_name)
 +{
@@ -546,7 +546,7 @@ index c621f8d..e0f0858 100644
 +	if (!pid) {
 +		pr_info("%s: ignore signal, %s client not registered\n",
 +			__func__, client_name);
-+		return;
++		return -ESRCH;
 +	}
 +
 +	rcu_read_lock();
@@ -566,6 +566,7 @@ index c621f8d..e0f0858 100644
 +			client_name, pid_vnr(pid));
 +
 +	put_pid(pid);
++	return rc;
 +}
 +
 +static void btpower_clear_all_client_pids(void)
@@ -606,7 +607,7 @@ index c621f8d..e0f0858 100644
  static int btpower_enable_ipa_vreg(struct platform_pwr_data *pdata);
  static inline int btpower_get_retenion_mode_state(void);
  static void bt_power_vote(struct work_struct *work);
-@@ -513,26 +602,16 @@ static irqreturn_t btpower_host_wake_isr(int irq, void *data)
+@@ -513,26 +603,16 @@ static irqreturn_t btpower_host_wake_isr(int irq, void *data)
  	struct kernel_siginfo siginfo;
  	int host_waking = (SIGIO_OOBS_SINGAL |
  			   gpio_get_value(drvdata->bt_gpio_host_wake));
@@ -634,7 +635,7 @@ index c621f8d..e0f0858 100644
  	return IRQ_HANDLED;
  }
  #endif
-@@ -572,9 +651,9 @@ static int vreg_enable(struct vreg_data *vreg)
+@@ -572,9 +652,9 @@ static int vreg_enable(struct vreg_data *vreg)
  	pr_debug("%s: vreg_en for : %s\n", __func__, vreg->name);
  
  	if (!vreg->is_enabled) {
@@ -646,7 +647,7 @@ index c621f8d..e0f0858 100644
  		rc = regulator_enable(vreg->reg);
  		if (rc < 0) {
  			pr_err("%s: regulator_enable(%s) failed. rc=%d\n",
-@@ -831,6 +910,7 @@ static int bt_configure_gpios(int on)
+@@ -831,6 +911,7 @@ static int bt_configure_gpios(int on)
  					__func__, bt_reset_gpio, rc);
  			return rc;
  		}
@@ -654,7 +655,7 @@ index c621f8d..e0f0858 100644
  		if (bt_resetb_gpio  >=  0) {
  			rc = gpio_request(bt_resetb_gpio, "bt_resetb_gpio_n");
  			if (rc) {
-@@ -838,6 +918,7 @@ static int bt_configure_gpios(int on)
+@@ -838,6 +919,7 @@ static int bt_configure_gpios(int on)
  						__func__, bt_resetb_gpio, rc);
  				return rc;
  			}
@@ -662,7 +663,7 @@ index c621f8d..e0f0858 100644
  		}
  
  		pr_info("BTON:Turn Bt OFF asserting BT_EN to low\n");
-@@ -960,6 +1041,7 @@ static int bt_configure_gpios(int on)
+@@ -960,6 +1042,7 @@ static int bt_configure_gpios(int on)
  			if  (rc)  {
  				pr_err("unable to request Debug Gpio\n");
  			}  else  {
@@ -670,7 +671,7 @@ index c621f8d..e0f0858 100644
  				rc = gpio_direction_output(bt_debug_gpio,  1);
  				if (rc)
  					pr_err("%s:Prob Set Debug-Gpio\n",
-@@ -998,7 +1080,7 @@ static int bt_configure_gpios(int on)
+@@ -998,7 +1081,7 @@ static int bt_configure_gpios(int on)
  static int handle_pwr_disable_req(int core, int reg_num, int retenion_state, int fmd_state)
  {
  	struct vreg_data *vregs;
@@ -679,7 +680,7 @@ index c621f8d..e0f0858 100644
  
  	for (int i = 0; i < reg_num; i++) {
  		if (core == BT_CORE)
-@@ -1025,7 +1107,7 @@ static int handle_pwr_disable_req(int core, int reg_num, int retenion_state, int
+@@ -1025,7 +1108,7 @@ static int handle_pwr_disable_req(int core, int reg_num, int retenion_state, int
  
  static int bt_regulators_pwr(int pwr_state)
  {
@@ -688,7 +689,7 @@ index c621f8d..e0f0858 100644
  	struct vreg_data *bt_vregs = NULL;
  
  	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
-@@ -1057,6 +1139,7 @@ static int bt_regulators_pwr(int pwr_state)
+@@ -1057,6 +1140,7 @@ static int bt_regulators_pwr(int pwr_state)
  				if (rc < 0) {
  					pr_err("%s: bt_power regulators config failed\n",
  						__func__);
@@ -696,7 +697,7 @@ index c621f8d..e0f0858 100644
  					goto regulator_fail;
  				}
  				if (bt_vregs->is_enabled)
-@@ -1072,6 +1155,7 @@ static int bt_regulators_pwr(int pwr_state)
+@@ -1072,6 +1156,7 @@ static int bt_regulators_pwr(int pwr_state)
  			if (rc < 0) {
  				pr_err("%s: bt_power gpio config failed\n",
  					__func__);
@@ -704,7 +705,7 @@ index c621f8d..e0f0858 100644
  				goto gpio_fail;
  			}
  		}
-@@ -1088,20 +1172,18 @@ static int bt_regulators_pwr(int pwr_state)
+@@ -1088,20 +1173,18 @@ static int bt_regulators_pwr(int pwr_state)
  		}
  gpio_fail:
  		if (!get_fmd_mode()) {
@@ -730,7 +731,7 @@ index c621f8d..e0f0858 100644
  	} else if (pwr_state == POWER_RETENTION) {
  		/* Retention mode */
  		for (i = 0; i < bt_num_vregs; i++) {
-@@ -1117,7 +1199,7 @@ regulator_fail:
+@@ -1117,7 +1200,7 @@ regulator_fail:
  
  static int uwb_regulators_pwr(int pwr_state)
  {
@@ -739,7 +740,7 @@ index c621f8d..e0f0858 100644
  	struct vreg_data *uwb_vregs = NULL;
  
  	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
-@@ -1143,6 +1225,7 @@ static int uwb_regulators_pwr(int pwr_state)
+@@ -1143,6 +1226,7 @@ static int uwb_regulators_pwr(int pwr_state)
  				if (rc < 0) {
  					pr_err("%s: UWB regulators config failed\n",
  						__func__);
@@ -747,7 +748,7 @@ index c621f8d..e0f0858 100644
  					goto regulator_failed;
  				}
  				if (uwb_vregs->is_enabled) {
-@@ -1158,6 +1241,8 @@ regulator_failed:
+@@ -1158,6 +1242,8 @@ regulator_failed:
  			uwb_vregs = &pwr_data->uwb_vregs[i];
  			rc = vreg_disable(uwb_vregs);
  		}
@@ -756,7 +757,7 @@ index c621f8d..e0f0858 100644
  		break;
  	case POWER_RETENTION:
  		for (i = 0; i < uwb_num_vregs; i++) {
-@@ -1211,7 +1296,7 @@ static int vote_wlan_reg_for_fmd(void)
+@@ -1211,7 +1297,7 @@ static int vote_wlan_reg_for_fmd(void)
  
  static int platform_regulators_pwr(int pwr_state)
  {
@@ -765,7 +766,7 @@ index c621f8d..e0f0858 100644
  	struct vreg_data *platform_vregs = NULL;
  
  	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
-@@ -1237,6 +1322,7 @@ static int platform_regulators_pwr(int pwr_state)
+@@ -1237,6 +1323,7 @@ static int platform_regulators_pwr(int pwr_state)
  				if (rc < 0) {
  					pr_err("%s: Platform regulators config failed\n",
  						__func__);
@@ -773,7 +774,7 @@ index c621f8d..e0f0858 100644
  					goto regulator_failed;
  				}
  				if (platform_vregs->is_enabled)
-@@ -1248,6 +1334,7 @@ static int platform_regulators_pwr(int pwr_state)
+@@ -1248,6 +1335,7 @@ static int platform_regulators_pwr(int pwr_state)
  		if (rc < 0) {
  			pr_err("%s: bt_power gpio config failed\n",
  				__func__);
@@ -781,7 +782,7 @@ index c621f8d..e0f0858 100644
  			goto gpio_failed;
  		}
  		break;
-@@ -1260,17 +1347,15 @@ static int platform_regulators_pwr(int pwr_state)
+@@ -1260,17 +1348,15 @@ static int platform_regulators_pwr(int pwr_state)
  			}
  		}
  gpio_failed:
@@ -803,7 +804,7 @@ index c621f8d..e0f0858 100644
  		break;
  	case POWER_RETENTION:
  		for (i = 0; i < platform_num_vregs; i++) {
-@@ -1744,37 +1829,23 @@ static void bt_power_pdc_init_params(struct platform_pwr_data *pdata)
+@@ -1744,37 +1830,23 @@ static void bt_power_pdc_init_params(struct platform_pwr_data *pdata)
  static void bt_signal_handler(struct work_struct *w_arg)
  {
  	struct kernel_siginfo siginfo;
@@ -846,17 +847,19 @@ index c621f8d..e0f0858 100644
  }
  
  static int bt_power_probe(struct platform_device *pdev)
-@@ -1799,6 +1870,9 @@ static int bt_power_probe(struct platform_device *pdev)
+@@ -1797,8 +1869,9 @@ static int bt_power_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
  	pwr_data->pdev = pdev;
- 	pwr_data->reftask_bt = NULL;
- 	pwr_data->reftask_uwb = NULL;
+-	pwr_data->reftask_bt = NULL;
+-	pwr_data->reftask_uwb = NULL;
 +	bt_gpio_sys_rst_requested = false;
 +	bt_gpio_resetb_requested = false;
 +	bt_gpio_debug_requested = false;
  
  	struct device *devi = &pwr_data->pdev->dev;
  	int rc = 0;
-@@ -1910,7 +1984,10 @@ static int bt_power_probe(struct platform_device *pdev)
+@@ -1910,7 +1983,10 @@ static int bt_power_probe(struct platform_device *pdev)
  	return 0;
  
  free_pdata:
@@ -867,7 +870,7 @@ index c621f8d..e0f0858 100644
  	return ret;
  }
  
-@@ -1918,11 +1995,19 @@ static int bt_power_remove(struct platform_device *pdev)
+@@ -1918,11 +1994,19 @@ static int bt_power_remove(struct platform_device *pdev)
  {
  	dev_dbg(&pdev->dev, "%s\n", __func__);
  	probe_finished = false;
@@ -889,7 +892,7 @@ index c621f8d..e0f0858 100644
  	return 0;
  }
  
-@@ -2073,17 +2158,25 @@ static void update_sub_state(int state)
+@@ -2073,17 +2157,25 @@ static void update_sub_state(int state)
  
  int power_enable (enum SubSystem SubSystemType)
  {
@@ -918,7 +921,7 @@ index c621f8d..e0f0858 100644
  		}
  		break;
  	case BT_ON:
-@@ -2093,7 +2186,8 @@ int power_enable (enum SubSystem SubSystemType)
+@@ -2093,7 +2185,8 @@ int power_enable (enum SubSystem SubSystemType)
  			return 0;
  		}
  		ret = power_regulators(UWB_CORE, POWER_ENABLE);
@@ -928,7 +931,7 @@ index c621f8d..e0f0858 100644
  		break;
  	case UWB_ON:
  		if (SubSystemType == UWB) {
-@@ -2102,7 +2196,8 @@ int power_enable (enum SubSystem SubSystemType)
+@@ -2102,7 +2195,8 @@ int power_enable (enum SubSystem SubSystemType)
  			return 0;
  		}
  		ret = power_regulators(BT_CORE, POWER_ENABLE);
@@ -938,7 +941,7 @@ index c621f8d..e0f0858 100644
  		break;
  	case ALL_CLIENTS_ON:
  		pr_err("%s: Both BT and UWB Regulators already Voted-On\n",
-@@ -2114,16 +2209,24 @@ int power_enable (enum SubSystem SubSystemType)
+@@ -2114,16 +2208,24 @@ int power_enable (enum SubSystem SubSystemType)
  
  void send_signal_to_subsystem(int SubSystemType, int state)
  {
@@ -966,7 +969,74 @@ index c621f8d..e0f0858 100644
  			pr_err("%s: UWB client is not register to send signal\n",
  				__func__);
  			return;
-@@ -2237,17 +2340,41 @@ static int client_state_notified(int SubSystemType)
+@@ -2132,6 +2234,28 @@ void send_signal_to_subsystem(int SubSystemType, int state)
+ 	}
+ }
+ 
++/* Power votes are serialized by bt_power_vote. Send the grant directly so
++ * it cannot be overwritten by an SSR notification in wrkq_signal_state.
++ */
++static void btpower_handoff_grant(enum grant_states pending)
++{
++	struct kernel_siginfo info = { };
++	enum grant_states next = NO_GRANT_FOR_ANY_SS;
++
++	info.si_signo = SIGIO;
++	info.si_code = SI_QUEUE;
++	info.si_int = SIGIO_SOC_ACCESS_SIGNAL | (ACCESS_GRANTED + 1);
++	if (pending == UWB_WAITING_FOR_GRANT &&
++	    !btpower_send_sig_to_client(&uwb_client_pid, &info, "UWB"))
++		next = UWB_HAS_GRANT;
++	else if (pending == BT_WAITING_FOR_GRANT &&
++		 !btpower_send_sig_to_client(&bt_client_pid, &info, "BT"))
++		next = BT_HAS_GRANT;
++
++	btpower_set_grant_state(next);
++	btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
++}
++
+ int power_disable (enum SubSystem SubSystemType)
+ {
+ 	int ret = 0;
+@@ -2154,15 +2278,9 @@ int power_disable (enum SubSystem SubSystemType)
+ 			if(get_sub_state() == SSR_ON_BT) {
+ 				send_signal_to_subsystem(UWB, BT_SSR_COMPLETED);
+ 			}
+-			if (grant_state == BT_HAS_GRANT) {
+-				if (grant_pending == UWB_WAITING_FOR_GRANT) {
+-					send_signal_to_subsystem(UWB, SIGIO_SOC_ACCESS_SIGNAL|(ACCESS_GRANTED + 1));
+-					btpower_set_grant_state(UWB_HAS_GRANT);
+-				} else {
+-					btpower_set_grant_state(NO_GRANT_FOR_ANY_SS);
+-				}
+-			}
+-			if (grant_pending == BT_WAITING_FOR_GRANT)
++			if (grant_state == BT_HAS_GRANT)
++				btpower_handoff_grant(grant_pending);
++			else if (grant_pending == BT_WAITING_FOR_GRANT)
+ 				btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
+ 		} else {
+ 			ret  = power_regulators(UWB_CORE, POWER_DISABLE);
+@@ -2175,15 +2293,9 @@ int power_disable (enum SubSystem SubSystemType)
+ 				send_signal_to_subsystem(BLUETOOTH,
+ 					(SIGIO_NOTIFICATION_SIGNAL|SIGIO_UWB_SSR_COMPLETED));
+ 			}
+-			if (grant_state == UWB_HAS_GRANT) {
+-				if (grant_pending == BT_WAITING_FOR_GRANT) {
+-					send_signal_to_subsystem(BLUETOOTH, SIGIO_SOC_ACCESS_SIGNAL|(ACCESS_GRANTED + 1));
+-					btpower_set_grant_state(BT_HAS_GRANT);
+-				} else {
+-					btpower_set_grant_state(NO_GRANT_FOR_ANY_SS);
+-				}
+-			}
+-			if (grant_pending == UWB_WAITING_FOR_GRANT)
++			if (grant_state == UWB_HAS_GRANT)
++				btpower_handoff_grant(grant_pending);
++			else if (grant_pending == UWB_WAITING_FOR_GRANT)
+ 				btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
+ 		}
+ 		break;
+@@ -2237,17 +2349,41 @@ static int client_state_notified(int SubSystemType)
  	return 0;
  }
  
@@ -1013,7 +1083,45 @@ index c621f8d..e0f0858 100644
  		return;
  	}
  
-@@ -2470,7 +2597,7 @@ static void bt_power_vote(struct work_struct *work)
+@@ -2395,34 +2531,9 @@ int btpower_access_ctrl(enum plt_pwr_state request)
+ 	} else if (request == UWB_ACCESS_REQ && grant_state == BT_HAS_GRANT) {
+ 		btpower_set_grant_pending_state(UWB_WAITING_FOR_GRANT);
+ 		return ACCESS_DENIED;
+-	} else if (request == BT_RELEASE_ACCESS && grant_state == BT_HAS_GRANT) {
+-		if (grant_pending == UWB_WAITING_FOR_GRANT) {
+-			if (!pwr_data->reftask_uwb) {
+-				pr_err("%s: UWB service got killed\n", 	__func__);
+-			} else {
+-				send_signal_to_subsystem(UWB, SIGIO_SOC_ACCESS_SIGNAL|(ACCESS_GRANTED + 1));
+-				btpower_set_grant_state(UWB_HAS_GRANT);
+-			}
+-			btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
+-			return ACCESS_RELEASED;
+-			
+-		} else {
+-			btpower_set_grant_state(NO_GRANT_FOR_ANY_SS);
+-			btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
+-			return ACCESS_RELEASED; 
+-		}
+-	} else if (request == UWB_RELEASE_ACCESS && grant_state == UWB_HAS_GRANT) {
+-		if (grant_pending == BT_WAITING_FOR_GRANT) {
+-			if (!pwr_data->reftask_uwb) {
+-				pr_err("%s: BT service got killed\n", 	__func__);
+-			} else {
+-				send_signal_to_subsystem(BLUETOOTH, SIGIO_SOC_ACCESS_SIGNAL|(ACCESS_GRANTED+1));
+-				btpower_set_grant_state(BT_HAS_GRANT);
+-			}
+-		} else {
+-			btpower_set_grant_state(NO_GRANT_FOR_ANY_SS);
+-		}
+-		btpower_set_grant_pending_state(NO_OTHER_CLIENT_WAITING_FOR_GRANT);
++	} else if ((request == BT_RELEASE_ACCESS && grant_state == BT_HAS_GRANT) ||
++		   (request == UWB_RELEASE_ACCESS && grant_state == UWB_HAS_GRANT)) {
++		btpower_handoff_grant(grant_pending);
+ 		return ACCESS_RELEASED;
+ 	} else {
+ 		pr_err("%s: unhandled event", __func__);
+@@ -2470,7 +2581,7 @@ static void bt_power_vote(struct work_struct *work)
  			ConvertGrantToString(btpower_get_grant_state()),
  			ConvertGrantToString(btpower_get_grant_pending_state()));
  
@@ -1022,7 +1130,7 @@ index c621f8d..e0f0858 100644
  		kfree_skb(skb);
  		wake_up_interruptible(&pwr_data->rsp_wait_q[request]);
  	}
-@@ -2482,6 +2609,7 @@ int schedule_client_voting(enum plt_pwr_state request)
+@@ -2482,6 +2593,7 @@ int schedule_client_voting(enum plt_pwr_state request)
  	wait_queue_head_t *rsp_wait_q;
  	int *status;
  	int ret = 0;
@@ -1030,7 +1138,7 @@ index c621f8d..e0f0858 100644
  	uint32_t req = (uint32_t)request;
  
  	mutex_lock(&pwr_data->pwr_mtx);
-@@ -2495,19 +2623,23 @@ int schedule_client_voting(enum plt_pwr_state request)
+@@ -2495,19 +2607,23 @@ int schedule_client_voting(enum plt_pwr_state request)
  
  	rsp_wait_q = &pwr_data->rsp_wait_q[(u8)request];
  	status = &pwr_data->wait_status[(u8)request];
@@ -1058,7 +1166,7 @@ index c621f8d..e0f0858 100644
  	}
  
  	return ret;
-@@ -2917,10 +3049,10 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -2917,10 +3033,10 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  		break;
  	}
  	case BT_CMD_REGISTRATION:
@@ -1071,7 +1179,7 @@ index c621f8d..e0f0858 100644
  		break;
  	case BT_CMD_ACCESS_CTRL:
  	case UWB_CMD_ACCESS_CTRL: {
-@@ -3032,7 +3164,60 @@ static struct platform_driver bt_power_driver = {
+@@ -3032,7 +3148,60 @@ static struct platform_driver bt_power_driver = {
  	},
  };
  
@@ -1569,6 +1677,64 @@ index 6071117..48d1a7f 100644
  						soc->reo_status_ring.hal_srng);
  	} /* while */
  
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/scheduler/src/scheduler_core.c b/qcom/opensource/wlan/qca-wifi-host-cmn/scheduler/src/scheduler_core.c
+index cb8a19c..d414b53 100644
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/scheduler/src/scheduler_core.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/scheduler/src/scheduler_core.c
+@@ -368,15 +368,6 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
+ 					&sch_ctx->sch_event_flag)) {
+ 			sched_debug("scheduler thread signaled to shutdown");
+ 			*shutdown = true;
+-
+-			/* Check for any Suspend Indication */
+-			if (qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
+-						&sch_ctx->sch_event_flag)) {
+-				/* Unblock anyone waiting on suspend */
+-				if (gp_sched_ctx->hdd_callback)
+-					gp_sched_ctx->hdd_callback();
+-			}
+-
+ 			break;
+ 		}
+ 
+@@ -410,20 +401,26 @@ static void scheduler_thread_process_queues(struct scheduler_ctx *sch_ctx,
+ 		i = 0;
+ 	}
+ 
+-	/* Check for any Suspend Indication */
+-	if (qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
+-			&sch_ctx->sch_event_flag)) {
+-		qdf_spin_lock(&sch_ctx->sch_thread_lock);
+-		qdf_event_reset(&sch_ctx->resume_sch_event);
+-		/* controller thread suspend completion callback */
+-		if (gp_sched_ctx->hdd_callback)
+-			gp_sched_ctx->hdd_callback();
++	if (!qdf_atomic_test_bit(MC_SUSPEND_EVENT_MASK, &sch_ctx->sch_event_flag))
++		return;
++
++	/* Claim and reset atomically with respect to HDD timeout cancellation.
++	 * A timeout that observes a claimed request can now safely post resume.
++	 */
++	qdf_spin_lock(&sch_ctx->sch_thread_lock);
++	if (!qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
++					   &sch_ctx->sch_event_flag)) {
+ 		qdf_spin_unlock(&sch_ctx->sch_thread_lock);
+-		/* Wait for resume indication */
+-		qdf_wait_single_event(&sch_ctx->resume_sch_event, 0);
++		return;
+ 	}
++	if (!*shutdown)
++		qdf_event_reset(&sch_ctx->resume_sch_event);
++	if (sch_ctx->hdd_callback)
++		sch_ctx->hdd_callback();
++	qdf_spin_unlock(&sch_ctx->sch_thread_lock);
+ 
+-	return;  /* Nothing to process wait on wait queue */
++	if (!*shutdown)
++		qdf_wait_single_event(&sch_ctx->resume_sch_event, 0);
+ }
+ 
+ int scheduler_thread(void *arg)
 diff --git a/qcom/opensource/wlan/qcacld-3.0/components/umac/mlme/connection_mgr/core/src/wlan_cm_roam_offload_event.c b/qcom/opensource/wlan/qcacld-3.0/components/umac/mlme/connection_mgr/core/src/wlan_cm_roam_offload_event.c
 index fa6d39c..c13fb54 100644
 --- a/qcom/opensource/wlan/qcacld-3.0/components/umac/mlme/connection_mgr/core/src/wlan_cm_roam_offload_event.c
@@ -1637,7 +1803,7 @@ index acd5461..7031170 100644
  		}
  		if (adapter->session.ap.beacon) {
 diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
-index 62184a0..c82f997 100644
+index 62184a0..0bd1d66 100644
 --- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
 +++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
 @@ -73,6 +73,7 @@
@@ -1664,29 +1830,22 @@ index 62184a0..c82f997 100644
  	scheduler_register_hdd_suspend_callback(hdd_suspend_cb);
  	scheduler_set_event_mask(MC_SUSPEND_EVENT);
  	scheduler_wake_up_controller_thread();
-@@ -2665,15 +2668,33 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
+@@ -2665,15 +2668,26 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
  	rc = wait_for_completion_timeout(&hdd_ctx->mc_sus_event_var,
  		msecs_to_jiffies(WLAN_WAIT_TIME_MCTHREAD_SUSPEND));
  	if (!rc) {
 -		scheduler_clear_event_mask(MC_SUSPEND_EVENT);
 +		struct scheduler_ctx *sched_ctx = scheduler_get_context();
 +
-+		if (sched_ctx &&
-+		    !qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
-+						   &sched_ctx->sch_event_flag)) {
-+			/*
-+			 * MC thread already consumed MC_SUSPEND_EVENT_MASK and
-+			 * will reset resume_sch_event, invoke hdd_suspend_cb(),
-+			 * and block on resume_sch_event. Wait for its callback
-+			 * before calling scheduler_resume() to avoid a lost
-+			 * resume and permanent MC scheduler deadlock.
++		if (sched_ctx) {
++			/* Either cancel before MC claims the request, or wake it
++			 * after its reset. Never wait for a second timeout.
 +			 */
-+			wait_for_completion_timeout(
-+				&hdd_ctx->mc_sus_event_var,
-+				msecs_to_jiffies(WLAN_WAIT_TIME_MCTHREAD_SUSPEND));
-+			scheduler_resume();
-+		} else if (!sched_ctx) {
-+			scheduler_clear_event_mask(MC_SUSPEND_EVENT);
++			qdf_spin_lock(&sched_ctx->sch_thread_lock);
++			if (!qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
++							   &sched_ctx->sch_event_flag))
++				qdf_event_set(&sched_ctx->resume_sch_event);
++			qdf_spin_unlock(&sched_ctx->sch_thread_lock);
 +		}
  		hdd_err("Failed to stop mc thread");
 -		goto resume_tx;
@@ -1701,7 +1860,7 @@ index 62184a0..c82f997 100644
  	}
  
  	if (hdd_ctx->enable_dp_rx_threads) {
-@@ -2704,6 +2725,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
+@@ -2704,6 +2718,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
  		   TRACE_CODE_HDD_CFG80211_SUSPEND_WLAN,
  		   NO_SESSION, hdd_ctx->is_wiphy_suspended);
  
@@ -1709,7 +1868,7 @@ index 62184a0..c82f997 100644
  	if (hdd_suspend_wlan() < 0) {
  		hdd_err("Failed to suspend WLAN");
  		goto resume_dp_thread;
-@@ -2737,11 +2759,16 @@ resume_dp_thread:
+@@ -2737,11 +2752,16 @@ resume_dp_thread:
  
  resume_ol_rx:
  	/* Resume tlshim Rx thread */
