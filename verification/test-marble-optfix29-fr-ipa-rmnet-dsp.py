@@ -267,6 +267,14 @@ def apply_and_verify_static(optfix28_mod: Path) -> None:
             "complete_all(&client->complete);",
             label="ipa_pm_activate_helper",
         )
+        cancel = fn_act[fn_act.index("if (client->state == IPA_PM_DEACTIVATE_IN_PROGRESS)"):
+                        fn_act.index("/* we got the clocks */")]
+        assert "return 0;" not in cancel
+        assert cancel.index("IPA_ACTIVE_CLIENTS_DEC_SPECIAL") < cancel.index("queue_work(") < cancel.index("return -EAGAIN;")
+        assert cancel.index("complete_all(") < cancel.rindex("spin_unlock_irqrestore(")
+        worker = extract_function(ipa_pm, "static void activate_work_func(")
+        assert worker.index("IPA_ACTIVE_CLIENTS_DEC_SPECIAL") < worker.index("complete_all(")
+        assert worker.index("activate_client(client->hdl)") < worker.rindex("complete_all(")
         fn_deact_sync = extract_function(ipa_pm, "int ipa_pm_deactivate_sync(")
         idx_prog = fn_deact_sync.index("client->state = IPA_PM_DEACTIVATE_IN_PROGRESS;")
         idx_reinit = fn_deact_sync.index("reinit_completion(&client->complete);")
@@ -660,23 +668,22 @@ def model_ipa_pm_state_machine() -> None:
     TIMER_SET = "TIMER_SET"
     PEND_RESCHED = "PENDING_RESCHEDULE"
 
-    # Scenario 1: sync activate raced by deferred deactivate
-    state = DEACT
-    clk = 0
-    completed = False
-    # sync activate enters ACT_PROG, reinit_completion, INC clk
-    state = ACT_PROG
-    completed = False
-    clk += 1
-    # concurrent deferred deactivate during INC
-    assert state == ACT_PROG
-    state = DEACT_PROG
-    # sync activate resumes under state_lock, sees DEACT_PROG -> DEC clk -> DEACT + complete_all
-    assert state == DEACT_PROG
-    clk -= 1
-    state = DEACT
-    completed = True
-    assert clk == 0 and state == DEACT and completed
+    # A canceled synchronous vote must never authorize an immediate TX.
+    for async_race in (False, True):
+        state = ACT_PROG
+        completed = False
+        clk = 1
+        state = DEACT_PROG  # deferred deactivate during INC
+        clk -= 1
+        if async_race:  # another async activation during DEC
+            state = ACT_PROG
+        if state == ACT_PROG:
+            activate_work_queued = True
+        else:
+            state, completed, activate_work_queued = DEACT, True, False
+        sync_ret = -11  # -EAGAIN; a queued vote isn't a held vote
+        assert sync_ret != 0 and clk == 0
+        assert completed != activate_work_queued and activate_work_queued == async_race
 
     # Scenario 2: sync activate raced by async activate -> callback delivered + complete_all
     state = ACT_PROG
