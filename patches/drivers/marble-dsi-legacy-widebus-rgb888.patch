@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: shuoYun114 <syhx_ikun@outlook.com>
+Date: Sat, 26 Dec 2026 19:10:00 +0800
+Subject: [PATCH] msm: dsi: downgrade RGB101010 to RGB888 for legacy widebus pclk
+
+On Marble 6.6 (CSOT 36_0d_0b / Tianma 36_02_0a, Novatek NT37801 video-mode
+DSC panels), the panel DT enables `mi,dsc-legacy-widebus-pclk` so
+sde_dsc_helper.c computes pclk_per_line using the legacy 5.10 24-bit width
+(360 instead of 288). However, dsi_display_get_modes_helper() skips the
+RGB101010 -> RGB888 dst_format downgrade when widebus_support is true.
+
+Leaving host->dst_format as DSI_PIXEL_FORMAT_RGB101010 (30 bpp) on cold
+init after the first BLANK(1) -> UNBLANK causes three hardware mismatches
+compared to UEFI cont_splash and stock 5.10:
+
+1. DSI link bit/byte clock is 25% too high:
+   - UEFI cont_splash (working): byte_clk = 103.875 MHz (~831 Mbps/lane)
+   - 6.6 cold-init (broken):     byte_clk = 129.377..130.234 MHz (~1035..1042 Mbps/lane)
+   - 6.6 with 24 bpp (working):  byte_clk = 104.187 MHz (~833.5 Mbps/lane)
+2. DSI_VIDEO_MODE_CTRL (0x0010) programs DST_FORMAT=4 (RGB101010) instead
+   of DST_FORMAT=3 (RGB888).
+3. dsi_pll_calc_dphy_pclk_div() in dsi_pll_4nm.c integer-truncates
+   30 * 2 / 3 / 2 / 4 = 2 instead of 24 / 2 / 4 = 3
+   (DSIPHY_CMN_CLK_CFG0 = 0x31 under UEFI and working 24 bpp).
+
+Align dsi_display_get_modes_helper() with sde_dsc_helper.c by also
+downgrading DSI_PIXEL_FORMAT_RGB101010 to DSI_PIXEL_FORMAT_RGB888 when
+MSM_DSC_LEGACY_WIDEBUS_PCLK is set in display_mode.priv_info->dsc.rc_profile.
+
+Note: 10-bit DSC color depth is controlled independently by
+qcom,mdss-dsc-bit-per-component = <10>; only the DSI packet dst_format and
+link clock calculation are affected.
+
+Verified on Marble CSOT 36_0d_0b (A8.2 g97fe91a94e47) via equivalent DTBO
+change (qcom,mdss-dsi-bpp: 0x1e -> 0x18): 3 consecutive full BLANK(1) ->
+UNBLANK cycles succeeded with esd_err_irq = 0, byte_clk = 104.187 MHz,
+DSIPHY_CMN_CLK_CFG0 = 0x31, and DST_FORMAT = 3 (RGB888).
+
+Signed-off-by: shuoYun114 <syhx_ikun@outlook.com>
+---
+ qcom/opensource/display-drivers/msm/dsi/dsi_display.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+@@ -7208,11 +7208,14 @@
+ 
+ 		/*
+ 		 * Update the host_config.dst_format for compressed RGB101010 pixel format
+-		 * when there is no widebus support.
++		 * when there is no widebus support or when legacy 24-bit widebus pclk
++		 * timing is requested (matching 5.10 video-mode DSC behavior).
+ 		 */
+ 		if (host->dst_format == DSI_PIXEL_FORMAT_RGB101010 &&
+ 				display_mode.timing.dsc_enabled &&
+-				!display_mode.priv_info->widebus_support) {
++				(!display_mode.priv_info->widebus_support ||
++				 (display_mode.priv_info->dsc.rc_profile &
++				  MSM_DSC_LEGACY_WIDEBUS_PCLK))) {
+ 			host->dst_format = DSI_PIXEL_FORMAT_RGB888;
+ 			DSI_DEBUG("updated dst_format from %d to %d\n",
+ 					DSI_PIXEL_FORMAT_RGB101010, host->dst_format);
