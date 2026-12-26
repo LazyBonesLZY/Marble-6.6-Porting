@@ -43,6 +43,7 @@ PATCHED_FILES = (
     "qcom/opensource/audio-kernel/dsp/audio_prm.c",
     "qcom/opensource/audio-kernel/ipc/audio-pkt.c",
     "qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c",
+    "qcom/opensource/audio-kernel/asoc/codecs/swr-haptics.c",
     "qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c",
     "qcom/opensource/bt-kernel/slimbus/btfm_slim.h",
     "qcom/opensource/bt-kernel/slimbus/btfm_slim.c",
@@ -174,16 +175,25 @@ def verify_applied_modules(modules_root: Path) -> None:
         "usleep_range("
     ), "audio_pkt_write must unlock audpkt_dev->lock before sleeping"
 
-    # 3. Rank #1c & #7: swr-mstr-ctrl.c
+    # 3. Rank #1c & #7: swr-mstr-ctrl.c & swr-haptics.c
     swrm = (modules_root / "qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c").read_text()
     swrm_get = extract_function(swrm, "static int swrm_pm_runtime_get_sync(")
     need(
         swrm_get,
         "ret = pm_runtime_get_sync(swrm->dev);",
+        "if (ret == -EACCES && !pm_runtime_enabled(swrm->dev) &&",
+        "swrm->state == SWR_MSTR_UP)",
         "pm_runtime_put_noidle(swrm->dev);",
         "pm_runtime_set_suspended(swrm->dev);",
         "if (swrm->state == SWR_MSTR_DOWN)",
         label="swrm_pm_runtime_get_sync",
+    )
+    swr_hap = (modules_root / "qcom/opensource/audio-kernel/asoc/codecs/swr-haptics.c").read_text()
+    swr_hap_probe = extract_function(swr_hap, "static int swr_haptics_probe(")
+    need(
+        swr_hap_probe,
+        "if (rc != -EPROBE_DEFER)\n\t\tswr_remove_device(sdev);",
+        label="swr_haptics_probe",
     )
     swrm_rres = extract_function(swrm, "static int swrm_runtime_resume(")
     need(
@@ -394,13 +404,14 @@ def model_swrm_pm() -> None:
     SWR_MSTR_UP, SWR_MSTR_DOWN = 2, 3
     PM_SLEEPABLE, PM_AWAKE, PM_ASLEEP = 0, 1, 2
     RPM_ACTIVE, RPM_SUSPENDED = 0, 1
-    EBUSY, EIO = -16, -5
+    EBUSY, EIO, EACCES = -16, -5, -13
 
     class SwrmDev:
         def __init__(self, is_always_on: bool):
             self.is_always_on = is_always_on
             self.state = SWR_MSTR_DOWN
             self.pm_state = PM_SLEEPABLE
+            self.rpm_enabled = True
             self.rpm_status = RPM_SUSPENDED
             self.usage_count = 0
             self.runtime_error = 0
@@ -465,6 +476,8 @@ def model_swrm_pm() -> None:
 
         def pm_runtime_get_sync(self) -> int:
             self.usage_count += 1
+            if not self.rpm_enabled:
+                return EACCES
             if self.runtime_error:
                 return -22
             if self.rpm_status == RPM_ACTIVE:
@@ -479,6 +492,8 @@ def model_swrm_pm() -> None:
 
         def swrm_pm_runtime_get_sync(self) -> int:
             ret = self.pm_runtime_get_sync()
+            if ret == EACCES and not self.rpm_enabled and self.state == SWR_MSTR_UP:
+                return 0
             if ret < 0:
                 self.usage_count -= 1
                 if self.runtime_error and self.state != SWR_MSTR_UP:
@@ -619,6 +634,25 @@ def model_swrm_pm() -> None:
         # 6. port_fail unwinds pm_got usage_count cleanly
         assert d.connect_port(fail_port_lookup=True) == -22
         assert d.usage_count == 0 and d.num_port == 0
+
+        # 7. Boot-probe sequence (swrm_probe calls of_register_swr_devices BEFORE
+        #    pm_runtime_enable while state == SWR_MSTR_UP): -EACCES must succeed
+        #    and keep usage_count balanced across get + put!
+        d_boot = SwrmDev(is_always_on=is_always_on)
+        d_boot.rpm_enabled = False
+        d_boot.state = SWR_MSTR_UP
+        assert d_boot.swrm_pm_runtime_get_sync() == 0
+        assert d_boot.usage_count == 1
+        d_boot.usage_count -= 1  # paired pm_runtime_put_autosuspend
+        assert d_boot.usage_count == 0
+
+        # 8. Runtime PM disabled while controller is DOWN (e.g. suspend race):
+        #    must reject with -EACCES and unwind usage_count cleanly!
+        d_down = SwrmDev(is_always_on=is_always_on)
+        d_down.rpm_enabled = False
+        d_down.state = SWR_MSTR_DOWN
+        assert d_down.swrm_pm_runtime_get_sync() == EACCES
+        assert d_down.usage_count == 0
 
 
 def model_aw882xx_interleavings() -> None:
