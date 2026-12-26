@@ -33,6 +33,15 @@ CC=clang-21 ./userspace/build.sh rpc-heap "$OUT" \
 
 这里记录显示库应达到的行为。厂商 `libsdmcore.so` 与修改后的二进制由使用者在许可范围内自行准备。此构建脚本仅生成三个自有兼容库。
 
+### ColorOS 17：长时间息屏后的自动亮度
+
+本次实机的 64 位 `citsensorservice@2.0-impl.so`（SHA-256 前缀 `0a80de01367f`，与历史 r31 载荷不同）通过 `/dev/mi_display/disp_feature` 订阅掩码 `0x83`：电源状态（0）、背光（1）、HBM（7）。只提供 `brightness_clone`（5）和 `51_brightness`（6）不足以更新这版屏下光感算法的背光记录。故障日志中，亮屏后 `AutomaticController` 收到连续的 `MAIN_LUX=0`，将目标从 3335 降到 5，约 2.5 秒后才恢复到 3101。
+
+[M16T 背光事件补丁](../patches/drivers/marble-als-wake-backlight.patch)在完全 OFF 时报告背光归零，下一次点亮时报告面板成功写入的亮度，供算法重置滤波记录。AOD 退出时，如果背光写入先于 ON 通知，则等到 ON 再交付。没有改动亮度曲线、最低值、温控或传感器读数。补丁在 `msm_drm.ko` 中，不能只更新 `Image`。
+
+- 离线：对应用完补丁的模块树执行 `python3 verification/test-disp-feature-als-events.py <模块树>`。
+- 真机复验：固定环境光，开启自动亮度，分别关闭和开启全景 AOD，等待 `power_status` 进入完全 OFF 后再等数分钟亮屏。对照 `dumpsys display` 的 `BrightnessEvent` 和 `logcat` 里的 `MAIN_LUX`、`AutomaticController`、`Animating brightness`，检查 `policy=BRIGHT` 时是否仍从正常值跌到最低再回升。不要将超时前的 `policy=DIM` 当作故障。另测暗室、手动最低亮度及 AOD 直接唤醒。
+
 ## 构建复验
 
 三份源码均用 Clang 21、LLD 与本地配套 ROM 输入重编为 AArch64 Android 共享库。产物 SHA‑256 全部与历史 r31 的对应项一致。[历史校验值](../config/vendor-binary-inputs.json)
