@@ -681,15 +681,15 @@ def model_ipa_pm_state_machine() -> None:
             activate_work_queued = True
         else:
             state, completed, activate_work_queued = DEACT, True, False
-        sync_ret = -11  # -EAGAIN; a queued vote isn't a held vote
-        assert sync_ret != 0 and clk == 0
+        # The C harness checks -EAGAIN for both outcomes.
+        assert clk == 0 and state != ACT
         assert completed != activate_work_queued and activate_work_queued == async_race
 
     # Scenario 2: sync activate raced by async activate -> callback delivered + complete_all
     state = ACT_PROG
     async_pending = False
     completed = False
-    clk += 1
+    clk = 1
     # concurrent async activate sees ACT_PROG -> sets async_pending, returns -EINPROGRESS
     async_pending = True
     # sync activate finishes

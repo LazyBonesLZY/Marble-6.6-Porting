@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run fault-injection tests against C from a prepared Marble src/ + modules/ tree.
+
+Hardware, work queues and locks are stubs. Races are injected at specific API
+boundaries; these tests do not replace suspend/resume or real-device testing.
+"""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+PREAMBLE = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+typedef unsigned int u32;
+#define atomic_read(x) (*(x))
+#define mutex_lock(x)
+#define mutex_unlock(x)
+#define pr_err(...)
+#define pr_info(...)
+#define dev_dbg(...)
+#define dev_err(...)
+#define unlikely(x) (x)
+"""
+
+
+def function(source, name):
+    match = re.search(r"^\w[\w *]*\b" + name + r"\([^;{}]*\)\n\{", source, re.M)
+    assert match, f"missing function definition: {name}"
+    return source[match.start():source.index("\n}", match.end()) + 2] + "\n"
+
+
+def check(folder, case, source, names, harness, extra=""):
+    functions = "\n".join(function(source, name) for name in names)
+    body = PREAMBLE + extra + harness.replace("@functions@", functions)
+    exe = folder / case
+    subprocess.run([os.getenv("HOSTCC", "cc"), "-std=gnu11", "-O2", "-Werror",
+                    "-x", "c", "-", "-o", exe], input=body, text=True, check=True,
+                   env={**os.environ, "TMPDIR": str(folder)})
+    subprocess.run([exe], cwd=folder, check=True)
+    print(f"PASS: {case} ({', '.join(names)})")
+
+
+BINDER = r"""
+#include <stdlib.h>
+typedef uint64_t u64;
+struct mutex { int unused; } procs_lock, *obs_binder_procs_lock;
+struct list_head { int count; };
+struct binder_proc { u64 android_oem_data1; struct list_head todo; } proc;
+struct hlist_head { struct binder_proc *first; } procs, *obs_binder_procs;
+struct obs_binder_proc {
+    struct list_head fg_todo;
+    struct binder_proc *proc;
+    int fg_count, continuous_fg, fg_inited;
+};
+static int locked, obs_obp_count, wakes, drains, fail;
+#define GFP_NOWAIT 1
+#define kzalloc(n,flags) (fail ? NULL : calloc(1, n))
+#define kfree(p) free(p)
+#define spin_lock(x) assert(!locked++)
+#define spin_unlock(x) assert(locked-- == 1)
+#define spin_lock_irqsave(...)
+#define spin_unlock_irqrestore(...)
+#define smp_load_acquire(x) (*(x))
+#define smp_store_release(x,v) (*(x) = (v))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x) = (v))
+#define atomic_inc(x) (++*(x))
+#define atomic_dec_and_test(x) (--*(x) == 0)
+#define INIT_LIST_HEAD(l) ((l)->count = 0)
+#define list_empty(l) (!(l)->count)
+#define WARN_ON_ONCE(x) assert(!(x))
+#define hash_add(...)
+#define hash_del(...)
+#define hlist_for_each_entry(p,h,n) for (p = (h)->first; p; p = NULL)
+#define obs_lookup_obp_tracked(p) ((struct obs_binder_proc *)(uintptr_t)(p)->android_oem_data1)
+#define obs_wakeup_proc_ilocked(p) (++wakes)
+#define wake_up_all(x) (++drains)
+static void list_splice_tail_init(struct list_head *src, struct list_head *dst)
+{
+    assert(locked);
+    dst->count += src->count;
+    src->count = 0;
+}
+@functions@
+int main(void)
+{
+    struct list_head *special = NULL;
+    fail = 1;
+    obs_vh_binder_preset(NULL, &procs, &procs_lock, &proc);
+    assert(!proc.android_oem_data1 && !obs_obp_count);
+    fail = 0;
+    for (int unlinked = 0; unlinked < 2; unlinked++) {
+        wakes = drains = proc.todo.count = 0;
+        procs.first = &proc;
+        obs_vh_binder_preset(NULL, &procs, &procs_lock, &proc);
+        assert(obs_obp_count == 1);
+        obs_lookup_obp_tracked(&proc)->fg_todo.count = 3;
+        if (unlinked) procs.first = NULL;
+        obs_fg_splice_live_procs(true);
+        assert(obs_obp_count == unlinked && wakes == !unlinked);
+        obs_vh_binder_release_special_work(NULL, &proc, &special);
+        assert(special == (unlinked ? &proc.todo : NULL));
+        obs_vh_binder_free_proc(NULL, &proc);
+        assert(proc.todo.count == 3 && !proc.android_oem_data1);
+        assert(!locked && !obs_obp_count && drains == 1);
+    }
+}
+"""
+
+MHI = r"""
+enum mhi_pm_state { MHI_PM_DISABLE, MHI_PM_M0, MHI_PM_M3_ENTER, MHI_PM_M3,
+                    MHI_PM_SYS_ERR_DETECT, MHI_PM_SHUTDOWN_PROCESS };
+struct device { int unused; };
+struct mhi_device { struct device dev; } device;
+struct mhi_chan { int mhi_dev; } channel = {1};
+struct mhi_controller {
+    struct mhi_device *mhi_dev;
+    enum mhi_pm_state pm_state;
+    int dev_wake, pending_pkts;
+    void (*wake_get)(struct mhi_controller *, bool);
+    void (*wake_put)(struct mhi_controller *, bool);
+};
+static void noop(struct mhi_controller *ctrl, bool force) {}
+static int locked, recoveries, notifications;
+static enum mhi_pm_state at_timeout;
+#define MHI_PM_IN_ERROR_STATE(s) ((s) >= MHI_PM_SYS_ERR_DETECT)
+#define MHI_ERR(...)
+#define MHI_VERB(...)
+#define read_lock_bh(x)
+#define read_unlock_bh(x)
+#define write_lock_irq(x) assert(!locked++)
+#define write_unlock_irq(x) assert(locked-- == 1)
+#define mhi_set_mhi_state(...)
+#define mhi_debug_reg_dump(x)
+#define mhi_flush_events(x)
+#define mhi_force_reg_write(x)
+#define list_for_each_entry_safe(it, ...) for (it = &channel; it; it = NULL)
+#define mhi_notify(...) notifications++
+#define wait_event_timeout(...) (mhi_cntrl->pm_state == MHI_PM_M0 ? 1 : \
+                                  (mhi_cntrl->pm_state = at_timeout, 0))
+static enum mhi_pm_state mhi_tryset_pm_state(struct mhi_controller *c, enum mhi_pm_state next)
+{
+    assert(locked);
+    assert((c->pm_state == MHI_PM_M0 && next == MHI_PM_M3_ENTER) ||
+           (c->pm_state == MHI_PM_M3_ENTER && next == MHI_PM_SYS_ERR_DETECT));
+    return c->pm_state = next;
+}
+static void mhi_pm_sys_err_handler(struct mhi_controller *c)
+{
+    assert(!locked && c->pm_state == MHI_PM_SYS_ERR_DETECT);
+    recoveries++;
+}
+@functions@
+int main(void)
+{
+    for (at_timeout = MHI_PM_M3_ENTER; at_timeout <= MHI_PM_SHUTDOWN_PROCESS; at_timeout++) {
+        struct mhi_controller c = { &device, MHI_PM_M0, 0, 0, noop, noop };
+        recoveries = notifications = 0;
+        assert(mhi_pm_suspend(&c) == (at_timeout == MHI_PM_M3 ? 0 : -EIO));
+        assert(!locked && notifications == (at_timeout == MHI_PM_M3));
+        assert(recoveries == (at_timeout == MHI_PM_M3_ENTER));
+    }
+}
+"""
+
+SWR = r"""
+typedef int irqreturn_t;
+enum { IRQ_NONE, IRQ_HANDLED, SWR_MSTR_DOWN, SWR_MSTR_UP, SWR_MSTR_SSR };
+#define CONFIG_PM 1
+#define SWRM_VERSION_1_7 17
+#define LPASS_HW_CORE 0
+#define LPASS_AUDIO_CORE 1
+struct swr_master { int unused; };
+struct device { struct { int runtime_error; } power; int count, enabled; } dev;
+struct swr_mstr_ctrl {
+    struct device *dev;
+    struct swr_master master;
+    int req_clk_switch, state, dev_up, clk_stop_mode0_supp, wake_irq, ipc_wakeup;
+    int swrm_hctl_reg, version, ee_val, intr_mask, is_always_on;
+} ctrl;
+struct irq_data { int depth; } line;
+static int fail_hw, fail_clock, sleep_votes, ssr, missing_irq;
+#define platform_get_drvdata(x) (&ctrl)
+#define to_platform_device(x) NULL
+#define swrm_lock_sleep(x) (++sleep_votes)
+#define swrm_unlock_sleep(x) (--sleep_votes)
+#define pm_runtime_mark_last_busy(x)
+#define pm_runtime_put_noidle(x) (--(x)->count)
+#define pm_runtime_put_autosuspend(x) (--(x)->count)
+#define pm_runtime_enabled(x) ((x)->enabled)
+#define pm_runtime_set_suspended(x) ((x)->power.runtime_error = 0)
+#define pm_runtime_set_autosuspend_delay(...)
+#define list_for_each_entry(...) for (; 0;)
+#define swr_device_up(x) 0
+#define swr_master_write(...)
+#define swrm_master_init(x)
+#define usleep_range(...)
+#define swrm_check_link_status(...) 1
+#define swrm_cmd_fifo_wr_cmd(...)
+#define enable_bank_switch(...)
+#define ioread32(x) 0
+#define iowrite32(...)
+#define irq_get_irq_data(x) (missing_irq ? NULL : &line)
+#define irqd_irq_disabled(x) ((x)->depth > 0)
+#define disable_irq_nosync(x) (++line.depth)
+#define enable_irq(x) assert(line.depth-- == 1)
+#define swrm_request_hw_vote(x,core,on) (((core)==LPASS_HW_CORE && (on) && fail_hw) ? -EBUSY : 0)
+#define swrm_clk_request(x,on) (((on) && fail_clock) ? -EIO : 0)
+static int pm_runtime_get_sync(struct device *d);
+@functions@
+static int pm_runtime_get_sync(struct device *d)
+{
+    d->count++;
+    if (!d->enabled) return -EACCES;
+    int rc = swrm_runtime_resume(d);
+    if (ssr) ctrl.dev_up = false;
+    return d->power.runtime_error = rc;
+}
+int main(void)
+{
+    ctrl.dev = &dev;
+    ctrl.dev_up = ctrl.clk_stop_mode0_supp = 1;
+    ctrl.wake_irq = 8;
+    ctrl.state = SWR_MSTR_UP;
+    assert(!swrm_pm_runtime_get_sync(&ctrl) && dev.count == 1);
+    pm_runtime_put_autosuspend(&dev);
+    ctrl.state = SWR_MSTR_DOWN;
+    assert(swrm_pm_runtime_get_sync(&ctrl) == -EACCES && !dev.count);
+    dev.enabled = 1;
+    missing_irq = 1;
+    assert(swrm_wakeup_interrupt(8, &ctrl) == IRQ_NONE && !sleep_votes);
+    missing_irq = 0;
+    for (int i = 0; i < 8; i++) {
+        fail_clock = i & 1;
+        fail_hw = !fail_clock;
+        line.depth = !!(i & 2);
+        ssr = !!(i & 4);
+        ctrl.dev_up = true;
+        assert(swrm_wakeup_interrupt(8, &ctrl) == IRQ_HANDLED);
+        assert(!sleep_votes && !dev.count && !dev.power.runtime_error);
+        assert(ctrl.state == SWR_MSTR_DOWN && line.depth == !!(i & 6));
+    }
+    line.depth = ssr = fail_clock = fail_hw = 0;
+    ctrl.dev_up = true;
+    assert(swrm_wakeup_interrupt(8, &ctrl) == IRQ_HANDLED);
+    assert(ctrl.state == SWR_MSTR_UP && line.depth == 1 && !dev.count && !sleep_votes);
+}
+"""
+
+IPA = r"""
+#define IPA_PM_MAX_CLIENTS 4
+#define IPA_PM_GROUP_APPS 1
+#define IPA_PM_CLIENT_ACTIVATED 0
+#define IPA_PM_DEFERRED_TIMEOUT 10
+#define IPA_HW_MODE_VIRTUAL 1
+#define IPA_HW_MODE_EMULATION 2
+#define IPA_PM_ERR(...)
+#define IPA_PM_DBG_STATE(...)
+#define spin_lock_irqsave(...) assert(!locked++)
+#define spin_unlock_irqrestore(...) assert(locked-- == 1)
+#define fallthrough __attribute__((fallthrough))
+#define __pm_stay_awake(...) (++wake)
+#define __pm_relax(...) (--wake)
+#define reinit_completion(x) (*(x) = 0)
+#define complete_all(x) do { assert(locked); *(x) = 1; } while (0)
+#define wait_for_completion(x) assert(0)
+#define queue_delayed_work(...) assert(0)
+#define queue_work(...) queued++
+#define ipa3_inc_client_enable_clks_no_block(x) 0
+#define activate_client(x) (active = 1)
+#define do_clk_scaling()
+#define IPA_ACTIVE_CLIENTS_PREP_SPECIAL(...)
+struct work_struct { int unused; };
+struct ipa_active_client_logging_info { int unused; };
+struct ipa_pm_client {
+    int state, complete, skip_clk_vote, group, async_pending;
+    void (*callback)(int, int);
+    int callback_params;
+} cl;
+struct pm_ctx { struct ipa_pm_client *clients[4]; int ipa3_hw_mode; } pm, *ipa_pm_ctx = &pm, *ipa3_ctx = &pm;
+static int votes, active, queued, race, locked, wake;
+#define container_of(...) (&cl)
+#define WARN_ON(x) assert(!(x))
+int ipa_pm_deferred_deactivate(u32 hdl);
+int ipa_pm_activate(u32 hdl);
+#define IPA_ACTIVE_CLIENTS_INC_SPECIAL(...) do { ++votes; if (race) assert(!ipa_pm_deferred_deactivate(1)); } while (0)
+#define IPA_ACTIVE_CLIENTS_DEC_SPECIAL(...) do { --votes; if (race == 2) assert(ipa_pm_activate(1) == -EINPROGRESS); } while (0)
+@functions@
+int main(void)
+{
+    pm.clients[1] = &cl;
+    for (int i = 0; i < 3; i++) {
+        race = i;
+        cl = (struct ipa_pm_client){ .state = IPA_PM_DEACTIVATED, .group = IPA_PM_GROUP_APPS };
+        votes = active = queued = wake = 0;
+        assert(ipa_pm_activate_sync(1) == (i ? -EAGAIN : 0));
+        assert(!locked && votes == !i && active == !i && wake == !i);
+        assert(queued == (i == 2) && cl.complete == (i != 2));
+        if (queued) {
+            race = 0;
+            activate_work_func(NULL);
+            assert(!locked && active && votes == 1 && wake == 1 && cl.complete);
+        }
+    }
+}
+"""
+
+CAM = r"""
+#define CAM_SYNC_MAX_OBJS 4
+enum { CAM_SYNC_STATE_INVALID, CAM_SYNC_STATE_ACTIVE, CAM_SYNC_STATE_SIGNALED_SUCCESS,
+       CAM_SYNC_STATE_SIGNALED_ERROR, CAM_SYNC_STATE_SIGNALED_CANCEL };
+#define CAM_SYNC_TYPE_GROUP 2
+#define spin_lock_bh(x) assert(!locked++)
+#define spin_unlock_bh(x) assert(locked-- == 1)
+#define atomic_inc(x) (++*(x))
+#define atomic_dec_and_test(x) (--*(x) == 0)
+#define INIT_LIST_HEAD(x)
+#define list_splice_init(...)
+#define CAM_ERR(...)
+#define CAM_DBG(...)
+struct list_head { int unused; };
+struct sync_table_row { int state, ref_cnt, type; };
+struct device { struct sync_table_row sync_table[4]; } dev, *sync_dev = &dev;
+static uint32_t row_pending_status[4], row_pending_cause[4];
+static int locked, dispatched, parent, expected;
+static void cam_sync_util_dispatch_signaled_cb(int id, int status, int cause)
+{
+    assert(locked && !dispatched++ && status == expected && cause == 41);
+}
+static void cam_sync_signal_parents(struct list_head *list, int status, int cause)
+{
+    assert(!locked && !parent++ && status == expected && cause == 41);
+}
+@functions@
+int main(void)
+{
+    for (int i = 0; i < 4; i++) {
+        dispatched = parent = 0;
+        expected = (i & 1) ? CAM_SYNC_STATE_SIGNALED_ERROR : CAM_SYNC_STATE_SIGNALED_CANCEL;
+        dev.sync_table[1].state = CAM_SYNC_STATE_ACTIVE;
+        for (int j = 0; j < 3; j++) assert(!cam_sync_get_obj_ref(1));
+        assert(!cam_sync_signal(1, expected, 41));
+        if (i & 2) assert(!cam_sync_put_obj_ref(1));
+        assert(!cam_sync_signal(1, CAM_SYNC_STATE_SIGNALED_SUCCESS, 42));
+        if (!(i & 2)) assert(!cam_sync_put_obj_ref(1));
+        assert(!locked && dispatched == 1 && parent == 1);
+        assert(!dev.sync_table[1].ref_cnt && dev.sync_table[1].state == expected);
+        assert(!row_pending_status[1] && !row_pending_cause[1]);
+    }
+}
+"""
+
+DRM = r"""
+enum dma_resv_usage { DMA_RESV_USAGE_KERNEL, DMA_RESV_USAGE_WRITE };
+struct dma_fence { int refs, mask; struct dma_fence *left, *right; };
+struct dma_fence_chain { struct dma_fence base; } mock_chain;
+struct drm_gem_object { struct dma_fence *resv; } objects[2];
+struct format { int num_planes; } format = {2};
+struct fb { struct format *format; } fb = {&format};
+struct drm_plane_state { struct fb *fb; struct dma_fence *fence; };
+#define msm_framebuffer_bo(fb,i) (&objects[i])
+#define to_msm_bo(obj) (obj)
+#define IS_ERR_OR_NULL(obj) (!(obj))
+static int oom, lookup_error;
+static struct dma_fence *dma_fence_get(struct dma_fence *f)
+{
+    if (f) ++f->refs;
+    return f;
+}
+static void dma_fence_put(struct dma_fence *f)
+{
+    if (!f) return;
+    assert(f->refs > 0);
+    if (!--f->refs) { dma_fence_put(f->left); dma_fence_put(f->right); }
+}
+#define dma_fence_chain_alloc() (oom ? NULL : &mock_chain)
+static void dma_fence_chain_init(struct dma_fence_chain *c, struct dma_fence *a, struct dma_fence *b, int seq)
+{
+    c->base = (struct dma_fence){ 1, a->mask | b->mask, a, b };
+}
+static int dma_resv_get_singleton(struct dma_fence *f, enum dma_resv_usage u, struct dma_fence **out)
+{
+    if (lookup_error && f == objects[1].resv) return -ENOMEM;
+    *out = u == DMA_RESV_USAGE_WRITE ? dma_fence_get(f) : NULL;
+    return 0;
+}
+@functions@
+int main(void)
+{
+    struct dma_fence a = {1, 1}, b = {1, 2}, input = {1, 4};
+    objects[0].resv = &a;
+    objects[1].resv = &b;
+    for (int i = 0; i < 4; i++) {
+        struct drm_plane_state state = { &fb, i == 1 ? dma_fence_get(&input) : NULL };
+        oom = i == 2;
+        lookup_error = i == 3;
+        assert(msm_atomic_collect_fences(&state) == (i >= 2 ? -ENOMEM : 0));
+        if (i >= 2) assert(!state.fence);
+        else assert(state.fence->mask == (i == 1 ? 4 : 3));
+        dma_fence_put(state.fence);
+        assert(a.refs == 1 && b.refs == 1 && input.refs == 1 && !mock_chain.base.refs);
+    }
+}
+"""
+
+BT = r"""
+struct pid { int nr; } pid[2], *bt_client_pid, *uwb_client_pid;
+struct btpower_file_ctx { struct pid *bt_pid, *uwb_pid; };
+struct file { struct btpower_file_ctx *private_data; };
+struct kernel_siginfo { int si_signo, si_code, si_int; };
+enum grant_states { NO_GRANT_FOR_ANY_SS, BT_HAS_GRANT, UWB_HAS_GRANT,
+                    NO_OTHER_CLIENT_WAITING_FOR_GRANT, BT_WAITING_FOR_GRANT, UWB_WAITING_FOR_GRANT } grant, mock_pending;
+enum plt_pwr_state { BT_ACCESS_REQ, UWB_ACCESS_REQ, BT_RELEASE_ACCESS, UWB_RELEASE_ACCESS };
+enum { SUB_STATE_IDLE, BLUETOOTH, UWB, REG_BT_PID, REG_UWB_PID, SIGIO, SI_QUEUE };
+enum { ACCESS_GRANTED, ACCESS_DENIED, ACCESS_RELEASED, ACCESS_DISALLOWED = -1 };
+#define SIGIO_SOC_ACCESS_SIGNAL 0x10
+static int current, signals, fail;
+#define put_pid(p)
+#define get_pid(p) (p)
+#define spin_lock_irqsave(...)
+#define spin_unlock_irqrestore(...)
+#define get_task_pid(...) (&pid[current])
+#define client_state_notified(x)
+#define btpower_get_grant_state() grant
+#define btpower_get_grant_pending_state() mock_pending
+#define btpower_set_grant_pending_state(p) (mock_pending=(p))
+#define btpower_set_grant_state(s) (grant=(s))
+#define get_sub_state() SUB_STATE_IDLE
+static int btpower_send_sig_to_client(struct pid **slot, struct kernel_siginfo *info, const char *name)
+{
+    assert(info->si_int == (SIGIO_SOC_ACCESS_SIGNAL | 1));
+    assert(*slot == &pid[grant == BT_HAS_GRANT]);
+    ++signals;
+    return fail ? -ESRCH : 0;
+}
+@functions@
+int main(void)
+{
+    struct btpower_file_ctx a = {0}, b = {0};
+    struct file fa = {&a}, fb = {&b};
+    current = 0; btpower_register_client(&fa, BLUETOOTH, REG_BT_PID);
+    current = 1; btpower_register_client(&fb, UWB, REG_UWB_PID);
+    for (int i = 0; i < 4; i++) {
+        bool uwb_first = i & 1;
+        fail = i & 2;
+        grant = NO_GRANT_FOR_ANY_SS;
+        mock_pending = NO_OTHER_CLIENT_WAITING_FOR_GRANT;
+        signals = 0;
+        assert(btpower_access_ctrl(uwb_first ? UWB_ACCESS_REQ : BT_ACCESS_REQ) == ACCESS_GRANTED);
+        assert(btpower_access_ctrl(uwb_first ? BT_ACCESS_REQ : UWB_ACCESS_REQ) == ACCESS_DENIED);
+        assert(btpower_access_ctrl(uwb_first ? UWB_RELEASE_ACCESS : BT_RELEASE_ACCESS) == ACCESS_RELEASED);
+        assert(signals == 1 && mock_pending == NO_OTHER_CLIENT_WAITING_FOR_GRANT);
+        assert(grant == (fail ? NO_GRANT_FOR_ANY_SS : uwb_first ? BT_HAS_GRANT : UWB_HAS_GRANT));
+    }
+}
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path, help="prepared Marble root containing src/ and modules/")
+    args = parser.parse_args()
+    vendor = args.root / "modules/qcom/opensource"
+    scratch = Path(os.getenv("TMPDIR") or os.getenv("RUNNER_TEMP") or Path.home() / "work-tmp")
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="optfix29-host-") as work:
+        folder = Path(work).resolve()
+        binder = args.root / "src/kernel/sched/oplus_cpu_p5/ipc/binder_sched.c"
+        check(folder, "binder", binder.read_text(), ["obs_drop_obp", "obs_vh_binder_preset",
+              "obs_fg_splice_live_procs", "obs_vh_binder_release_special_work", "obs_vh_binder_free_proc"], BINDER)
+        check(folder, "mhi", (args.root / "src/drivers/bus/mhi/host/pm.c").read_text(),
+              ["mhi_pm_suspend"], MHI)
+        check(folder, "swr", (vendor / "audio-kernel/soc/swr-mstr-ctrl.c").read_text(),
+              ["swrm_rearm_wake_irq", "swrm_runtime_resume", "swrm_pm_runtime_get_sync", "swrm_wakeup_interrupt"], SWR)
+        ipa = (vendor / "dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c").read_text()
+        states = ipa[ipa.index("enum ipa_pm_state {"):ipa.index("/*\n * struct ipa_pm_client -")]
+        check(folder, "ipa", ipa, ["ipa_pm_activate_helper", "ipa_pm_activate", "ipa_pm_activate_sync",
+                                   "ipa_pm_deferred_deactivate", "activate_work_func"], IPA, states)
+        check(folder, "camera", (vendor / "camera-kernel/drivers/cam_sync/cam_sync.c").read_text(),
+              ["cam_sync_get_obj_ref", "cam_sync_signal", "cam_sync_put_obj_ref"], CAM)
+        check(folder, "drm", (vendor / "display-drivers/msm/msm_atomic.c").read_text(),
+              ["msm_atomic_collect_fences"], DRM)
+        check(folder, "bt", (vendor / "bt-kernel/pwr/btpower.c").read_text(),
+              ["btpower_register_client", "btpower_handoff_grant", "btpower_access_ctrl"], BT)
+
+
+if __name__ == "__main__":
+    main()

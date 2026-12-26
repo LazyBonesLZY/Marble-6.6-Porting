@@ -10,8 +10,8 @@ Validates:
      (--whitespace=error-all) stacked AFTER marble-optfix29-voice-audio-bt.patch.
 2. Static & lock-ordering invariants across all 13 patched driver files:
    - #4  wlan_hdd_hostapd.c: sap_lock unlocked on stop_ap error path.
-   - #5  wlan_hdd_power.c: reinit_completion(&mc_sus_event_var), atomic
-         locked MC_SUSPEND_EVENT_MASK cancellation and resume, and
+   - #5  wlan_hdd_power.c: reinit_completion(&mc_sus_event_var), locked
+         MC_SUSPEND_EVENT_MASK cancellation and resume, and
          gated hdd_resume_wlan() / ucfg_ipa_resume() unwind.
    - #6  dp_reo.c: pre-submit reo_cmd alloc, reo_cmd_lock across hal_reo_send_cmd
          + TAILQ_INSERT_TAIL, error free, and soc->hal_soc fix at status ring.
@@ -842,7 +842,9 @@ def model_remaining_fixes() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--applied", type=Path, help="Verify an already patched modules/ tree")
+    mode.add_argument(
         "--apply-check",
         action="store_true",
         help="Verify stacked git apply + static invariants on ephemeral copy of OptFix28 modules",
@@ -856,7 +858,9 @@ def main() -> int:
     args = parser.parse_args()
 
     verify_patch_contract()
-    if args.apply_check or args.modules.is_dir():
+    if args.applied is not None:
+        verify_static_on_tree(args.applied)
+    elif args.apply_check or args.modules.is_dir():
         run_apply_check(args.modules)
 
     model_wlan_hdd_power_suspend()

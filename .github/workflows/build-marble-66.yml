@@ -115,6 +115,11 @@ jobs:
           python3 verification/test-marble-ci-artifact-manifest.py
           python3 verification/test-rootless-kheaders-tools.py
           python3 verification/test-marble-sa-binder-fbg-abi.py
+          python3 verification/test-sm8975-mm-port.py
+          python3 verification/test-sm8975-lock-gameopt.py
+          python3 verification/test-marble-voice-audio-bt.py "$RUNNER_TEMP/marble"
+          python3 verification/test-marble-optfix29-fr-wlan-bt-nfc.py --applied "$RUNNER_TEMP/marble/modules"
+          python3 verification/test-marble-optfix29-recovery.py "$RUNNER_TEMP/marble"
           python3 verification/test-marble-sched-assist.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-marble-geas-qos.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-oplus-binder-stats.py "$RUNNER_TEMP/marble/src"
