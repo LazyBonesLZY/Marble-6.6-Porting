@@ -138,6 +138,7 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/marble-optfix29-panel-0d0b-esd.patch"
     git -C modules apply "$repo/patches/drivers/marble-dsi-legacy-widebus-rgb888.patch"
     git -C modules apply "$repo/patches/drivers/marble-als-wake-backlight.patch"
+    git -C modules apply "$repo/patches/drivers/marble-optfix29-3-drivers.patch"
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"
@@ -272,6 +273,7 @@ git -C src apply "$repo/patches/kernel/marble-optfix27-mm-net.patch"
 git -C src apply "$repo/patches/kernel/marble-optfix28-wifi-core.patch"
 git -C src apply "$repo/patches/kernel/marble-sm8975-mm-swappiness.patch"
 git -C src apply "$repo/patches/kernel/marble-optfix29-fr-intree.patch"
+git -C src apply "$repo/patches/kernel/marble-optfix29-3-intree.patch"
 cp "$repo/config/kernels/abi_symbollist.raw" src/
 cat "$repo/config/kernels/marble-devinfo-providers.symbols" >> src/abi_symbollist.raw
 mkdir out

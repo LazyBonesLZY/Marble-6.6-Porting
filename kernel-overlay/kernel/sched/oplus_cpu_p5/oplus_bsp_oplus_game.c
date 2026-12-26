@@ -4,11 +4,15 @@
  * Completely disjoint from oplus_bsp_game_opt.ko (/proc/game_opt/early_detect).
  * FreqQoS requests strictly clamp to policy->max and thermal headroom.
  */
+#include <linux/cpu.h>
 #include <linux/cpufreq.h>
+#include <linux/cpumask.h>
 #include <linux/cred.h>
 #include <linux/export.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/pid.h>
 #include <linux/pm_qos.h>
 #include <linux/proc_fs.h>
@@ -19,7 +23,6 @@
 #define OG_MAX_ARGS	12
 
 struct og_qos_slot {
-	struct cpufreq_policy *pol;
 	struct freq_qos_request min_req;
 	struct freq_qos_request max_req;
 	unsigned int min_khz;
@@ -37,6 +40,8 @@ static unsigned int og_target_fps = 120;
 static int og_ed_args[OG_MAX_ARGS] = { 10, 0, 0, 2, 4, 0, 3000, 5000, 8000, 4000, 12000, 2 };
 static u64 og_frames;
 static struct og_qos_slot og_qos[NR_CPUS];
+static bool og_policy_nb_registered;
+static bool og_ready;
 
 enum og_node {
 	OG_FRAME_PRODUCE = 0,
@@ -72,10 +77,6 @@ static void og_release_qos_locked(void)
 			freq_qos_remove_request(&s->min_req);
 		if (freq_qos_request_active(&s->max_req))
 			freq_qos_remove_request(&s->max_req);
-		if (s->pol) {
-			cpufreq_cpu_put(s->pol);
-			s->pol = NULL;
-		}
 		s->min_khz = 0;
 		s->max_khz = 0;
 	}
@@ -87,70 +88,201 @@ static bool og_privileged(void)
 	       uid_eq(current_uid(), KUIDT_INIT(1000));
 }
 
-static int og_apply_limit_locked(bool is_max, char *text)
+static int og_parse_limits(bool is_max, char *text, unsigned int *parsed,
+			   cpumask_t *touched)
 {
 	char *pair, *id;
 	unsigned int cpu, val;
 
-	while ((pair = strsep(&text, " \t"))) {
-		struct cpufreq_policy *pol;
-		struct og_qos_slot *s;
-		unsigned int first, clamped;
-		struct freq_qos_request *req;
-		enum freq_qos_req_type type;
-
+	cpumask_clear(touched);
+	while ((pair = strsep(&text, " \t\n"))) {
 		if (!*pair)
 			continue;
 		id = strsep(&pair, ":");
-		if (!pair || kstrtouint(id, 10, &cpu) || cpu >= NR_CPUS ||
-		    !cpu_present(cpu) || kstrtouint(pair, 10, &val))
+		if (!pair || kstrtouint(id, 10, &cpu) || cpu >= nr_cpu_ids ||
+		    cpu >= NR_CPUS || !cpu_present(cpu) ||
+		    cpumask_test_cpu(cpu, touched))
 			return -EINVAL;
-		pol = cpufreq_cpu_get(cpu);
-		if (!pol)
-			return -ENODEV;
-		first = cpumask_first(pol->related_cpus);
-		if (first >= NR_CPUS) {
-			cpufreq_cpu_put(pol);
+		if (is_max && !strcmp(pair, "-1")) {
+			val = 0;
+		} else if (kstrtouint(pair, 10, &val)) {
 			return -EINVAL;
+		} else if (is_max && val == U32_MAX) {
+			val = 0;
 		}
-		s = &og_qos[first];
-		down_read(&pol->rwsem);
-		clamped = is_max ? (val ? min(val, pol->cpuinfo.max_freq) : pol->cpuinfo.max_freq)
-				 : min(val, s->max_khz ? min(pol->max, s->max_khz) : pol->max);
-		up_read(&pol->rwsem);
-		{
-			bool adopted = false;
-			int qret;
-
-			if (!s->pol) {
-				s->pol = pol;
-				adopted = true;
-			} else {
-				cpufreq_cpu_put(pol);
-			}
-			req = is_max ? &s->max_req : &s->min_req;
-			type = is_max ? FREQ_QOS_MAX : FREQ_QOS_MIN;
-			qret = freq_qos_request_active(req) ?
-				freq_qos_update_request(req, (s32)clamped) :
-				freq_qos_add_request(&s->pol->constraints, req, type, (s32)clamped);
-			if (qret < 0) {
-				if (adopted) {
-					cpufreq_cpu_put(s->pol);
-					s->pol = NULL;
-				}
-				return qret;
-			}
-		}
-		if (is_max)
-			s->max_khz = clamped;
-		else
-			s->min_khz = clamped;
-		if (og_debug_enable)
-			pr_info_ratelimited("oplus_game: cpu%u %s=%u kHz\n",
-					    first, is_max ? "max" : "min", clamped);
+		if (val > (unsigned int)S32_MAX)
+			return -ERANGE;
+		parsed[cpu] = val;
+		cpumask_set_cpu(cpu, touched);
 	}
+	return cpumask_empty(touched) ? -EINVAL : 0;
+}
+
+static int og_set_policy_req_locked(struct cpufreq_policy *pol, bool is_max,
+				    unsigned int val)
+{
+	unsigned int first = cpumask_first(pol->related_cpus);
+	struct og_qos_slot *s;
+	struct freq_qos_request *req;
+	enum freq_qos_req_type type;
+	unsigned int hw_max, clamped;
+	int c, ret = 0;
+
+	if (first >= NR_CPUS)
+		return -EINVAL;
+	s = &og_qos[first];
+	req = is_max ? &s->max_req : &s->min_req;
+	type = is_max ? FREQ_QOS_MAX : FREQ_QOS_MIN;
+
+	down_read(&pol->rwsem);
+	hw_max = pol->cpuinfo.max_freq;
+	up_read(&pol->rwsem);
+
+	if (!val) {
+		if (freq_qos_request_active(req))
+			ret = freq_qos_remove_request(req);
+		if (ret < 0)
+			return ret;
+		clamped = 0;
+	} else {
+		clamped = hw_max ? min(val, hw_max) : val;
+		ret = freq_qos_request_active(req) ?
+			freq_qos_update_request(req, (s32)clamped) :
+			freq_qos_add_request(&pol->constraints, req, type,
+					     (s32)clamped);
+		if (ret < 0)
+			return ret;
+	}
+
+	for_each_cpu(c, pol->related_cpus) {
+		if (c < NR_CPUS) {
+			if (is_max)
+				og_qos[c].max_khz = clamped;
+			else
+				og_qos[c].min_khz = clamped;
+		}
+	}
+	if (og_debug_enable)
+		pr_info_ratelimited("oplus_game: cpu%u %s=%u kHz\n",
+				    first, is_max ? "max" : "min", clamped);
 	return 0;
 }
+
+static int og_apply_limit(bool is_max, char *text)
+{
+	unsigned int parsed[NR_CPUS] = { 0 };
+	cpumask_t touched;
+	int cpu, ret;
+
+	ret = og_parse_limits(is_max, text, parsed, &touched);
+	if (ret)
+		return ret;
+
+	cpus_read_lock();
+	mutex_lock(&og_lock);
+	if (!og_ready) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	for_each_online_cpu(cpu) {
+		struct cpufreq_policy *pol;
+		unsigned int agg = 0;
+		bool any_nonzero = false;
+		int c;
+
+		if (!cpumask_intersects(&touched, cpumask_of(cpu))) {
+			pol = cpufreq_cpu_get(cpu);
+			if (!pol)
+				continue;
+			if (!cpumask_intersects(&touched, pol->related_cpus)) {
+				cpufreq_cpu_put(pol);
+				continue;
+			}
+		} else {
+			pol = cpufreq_cpu_get(cpu);
+			if (!pol)
+				continue;
+		}
+
+		for_each_cpu_and(c, &touched, pol->related_cpus) {
+			if (is_max) {
+				if (parsed[c]) {
+					agg = any_nonzero ? min(agg, parsed[c]) : parsed[c];
+					any_nonzero = true;
+				}
+			} else {
+				agg = max(agg, parsed[c]);
+			}
+		}
+		cpumask_andnot(&touched, &touched, pol->related_cpus);
+		ret = og_set_policy_req_locked(pol, is_max, agg);
+		cpufreq_cpu_put(pol);
+		if (ret < 0 || cpumask_empty(&touched))
+			break;
+	}
+
+	if (ret >= 0 && !cpumask_empty(&touched)) {
+		/* Stage values cleanly for currently-offline single-CPU clusters (e.g. cpu7). */
+		for_each_cpu(cpu, &touched) {
+			struct og_qos_slot *s = &og_qos[cpu];
+			struct freq_qos_request *req = is_max ? &s->max_req : &s->min_req;
+
+			if (freq_qos_request_active(req))
+				freq_qos_remove_request(req);
+			if (is_max)
+				s->max_khz = parsed[cpu];
+			else
+				s->min_khz = parsed[cpu];
+		}
+		ret = 0;
+	}
+out:
+	mutex_unlock(&og_lock);
+	cpus_read_unlock();
+	return ret < 0 ? ret : 0;
+}
+
+static int og_policy_notifier(struct notifier_block *nb, unsigned long event,
+			      void *data)
+{
+	struct cpufreq_policy *pol = data;
+	unsigned int first;
+	struct og_qos_slot *s;
+	int c;
+
+	if (!pol || cpumask_empty(pol->related_cpus))
+		return NOTIFY_DONE;
+	first = cpumask_first(pol->related_cpus);
+	if (first >= NR_CPUS)
+		return NOTIFY_DONE;
+
+	mutex_lock(&og_lock);
+	s = &og_qos[first];
+	if (event == CPUFREQ_REMOVE_POLICY) {
+		if (freq_qos_request_active(&s->min_req))
+			freq_qos_remove_request(&s->min_req);
+		if (freq_qos_request_active(&s->max_req))
+			freq_qos_remove_request(&s->max_req);
+		for_each_cpu(c, pol->related_cpus) {
+			if (c < NR_CPUS) {
+				og_qos[c].min_khz = 0;
+				og_qos[c].max_khz = 0;
+			}
+		}
+	} else if (event == CPUFREQ_CREATE_POLICY && og_ready) {
+		if (s->max_khz)
+			og_set_policy_req_locked(pol, true, s->max_khz);
+		if (s->min_khz)
+			og_set_policy_req_locked(pol, false, s->min_khz);
+	}
+	mutex_unlock(&og_lock);
+	return NOTIFY_OK;
+}
+
+static struct notifier_block og_policy_nb = {
+	.notifier_call = og_policy_notifier,
+};
 
 static int og_show(struct seq_file *m, void *unused)
 {
@@ -214,6 +346,12 @@ static ssize_t og_write(struct file *f, const char __user *buf, size_t n, loff_t
 		return -EINVAL;
 	text[n] = '\0';
 
+	if (node == OG_EDB_MIN || node == OG_EDB_MAX) {
+		ret = og_apply_limit(node == OG_EDB_MAX, strim(text));
+		return ret ? ret : (ssize_t)n;
+	}
+
+	cpus_read_lock();
 	mutex_lock(&og_lock);
 	switch (node) {
 	case OG_FRAME_PRODUCE:
@@ -254,12 +392,11 @@ static ssize_t og_write(struct file *f, const char __user *buf, size_t n, loff_t
 			memcpy(og_ed_args, a, sizeof(og_ed_args));
 		break;
 	}
-	case OG_EDB_MIN:
-	case OG_EDB_MAX:
-		ret = og_apply_limit_locked(node == OG_EDB_MAX, strim(text));
+	default:
 		break;
 	}
 	mutex_unlock(&og_lock);
+	cpus_read_unlock();
 	return ret ? ret : (ssize_t)n;
 }
 
@@ -282,11 +419,19 @@ static void og_cleanup(void)
 	proc_remove(og_ed_dir);
 	proc_remove(og_root);
 	og_ed_dir = og_root = NULL;
+	cpus_read_lock();
 	mutex_lock(&og_lock);
+	og_ready = false;
 	og_release_qos_locked();
 	put_pid(og_render_pid);
 	og_render_pid = NULL;
 	mutex_unlock(&og_lock);
+	cpus_read_unlock();
+	if (og_policy_nb_registered) {
+		cpufreq_unregister_notifier(&og_policy_nb,
+					    CPUFREQ_POLICY_NOTIFIER);
+		og_policy_nb_registered = false;
+	}
 }
 
 static void __exit og_exit(void)
@@ -306,10 +451,21 @@ static int __init og_init(void)
 		[OG_DEBUG] = "debug_enable",
 	};
 	unsigned long i;
+	int ret;
+
+	ret = cpufreq_register_notifier(&og_policy_nb, CPUFREQ_POLICY_NOTIFIER);
+	if (ret)
+		return ret;
+	og_policy_nb_registered = true;
+	mutex_lock(&og_lock);
+	og_ready = true;
+	mutex_unlock(&og_lock);
 
 	og_root = proc_mkdir("oplus_cpu_game", NULL);
-	if (!og_root)
+	if (!og_root) {
+		og_cleanup();
 		return -ENOMEM;
+	}
 	og_ed_dir = proc_mkdir("early_detect", og_root);
 	if (!og_ed_dir) {
 		og_cleanup();

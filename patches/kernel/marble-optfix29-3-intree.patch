@@ -1,0 +1,638 @@
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+index 0414068..2cc1208 100644
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -2952,6 +2952,9 @@ static enum power_supply_property battery_props_waipio[] = {
+ 
+ static const struct power_supply_desc batt_psy_desc_waipio = {
+ 	.name			= "battery",
++#if defined(CONFIG_BQ_FUEL_GAUGE)
++	.no_thermal		= true,
++#endif
+ 	.type			= POWER_SUPPLY_TYPE_BATTERY,
+ 	.properties		= battery_props_waipio,
+ 	.num_properties		= ARRAY_SIZE(battery_props_waipio),
+@@ -2996,8 +2999,11 @@ static int power_supply_read_temp(struct thermal_zone_device *tzd,
+ 	if(delta < 10000 && !first_init){
+ 		batt_temp = last_temp;
+ 	} else {
+-		if(bcdev->support_soc_update != true)
++		if (bcdev->support_soc_update != true || first_init) {
+ 			rc = read_property_id(bcdev, pst, XM_PROP_THERMAL_TEMP);
++			if (rc < 0)
++				return -EAGAIN;
++		}
+ 		batt_temp = pst->prop[XM_PROP_THERMAL_TEMP];
+ 		last_read_time = time_now;
+ 		first_init = 0;
+@@ -3038,8 +3044,27 @@ static int battery_chg_init_psy(struct battery_chg_dev *bcdev)
+ 	}
+ 	psy = bcdev->psy_list[PSY_TYPE_BATTERY].psy;
+ #if defined(CONFIG_BQ_FUEL_GAUGE)
+-	psy->tzd = thermal_tripless_zone_device_register(psy->desc->name,
+-					psy, &psy_tzd_ops, NULL);
++	{
++		struct thermal_zone_params tzp = {
++			.no_hwmon = IS_ENABLED(CONFIG_POWER_SUPPLY_HWMON),
++		};
++
++		psy->tzd = thermal_tripless_zone_device_register(psy->desc->name,
++						psy, &psy_tzd_ops, &tzp);
++		if (IS_ERR(psy->tzd)) {
++			rc = PTR_ERR(psy->tzd);
++			psy->tzd = NULL;
++			pr_err("Failed to register battery thermal zone, rc=%d\n", rc);
++			return rc;
++		}
++		rc = thermal_zone_device_enable(psy->tzd);
++		if (rc) {
++			thermal_zone_device_unregister(psy->tzd);
++			psy->tzd = NULL;
++			pr_err("Failed to enable battery thermal zone, rc=%d\n", rc);
++			return rc;
++		}
++	}
+ #endif
+ 
+ 	bcdev->psy_list[PSY_TYPE_USB].psy =
+diff --git a/drivers/remoteproc/qcom_common.c b/drivers/remoteproc/qcom_common.c
+index 0e55f74..c752796 100644
+--- a/drivers/remoteproc/qcom_common.c
++++ b/drivers/remoteproc/qcom_common.c
+@@ -327,6 +327,11 @@ static void qcom_rproc_minidump(struct rproc *rproc, struct device *md_dev)
+ 		shdr += elf_size_of_shdr(class);
+ 	}
+ 
++	if (IS_ERR_OR_NULL(md_dev)) {
++		vfree(data);
++		return;
++	}
++
+ 	dev_coredumpv(md_dev, data, data_size, GFP_KERNEL);
+ }
+ 
+@@ -378,7 +383,7 @@ void qcom_minidump(struct rproc *rproc, struct device *md_dev, unsigned int mini
+ 		goto clean_minidump;
+ 	}
+ 
+-	if (rproc->elf_class == ELFCLASS64)
++	if (rproc->elf_class == ELFCLASS64 && !IS_ERR_OR_NULL(md_dev))
+ 		qcom_rproc_minidump(rproc, md_dev);
+ 	else
+ 		rproc_coredump(rproc);
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 7eba1c6..18df3eb 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -1562,8 +1562,10 @@ static int adsp_probe(struct platform_device *pdev)
+ 
+ 	snprintf(md_dev_name, ARRAY_SIZE(md_dev_name), "%s-md", pdev->dev.of_node->name);
+ 	adsp->minidump_dev = qcom_create_ramdump_device(md_dev_name, NULL);
+-	if (!adsp->minidump_dev)
++	if (IS_ERR_OR_NULL(adsp->minidump_dev)) {
+ 		dev_err(&pdev->dev, "Unable to create %s minidump device.\n", md_dev_name);
++		adsp->minidump_dev = NULL;
++	}
+ 
+ 	qcom_add_ssr_subdev(rproc, &adsp->ssr_subdev, desc->ssr_name);
+ 	ret = rproc_add(rproc);
+diff --git a/drivers/rpmsg/qcom_glink_native.c b/drivers/rpmsg/qcom_glink_native.c
+index 9e9ae92..9d01e65 100644
+--- a/drivers/rpmsg/qcom_glink_native.c
++++ b/drivers/rpmsg/qcom_glink_native.c
+@@ -1897,8 +1897,10 @@ static int qcom_glink_create_remote(struct qcom_glink *glink,
+ 	CH_INFO(channel, "\n");
+ 
+ 	ret = qcom_glink_send_open_req(glink, channel);
+-	if (ret)
+-		goto close_link;
++	if (ret) {
++		kref_put(&channel->refcount, qcom_glink_channel_release);
++		return ret;
++	}
+ 
+ 	ret = wait_for_completion_timeout(&channel->open_ack, 5 * HZ);
+ 	if (!ret) {
+diff --git a/drivers/soc/qcom/cdsprm.c b/drivers/soc/qcom/cdsprm.c
+index 07dd4e0..195fd93 100644
+--- a/drivers/soc/qcom/cdsprm.c
++++ b/drivers/soc/qcom/cdsprm.c
+@@ -2208,9 +2208,33 @@ static int __init cdsprm_init(void)
+ 
+ 	return 0;
+ bail:
++	if (gcdsprm.qos_request) {
++		set_qos_latency(PM_QOS_RESUME_LATENCY_DEFAULT_VALUE);
++		gcdsprm.latency_request = PM_QOS_RESUME_LATENCY_DEFAULT_VALUE;
++	}
++	if (gcdsprm.hvx_tcdev) {
++		thermal_cooling_device_unregister(gcdsprm.hvx_tcdev);
++		gcdsprm.hvx_tcdev = NULL;
++	}
++	if (gcdsprm.cdsp_tcdev) {
++		thermal_cooling_device_unregister(gcdsprm.cdsp_tcdev);
++		gcdsprm.cdsp_tcdev = NULL;
++	}
++	if (gcdsprm.b_hvxrm_devinit) {
++		platform_driver_unregister(&hvx_rm);
++		gcdsprm.b_hvxrm_devinit = false;
++	}
++	if (gcdsprm.b_cdsprm_devinit) {
++		platform_driver_unregister(&cdsp_rm);
++		gcdsprm.b_cdsprm_devinit = false;
++	}
++	debugfs_remove_recursive(gcdsprm.debugfs_dir);
++	gcdsprm.debugfs_dir = NULL;
+ 	destroy_workqueue(gcdsprm.delay_work_queue);
++	gcdsprm.delay_work_queue = NULL;
+ err_wq:
+ 	kthread_stop(gcdsprm.cdsprm_wq_task);
++	gcdsprm.cdsprm_wq_task = NULL;
+ 
+ 	return err;
+ }
+diff --git a/drivers/soc/qcom/memshare/msm_memshare.c b/drivers/soc/qcom/memshare/msm_memshare.c
+index 6155cce..e4a26b1 100644
+--- a/drivers/soc/qcom/memshare/msm_memshare.c
++++ b/drivers/soc/qcom/memshare/msm_memshare.c
+@@ -10,6 +10,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/mutex.h>
+ #include <linux/of_device.h>
++#include <linux/of_platform.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
+ #include <linux/notifier.h>
+@@ -34,6 +35,7 @@ struct memshare_driver {
+ 	struct device *dev;
+ 	struct mutex mem_share;
+ 	struct work_struct memshare_init_work;
++	void *subsys_handle;
+ };
+ 
+ struct memshare_child {
+@@ -139,12 +141,15 @@ static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
+ 					void *_cmd)
+ {
+ 	u64 source_vmids = 0;
+-	int i, j, ret, size = 0;
++	int i, j, k, ret, size = 0;
+ 	struct qcom_scm_vmperm dest_vmids[] = {
+ 		{QCOM_SCM_VMID_HLOS, PERM_READ | PERM_WRITE | PERM_EXEC}
+ 	};
+ 	struct memshare_child *client_node = NULL;
+ 
++	if (!memsh_drv)
++		return NOTIFY_DONE;
++
+ 	mutex_lock(&memsh_drv->mem_share);
+ 
+ 	switch (code) {
+@@ -170,7 +175,14 @@ static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
+ 		trace_rproc_qcom_event("modem", "QCOM_SSR_AFTER_POWERUP", "modem_notifier-enter");
+ 		dev_info(memsh_drv->dev, "memshare: QCOM_SSR_AFTER_POWERUP: Modem has booted up\n");
+ 		for (i = 0; i < MAX_CLIENTS; i++) {
+-			client_node = memsh_child[i];
++			client_node = NULL;
++			for (k = 0; k < num_clients; k++) {
++				if (memsh_child[k] &&
++				    memsh_child[k]->client_id == memblock[i].client_id) {
++					client_node = memsh_child[k];
++					break;
++				}
++			}
+ 			size = memblock[i].size;
+ 			if (memblock[i].free_memory > 0 &&
+ 					bootup_request >= 2) {
+@@ -187,6 +199,8 @@ static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
+ 				!memblock[i].client_request &&
+ 				memblock[i].allotted &&
+ 				!memblock[i].alloc_request) {
++				if (!client_node)
++					continue;
+ 				dev_info(memsh_drv->dev,
+ 					"memshare: hypervisor unmapping for allocated memory with client id: %d\n",
+ 					memblock[i].client_id);
+@@ -219,6 +233,10 @@ static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
+ 						memblock[i].hyp_mapping = 0;
+ 					}
+ 				}
++				if (client_node->mem_entry) {
++					qcom_glink_mem_entry_free(client_node->mem_entry);
++					client_node->mem_entry = NULL;
++				}
+ 				if (memblock[i].guard_band) {
+ 				/*
+ 				 *	Check if the client required guard band
+@@ -450,11 +468,6 @@ static void handle_free_generic_req(struct qmi_handle *handle,
+ 		goto resp_fill;
+ 	}
+ 
+-	if (client_node->mem_entry) {
+-		qcom_glink_mem_entry_free(client_node->mem_entry);
+-		client_node->mem_entry = NULL;
+-	}
+-
+ 	if (!flag && !memblock[index].guarantee &&
+ 				!memblock[index].client_request &&
+ 				memblock[index].allotted) {
+@@ -485,6 +498,10 @@ static void handle_free_generic_req(struct qmi_handle *handle,
+ 			}
+ 			memblock[index].hyp_mapping = 0;
+ 		}
++		if (client_node->mem_entry) {
++			qcom_glink_mem_entry_free(client_node->mem_entry);
++			client_node->mem_entry = NULL;
++		}
+ 		size = memblock[index].size;
+ 		if (memblock[index].guard_band) {
+ 		/*
+@@ -833,10 +850,20 @@ static int memshare_probe(struct platform_device *pdev)
+ 	if (rc) {
+ 		dev_err(memsh_drv->dev,
+ 			"memshare: error populating the devices\n");
++		cancel_work_sync(&drv->memshare_init_work);
++		if (mem_share_svc_handle) {
++			qmi_handle_release(mem_share_svc_handle);
++			kfree(mem_share_svc_handle);
++			mem_share_svc_handle = NULL;
++		}
++		num_clients = 0;
++		memsh_drv = NULL;
+ 		return rc;
+ 	}
+ 
+-	qcom_register_ssr_notifier("modem", &nb);
++	drv->subsys_handle = qcom_register_ssr_notifier("modem", &nb);
++	if (IS_ERR(drv->subsys_handle))
++		drv->subsys_handle = NULL;
+ 	dev_dbg(memsh_drv->dev, "memshare: Memshare inited\n");
+ 
+ 	return 0;
+@@ -844,14 +871,31 @@ static int memshare_probe(struct platform_device *pdev)
+ 
+ static int memshare_remove(struct platform_device *pdev)
+ {
++	if (of_device_is_compatible(pdev->dev.of_node,
++				    "qcom,memshare-peripheral"))
++		return 0;
++
+ 	if (!memsh_drv)
+ 		return 0;
+ 
++	if (!IS_ERR_OR_NULL(memsh_drv->subsys_handle)) {
++		qcom_unregister_ssr_notifier(memsh_drv->subsys_handle, &nb);
++		memsh_drv->subsys_handle = NULL;
++	}
++
++	cancel_work_sync(&memsh_drv->memshare_init_work);
++
+ 	if (mem_share_svc_handle) {
+ 		qmi_handle_release(mem_share_svc_handle);
+ 		kfree(mem_share_svc_handle);
+ 		mem_share_svc_handle = NULL;
+ 	}
++
++	of_platform_depopulate(&pdev->dev);
++
++	memset(memsh_child, 0, sizeof(memsh_child));
++	num_clients = 0;
++	memsh_drv = NULL;
+ 	return 0;
+ }
+ 
+diff --git a/drivers/soc/qcom/qcom_ramdump.c b/drivers/soc/qcom/qcom_ramdump.c
+index 39c6680..b0c58de 100644
+--- a/drivers/soc/qcom/qcom_ramdump.c
++++ b/drivers/soc/qcom/qcom_ramdump.c
+@@ -70,6 +70,11 @@ EXPORT_SYMBOL(dump_enabled);
+ 
+ static int qcom_devcd_dump(struct device *dev, void *data, size_t datalen, gfp_t gfp)
+ {
++	if (IS_ERR_OR_NULL(dev)) {
++		vfree(data);
++		return -ENODEV;
++	}
++
+ 	/*
+ 	 * Callers (qcom_dump / qcom_elf_dump) have already copied all dump
+ 	 * segments into an owned vmalloc buffer. Hand it directly to
+@@ -263,10 +268,19 @@ static int ramdump_devnode_init(void)
+ 	int ret;
+ 
+ 	ramdump_class = class_create(RAMDUMP_NAME);
++	if (IS_ERR(ramdump_class)) {
++		ret = PTR_ERR(ramdump_class);
++		ramdump_class = NULL;
++		pr_err("%s: unable to create ramdump class (%d)\n",
++		       __func__, ret);
++		return ret;
++	}
+ 	ret = alloc_chrdev_region(&ramdump_dev, 0, RAMDUMP_NUM_DEVICES,
+ 				  RAMDUMP_NAME);
+ 	if (ret) {
+ 		pr_err("%s: unable to allocate major\n", __func__);
++		class_destroy(ramdump_class);
++		ramdump_class = NULL;
+ 		return ret;
+ 	}
+ 
+@@ -363,6 +377,28 @@ void qcom_destroy_ramdump_device(void *dev)
+ }
+ EXPORT_SYMBOL(qcom_destroy_ramdump_device);
+ 
++static int __init qcom_ramdump_init(void)
++{
++	return 0;
++}
++
++static void __exit qcom_ramdump_exit(void)
++{
++	mutex_lock(&rd_minor_mutex);
++	if (ramdump_devnode_inited) {
++		unregister_chrdev_region(ramdump_dev, RAMDUMP_NUM_DEVICES);
++		class_destroy(ramdump_class);
++		ramdump_class = NULL;
++		ramdump_dev = 0;
++		ramdump_devnode_inited = false;
++	}
++	ida_destroy(&rd_minor_id);
++	mutex_unlock(&rd_minor_mutex);
++}
++
++module_init(qcom_ramdump_init);
++module_exit(qcom_ramdump_exit);
++
+ MODULE_DESCRIPTION("Qualcomm Technologies, Inc. Ramdump driver");
+ MODULE_LICENSE("GPL");
+ 
+diff --git a/drivers/usb/typec/ucsi/ucsi_qti_glink.c b/drivers/usb/typec/ucsi/ucsi_qti_glink.c
+index a5ddf63..678bd74 100644
+--- a/drivers/usb/typec/ucsi/ucsi_qti_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_qti_glink.c
+@@ -334,7 +334,7 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+ 			(u8 *)val, val_len);
+ 
+ 	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN)
+-		return 0;
++		return -ENOTCONN;
+ 
+ 	ucsi_buf.hdr.owner = MSG_OWNER_UC;
+ 	ucsi_buf.hdr.type = MSG_TYPE_REQ_RESP;
+@@ -509,7 +509,7 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
+ 		return -EINVAL;
+ 
+ 	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN)
+-		return 0;
++		return -ENOTCONN;
+ 
+ 	ucsi_buf.hdr.owner = MSG_OWNER_UC;
+ 	ucsi_buf.hdr.type = MSG_TYPE_REQ_RESP;
+@@ -568,34 +568,39 @@ static const struct ucsi_operations ucsi_qti_ops = {
+ 
+ static int ucsi_setup(struct ucsi_dev *udev)
+ {
++	struct ucsi *ucsi;
+ 	int rc;
+ 
++	mutex_lock(&udev->state_lock);
++	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
++		mutex_unlock(&udev->state_lock);
++		return -ENOTCONN;
++	}
+ 	if (udev->ucsi) {
+ 		dev_err(udev->dev, "ucsi is not NULL\n");
++		mutex_unlock(&udev->state_lock);
+ 		return -EINVAL;
+ 	}
+ 
+-	mutex_lock(&udev->state_lock);
+-	udev->ucsi = ucsi_create(udev->dev, &ucsi_qti_ops);
+-	if (IS_ERR(udev->ucsi)) {
+-		rc = PTR_ERR(udev->ucsi);
++	ucsi = ucsi_create(udev->dev, &ucsi_qti_ops);
++	if (IS_ERR(ucsi)) {
++		rc = PTR_ERR(ucsi);
+ 		dev_err(udev->dev, "ucsi_create failed rc=%d\n", rc);
+-		udev->ucsi = NULL;
+ 		mutex_unlock(&udev->state_lock);
+ 		return rc;
+ 	}
+ 
+-	ucsi_set_drvdata(udev->ucsi, udev);
++	ucsi_set_drvdata(ucsi, udev);
+ 
+-	rc = ucsi_register(udev->ucsi);
++	rc = ucsi_register(ucsi);
+ 	if (rc) {
+ 		dev_err(udev->dev, "ucsi_register failed rc=%d\n", rc);
+-		ucsi_destroy(udev->ucsi);
+-		udev->ucsi = NULL;
++		ucsi_destroy(ucsi);
+ 		mutex_unlock(&udev->state_lock);
+ 		return rc;
+ 	}
+ 
++	udev->ucsi = ucsi;
+ 	mutex_unlock(&udev->state_lock);
+ 	return 0;
+ }
+@@ -613,12 +618,13 @@ static void ucsi_qti_unregister_work(struct work_struct *work)
+ 	struct ucsi_dev *udev = container_of(work, struct ucsi_dev,
+ 			unregister_work);
+ 
++	mutex_lock(&udev->state_lock);
+ 	if (!udev->ucsi) {
+ 		dev_dbg(udev->dev, "ucsi is NULL\n");
++		mutex_unlock(&udev->state_lock);
+ 		return;
+ 	}
+ 
+-	mutex_lock(&udev->state_lock);
+ 	ucsi_qti_clean_notification(udev);
+ 	ucsi_unregister(udev->ucsi);
+ 	ucsi_destroy(udev->ucsi);
+@@ -632,12 +638,9 @@ static void ucsi_qti_state_cb(void *priv, enum pmic_glink_state state)
+ 
+ 	dev_dbg(udev->dev, "state: %d\n", state);
+ 
+-	mutex_lock(&udev->state_lock);
+-	atomic_set(&udev->state, state);
+-	mutex_unlock(&udev->state_lock);
+-
+ 	switch (state) {
+ 	case PMIC_GLINK_STATE_DOWN:
++		atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
+ 		smp_mb();
+ 		complete_all(&udev->read_ack);
+ 		complete_all(&udev->write_ack);
+@@ -647,6 +650,8 @@ static void ucsi_qti_state_cb(void *priv, enum pmic_glink_state state)
+ 		break;
+ 	case PMIC_GLINK_STATE_UP:
+ 		cancel_work_sync(&udev->unregister_work);
++		atomic_set(&udev->state, PMIC_GLINK_STATE_UP);
++		smp_mb();
+ 		schedule_work(&udev->setup_work);
+ 		break;
+ 	default:
+@@ -679,6 +684,9 @@ static int ucsi_probe(struct platform_device *pdev)
+ 	atomic_set(&udev->rx_valid, 0);
+ 	atomic_set(&udev->state, PMIC_GLINK_STATE_UP);
+ 
++	udev->dev = dev;
++	platform_set_drvdata(pdev, udev);
++
+ 	client_data.id = MSG_OWNER_UC;
+ 	client_data.name = "ucsi";
+ 	client_data.msg_cb = ucsi_callback;
+@@ -694,9 +702,6 @@ static int ucsi_probe(struct platform_device *pdev)
+ 		return rc;
+ 	}
+ 
+-	platform_set_drvdata(pdev, udev);
+-	udev->dev = dev;
+-
+ 	ucsi_ipc_log = ipc_log_context_create(NUM_LOG_PAGES, "ucsi", 0);
+ 	if (!ucsi_ipc_log)
+ 		dev_warn(dev, "Error in creating ipc_log_context\n");
+@@ -714,10 +719,26 @@ static int ucsi_probe(struct platform_device *pdev)
+ 
+ 	rc = ucsi_setup(udev);
+ 	if (rc) {
++		atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
++		smp_mb();
++		complete_all(&udev->read_ack);
++		complete_all(&udev->write_ack);
++		complete_all(&udev->sync_write_ack);
++		pmic_glink_unregister_client(udev->client);
++		cancel_work_sync(&udev->setup_work);
++		cancel_work_sync(&udev->unregister_work);
++		cancel_work_sync(&udev->notify_work);
++		mutex_lock(&udev->state_lock);
++		if (udev->ucsi) {
++			ucsi_unregister(udev->ucsi);
++			ucsi_destroy(udev->ucsi);
++			udev->ucsi = NULL;
++		}
++		mutex_unlock(&udev->state_lock);
++		ucsi_qti_clean_notification(udev);
+ 		debugfs_remove_recursive(udev->debugfs_dir);
+ 		ipc_log_context_destroy(ucsi_ipc_log);
+ 		ucsi_ipc_log = NULL;
+-		pmic_glink_unregister_client(udev->client);
+ 	}
+ 
+ 	return rc;
+@@ -729,20 +750,32 @@ static int ucsi_remove(struct platform_device *pdev)
+ 	struct ucsi_dev *udev = dev_get_drvdata(dev);
+ 	int rc;
+ 
+-	debugfs_remove_recursive(udev->debugfs_dir);
+-	cancel_work_sync(&udev->notify_work);
+-	cancel_work_sync(&udev->setup_work);
+-	if (!cancel_work_sync(&udev->unregister_work)) {
+-		ucsi_qti_clean_notification(udev);
+-		ucsi_unregister(udev->ucsi);
+-		ucsi_destroy(udev->ucsi);
+-	}
++	atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
++	smp_mb();
++	complete_all(&udev->read_ack);
++	complete_all(&udev->write_ack);
++	complete_all(&udev->sync_write_ack);
+ 
+ 	rc = pmic_glink_unregister_client(udev->client);
+ 	if (rc < 0)
+ 		dev_err(dev, "pmic_glink_unregister_client failed rc=%d\n",
+ 			rc);
+ 
++	cancel_work_sync(&udev->setup_work);
++	cancel_work_sync(&udev->unregister_work);
++	cancel_work_sync(&udev->notify_work);
++
++	mutex_lock(&udev->state_lock);
++	if (udev->ucsi) {
++		ucsi_unregister(udev->ucsi);
++		ucsi_destroy(udev->ucsi);
++		udev->ucsi = NULL;
++	}
++	mutex_unlock(&udev->state_lock);
++	cancel_work_sync(&udev->notify_work);
++	ucsi_qti_clean_notification(udev);
++
++	debugfs_remove_recursive(udev->debugfs_dir);
+ 	ipc_log_context_destroy(ucsi_ipc_log);
+ 	ucsi_ipc_log = NULL;
+ 
+diff --git a/kernel/sched/walt/cpufreq_walt.c b/kernel/sched/walt/cpufreq_walt.c
+index a4c4dc8..3f87864 100644
+--- a/kernel/sched/walt/cpufreq_walt.c
++++ b/kernel/sched/walt/cpufreq_walt.c
+@@ -1041,11 +1041,11 @@ static ssize_t zone_max_util_pct_show(struct gov_attr_set *attr_set, char *buf)
+ 			break;
+ 
+ 		for (j = 0; j < ZONE_TUPLE_SIZE; j++) {
+-			len += scnprintf(buf + len, PAGE_SIZE, "%d ",
++			len += scnprintf(buf + len, PAGE_SIZE - len, "%d ",
+ 					tunables->zone_util_pct[i][j]);
+ 		}
+ 	}
+-	len += scnprintf(buf + len, PAGE_SIZE, "\n");
++	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+ 
+ 	return len;
+ }
+@@ -1071,9 +1071,9 @@ static ssize_t zone_max_util_pct_store(struct gov_attr_set *attr_set,
+ 	int i, j, k;
+ 	struct walt_sched_cluster *cluster;
+ 
+-	size = strlen(buf) + 1;
+-	ex = str;
+-	strscpy(str, buf, size);
++	if (strscpy(str, buf, sizeof(str)) < 0)
++		return -E2BIG;
++	ex = strim(str);
+ 
+ 	size = 0;
+ 	mutex_lock(&target_load_lock);
+@@ -1094,7 +1094,7 @@ static ssize_t zone_max_util_pct_store(struct gov_attr_set *attr_set,
+ 	}
+ 
+ 	/* Check if every zone value has a corresponding target load percentage value */
+-	if (size%2 != 0)
++	if (!size || size % 2 != 0)
+ 		goto exit;
+ 
+ 	list_for_each_entry(wg_policy, &attr_set->policy_list, tunables_hook) {
+@@ -1130,7 +1130,7 @@ static ssize_t zone_max_util_pct_store(struct gov_attr_set *attr_set,
+ 				if (tunables->zone_util_pct[i][0] == -1)
+ 					break;
+ 
+-				for (j = 0; j < MAX_ZONES*ZONE_TUPLE_SIZE; j += 2) {
++				for (j = 0; j < size; j += 2) {
+ 					if (temp[j] == tunables->zone_util_pct[i][0]) {
+ 						temp2[(2*i+1)] = temp[j+1];
+ 						break;
+@@ -1159,7 +1159,7 @@ static ssize_t zone_max_util_pct_store(struct gov_attr_set *attr_set,
+ 				if (tunables->zone_util_pct[i][0] == -1)
+ 					break;
+ 
+-				for (j = 0; j < MAX_ZONES*ZONE_TUPLE_SIZE; j += 2) {
++				for (j = 0; j < size; j += 2) {
+ 					if (temp[j] == tunables->zone_util_pct[i][0])
+ 						tunables->zone_util_pct[i][1] = temp[j+1];
+ 				}
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+index ea8d95b..5030118 100644
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -1414,6 +1414,9 @@ int qrtr_endpoint_register(struct qrtr_endpoint *ep, unsigned int net_id,
+ 		rc = xa_insert(&node->no_wake_svc, no_wake->arr[i], node,
+ 			       GFP_KERNEL);
+ 		if (rc) {
++			kthread_flush_worker(&node->kworker);
++			kthread_stop(node->task);
++			xa_destroy(&node->no_wake_svc);
+ 			kfree(node);
+ 			return rc;
+ 		}

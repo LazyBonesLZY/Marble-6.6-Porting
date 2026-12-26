@@ -1,0 +1,728 @@
+diff --git a/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c b/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c
+index 3a7d4a6..6444a42 100644
+--- a/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c
++++ b/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c
+@@ -2554,6 +2554,7 @@ static int swrm_init_port_params(struct swr_master *mstr, u32 dev_num,
+ static void swrm_device_wakeup_vote(struct swr_master *mstr)
+ {
+ 	struct swr_mstr_ctrl *swrm = swr_get_ctrl_data(mstr);
++	int ret;
+ 
+ 	if (!swrm) {
+ 		pr_err("%s: Invalid handle to swr controller\n",
+@@ -2562,22 +2563,44 @@ static void swrm_device_wakeup_vote(struct swr_master *mstr)
+ 	}
+ 	if (unlikely(swrm_lock_sleep(swrm) == false)) {
+ 		dev_err(swrm->dev, "%s Failed to hold suspend\n", __func__);
++		swrm->wakeup_failed_cnt++;
+ 		return;
+ 	}
+-	if (swrm_request_hw_vote(swrm, LPASS_HW_CORE, true))
++	if (swrm_request_hw_vote(swrm, LPASS_HW_CORE, true)) {
+ 		dev_err(swrm->dev, "%s:lpass core hw enable failed\n",
+ 			__func__);
+-	if (swrm_request_hw_vote(swrm, LPASS_AUDIO_CORE, true))
++		swrm_unlock_sleep(swrm);
++		swrm->wakeup_failed_cnt++;
++		return;
++	}
++	if (swrm_request_hw_vote(swrm, LPASS_AUDIO_CORE, true)) {
+ 		dev_err(swrm->dev, "%s:lpass audio hw enable failed\n",
+ 			__func__);
++		swrm_request_hw_vote(swrm, LPASS_HW_CORE, false);
++		swrm_unlock_sleep(swrm);
++		swrm->wakeup_failed_cnt++;
++		return;
++	}
+ 
+-	if (pm_runtime_get_sync(swrm->dev) < 0) {
++	ret = pm_runtime_get_sync(swrm->dev);
++	if (ret < 0 && !(ret == -EACCES && !pm_runtime_enabled(swrm->dev) &&
++			 swrm->state == SWR_MSTR_UP)) {
++		dev_err(swrm->dev, "%s: pm_runtime_get_sync failed %d\n",
++			__func__, ret);
++		pm_runtime_put_noidle(swrm->dev);
+ #ifdef CONFIG_PM
+ 		if (swrm->dev->power.runtime_error &&
+ 		    swrm->state != SWR_MSTR_UP)
+ 			pm_runtime_set_suspended(swrm->dev);
+ #endif
++		swrm_request_hw_vote(swrm, LPASS_AUDIO_CORE, false);
++		swrm_request_hw_vote(swrm, LPASS_HW_CORE, false);
++		swrm_unlock_sleep(swrm);
++		swrm->wakeup_failed_cnt++;
++		return;
+ 	}
++
++	swrm->wakeup_active_cnt++;
+ }
+ 
+ static void swrm_device_wakeup_unvote(struct swr_master *mstr)
+@@ -2589,6 +2612,17 @@ static void swrm_device_wakeup_unvote(struct swr_master *mstr)
+ 			__func__);
+ 		return;
+ 	}
++	if (swrm->wakeup_failed_cnt > 0) {
++		swrm->wakeup_failed_cnt--;
++		return;
++	}
++	if (swrm->wakeup_active_cnt <= 0) {
++		dev_warn(swrm->dev, "%s: unbalanced wakeup unvote\n",
++			 __func__);
++		return;
++	}
++	swrm->wakeup_active_cnt--;
++
+ 	pm_runtime_mark_last_busy(swrm->dev);
+ 	pm_runtime_put_autosuspend(swrm->dev);
+ 
+@@ -2972,6 +3006,8 @@ static int swrm_probe(struct platform_device *pdev)
+ 	mutex_init(&swrm->pm_lock);
+ 	mutex_init(&swrm->runtime_lock);
+ 	swrm->wlock_holders = 0;
++	swrm->wakeup_active_cnt = 0;
++	swrm->wakeup_failed_cnt = 0;
+ 	swrm->pm_state = SWRM_PM_SLEEPABLE;
+ 	init_waitqueue_head(&swrm->pm_wq);
+ 	cpu_latency_qos_add_request(&swrm->pm_qos_req,
+diff --git a/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.h b/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.h
+index 0dd3e36..9e1f1c3 100644
+--- a/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.h
++++ b/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.h
+@@ -185,6 +185,8 @@ struct swr_mstr_ctrl {
+ 	enum swrm_pm_state pm_state;
+ 	wait_queue_head_t pm_wq;
+ 	int wlock_holders;
++	int wakeup_active_cnt;
++	int wakeup_failed_cnt;
+ 	u32 intr_mask;
+ 	struct port_params **port_param;
+ 	struct clk *lpass_core_hw_vote;
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_core/cam_context_utils.c b/qcom/opensource/camera-kernel/drivers/cam_core/cam_context_utils.c
+index da5db29..69854e3 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_core/cam_context_utils.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_core/cam_context_utils.c
+@@ -471,10 +471,11 @@ int32_t cam_context_prepare_dev_to_hw(struct cam_context *ctx,
+ 	int rc = 0;
+ 	struct cam_ctx_request *req = NULL;
+ 	struct cam_hw_prepare_update_args cfg;
+-	struct cam_packet *packet;
++	struct cam_packet *packet = NULL;
+ 	size_t remain_len = 0;
+ 	int32_t i = 0, j = 0;
+ 	int in_flight = 0;
++	bool pkt_pinned = false;
+ 
+ 	if (!ctx || !cmd) {
+ 		CAM_ERR(CAM_CTXT, "Invalid input params %pK %pK", ctx, cmd);
+@@ -519,6 +520,7 @@ int32_t cam_context_prepare_dev_to_hw(struct cam_context *ctx,
+ 		rc = PTR_ERR(packet);
+ 		goto free_req;
+ 	}
++	pkt_pinned = true;
+ 
+ 	if (packet->header.request_id <= ctx->last_flush_req) {
+ 		CAM_ERR(CAM_CORE,
+@@ -623,8 +625,14 @@ int32_t cam_context_prepare_dev_to_hw(struct cam_context *ctx,
+ 			CAM_DBG(CAM_CTXT, "register in fence cb: %d ret = %d",
+ 				req->in_map_entries[j].sync_id, rc);
+ 		}
++	} else {
++		CAM_ERR(CAM_CTXT, "[%s][%d] No input fences for req %llu",
++			ctx->dev_name, ctx->ctx_id, req->request_id);
++		rc = -EINVAL;
++		goto put_ref;
+ 	}
+ 
++	cam_mem_put_cpu_buf((int32_t) cmd->packet_handle);
+ 	return rc;
+ deregister_cb:
+ 	req->flushed = 1;
+@@ -647,10 +655,15 @@ put_ref:
+ 		int unaccounted = req->num_in_map_entries - in_flight;
+ 
+ 		if (atomic_add_return(unaccounted, &req->num_in_acked) <
+-			req->num_in_map_entries)
++			req->num_in_map_entries) {
++			if (pkt_pinned)
++				cam_mem_put_cpu_buf((int32_t) cmd->packet_handle);
+ 			return rc;
++		}
+ 	}
+ free_req:
++	if (pkt_pinned)
++		cam_mem_put_cpu_buf((int32_t) cmd->packet_handle);
+ 	spin_lock(&ctx->lock);
+ 	list_add_tail(&req->list, &ctx->free_req_list);
+ 	req->ctx = NULL;
+@@ -1417,9 +1430,12 @@ size_t cam_context_parse_config_cmd(struct cam_context *ctx, struct cam_config_d
+ 	uintptr_t packet_addr;
+ 	int rc = 0;
+ 
++	if (packet)
++		*packet = ERR_PTR(-EINVAL);
++
+ 	if (!ctx || !cmd || !packet) {
+ 		CAM_ERR(CAM_CTXT, "invalid args");
+-		return  -EINVAL;
++		return 0;
+ 	}
+ 
+ 	/* for config dev, only memory handle is supported */
+@@ -1428,7 +1444,8 @@ size_t cam_context_parse_config_cmd(struct cam_context *ctx, struct cam_config_d
+ 	if (rc != 0) {
+ 		CAM_ERR(CAM_CTXT, "[%s][%d] Can not get packet address for handle:%llx",
+ 			ctx->dev_name, ctx->ctx_id, cmd->packet_handle);
+-		return  -EINVAL;
++		*packet = ERR_PTR(rc);
++		return 0;
+ 	}
+ 
+ 	if ((len < sizeof(struct cam_packet)) ||
+@@ -1446,14 +1463,11 @@ size_t cam_context_parse_config_cmd(struct cam_context *ctx, struct cam_config_d
+ 		cmd->packet_handle, packet_addr, cmd->offset, len, (*packet)->header.request_id,
+ 		(*packet)->header.size, (*packet)->header.op_code);
+ 
+-	cam_mem_put_cpu_buf((int32_t) cmd->packet_handle);
+ 	return (len - (size_t)cmd->offset);
+ 
+ err:
+-	if (packet)
+-		*packet = ERR_PTR(rc);
+-	if (cmd)
+-		cam_mem_put_cpu_buf((int32_t) cmd->packet_handle);
++	*packet = ERR_PTR(rc);
++	cam_mem_put_cpu_buf((int32_t) cmd->packet_handle);
+ 	return 0;
+ }
+ 
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_cust/cam_custom_context.c b/qcom/opensource/camera-kernel/drivers/cam_cust/cam_custom_context.c
+index d8648eb..c2b7b38 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_cust/cam_custom_context.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_cust/cam_custom_context.c
+@@ -1155,7 +1155,8 @@ static int __cam_custom_ctx_config_dev(struct cam_context *ctx,
+ 	int rc = 0, i;
+ 	struct cam_ctx_request           *req = NULL;
+ 	struct cam_custom_dev_ctx_req    *req_custom;
+-	struct cam_packet                *packet;
++	struct cam_packet                *packet = NULL;
++	bool                              pkt_pinned = false;
+ 	struct cam_hw_prepare_update_args cfg;
+ 	struct cam_req_mgr_add_request    add_req;
+ 	struct cam_custom_context        *ctx_custom =
+@@ -1182,6 +1183,7 @@ static int __cam_custom_ctx_config_dev(struct cam_context *ctx,
+ 		rc = PTR_ERR(packet);
+ 		goto free_req;
+ 	}
++	pkt_pinned = true;
+ 
+ 	if ((((packet->header.op_code) & 0xF) ==
+ 		CAM_CUSTOM_PACKET_UPDATE_DEV)
+@@ -1296,6 +1298,7 @@ static int __cam_custom_ctx_config_dev(struct cam_context *ctx,
+ 		"Preprocessing Config req_id %lld successful on ctx %u",
+ 		req->request_id, ctx->ctx_id);
+ 
++	cam_mem_put_cpu_buf((int32_t) cmd->packet_handle);
+ 	return rc;
+ 
+ put_ref:
+@@ -1305,6 +1308,8 @@ put_ref:
+ 				req_custom->fence_map_out[i].sync_id);
+ 	}
+ free_req:
++	if (pkt_pinned)
++		cam_mem_put_cpu_buf((int32_t) cmd->packet_handle);
+ 	spin_lock_bh(&ctx->lock);
+ 	list_add_tail(&req->list, &ctx->free_req_list);
+ 	spin_unlock_bh(&ctx->lock);
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_icp/icp_hw/icp_hw_mgr/cam_icp_hw_mgr.c b/qcom/opensource/camera-kernel/drivers/cam_icp/icp_hw/icp_hw_mgr/cam_icp_hw_mgr.c
+index fab0970..09af102 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_icp/icp_hw/icp_hw_mgr/cam_icp_hw_mgr.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_icp/icp_hw/icp_hw_mgr/cam_icp_hw_mgr.c
+@@ -5321,8 +5321,10 @@ static int cam_icp_mgr_prepare_hw_update(void *hw_mgr_priv,
+ 
+ 	packet = prepare_args->packet;
+ 
+-	if (cam_packet_util_validate_packet(packet, prepare_args->remain_len))
++	if (cam_packet_util_validate_packet(packet, prepare_args->remain_len)) {
++		mutex_unlock(&ctx_data->ctx_mutex);
+ 		return -EINVAL;
++	}
+ 
+ 	rc = cam_icp_mgr_pkt_validation(packet);
+ 	if (rc) {
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_isp/cam_isp_context.c b/qcom/opensource/camera-kernel/drivers/cam_isp/cam_isp_context.c
+index ace8a39..8623a6f 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_isp/cam_isp_context.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_isp/cam_isp_context.c
+@@ -5901,8 +5901,9 @@ static int __cam_isp_ctx_config_dev_in_top_state(
+ 	int rc = 0, i;
+ 	struct cam_ctx_request           *req = NULL;
+ 	struct cam_isp_ctx_req           *req_isp;
+-	struct cam_packet                *packet;
++	struct cam_packet                *packet = NULL;
+ 	size_t                            remain_len = 0;
++	bool                              pkt_pinned = false;
+ 	struct cam_hw_prepare_update_args cfg = {0};
+ 	struct cam_req_mgr_add_request    add_req;
+ 	struct cam_isp_context           *ctx_isp =
+@@ -5934,6 +5935,7 @@ static int __cam_isp_ctx_config_dev_in_top_state(
+ 		rc = PTR_ERR(packet);
+ 		goto free_req;
+ 	}
++	pkt_pinned = true;
+ 
+ 	/* Query the packet opcode */
+ 	hw_cmd_args.ctxt_to_hw_map = ctx_isp->hw_ctx;
+@@ -6083,6 +6085,7 @@ static int __cam_isp_ctx_config_dev_in_top_state(
+ 		__cam_isp_ctx_schedule_apply_req_offline(ctx_isp);
+ 	}
+ 
++	cam_mem_put_cpu_buf((int32_t) cmd->packet_handle);
+ 	return rc;
+ 
+ put_ref:
+@@ -6092,6 +6095,8 @@ put_ref:
+ 				req_isp->fence_map_out[i].sync_id);
+ 	}
+ free_req:
++	if (pkt_pinned)
++		cam_mem_put_cpu_buf((int32_t) cmd->packet_handle);
+ 	spin_lock_bh(&ctx->lock);
+ 	list_add_tail(&req->list, &ctx->free_req_list);
+ 	spin_unlock_bh(&ctx->lock);
+diff --git a/qcom/opensource/mm-drivers/sync_fence/src/qcom_sync_file.c b/qcom/opensource/mm-drivers/sync_fence/src/qcom_sync_file.c
+index 5247888..07a4b87 100644
+--- a/qcom/opensource/mm-drivers/sync_fence/src/qcom_sync_file.c
++++ b/qcom/opensource/mm-drivers/sync_fence/src/qcom_sync_file.c
+@@ -103,7 +103,9 @@ static void clear_fence_array_tracker(bool force_clear)
+ 	struct fence_array_node *node, *temp;
+ 	struct dma_fence_array *array;
+ 	struct dma_fence *fence;
++	unsigned long flags;
+ 	bool is_signaled;
++	bool woke = false;
+ 
+ 	mutex_lock(&sync_dev.l_lock);
+ 	list_for_each_entry_safe(node, temp, &sync_dev.fence_array_list, list) {
+@@ -111,14 +113,22 @@ static void clear_fence_array_tracker(bool force_clear)
+ 		fence = &array->base;
+ 		is_signaled = dma_fence_is_signaled(fence);
+ 
+-		if (force_clear && !array->fences)
+-			array->num_fences = 0;
+-
+ 		pr_debug("force_clear:%d is_signaled:%d pending:%d\n", force_clear, is_signaled,
+ 			atomic_read(&array->num_pending));
+ 
+-		if (force_clear && !is_signaled && atomic_dec_and_test(&array->num_pending))
+-			dma_fence_signal(fence);
++		if (force_clear && !is_signaled) {
++			spin_lock_irqsave(fence->lock, flags);
++			if (!test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags) &&
++			    !test_and_set_bit(SPEC_FENCE_FLAG_FENCE_ARRAY_BOUND, &fence->flags)) {
++				if (!array->fences)
++					array->num_fences = 0;
++				atomic_set(&array->num_pending, 0);
++				dma_fence_set_error(fence, -ECANCELED);
++				dma_fence_signal_locked(fence);
++				woke = true;
++			}
++			spin_unlock_irqrestore(fence->lock, flags);
++		}
+ 
+ 		if (force_clear || is_signaled) {
+ 			dma_fence_put(fence);
+@@ -127,6 +137,9 @@ static void clear_fence_array_tracker(bool force_clear)
+ 		}
+ 	}
+ 	mutex_unlock(&sync_dev.l_lock);
++
++	if (woke)
++		wake_up_all(&sync_dev.wait_queue);
+ }
+ 
+ static struct sync_device *spec_fence_init_locked(struct sync_device *obj, const char *name)
+@@ -350,8 +363,10 @@ static int spec_sync_bind_array(struct fence_bind_data *sync_bind_info)
+ 	struct dma_fence_array *fence_array;
+ 	struct dma_fence *fence = NULL;
+ 	struct dma_fence *user_fence = NULL;
+-	int *user_fds, ret = 0, i;
+-	u32 num_fences;
++	struct dma_fence **ufences = NULL;
++	unsigned long flags;
++	int *user_fds, ret = 0;
++	u32 num_fences, i, acquired = 0;
+ 
+ 	fence = sync_file_get_fence(sync_bind_info->out_bind_fd);
+ 	if (!fence) {
+@@ -375,6 +390,13 @@ static int spec_sync_bind_array(struct fence_bind_data *sync_bind_info)
+ 	}
+ 
+ 	num_fences = fence_array->num_fences;
++	if (!num_fences || !fence_array->fences ||
++	    test_bit(SPEC_FENCE_FLAG_FENCE_ARRAY_BOUND, &fence_array->base.flags)) {
++		pr_err("fence array already bound or invalid, spec fd:%d\n",
++			sync_bind_info->out_bind_fd);
++		ret = -EINVAL;
++		goto end;
++	}
+ 
+ 	for (i = 0; i < num_fences; i++) {
+ 		if (!(fence_array->fences[i]->context == DUMMY_CONTEXT &&
+@@ -387,55 +409,87 @@ static int spec_sync_bind_array(struct fence_bind_data *sync_bind_info)
+ 		}
+ 	}
+ 
+-	user_fds = kzalloc(num_fences * (sizeof(int)), GFP_KERNEL);
++	user_fds = kcalloc(num_fences, sizeof(*user_fds), GFP_KERNEL);
+ 	if (!user_fds) {
+ 		ret = -ENOMEM;
+ 		goto end;
+ 	}
+ 
++	ufences = kcalloc(num_fences, sizeof(*ufences), GFP_KERNEL);
++	if (!ufences) {
++		ret = -ENOMEM;
++		goto free_fds;
++	}
++
+ 	if (copy_from_user(user_fds, (void __user *)sync_bind_info->fds,
+ 						num_fences * sizeof(int))) {
+ 		ret = -EFAULT;
+ 		goto out;
+ 	}
+ 
+-	spin_lock(fence->lock);
+ 	for (i = 0; i < num_fences; i++) {
+ 		user_fence = sync_file_get_fence(user_fds[i]);
+-		if (!user_fence) {
++		if (!user_fence || user_fence == fence) {
++			if (user_fence)
++				dma_fence_put(user_fence);
+ 			pr_warn("bind fences are invalid !! user_fd:%d out_bind_fd:%d\n",
+ 				user_fds[i], sync_bind_info->out_bind_fd);
+ 			ret = -EINVAL;
+-			goto bind_invalid;
++			break;
+ 		}
+-		fence_array->fences[i] = user_fence;
+-		/*
+-		 * At this point the fence-array fully contains valid fences and no more the
+-		 * dummy-fence, therefore, we must release the extra refcount that the
+-		 * creation of the speculative fence added to the dummy-fence.
+-		 */
+-		dma_fence_put(&sync_dev.dummy_fence->fence);
++		ufences[i] = user_fence;
++		acquired++;
++	}
++
++	spin_lock_irqsave(fence->lock, flags);
++	if (test_and_set_bit(SPEC_FENCE_FLAG_FENCE_ARRAY_BOUND, &fence_array->base.flags)) {
++		spin_unlock_irqrestore(fence->lock, flags);
++		pr_err("fence array already bound, spec fd:%d\n",
++			sync_bind_info->out_bind_fd);
++		for (i = 0; i < acquired; i++)
++			dma_fence_put(ufences[i]);
++		ret = -EINVAL;
++		goto out;
++	}
++
++	if (ret) {
++		if (!test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
++			atomic_set(&fence_array->num_pending, 0);
++			dma_fence_set_error(fence, -EINVAL);
++			dma_fence_signal_locked(fence);
++		}
++		spin_unlock_irqrestore(fence->lock, flags);
++		wake_up_all(&sync_dev.wait_queue);
++		for (i = 0; i < acquired; i++)
++			dma_fence_put(ufences[i]);
++		clear_fence_array_tracker(false);
++		goto out;
++	}
++
++	for (i = 0; i < num_fences; i++) {
++		fence_array->fences[i] = ufences[i];
+ 		pr_debug("spec fd:%d i:%d bind fd:%d error:%d\n", sync_bind_info->out_bind_fd,
+ 			 i, user_fds[i], fence_array->fences[i]->error);
+ 	}
+ 
+ 	clear_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &fence->flags);
+-	spin_unlock(fence->lock);
+-	dma_fence_enable_sw_signaling(&fence_array->base);
+-
+-	clear_fence_array_tracker(false);
++	spin_unlock_irqrestore(fence->lock, flags);
++
++	/*
++	 * At this point the fence-array fully contains valid fences and no more the
++	 * dummy-fence, therefore, we must release the extra refcount that the
++	 * creation of the speculative fence added to the dummy-fence.
++	 */
++	for (i = 0; i < num_fences; i++)
++		dma_fence_put(&sync_dev.dummy_fence->fence);
+ 
+-bind_invalid:
+-	set_bit(SPEC_FENCE_FLAG_FENCE_ARRAY_BOUND, &fence_array->base.flags);
++	dma_fence_enable_sw_signaling(&fence_array->base);
+ 	wake_up_all(&sync_dev.wait_queue);
++	clear_fence_array_tracker(false);
+ 
+-	if (ret) {
+-		dma_fence_set_error(fence, -EINVAL);
+-		spin_unlock(fence->lock);
+-		dma_fence_signal(fence);
+-		clear_fence_array_tracker(false);
+-	}
+ out:
++	kfree(ufences);
++free_fds:
+ 	kfree(user_fds);
+ end:
+ 	dma_fence_put(fence);
+@@ -492,14 +546,31 @@ static int spec_sync_register_device(void)
+ 	struct dummy_spec_fence *dummy_fence_p = NULL;
+ 	int ret;
+ 
++	sync_dev.version = DRV_VERSION;
++	mutex_init(&sync_dev.lock);
++	mutex_init(&sync_dev.l_lock);
++	INIT_LIST_HEAD(&sync_dev.fence_array_list);
++	init_waitqueue_head(&sync_dev.wait_queue);
++
++	dummy_fence_p = kzalloc(sizeof(struct dummy_spec_fence), GFP_KERNEL);
++	if (!dummy_fence_p)
++		return -ENOMEM;
++
++	spin_lock_init(&dummy_fence_p->lock);
++	dma_fence_init(&dummy_fence_p->fence, &dummy_spec_fence_ops, &dummy_fence_p->lock,
++		DUMMY_CONTEXT, DUMMY_SEQNO);
++	sync_dev.dummy_fence = dummy_fence_p;
++
+ #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
+ 	sync_dev.dev_class = class_create(CLASS_NAME);
+ #else
+ 	sync_dev.dev_class = class_create(THIS_MODULE, CLASS_NAME);
+ #endif
+-	if (sync_dev.dev_class == NULL) {
++	if (IS_ERR_OR_NULL(sync_dev.dev_class)) {
++		ret = IS_ERR(sync_dev.dev_class) ? PTR_ERR(sync_dev.dev_class) : -ENODEV;
++		sync_dev.dev_class = NULL;
+ 		pr_err("%s: class_create fail.\n", __func__);
+-		goto res_err;
++		goto class_err;
+ 	}
+ 
+ 	ret = alloc_chrdev_region(&sync_dev.dev_num, 0, 1, DRV_NAME);
+@@ -508,16 +579,9 @@ static int spec_sync_register_device(void)
+ 		goto alloc_chrdev_region_err;
+ 	}
+ 
+-	sync_dev.dev = device_create(sync_dev.dev_class, NULL,
+-					 sync_dev.dev_num,
+-					 &sync_dev, DRV_NAME);
+-	if (IS_ERR(sync_dev.dev)) {
+-		pr_err("%s: device_create fail.\n", __func__);
+-		goto device_create_err;
+-	}
+-
+ 	sync_dev.cdev = cdev_alloc();
+ 	if (sync_dev.cdev == NULL) {
++		ret = -ENOMEM;
+ 		pr_err("%s: cdev_alloc fail.\n", __func__);
+ 		goto cdev_alloc_err;
+ 	}
+@@ -530,35 +594,31 @@ static int spec_sync_register_device(void)
+ 		goto cdev_add_err;
+ 	}
+ 
+-	sync_dev.version = DRV_VERSION;
+-	mutex_init(&sync_dev.lock);
+-	mutex_init(&sync_dev.l_lock);
+-	INIT_LIST_HEAD(&sync_dev.fence_array_list);
+-	init_waitqueue_head(&sync_dev.wait_queue);
+-
+-	dummy_fence_p = kzalloc(sizeof(struct dummy_spec_fence), GFP_KERNEL);
+-	if (!dummy_fence_p) {
+-		ret = -ENOMEM;
+-		goto cdev_add_err;
++	sync_dev.dev = device_create(sync_dev.dev_class, NULL,
++					 sync_dev.dev_num,
++					 &sync_dev, DRV_NAME);
++	if (IS_ERR(sync_dev.dev)) {
++		ret = PTR_ERR(sync_dev.dev);
++		sync_dev.dev = NULL;
++		pr_err("%s: device_create fail.\n", __func__);
++		goto device_create_err;
+ 	}
+ 
+-	spin_lock_init(&dummy_fence_p->lock);
+-	dma_fence_init(&dummy_fence_p->fence, &dummy_spec_fence_ops, &dummy_fence_p->lock,
+-		DUMMY_CONTEXT, DUMMY_SEQNO);
+-	sync_dev.dummy_fence = dummy_fence_p;
+-
+ 	return 0;
+ 
++device_create_err:
+ cdev_add_err:
+ 	cdev_del(sync_dev.cdev);
++	sync_dev.cdev = NULL;
+ cdev_alloc_err:
+-	device_destroy(sync_dev.dev_class, sync_dev.dev_num);
+-device_create_err:
+ 	unregister_chrdev_region(sync_dev.dev_num, 1);
+ alloc_chrdev_region_err:
+ 	class_destroy(sync_dev.dev_class);
+-res_err:
+-	return -ENODEV;
++	sync_dev.dev_class = NULL;
++class_err:
++	dma_fence_put(&sync_dev.dummy_fence->fence);
++	sync_dev.dummy_fence = NULL;
++	return ret;
+ }
+ 
+ static int __init spec_sync_init(void)
+diff --git a/qcom/opensource/synx-kernel-v1/msm/synx/synx.c b/qcom/opensource/synx-kernel-v1/msm/synx/synx.c
+index 6d18de7..67141b4 100644
+--- a/qcom/opensource/synx-kernel-v1/msm/synx/synx.c
++++ b/qcom/opensource/synx-kernel-v1/msm/synx/synx.c
+@@ -106,9 +106,9 @@ const char *synx_fence_driver_name(struct dma_fence *fence)
+ void synx_fence_release(struct dma_fence *fence)
+ {
+ 	/* release the memory allocated during create */
+-	kfree(fence->lock);
+-	kfree(fence);
+ 	pr_debug("released synx backing fence %pK\n", fence);
++	kfree(fence->lock);
++	dma_fence_free(fence);
+ }
+ EXPORT_SYMBOL_GPL(synx_fence_release);
+ 
+@@ -718,8 +718,9 @@ int synx_merge(struct synx_session session_id,
+ 	s32 *h_synx_merged)
+ {
+ 	int rc;
+-	long h_synx;
++	long h_synx = 0;
+ 	u32 count = 0;
++	u32 i;
+ 	struct synx_client *client;
+ 	struct dma_fence **fences = NULL;
+ 	struct synx_coredata *synx_obj;
+@@ -742,21 +743,22 @@ int synx_merge(struct synx_session session_id,
+ 	if (rc < 0) {
+ 		pr_err("[sess: %u] merge validation failed\n",
+ 			client->id);
+-		rc = -EINVAL;
+-		goto fail;
++		synx_put_client(client);
++		return -EINVAL;
+ 	}
+ 
+ 	synx_obj = kzalloc(sizeof(*synx_obj), GFP_KERNEL);
+ 	if (!synx_obj) {
+ 		rc = -ENOMEM;
+-		goto fail;
++		goto free_fences;
+ 	}
+ 
+ 	rc = synx_util_init_group_coredata(synx_obj, fences, count);
+ 	if (rc) {
+ 		pr_err("[sess: %u] error initializing merge synx obj\n",
+ 			client->id);
+-		goto clean_up;
++		kfree(synx_obj);
++		goto free_fences;
+ 	}
+ 
+ 	rc = synx_util_init_handle(client, synx_obj, &h_synx);
+@@ -764,7 +766,10 @@ int synx_merge(struct synx_session session_id,
+ 		pr_err("[sess: %u] unable to init merge handle %ld\n",
+ 			client->id, h_synx);
+ 		dma_fence_put(synx_obj->fence);
+-		goto clean_up;
++		mutex_destroy(&synx_obj->obj_lock);
++		kfree(synx_obj);
++		synx_put_client(client);
++		return rc;
+ 	}
+ 
+ 	*h_synx_merged = h_synx;
+@@ -773,12 +778,10 @@ int synx_merge(struct synx_session session_id,
+ 		session_id.client_id, rc);
+ 	return 0;
+ 
+-clean_up:
+-	kfree(synx_obj);
+-fail:
+-	synx_util_merge_error(client, h_synxs, count);
+-	if (num_objs && num_objs <= count)
+-		kfree(fences);
++free_fences:
++	for (i = 0; i < count; i++)
++		dma_fence_put(fences[i]);
++	kfree(fences);
+ 	synx_put_client(client);
+ 	return rc;
+ }
+diff --git a/qcom/opensource/synx-kernel-v1/msm/synx/synx_util.c b/qcom/opensource/synx-kernel-v1/msm/synx/synx_util.c
+index 7b49b34..eb3b7f5 100644
+--- a/qcom/opensource/synx-kernel-v1/msm/synx/synx_util.c
++++ b/qcom/opensource/synx-kernel-v1/msm/synx/synx_util.c
+@@ -5,8 +5,10 @@
+  */
+ #define pr_fmt(fmt) "synx: " fmt
+ 
+-#include <linux/slab.h>
++#include <linux/delay.h>
+ #include <linux/random.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
+ #include <linux/vmalloc.h>
+ 
+ #include "synx_api.h"
+@@ -404,8 +406,10 @@ int synx_util_validate_merge(struct synx_client *client,
+ 		return -ENOMEM;
+ 
+ 	synx_objs = kcalloc(num_objs, sizeof(*synx_objs), GFP_KERNEL);
+-	if (!synx_objs)
++	if (!synx_objs) {
++		kfree(synx_datas);
+ 		return -ENOMEM;
++	}
+ 
+ 	for (i = 0; i < num_objs; i++) {
+ 		synx_datas[i] = synx_util_acquire_handle(client, h_synxs[i]);
+@@ -628,12 +632,17 @@ int synx_util_update_handle(struct synx_client *client,
+ 			pr_err("[sess: %u] stale object handle %d\n",
+ 				client->id, h_synx);
+ 			rc = -EINVAL;
++		} else if (synx_data->rel_count == 0) {
++			pr_err("[sess: %u] released object handle %d\n",
++				client->id, h_synx);
++			rc = -EINVAL;
+ 		} else if (!kref_read(&synx_data->internal_refcount)) {
+ 			pr_err("[sess: %u] destroyed object handle %d\n",
+ 				client->id, h_synx);
+ 			rc = -EINVAL;
+ 		} else {
+-			if (kref_read(&synx_data->internal_refcount) == 1) {
++			if (kref_read(&synx_data->internal_refcount) ==
++			    synx_data->rel_count) {
+ 				entry = synx_util_retrieve_data(sync_id, type);
+ 				if (entry &&
+ 					((struct synx_coredata *)entry->data
+@@ -662,6 +671,11 @@ int synx_util_update_handle(struct synx_client *client,
+ 			}
+ 		}
+ 		mutex_unlock(&client->synx_table_lock[idx]);
++		if (loop) {
++			if (fatal_signal_pending(current))
++				return -ERESTARTSYS;
++			usleep_range(50, 100);
++		}
+ 	} while (loop);
+ 
+ 	return rc;

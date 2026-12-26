@@ -6,6 +6,7 @@
 #include <linux/sched/cputime.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/workqueue.h>
 #include "marble_game_qos.h"
 #include "game_opt_internal.h"
 
@@ -27,8 +28,25 @@ static struct frame_event events[3];
 static bool seen[3], active, ready;
 static unsigned int settings[ARRAY_SIZE(entries)] = { [FPS] = 120, [ED_FPS] = 120 };
 static u64 started, runtime, until, last, busy, util;
+static int game_bind(int nr, bool thread);
 static void game_expire(struct work_struct *work);
+static void game_watch_owner(struct work_struct *work);
 static DECLARE_DELAYED_WORK(expiry, game_expire);
+static DECLARE_DEFERRABLE_WORK(owner_watch, game_watch_owner);
+
+static bool game_owner_alive(void)
+{
+	struct task_struct *p;
+	bool alive;
+
+	if (!owner)
+		return false;
+	rcu_read_lock();
+	p = pid_task(owner, PIDTYPE_TGID);
+	alive = p && p->signal && atomic_read(&p->signal->live) > 0;
+	rcu_read_unlock();
+	return alive;
+}
 
 static struct task_struct *game_task(void)
 {
@@ -58,8 +76,22 @@ static void game_stop(void)
 static void game_expire(struct work_struct *work)
 {
 	mutex_lock(&game_lock);
-	if (ready && active && ktime_get_ns() >= until)
+	if (ready && owner && !game_owner_alive())
+		game_bind(0, false);
+	else if (ready && active && ktime_get_ns() >= until)
 		game_stop();
+	mutex_unlock(&game_lock);
+}
+
+static void game_watch_owner(struct work_struct *work)
+{
+	mutex_lock(&game_lock);
+	if (ready && owner) {
+		if (!game_owner_alive())
+			game_bind(0, false);
+		else
+			mod_delayed_work(system_power_efficient_wq, &owner_watch, HZ);
+	}
 	mutex_unlock(&game_lock);
 }
 
@@ -91,6 +123,10 @@ static int game_bind(int nr, bool thread)
 	game_yield_rwsem_on_bind(owner ? pid_vnr(owner) : 0);
 	game_frame_detect_on_bind(owner ? pid_vnr(owner) : 0, render ? pid_vnr(render) : 0);
 	walt_cb_set_game_bypass(owner != NULL);
+	if (ready && owner)
+		mod_delayed_work(system_power_efficient_wq, &owner_watch, HZ);
+	else
+		cancel_delayed_work(&owner_watch);
 	return 0;
 }
 
@@ -220,6 +256,8 @@ static int game_show(struct seq_file *m, void *unused)
 	if (!mgq_privileged())
 		return -EPERM;
 	mutex_lock(&game_lock);
+	if (owner && !game_owner_alive())
+		game_bind(0, false);
 	p = game_task();
 	if (node <= PREDICT) {
 		struct frame_event *e = &events[node];
@@ -360,6 +398,7 @@ static void game_cleanup(void)
 	mutex_unlock(&game_lock);
 	game_remove_root();
 	cancel_delayed_work_sync(&expiry);
+	cancel_delayed_work_sync(&owner_watch);
 	mutex_lock(&game_lock);
 	game_bind(0, false);
 	mutex_unlock(&game_lock);

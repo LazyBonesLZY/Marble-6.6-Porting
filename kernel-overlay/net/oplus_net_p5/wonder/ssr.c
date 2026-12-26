@@ -9,6 +9,8 @@
 #define LOG_MODULE_NAME "ssr"
 
 #include <linux/netdevice.h>
+#include <linux/rtnetlink.h>
+#include <net/cfg80211.h>
 
 #include "core.h"
 #include "mac80211.h"
@@ -18,12 +20,11 @@
 static void wonder_pdev_down_work_handler(struct work_struct *work)
 {
 	struct wonder_data *wonder = container_of(work, struct wonder_data, pdev_down_work);
-	int ret;
 
-	wonder_features_exit(wonder);
-	ret = wonder_features_init(wonder);
-	if (ret)
-		wonder_error("Failed to re-initialize features after SSR: %d\n", ret);
+	rtnl_lock();
+	if (wonder->hw && wonder->hw_registered)
+		cfg80211_shutdown_all_interfaces(wonder->hw->wiphy);
+	rtnl_unlock();
 }
 
 static int wonder_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)

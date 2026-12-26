@@ -70,6 +70,10 @@ def check_static_invariants() -> None:
     assert first_stmt.startswith("if (!ret || *ret)\n\t\treturn;"), (
         "lk_rwsem_read_trylock_failed must check `if (!ret || *ret) return;` first"
     )
+    assert "#include <linux/preempt.h>" in rwsem_c
+    assert "!in_task()" in hook_fn, (
+        "lk_rwsem_read_trylock_failed must reject !in_task() NMI/IRQ callers"
+    )
     assert "RWSEM_WRITER_MASK | RWSEM_FLAG_HANDOFF | RWSEM_FLAG_READFAIL" in rwsem_c
     assert "!(count & RWSEM_READER_MASK)" in rwsem_c
     assert "if (count < 0)" in rwsem_c
@@ -245,6 +249,8 @@ static struct lk_rwsem_trylock_cpu *rwsem_trylock_cpu = &g_trylock_cpu;
 
 static unsigned int g_opt_enable = 0;
 static bool g_opt_ready = true;
+static bool g_in_task = true;
+static bool in_task(void) {{ return g_in_task; }}
 static bool locking_opt_ready(void) {{ return g_opt_ready; }}
 static bool locking_opt_enable(unsigned int mask) {{ return (g_opt_enable & mask) != 0; }}
 
@@ -576,6 +582,28 @@ static void test_rwsem_priority_bypass(void) {{
     assert(ret == 0);
     assert(sem.count.v == (long)(RWSEM_READER_BIAS | RWSEM_FLAG_WAITERS));
     assert(atomic64_read(&rwsem_priority_blocked_count) == 1);
+
+    /* 11. !in_task() (NMI / hardirq / softirq) must bail out without locking or stats */
+    reset_rwsem_stats();
+    g_opt_enable = LK_RWSEM_PRIORITY_ENABLE | LK_MONITOR_ENABLE | LK_RWSEM_ENABLE;
+    g_current = &t_rt;
+    g_jiffies = 5000UL;
+    sem.count.v = (long)(RWSEM_READER_BIAS | RWSEM_FLAG_WAITERS);
+    g_in_task = false;
+    ret = 0;
+    lk_rwsem_read_trylock_failed(NULL, &sem, &cnt, &ret);
+    assert(ret == 0);
+    assert(!sem.wait_lock.held);
+    assert(atomic64_read(&rwsem_priority_attempt_count) == 0);
+    assert(atomic64_read(&rwsem_priority_bypass_count) == 0);
+    assert(g_trylock_cpu.rt_fail == 0 && g_trylock_cpu.ux_fail == 0 && g_trylock_cpu.ot_fail == 0);
+
+    ret = 0;
+    lk_rwsem_read_trylock_failed(NULL, &sem, NULL, &ret);
+    assert(ret == 0);
+    assert(sem.count.v == (long)(RWSEM_READER_BIAS | RWSEM_FLAG_WAITERS));
+    assert(atomic64_read(&rwsem_priority_attempt_count) == 0);
+    g_in_task = true;
 }}
 
 static void test_hybrid_frame_sync_ioctl(void) {{

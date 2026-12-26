@@ -15,6 +15,7 @@
 #include <linux/sched/clock.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
@@ -34,7 +35,9 @@ module_param(allow_panic, bool, 0600);
 MODULE_PARM_DESC(allow_panic, "Allow shutdown_force_panic() to panic (default 0)");
 
 static DEFINE_MUTEX(kr_lock);
+static DEFINE_RAW_SPINLOCK(kmsg_wb_lock);
 static char *kmsg_wb_buf;
+static char *kmsg_wb_snap;
 static size_t kmsg_wb_len;
 static struct reboot_log_item *reboot_log;
 static int reboot_log_cnt;
@@ -84,21 +87,27 @@ EXPORT_SYMBOL_GPL(shutdown_force_panic);
 static void kr_kmsg_dump(struct kmsg_dumper *dumper, enum kmsg_dump_reason reason)
 {
 	struct kmsg_dump_iter iter;
+	unsigned long flags;
 	char line[256];
 	size_t len;
 
-	if (!kmsg_wb_buf)
+	if (!raw_spin_trylock_irqsave(&kmsg_wb_lock, flags))
 		return;
+	if (!kmsg_wb_buf) {
+		raw_spin_unlock_irqrestore(&kmsg_wb_lock, flags);
+		return;
+	}
 
 	kmsg_dump_rewind(&iter);
 	kmsg_wb_len = 0;
 	while (kmsg_dump_get_line(&iter, true, line, sizeof(line) - 1, &len)) {
-		if (kmsg_wb_len + len >= KMSG_WB_BUF_SIZE)
+		if (len >= KMSG_WB_BUF_SIZE - kmsg_wb_len)
 			break;
 		memcpy(kmsg_wb_buf + kmsg_wb_len, line, len);
 		kmsg_wb_len += len;
 	}
 	kmsg_wb_buf[kmsg_wb_len] = '\0';
+	raw_spin_unlock_irqrestore(&kmsg_wb_lock, flags);
 }
 
 static struct kmsg_dumper kr_dumper = {
@@ -121,9 +130,19 @@ static struct notifier_block kr_reboot_nb = {
 
 static int kmsg_wb_show(struct seq_file *m, void *v)
 {
+	unsigned long flags;
+	size_t snap_len = 0;
+
 	mutex_lock(&kr_lock);
-	if (kmsg_wb_buf && kmsg_wb_len)
-		seq_write(m, kmsg_wb_buf, kmsg_wb_len);
+	raw_spin_lock_irqsave(&kmsg_wb_lock, flags);
+	if (kmsg_wb_buf && kmsg_wb_snap && kmsg_wb_len) {
+		snap_len = min_t(size_t, kmsg_wb_len, KMSG_WB_BUF_SIZE);
+		memcpy(kmsg_wb_snap, kmsg_wb_buf, snap_len);
+	}
+	raw_spin_unlock_irqrestore(&kmsg_wb_lock, flags);
+
+	if (snap_len)
+		seq_write(m, kmsg_wb_snap, snap_len);
 	else
 		seq_puts(m, "empty\n");
 	mutex_unlock(&kr_lock);
@@ -175,11 +194,14 @@ static const struct proc_ops reboot_speed_fops = {
 static int __init oplus_kmsg_reboot_init(void)
 {
 	kmsg_wb_buf = vzalloc(KMSG_WB_BUF_SIZE);
+	kmsg_wb_snap = kvmalloc(KMSG_WB_BUF_SIZE, GFP_KERNEL);
 	reboot_log = vzalloc(REBOOT_LOG_MAX * sizeof(*reboot_log));
-	if (!kmsg_wb_buf || !reboot_log) {
+	if (!kmsg_wb_buf || !kmsg_wb_snap || !reboot_log) {
 		vfree(reboot_log);
+		kvfree(kmsg_wb_snap);
 		vfree(kmsg_wb_buf);
 		reboot_log = NULL;
+		kmsg_wb_snap = NULL;
 		kmsg_wb_buf = NULL;
 		return -ENOMEM;
 	}
@@ -213,10 +235,21 @@ static void __exit oplus_kmsg_reboot_exit(void)
 		kmsg_dump_unregister(&kr_dumper);
 		kmsg_dump_registered = false;
 	}
+	{
+		unsigned long flags;
+		char *old_wb;
+
+		raw_spin_lock_irqsave(&kmsg_wb_lock, flags);
+		old_wb = kmsg_wb_buf;
+		kmsg_wb_buf = NULL;
+		kmsg_wb_len = 0;
+		raw_spin_unlock_irqrestore(&kmsg_wb_lock, flags);
+		vfree(old_wb);
+	}
+	kvfree(kmsg_wb_snap);
+	kmsg_wb_snap = NULL;
 	vfree(reboot_log);
-	vfree(kmsg_wb_buf);
 	reboot_log = NULL;
-	kmsg_wb_buf = NULL;
 }
 
 module_init(oplus_kmsg_reboot_init);

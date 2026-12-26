@@ -20,6 +20,7 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/percpu.h>
+#include <linux/preempt.h>
 #include <linux/proc_fs.h>
 #include <linux/sched/clock.h>
 #include <linux/sched/rt.h>
@@ -312,7 +313,7 @@ static void lk_rwsem_read_trylock_failed(void *unused, struct rw_semaphore *sem,
 {
 	if (!ret || *ret)
 		return;
-	if (!sem || !locking_opt_ready())
+	if (!sem || !in_task() || !locking_opt_ready())
 		return;
 
 	if (locking_opt_enable(LK_RWSEM_PRIORITY_ENABLE)) {

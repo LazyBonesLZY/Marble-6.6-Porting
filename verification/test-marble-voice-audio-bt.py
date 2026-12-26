@@ -38,6 +38,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PATCH_PATH = REPO / "patches/drivers/marble-optfix29-voice-audio-bt.patch"
+OPTFIX29_3_DRIVERS_PATCH_PATH = REPO / "patches/drivers/marble-optfix29-3-drivers.patch"
 
 PATCHED_FILES = (
     "qcom/opensource/audio-kernel/dsp/audio_prm.c",
@@ -104,6 +105,22 @@ def verify_repo_wiring() -> None:
         label="marble-optfix29-voice-audio-bt.patch",
     )
 
+    assert OPTFIX29_3_DRIVERS_PATCH_PATH.is_file(), f"missing {OPTFIX29_3_DRIVERS_PATCH_PATH}"
+    patch29_3_text = OPTFIX29_3_DRIVERS_PATCH_PATH.read_text()
+    for rel in (
+        "qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.h",
+        "qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c",
+    ):
+        assert f"diff --git a/{rel} b/{rel}" in patch29_3_text, (
+            f"missing {rel} in marble-optfix29-3-drivers.patch"
+        )
+    forbid(
+        patch29_3_text,
+        "DEFINE_PER_CPU",
+        "DECLARE_PER_CPU",
+        label="marble-optfix29-3-drivers.patch",
+    )
+
     # Verify ci/marble-sources.sh wires the patch after OptFix28 and passes bash -n
     sources_sh = REPO / "ci/marble-sources.sh"
     sources_text = sources_sh.read_text()
@@ -141,7 +158,7 @@ def verify_aw882xx_lock_order(func_body: str, name: str) -> None:
     assert held == 0, f"{name}: unbalanced aw882xx->lock ({held})"
 
 
-def verify_applied_modules(modules_root: Path) -> None:
+def verify_applied_modules(modules_root: Path, expect_optfix29_3: bool = True) -> None:
     # 1. Rank #1a: audio_prm.c
     prm = (modules_root / "qcom/opensource/audio-kernel/dsp/audio_prm.c").read_text()
     prm_send = extract_function(prm, "static int prm_gpr_send_pkt(")
@@ -241,6 +258,43 @@ def verify_applied_modules(modules_root: Path) -> None:
     swrm_res = extract_function(swrm, "static int swrm_resume(")
     need(swrm_res, "!pm_runtime_suspended(dev)", label="swrm_resume")
     forbid(swrm_res, "!pm_runtime_suspend(dev)", label="swrm_resume")
+
+    if expect_optfix29_3:
+        swrm_h = (modules_root / "qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.h").read_text()
+        need(
+            swrm_h,
+            "int wakeup_active_cnt;",
+            "int wakeup_failed_cnt;",
+            label="swr-mstr-ctrl.h",
+        )
+        swrm_wvote = extract_function(swrm, "static void swrm_device_wakeup_vote(")
+        need(
+            swrm_wvote,
+            "if (unlikely(swrm_lock_sleep(swrm) == false))",
+            "swrm->wakeup_failed_cnt++;",
+            "if (swrm_request_hw_vote(swrm, LPASS_HW_CORE, true))",
+            "swrm_unlock_sleep(swrm);",
+            "if (swrm_request_hw_vote(swrm, LPASS_AUDIO_CORE, true))",
+            "swrm_request_hw_vote(swrm, LPASS_HW_CORE, false);",
+            "ret = pm_runtime_get_sync(swrm->dev);",
+            "!pm_runtime_enabled(swrm->dev)",
+            "pm_runtime_put_noidle(swrm->dev);",
+            "pm_runtime_set_suspended(swrm->dev);",
+            "swrm_request_hw_vote(swrm, LPASS_AUDIO_CORE, false);",
+            "swrm->wakeup_active_cnt++;",
+            label="swrm_device_wakeup_vote",
+        )
+        swrm_wunvote = extract_function(swrm, "static void swrm_device_wakeup_unvote(")
+        need(
+            swrm_wunvote,
+            "if (swrm->wakeup_failed_cnt > 0)",
+            "swrm->wakeup_failed_cnt--;",
+            "if (swrm->wakeup_active_cnt <= 0)",
+            "swrm->wakeup_active_cnt--;",
+            "pm_runtime_mark_last_busy(swrm->dev);",
+            "pm_runtime_put_autosuspend(swrm->dev);",
+            label="swrm_device_wakeup_unvote",
+        )
 
     # 4. Rank #2: aw882xx.c
     aw = (modules_root / "qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c").read_text()
@@ -1065,16 +1119,188 @@ def model_tx_macro_hs_bounce() -> None:
     assert t.vol_reg == 0x08 and not t.hs_muted
 
 
+def model_swrm_wakeup_vote() -> None:
+    """BUG-13: swrm_device_wakeup_vote/unvote all-or-nothing unwind & failed-vote absorption."""
+    SWR_MSTR_UP, SWR_MSTR_DOWN = 1, 2
+
+    class SwrmWakeupModel:
+        def __init__(self) -> None:
+            self.dev_up = True
+            self.state = SWR_MSTR_DOWN
+            self.rpm_enabled = True
+            self.runtime_error = 0
+            self.can_lock_sleep = True
+            self.fail_hw_core = False
+            self.fail_aud_core = False
+            self.fail_rpm_resume = False
+
+            self.wlock_holders = 0
+            self.hw_core_clk_en = 0
+            self.aud_core_clk_en = 0
+            self.usage_count = 0
+            self.wakeup_active_cnt = 0
+            self.wakeup_failed_cnt = 0
+
+        def lock_sleep(self) -> bool:
+            if not self.can_lock_sleep:
+                return False
+            self.wlock_holders += 1
+            return True
+
+        def unlock_sleep(self) -> None:
+            assert self.wlock_holders > 0, "wlock_holders underflow!"
+            self.wlock_holders -= 1
+
+        def request_hw_vote(self, core: str, enable: bool) -> int:
+            if core == "hw":
+                if enable:
+                    if not self.dev_up or self.fail_hw_core:
+                        return -19
+                    self.hw_core_clk_en += 1
+                else:
+                    assert self.hw_core_clk_en > 0, "hw_core_clk_en underflow!"
+                    self.hw_core_clk_en -= 1
+            else:
+                if enable:
+                    if not self.dev_up or self.fail_aud_core:
+                        return -19
+                    self.aud_core_clk_en += 1
+                else:
+                    assert self.aud_core_clk_en > 0, "aud_core_clk_en underflow!"
+                    self.aud_core_clk_en -= 1
+            return 0
+
+        def pm_runtime_get_sync(self) -> int:
+            self.usage_count += 1
+            if not self.rpm_enabled:
+                return -13  # -EACCES
+            if self.runtime_error:
+                return -22
+            if self.fail_rpm_resume or not self.dev_up:
+                self.runtime_error = -16
+                self.state = SWR_MSTR_DOWN
+                return -16
+            self.state = SWR_MSTR_UP
+            return 0
+
+        def device_wakeup_vote(self) -> None:
+            if not self.lock_sleep():
+                self.wakeup_failed_cnt += 1
+                return
+            if self.request_hw_vote("hw", True):
+                self.unlock_sleep()
+                self.wakeup_failed_cnt += 1
+                return
+            if self.request_hw_vote("aud", True):
+                self.request_hw_vote("hw", False)
+                self.unlock_sleep()
+                self.wakeup_failed_cnt += 1
+                return
+            ret = self.pm_runtime_get_sync()
+            if ret < 0 and not (ret == -13 and not self.rpm_enabled and self.state == SWR_MSTR_UP):
+                self.usage_count -= 1  # pm_runtime_put_noidle
+                if self.runtime_error and self.state != SWR_MSTR_UP:
+                    self.runtime_error = 0  # pm_runtime_set_suspended
+                self.request_hw_vote("aud", False)
+                self.request_hw_vote("hw", False)
+                self.unlock_sleep()
+                self.wakeup_failed_cnt += 1
+                return
+            self.wakeup_active_cnt += 1
+
+        def device_wakeup_unvote(self) -> None:
+            if self.wakeup_failed_cnt > 0:
+                self.wakeup_failed_cnt -= 1
+                return
+            if self.wakeup_active_cnt <= 0:
+                return
+            self.wakeup_active_cnt -= 1
+            assert self.usage_count > 0, "usage_count underflow!"
+            self.usage_count -= 1
+            self.request_hw_vote("aud", False)
+            self.request_hw_vote("hw", False)
+            self.unlock_sleep()
+
+        def assert_quiescent(self) -> None:
+            assert self.wlock_holders == 0
+            assert self.hw_core_clk_en == 0
+            assert self.aud_core_clk_en == 0
+            assert self.usage_count == 0
+            assert self.wakeup_active_cnt == 0
+            assert self.wakeup_failed_cnt == 0
+            assert self.runtime_error == 0
+
+    m = SwrmWakeupModel()
+
+    # 1. Pre-pm_runtime_enable child codec probe (-EACCES while SWR_MSTR_UP) succeeds symmetrically
+    m.rpm_enabled = False
+    m.state = SWR_MSTR_UP
+    m.device_wakeup_vote()
+    assert m.wakeup_active_cnt == 1 and m.usage_count == 1 and m.wlock_holders == 1
+    m.device_wakeup_unvote()
+    m.assert_quiescent()
+    m.rpm_enabled = True
+    m.state = SWR_MSTR_DOWN
+
+    # 2. Step 1 fail: >700ms system suspend lock_sleep timeout -> zero underflow on paired unvote
+    m.can_lock_sleep = False
+    m.device_wakeup_vote()
+    assert m.wakeup_failed_cnt == 1 and m.wlock_holders == 0 and m.usage_count == 0
+    m.can_lock_sleep = True
+    # Active stream starts before failed caller's unvote runs:
+    m.device_wakeup_vote()
+    assert m.wakeup_active_cnt == 1 and m.wakeup_failed_cnt == 1
+    m.device_wakeup_unvote()  # absorbs failed vote without stealing active stream's votes!
+    assert m.wakeup_active_cnt == 1 and m.wakeup_failed_cnt == 0
+    assert m.wlock_holders == 1 and m.hw_core_clk_en == 1 and m.aud_core_clk_en == 1 and m.usage_count == 1
+    m.device_wakeup_unvote()
+    m.assert_quiescent()
+
+    # 3. Step 2 fail (SSR !dev_up at LPASS_HW_CORE), SSR recovers + active call before delayed unvote
+    m.dev_up = False
+    m.device_wakeup_vote()
+    assert m.wakeup_failed_cnt == 1 and m.wlock_holders == 0 and m.hw_core_clk_en == 0
+    m.dev_up = True
+    m.device_wakeup_vote()
+    assert m.wakeup_active_cnt == 1 and m.hw_core_clk_en == 1 and m.aud_core_clk_en == 1
+    m.device_wakeup_unvote()  # absorbs SSR-failed vote
+    assert m.wakeup_active_cnt == 1 and m.hw_core_clk_en == 1 and m.aud_core_clk_en == 1
+    m.device_wakeup_unvote()
+    m.assert_quiescent()
+
+    # 4. Step 3 fail (LPASS_AUDIO_CORE fail) unwinds LPASS_HW_CORE + wlock_holders
+    m.fail_aud_core = True
+    m.device_wakeup_vote()
+    assert m.wakeup_failed_cnt == 1 and m.hw_core_clk_en == 0 and m.wlock_holders == 0
+    m.fail_aud_core = False
+    m.device_wakeup_unvote()
+    m.assert_quiescent()
+
+    # 5. Step 4 fail (pm_runtime_get_sync fail) unwinds usage_count + runtime_error + clocks + wlock
+    m.fail_rpm_resume = True
+    m.device_wakeup_vote()
+    assert m.wakeup_failed_cnt == 1 and m.usage_count == 0 and m.runtime_error == 0
+    assert m.hw_core_clk_en == 0 and m.aud_core_clk_en == 0 and m.wlock_holders == 0
+    m.fail_rpm_resume = False
+    m.device_wakeup_unvote()
+    m.assert_quiescent()
+
+    # 6. Stray unvote with zero active/failed votes is safely rejected
+    m.device_wakeup_unvote()
+    m.assert_quiescent()
+
+
 def run_host_state_machine_models() -> None:
     model_gpr_retry()
     model_swrm_pm()
+    model_swrm_wakeup_vote()
     model_aw882xx_interleavings()
     model_btfm_slim()
     model_msm_common()
     model_tx_macro_hs_bounce()
     print(
         "PASS: host state-machine models "
-        "(gpr_retry, swrm_pm, aw882xx_interleavings, btfm_slim, msm_common, tx_macro_hs_bounce)"
+        "(gpr_retry, swrm_pm, swrm_wakeup_vote, aw882xx_interleavings, btfm_slim, msm_common, tx_macro_hs_bounce)"
     )
 
 
@@ -1115,7 +1341,7 @@ def verify_apply_check(modules_root: Path) -> None:
             ],
             check=True,
         )
-        verify_applied_modules(tmp_mod)
+        verify_applied_modules(tmp_mod, expect_optfix29_3=False)
 
 
 def main() -> int:

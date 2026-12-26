@@ -53,7 +53,9 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/threads.h>
+#include <linux/timekeeping.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 #include <trace/hooks/binder.h>
 #include <uapi/linux/android/binder.h>
 
@@ -78,6 +80,8 @@
 
 #define OBS_INH_BITS		6
 #define OBS_INH_MAX		128
+#define OBS_INH_TTL_NS		(2ULL * NSEC_PER_SEC)
+#define OBS_INH_REAP_JIFFIES	msecs_to_jiffies(2000)
 
 #define OBS_OBP_BITS		6
 
@@ -148,6 +152,7 @@ struct obs_inh_entry {
 	bool used;
 	pid_t tid;
 	u64 start_time;
+	u64 grant_ns;
 	struct pid *pid_ref;
 };
 
@@ -198,6 +203,9 @@ static DEFINE_HASHTABLE(obs_inh_ht, OBS_INH_BITS);
 static struct obs_inh_entry *obs_inh_pool;
 static unsigned int obs_inh_count;
 static atomic_t obs_inh_active = ATOMIC_INIT(0);
+static bool obs_inh_shutting_down;
+static void obs_inh_reap_fn(struct work_struct *work);
+static DECLARE_DEFERRABLE_WORK(obs_inh_reap_work, obs_inh_reap_fn);
 
 static DEFINE_SPINLOCK(obs_obp_lock);
 static atomic_t obs_obp_count = ATOMIC_INIT(0);
@@ -566,11 +574,74 @@ static struct obs_inh_entry *obs_inh_find_locked(pid_t tid, u64 start_time)
 	return NULL;
 }
 
+static int obs_inh_sweep_locked(u64 now_ns, struct pid **to_put, int max_put)
+{
+	int n_put = 0;
+	unsigned int i;
+
+	if (!obs_inh_pool || !obs_inh_count)
+		return 0;
+
+	rcu_read_lock();
+	for (i = 0; i < OBS_INH_MAX && n_put < max_put; i++) {
+		struct obs_inh_entry *s = &obs_inh_pool[i];
+		struct task_struct *st;
+		bool expired;
+
+		if (!s->used)
+			continue;
+		st = pid_task(s->pid_ref, PIDTYPE_PID);
+		expired = s->grant_ns && now_ns >= s->grant_ns &&
+			  now_ns - s->grant_ns >= OBS_INH_TTL_NS;
+		if (!st || st->start_time != s->start_time ||
+		    (READ_ONCE(st->flags) & PF_EXITING) || expired) {
+			if (st && st->start_time == s->start_time)
+				marble_sa_unset_inherit_ux(st, MSA_INH_BINDER_ASYNC);
+			hash_del(&s->node);
+			s->used = false;
+			s->tid = 0;
+			s->start_time = 0;
+			s->grant_ns = 0;
+			obs_inh_count--;
+			atomic_dec(&obs_inh_active);
+			to_put[n_put++] = s->pid_ref;
+			s->pid_ref = NULL;
+		}
+	}
+	rcu_read_unlock();
+	return n_put;
+}
+
+static void obs_inh_reap_fn(struct work_struct *work)
+{
+	struct pid *stale_put[32];
+	unsigned long flags;
+	u64 now_ns = ktime_get_mono_fast_ns();
+	int n_put, i;
+
+	do {
+		spin_lock_irqsave(&obs_inh_lock, flags);
+		n_put = obs_inh_sweep_locked(now_ns, stale_put,
+					     ARRAY_SIZE(stale_put));
+		spin_unlock_irqrestore(&obs_inh_lock, flags);
+		for (i = 0; i < n_put; i++)
+			put_pid(stale_put[i]);
+		if (n_put > 0)
+			atomic64_add(n_put, &stat_inh_released);
+	} while (n_put == ARRAY_SIZE(stale_put));
+
+	if (!READ_ONCE(obs_inh_shutting_down) &&
+	    atomic_read(&obs_inh_active) > 0)
+		queue_delayed_work(system_power_efficient_wq,
+				   &obs_inh_reap_work, OBS_INH_REAP_JIFFIES);
+}
+
 static bool obs_inh_grant(struct task_struct *task, u8 prio, u8 depth)
 {
 	struct obs_inh_entry *e = NULL;
 	struct pid *pid_ref;
 	struct pid *stale_put[32];
+	u64 now_ns;
 	int n_put = 0;
 	unsigned long flags;
 	unsigned int i;
@@ -584,36 +655,18 @@ static bool obs_inh_grant(struct task_struct *task, u8 prio, u8 depth)
 	if (!pid_ref)
 		return false;
 
+	now_ns = ktime_get_mono_fast_ns();
 	spin_lock_irqsave(&obs_inh_lock, flags);
+	/* Always reclaim exited, PID-reused, or TTL-expired boosts before lookup/alloc. */
+	n_put = obs_inh_sweep_locked(now_ns, stale_put, ARRAY_SIZE(stale_put));
 	if (obs_inh_find_locked(task->pid, task->start_time)) {
 		spin_unlock_irqrestore(&obs_inh_lock, flags);
 		put_pid(pid_ref);
+		for (i = 0; i < (unsigned int)n_put; i++)
+			put_pid(stale_put[i]);
+		if (n_put > 0)
+			atomic64_add(n_put, &stat_inh_released);
 		return false;
-	}
-
-	if (obs_inh_count >= OBS_INH_MAX) {
-		/* Reclaim exited or PID-reused entries before giving up. */
-		rcu_read_lock();
-		for (i = 0; i < OBS_INH_MAX && n_put < ARRAY_SIZE(stale_put); i++) {
-			struct obs_inh_entry *s = &obs_inh_pool[i];
-			struct task_struct *st;
-
-			if (!s->used)
-				continue;
-			st = pid_task(s->pid_ref, PIDTYPE_PID);
-			if (!st || st->start_time != s->start_time ||
-			    (READ_ONCE(st->flags) & PF_EXITING)) {
-				if (st && st->start_time == s->start_time)
-					marble_sa_unset_inherit_ux(st, MSA_INH_BINDER_ASYNC);
-				hash_del(&s->node);
-				s->used = false;
-				obs_inh_count--;
-				atomic_dec(&obs_inh_active);
-				stale_put[n_put++] = s->pid_ref;
-				s->pid_ref = NULL;
-			}
-		}
-		rcu_read_unlock();
 	}
 
 	for (i = 0; i < OBS_INH_MAX; i++) {
@@ -627,6 +680,8 @@ static bool obs_inh_grant(struct task_struct *task, u8 prio, u8 depth)
 		put_pid(pid_ref);
 		for (i = 0; i < (unsigned int)n_put; i++)
 			put_pid(stale_put[i]);
+		if (n_put > 0)
+			atomic64_add(n_put, &stat_inh_released);
 		atomic64_inc(&stat_inh_table_full);
 		return false;
 	}
@@ -634,6 +689,7 @@ static bool obs_inh_grant(struct task_struct *task, u8 prio, u8 depth)
 	e->used = true;
 	e->tid = task->pid;
 	e->start_time = task->start_time;
+	e->grant_ns = now_ns;
 	e->pid_ref = pid_ref;
 	hash_add(obs_inh_ht, &e->node, (u32)e->tid);
 	obs_inh_count++;
@@ -642,8 +698,14 @@ static bool obs_inh_grant(struct task_struct *task, u8 prio, u8 depth)
 	marble_sa_set_inherit_ux(task, MSA_INH_BINDER_ASYNC, prio, depth);
 	spin_unlock_irqrestore(&obs_inh_lock, flags);
 
+	if (!READ_ONCE(obs_inh_shutting_down))
+		queue_delayed_work(system_power_efficient_wq,
+				   &obs_inh_reap_work, OBS_INH_REAP_JIFFIES);
+
 	for (i = 0; i < (unsigned int)n_put; i++)
 		put_pid(stale_put[i]);
+	if (n_put > 0)
+		atomic64_add(n_put, &stat_inh_released);
 	atomic64_inc(&stat_inh_granted);
 	return true;
 }
@@ -665,6 +727,7 @@ static void obs_inh_release(struct task_struct *task)
 		e->used = false;
 		e->tid = 0;
 		e->start_time = 0;
+		e->grant_ns = 0;
 		to_put = e->pid_ref;
 		e->pid_ref = NULL;
 		obs_inh_count--;
@@ -1225,7 +1288,7 @@ static bool obs_need_more_tasks(struct task_struct *from_task)
 }
 
 static void obs_try_boost_random_task(struct binder_proc *proc, bool sync,
-				      u8 prio, u8 depth)
+				      bool pending_async, u8 prio, u8 depth)
 {
 	struct task_struct *selected[OBS_MAX_SELECTED_TASK] = { NULL };
 	bool from_poll[OBS_MAX_SELECTED_TASK] = { false };
@@ -1272,8 +1335,12 @@ static void obs_try_boost_random_task(struct binder_proc *proc, bool sync,
 			break;
 	}
 
-	/* Bounded poll_idle fallback for BINDER_LOOPER_STATE_POLL threads. */
-	if (found < desired && ux_rt_cnt <= OBS_MAX_UX_FOR_RANDOM) {
+	/* Bounded poll_idle fallback for BINDER_LOOPER_STATE_POLL threads.
+	 * Skip when !sync && pending_async because binder does not wake proc
+	 * while an async transaction is already in flight on target_node.
+	 */
+	if ((sync || !pending_async) && found < desired &&
+	    ux_rt_cnt <= OBS_MAX_UX_FOR_RANDOM) {
 		int poll_nodes = 0;
 
 		for (n = rb_first(&proc->threads);
@@ -1615,9 +1682,9 @@ static void obs_vh_binder_proc_txn_finish(void *unused, struct binder_proc *proc
 				return;
 			prio = (u8)min_t(unsigned int, p, MSA_PRIO_MAX);
 			depth = marble_sa_inherit_depth(current);
-			obs_try_boost_random_task(proc, true, prio, depth);
+			obs_try_boost_random_task(proc, true, false, prio, depth);
 		} else if (obs_task_is_rt(current)) {
-			obs_try_boost_random_task(proc, true, 2, 0);
+			obs_try_boost_random_task(proc, true, false, 2, 0);
 		}
 		return;
 	}
@@ -1650,7 +1717,7 @@ static void obs_vh_binder_proc_txn_finish(void *unused, struct binder_proc *proc
 		}
 	}
 
-	obs_try_boost_random_task(proc, false, prio, depth);
+	obs_try_boost_random_task(proc, false, pending_async, prio, depth);
 }
 
 static void obs_vh_binder_set_priority(void *unused, struct binder_transaction *t,
@@ -1847,6 +1914,7 @@ int oplus_binder_sched_init(void)
 	atomic_set(&obs_txn_active, 0);
 	atomic_set(&obs_sync_active, 0);
 	atomic_set(&obs_inh_active, 0);
+	WRITE_ONCE(obs_inh_shutting_down, false);
 	memset(obs_insert_limit, 0, sizeof(obs_insert_limit));
 
 	obs_ux_pool = kcalloc(OBS_UX_MAX, sizeof(*obs_ux_pool), GFP_KERNEL);
@@ -1917,6 +1985,9 @@ void oplus_binder_sched_unregister_hooks(void)
 void oplus_binder_sched_cleanup(void)
 {
 	unsigned int i;
+
+	WRITE_ONCE(obs_inh_shutting_down, true);
+	cancel_delayed_work_sync(&obs_inh_reap_work);
 
 	if (obs_fg_ops_registered) {
 		marble_unregister_binder_fg_ops(&obs_binder_fg_ops);
