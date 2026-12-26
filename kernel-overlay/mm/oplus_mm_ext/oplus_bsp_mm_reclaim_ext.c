@@ -853,7 +853,11 @@ static void vh_tune_swappiness(void *unused, int *swappiness)
 	} else if (!strncmp(current->comm, "hybridswapd:",
 			    sizeof("hybridswapd:") - 1)) {
 		*swappiness = READ_ONCE(oplus_swapd_swappiness);
-	} else if (!(current->flags & PF_MEMALLOC)) {
+	} else if (current->reclaim_state && current->mm &&
+		   !(current->flags & (PF_KTHREAD | PF_EXITING))) {
+		/* __perform_reclaim() sets PF_MEMALLOC before try_to_free_pages().
+		 * A live reclaim_state, not absence of that flag, identifies a scan.
+		 */
 		struct dynamic_direct_swap_cfg dcfg = read_dyn_direct_swap();
 		unsigned long nr_inactive_file =
 			global_node_page_state(NR_INACTIVE_FILE);

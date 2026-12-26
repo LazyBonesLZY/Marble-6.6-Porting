@@ -199,6 +199,8 @@ typedef int32_t pid_t;
 #define MAX_SWAPPINESS 200
 #define MAX_RT_PRIO 100
 #define PF_MEMALLOC 0x00000800U
+#define PF_KTHREAD 0x00200000U
+#define PF_EXITING 0x00000004U
 #define BIT(n) (1U << (n))
 #define MSA_IM_SF BIT(1)
 #define MM_SCENE_CAMERA 1
@@ -253,6 +255,7 @@ struct task_struct {{
     unsigned int flags;
     int prio;
     bool is_fg_ux;
+    void *reclaim_state, *mm;
     struct walt_task_struct wts;
 }};
 static struct {{ u32 generation; }} marble_sa = {{ .generation = 7 }};
@@ -437,6 +440,13 @@ int main(void) {{
     mock_node_pages[NR_ACTIVE_FILE] = 300UL << 8;
     mock_node_pages[NR_INACTIVE_FILE] = 256UL << 8;
 
+    /* __perform_reclaim sets PF_MEMALLOC, then try_to_free_pages installs sc. */
+    struct task_struct *scanning[] = {{ &t_sf, &t_ux, &t_bg, &t_sf_stale }};
+    for (size_t i = 0; i < ARRAY_SIZE(scanning); i++) {{
+        scanning[i]->flags |= PF_MEMALLOC;
+        scanning[i]->reclaim_state = scanning[i];
+        scanning[i]->mm = scanning[i];
+    }}
     current_mock = &t_sf;
     sw = 60;
     vh_tune_swappiness(NULL, &sw);
@@ -466,10 +476,18 @@ int main(void) {{
     vh_tune_swappiness(NULL, &sw);
     assert(sw == oplus_direct_swappiness);
 
-    /* PF_MEMALLOC direct reclaim is left untouched */
+    /* PF_MEMALLOC by itself is not a direct reclaim scan. */
     mock_node_pages[NR_INACTIVE_FILE] = 512UL << 8;
     current_mock = &t_memalloc;
+    t_memalloc.mm = &t_memalloc;
     sw = 60;
+    vh_tune_swappiness(NULL, &sw);
+    assert(sw == 60);
+    t_memalloc.reclaim_state = &t_memalloc;
+    t_memalloc.flags |= PF_KTHREAD;
+    vh_tune_swappiness(NULL, &sw);
+    assert(sw == 60);
+    t_memalloc.flags = PF_MEMALLOC | PF_EXITING;
     vh_tune_swappiness(NULL, &sw);
     assert(sw == 60);
 
