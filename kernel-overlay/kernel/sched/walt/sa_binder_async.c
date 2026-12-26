@@ -26,6 +26,7 @@
 #define MBUX_INSERT_HEAD	BIT_ULL(2)
 #define MBUX_SYNC_INHERITED	BIT_ULL(3)
 #define MBUX_ASYNC_INHERITED	BIT_ULL(4)
+#define MBUX_MULTI_LEVEL	BIT_ULL(5)
 #define MBUX_PRIO_SHIFT		8U
 #define MBUX_PRIO_MASK		GENMASK_ULL(11, 8)
 #define MBUX_DEPTH_SHIFT	12U
@@ -53,6 +54,7 @@ struct sb_async_slot {
 	u64 grant_ns;
 	u8 count;
 	bool used;
+	bool multi_relay;
 };
 
 static DEFINE_RAW_SPINLOCK(sb_async_lock);
@@ -71,13 +73,14 @@ static void sb_async_unset_pid(struct pid *pid, u64 start_time, u8 cnt)
 		if (t && t->start_time == start_time) {
 			while (cnt-- > 0)
 				marble_sa_unset_inherit_ux(t, MSA_INH_BINDER_ASYNC);
+			marble_sa_set_binder_multi_relay(t, false);
 		}
 		rcu_read_unlock();
 	}
 	put_pid(pid);
 }
 
-static bool sb_async_grant(struct task_struct *task, u8 prio, u8 depth)
+static bool sb_async_grant(struct task_struct *task, u8 prio, u8 depth, bool multi_relay)
 {
 	struct pid *tpid;
 	struct sb_async_slot *bucket;
@@ -118,6 +121,7 @@ static bool sb_async_grant(struct task_struct *task, u8 prio, u8 depth)
 		slot->pid = NULL;
 		slot->count = 0;
 		slot->used = false;
+		slot->multi_relay = false;
 		atomic_dec(&sb_async_active);
 	}
 	if (!slot || slot->count >= 15) {
@@ -128,12 +132,15 @@ static bool sb_async_grant(struct task_struct *task, u8 prio, u8 depth)
 	if (!slot->used) {
 		slot->pid = tpid;
 		slot->used = true;
+		slot->multi_relay = false;
 		atomic_inc(&sb_async_active);
 		keep_ref = true;
 	}
 	slot->start_time = task->start_time;
 	slot->grant_ns = now;
 	slot->count++;
+	if (multi_relay)
+		slot->multi_relay = true;
 	if (evict_pid && evict_cnt) {
 		struct task_struct *old_t;
 
@@ -142,10 +149,13 @@ static bool sb_async_grant(struct task_struct *task, u8 prio, u8 depth)
 		if (old_t && old_t->start_time == evict_start) {
 			while (evict_cnt-- > 0)
 				marble_sa_unset_inherit_ux(old_t, MSA_INH_BINDER_ASYNC);
+			marble_sa_set_binder_multi_relay(old_t, false);
 		}
 		rcu_read_unlock();
 	}
 	marble_sa_set_inherit_ux(task, MSA_INH_BINDER_ASYNC, prio, depth);
+	if (multi_relay)
+		marble_sa_set_binder_multi_relay(task, true);
 	raw_spin_unlock_irqrestore(&sb_async_lock, flags);
 
 	if (!keep_ref)
@@ -161,6 +171,7 @@ static void sb_async_release(struct task_struct *task, bool drain_all)
 	struct sb_async_slot *bucket;
 	struct pid *rel_pid = NULL;
 	unsigned long flags;
+	bool clear_relay = false;
 	u8 to_unset = 0;
 	int i;
 
@@ -184,6 +195,8 @@ static void sb_async_release(struct task_struct *task, bool drain_all)
 			to_unset = bucket[i].count;
 			bucket[i].count = 0;
 			bucket[i].used = false;
+			clear_relay = bucket[i].multi_relay;
+			bucket[i].multi_relay = false;
 			rel_pid = bucket[i].pid;
 			bucket[i].pid = NULL;
 			atomic_dec(&sb_async_active);
@@ -192,6 +205,8 @@ static void sb_async_release(struct task_struct *task, bool drain_all)
 			bucket[i].count--;
 			if (bucket[i].count == 0) {
 				bucket[i].used = false;
+				clear_relay = bucket[i].multi_relay;
+				bucket[i].multi_relay = false;
 				rel_pid = bucket[i].pid;
 				bucket[i].pid = NULL;
 				atomic_dec(&sb_async_active);
@@ -201,6 +216,8 @@ static void sb_async_release(struct task_struct *task, bool drain_all)
 	}
 	while (to_unset-- > 0)
 		marble_sa_unset_inherit_ux(task, MSA_INH_BINDER_ASYNC);
+	if (clear_relay)
+		marble_sa_set_binder_multi_relay(task, false);
 	raw_spin_unlock_irqrestore(&sb_async_lock, flags);
 	rcu_read_unlock();
 
@@ -223,6 +240,7 @@ static void sb_alloc_oem_binder_struct(void *unused, struct binder_transaction_d
 {
 	int prio;
 	u8 depth, bflag;
+	bool relay;
 	u64 tag;
 
 	if (!tr || !t || !READ_ONCE(marble_sa.enabled) || !READ_ONCE(async_ux_enable))
@@ -231,16 +249,28 @@ static void sb_alloc_oem_binder_struct(void *unused, struct binder_transaction_d
 		return;
 	prio = marble_sa_ux_prio(current);
 	bflag = marble_sa_binder_ux_flag(current);
-	if (prio < 0 && !bflag)
+	relay = marble_sa_binder_multi_relay(current) &&
+		(marble_sa_inherit_word(current) & MSA_INH_MASK(MSA_INH_BINDER_ASYNC)) != 0;
+	if (prio < 0 && !bflag && !relay)
 		return;
 	depth = marble_sa_inherit_depth(current);
 	if (depth >= MSA_INH_DEPTH_MAX)
 		return;
 
-	/* ColorOS ASYNC_UX_ENABLE_ENQUEUE=1 vs INSERT_QUEUE=2. */
+	/*
+	 * ColorOS ASYNC_UX_ENABLE_ENQUEUE=1, INSERT_QUEUE=2, MULTI_LEVEL=3.
+	 * Only mode 2 head-inserts; mode 3 enqueues normally and relays async
+	 * UX to 2nd-hop receivers within MSA_INH_DEPTH_MAX.
+	 */
 	tag = MBUX_ASYNC_ENABLE;
-	if (prio >= 0 || bflag >= 2U)
+	if (prio >= 0 || bflag == 2U)
 		tag |= MBUX_INSERT_HEAD;
+	if (bflag == 3U || relay) {
+		tag |= MBUX_MULTI_LEVEL;
+		if (bflag != 2U &&
+		    !(marble_sa_system_ux(marble_sa_wts(current)) & (MSA_TYPES | MSA_SWIFT)))
+			tag &= ~MBUX_INSERT_HEAD;
+	}
 	if (prio < 0)
 		prio = 2; /* Match donor SA_TYPE_HEAVY default. */
 	tag |= (((u64)min_t(unsigned int, prio, MSA_PRIO_MAX)) << MBUX_PRIO_SHIFT) |
@@ -380,7 +410,8 @@ static void sb_binder_txn_received(void *unused, struct binder_transaction *t,
 	if (mbux_oem_test_and_set(t, MBUX_ASYNC_INHERITED)) {
 		struct task_struct *dst = (thread && thread->task) ? thread->task : current;
 
-		if (sb_async_grant(dst, mbux_prio(oem), mbux_depth(oem)))
+		if (sb_async_grant(dst, mbux_prio(oem), mbux_depth(oem),
+				   (oem & MBUX_MULTI_LEVEL) != 0))
 			atomic64_inc(&stat_async_inherited);
 		else
 			mbux_oem_test_and_clear(t, MBUX_ASYNC_INHERITED);

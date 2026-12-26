@@ -159,10 +159,12 @@ static u64 ctb_frame_start_ns;
 static u64 ctb_period_ns = 8333333ULL;
 
 /* ---------------- 3. Hybrid Frame Sync (0xE1) ---------------- */
-#define HYBRID_FRAME_SYNC_MAGIC	0xE1
-#define HFS_RING_SIZE		16
-#define HYBRID_FRAME_PRODUCE	1
-#define HYBRID_SCHED_FRAME	3
+#define HYBRID_FRAME_SYNC_MAGIC		0xE1
+#define HFS_RING_SIZE			16
+#define HYBRID_FRAME_PRODUCE		1
+#define HYBRID_SCHED_FRAME		3
+#define HYBRID_FRAME_COLORX_QUEUE	8
+#define HYBRID_FRAME_INSERT_QUEUE	13
 
 struct hybrid_frame_data {
 	int mode;
@@ -560,9 +562,13 @@ static long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (hfs_head - hfs_tail > HFS_RING_SIZE)
 			hfs_tail = hfs_head - HFS_RING_SIZE;
 		sysctl_epoll_notify++;
+		sysctl_hybrid_frame++;
 		raw_spin_unlock_irqrestore(&hfs_lock, flags);
 		proc_sys_poll_notify(&hfs_poll_notify);
-		if (tmp.mode == HYBRID_FRAME_PRODUCE || tmp.mode == HYBRID_SCHED_FRAME)
+		if (tmp.mode == HYBRID_FRAME_PRODUCE ||
+		    tmp.mode == HYBRID_SCHED_FRAME ||
+		    tmp.mode == HYBRID_FRAME_COLORX_QUEUE ||
+		    tmp.mode == HYBRID_FRAME_INSERT_QUEUE)
 			game_opt_on_external_frame(ktime_get_ns(), tmp.end, false);
 		return 0;
 	}
@@ -571,6 +577,7 @@ static long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (hfs_head != hfs_tail) {
 			tmp = hfs_ring[hfs_tail % HFS_RING_SIZE];
 			hfs_tail++;
+			tmp.end = (hfs_head == hfs_tail);
 			has_data = true;
 		}
 		raw_spin_unlock_irqrestore(&hfs_lock, flags);
@@ -581,6 +588,7 @@ static long hfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	if (cmd == CMD_ID_FRAME_HYBRID_WAKE) {
 		raw_spin_lock_irqsave(&hfs_lock, flags);
 		sysctl_epoll_notify++;
+		sysctl_hybrid_frame++;
 		raw_spin_unlock_irqrestore(&hfs_lock, flags);
 		proc_sys_poll_notify(&hfs_poll_notify);
 		return 0;
@@ -749,11 +757,13 @@ static struct ctl_table game_fs_ctl_table[] = {
 		.maxlen = sizeof(int),
 		.mode = 0664,
 		.proc_handler = proc_dointvec,
+		.poll = &hfs_poll_notify,
 	},
 	{}
 };
 
 static struct proc_dir_entry *gcl_e, *gamt_e, *chb_dir, *hfs_e, *tlt_e, *tt_e;
+static struct proc_dir_entry *tb_ct_en_e, *tb_ct_exp_e, *tb_ct_name_e;
 
 static int gcl_sync_hooks(void)
 {
@@ -811,7 +821,8 @@ out:
 	return ret;
 }
 
-int game_cpu_load_init(struct proc_dir_entry *root)
+int game_cpu_load_init(struct proc_dir_entry *root,
+		       struct proc_dir_entry *task_boost)
 {
 	struct proc_dir_entry *e;
 	int ret = -ENOMEM;
@@ -831,6 +842,30 @@ int game_cpu_load_init(struct proc_dir_entry *root)
 		goto err;
 	proc_set_user(gamt_e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
+	/* ColorOS 17 canonical critical-task boost nodes under /proc/game_opt/task_boost/. */
+	if (task_boost) {
+		tb_ct_en_e = proc_create_data("ct_enable", 0660, task_boost,
+					      &gcl_ops, (void *)GCL_CT_ENABLE);
+		if (!tb_ct_en_e)
+			goto err;
+		proc_set_user(tb_ct_en_e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+
+		tb_ct_exp_e = proc_create_data("expire_time_percentage", 0660,
+					       task_boost, &gcl_ops,
+					       (void *)GCL_CT_EXPIRE);
+		if (!tb_ct_exp_e)
+			goto err;
+		proc_set_user(tb_ct_exp_e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+
+		tb_ct_name_e = proc_create_data("critical_task_name", 0660,
+						task_boost, &gcl_ops,
+						(void *)GCL_CT_NAME);
+		if (!tb_ct_name_e)
+			goto err;
+		proc_set_user(tb_ct_name_e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	}
+
+	/* Retain legacy critical_heavy_boost/ compat aliases. */
 	chb_dir = proc_mkdir("critical_heavy_boost", root);
 	if (!chb_dir)
 		goto err;
@@ -878,9 +913,13 @@ err:
 	proc_remove(tlt_e);
 	proc_remove(hfs_e);
 	proc_remove(chb_dir);
+	proc_remove(tb_ct_name_e);
+	proc_remove(tb_ct_exp_e);
+	proc_remove(tb_ct_en_e);
 	proc_remove(gamt_e);
 	proc_remove(gcl_e);
 	tt_e = tlt_e = hfs_e = chb_dir = gamt_e = gcl_e = NULL;
+	tb_ct_name_e = tb_ct_exp_e = tb_ct_en_e = NULL;
 	hrtimer_cancel(&tt_timer);
 	irq_work_sync(&tt_irq_work);
 	cancel_work_sync(&tt_sig_work);
@@ -910,6 +949,7 @@ void game_cpu_load_exit(void)
 	}
 	/* Parent /proc/game_opt root is already recursively removed by oplus_bsp_game_opt_main.c */
 	tt_e = tlt_e = hfs_e = chb_dir = gamt_e = gcl_e = NULL;
+	tb_ct_name_e = tb_ct_exp_e = tb_ct_en_e = NULL;
 	mutex_lock(&gcl_hook_lock);
 	gcl_exiting = true;
 	if (gcl_sched_hook_on || gcl_load_hooks_on) {

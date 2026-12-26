@@ -1,0 +1,1346 @@
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c
+index dbf0ad8..6b35b17 100644
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c
+@@ -105,6 +105,7 @@
+ 
+ #define IPA_MEM_ALLOC_RETRY 5
+ 
++void __ipa3_update_curr_poll_state(enum ipa_client_type client, int state);
+ static int ipa3_tx_switch_to_intr_mode(struct ipa3_sys_context *sys);
+ static int ipa3_rx_switch_to_intr_mode(struct ipa3_sys_context *sys);
+ static struct sk_buff *ipa3_get_skb_ipa_rx(unsigned int len, gfp_t flags);
+@@ -482,8 +483,13 @@ static int ipa3_aux_napi_poll_tx_complete(struct napi_struct *napi_tx,
+ 		}
+ #endif
+ 
+-		if(!napi_rescheduled)
++		if (!napi_rescheduled) {
++			if (ret == -GSI_STATUS_PENDING_IRQ) {
++				atomic_set(&sys->curr_polling_state, 0);
++				__ipa3_update_curr_poll_state(sys->ep->client, 0);
++			}
+ 			IPA_ACTIVE_CLIENTS_DEC_EP_NO_BLOCK(sys->ep->client);
++		}
+ 	}
+ 	IPADBG_LOW("the number of tx completions is: %d", tx_done);
+ 	return min(tx_done, budget);
+@@ -2046,11 +2052,6 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
+ 			netif_napi_del(&ep->sys->napi_tx);
+ 	}
+ 
+-	if(ep->client == IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_CONS) {
+-		napi_disable(&ep->sys->napi_rx);
+-		netif_napi_del(&ep->sys->napi_rx);
+-	}
+-
+ 	if ( ep->client == IPA_CLIENT_APPS_WAN_COAL_CONS ) {
+ 		stop_coalescing();
+ 		ipa3_force_close_coal(false, true);
+@@ -2082,6 +2083,11 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
+ 		usleep_range(95, 105);
+ 	} while (atomic_read(&ep->sys->curr_polling_state));
+ 
++	if (ep->client == IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_CONS) {
++		napi_disable(&ep->sys->napi_rx);
++		netif_napi_del(&ep->sys->napi_rx);
++	}
++
+ 	if (IPA_CLIENT_IS_CONS(ep->client))
+ 		cancel_delayed_work_sync(&ep->sys->replenish_rx_work);
+ 	flush_workqueue(ep->sys->wq);
+@@ -2113,9 +2119,10 @@ int ipa_teardown_sys_pipe(u32 clnt_hdl)
+ 				}
+ 				return result;
+ 			}
+-		} else {
++		} else if (ipa3_ctx->rmnet_napi_enable) {
+ 			napi_disable(ep->sys->napi_obj);
+ 			netif_napi_del(ep->sys->napi_obj);
++			ipa3_ctx->rmnet_napi_enable = false;
+ 		}
+ 	}
+ 
+@@ -7278,18 +7285,22 @@ start_poll:
+ 	if (cnt < weight) {
+ 		napi_complete(ep->sys->napi_obj);
+ 		ret = ipa3_rx_switch_to_intr_mode(ep->sys);
++		if (ret == -GSI_STATUS_PENDING_IRQ) {
+ #if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)
+-		if (ret == -GSI_STATUS_PENDING_IRQ &&
+-				napi_reschedule(ep->sys->napi_obj))
+-			goto start_poll;
++			if (napi_reschedule(ep->sys->napi_obj))
++				goto start_poll;
+ #else
+-		if (ret == -GSI_STATUS_PENDING_IRQ &&
+-				napi_schedule(ep->sys->napi_obj))
+-			goto start_poll;
++			if (napi_schedule(ep->sys->napi_obj))
++				goto start_poll;
+ #endif
++			atomic_set(&ep->sys->curr_polling_state, 0);
++			__ipa3_update_curr_poll_state(ep->client, 0);
++			ipa3_dec_release_wakelock();
++		}
+ 		IPA_ACTIVE_CLIENTS_DEC_EP_NO_BLOCK(ep->client);
+ 	}
+ 
++	cnt = min(cnt, weight);
+ 	return cnt;
+ }
+ 
+@@ -7387,15 +7398,18 @@ start_poll:
+ 		wan_def_sys->len > IPA_DEFAULT_SYS_YELLOW_WM) {
+ 		napi_complete(ep->sys->napi_obj);
+ 		ret = ipa3_rx_switch_to_intr_mode(ep->sys);
++		if (ret == -GSI_STATUS_PENDING_IRQ) {
+ #if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)
+-		if (ret == -GSI_STATUS_PENDING_IRQ &&
+-				napi_reschedule(ep->sys->napi_obj))
+-			goto start_poll;
++			if (napi_reschedule(ep->sys->napi_obj))
++				goto start_poll;
+ #else
+-		if (ret == -GSI_STATUS_PENDING_IRQ &&
+-				napi_schedule(ep->sys->napi_obj))
+-			goto start_poll;
++			if (napi_schedule(ep->sys->napi_obj))
++				goto start_poll;
+ #endif
++			atomic_set(&ep->sys->curr_polling_state, 0);
++			__ipa3_update_curr_poll_state(ep->client, 0);
++			ipa3_dec_release_wakelock();
++		}
+ 		IPA_ACTIVE_CLIENTS_DEC_EP_NO_BLOCK(ep->client);
+ 	} else {
+ 		cnt = weight;
+@@ -7622,15 +7636,18 @@ start_poll:
+ 	if (cnt < budget && (sys->len > IPA_DEFAULT_SYS_YELLOW_WM)) {
+ 		napi_complete(napi_rx);
+ 		ret = ipa3_rx_switch_to_intr_mode(sys);
++		if (ret == -GSI_STATUS_PENDING_IRQ) {
+ #if (KERNEL_VERSION(6, 7, 0) > LINUX_VERSION_CODE)
+-		if (ret == -GSI_STATUS_PENDING_IRQ &&
+-				napi_reschedule(napi_rx))
+-			goto start_poll;
++			if (napi_reschedule(napi_rx))
++				goto start_poll;
+ #else
+-		if (ret == -GSI_STATUS_PENDING_IRQ &&
+-				napi_schedule(napi_rx))
+-			goto start_poll;
++			if (napi_schedule(napi_rx))
++				goto start_poll;
+ #endif
++			atomic_set(&sys->curr_polling_state, 0);
++			__ipa3_update_curr_poll_state(sys->ep->client, 0);
++			ipa3_dec_release_wakelock();
++		}
+ 		IPA_ACTIVE_CLIENTS_DEC_EP_NO_BLOCK(sys->ep->client);
+ 	} else {
+ 		cnt = budget;
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c
+index 0522c14..7189f95 100644
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c
+@@ -148,6 +148,7 @@ struct ipa_pm_client {
+ 	void *callback_params;
+ 	enum ipa_pm_state state;
+ 	bool skip_clk_vote;
++	bool async_pending;
+ 	int group;
+ 	int hdl;
+ 	int throughput;
+@@ -418,6 +419,7 @@ static void activate_work_func(struct work_struct *work)
+ 
+ 	spin_lock_irqsave(&client->state_lock, flags);
+ 	IPA_PM_DBG_STATE(client->hdl, client->name, client->state);
++	client->async_pending = false;
+ 	if (client->state == IPA_PM_ACTIVATE_IN_PROGRESS) {
+ 		client->state = IPA_PM_ACTIVATED;
+ 	} else if (client->state == IPA_PM_DEACTIVATE_IN_PROGRESS) {
+@@ -502,6 +504,10 @@ static void delayed_deferred_deactivate_work_func(struct work_struct *work)
+ 		deactivate_client(client->hdl);
+ 		do_clk_scaling();
+ 		return;
++	case IPA_PM_DEACTIVATED:
++	case IPA_PM_DEACTIVATE_IN_PROGRESS:
++	case IPA_PM_ACTIVATE_IN_PROGRESS:
++		goto bail;
+ 	default:
+ 		IPA_PM_ERR("unexpected state %d\n", client->state);
+ 		WARN_ON(1);
+@@ -843,7 +849,7 @@ int ipa_pm_deregister(u32 hdl)
+ 
+ 	client = ipa_pm_ctx->clients[hdl];
+ 	spin_lock_irqsave(&client->state_lock, flags);
+-	if (IPA_PM_STATE_IN_PROGRESS(client->state)) {
++	while (IPA_PM_STATE_IN_PROGRESS(client->state)) {
+ 		spin_unlock_irqrestore(&client->state_lock, flags);
+ 		wait_for_completion(&client->complete);
+ 		spin_lock_irqsave(&client->state_lock, flags);
+@@ -941,11 +947,14 @@ static int ipa_pm_activate_helper(struct ipa_pm_client *client, bool sync)
+ 
+ 	if (IPA_PM_STATE_IN_PROGRESS(client->state)) {
+ 		if (sync) {
+-			spin_unlock_irqrestore(&client->state_lock, flags);
+-			wait_for_completion(&client->complete);
+-			spin_lock_irqsave(&client->state_lock, flags);
++			while (IPA_PM_STATE_IN_PROGRESS(client->state)) {
++				spin_unlock_irqrestore(&client->state_lock, flags);
++				wait_for_completion(&client->complete);
++				spin_lock_irqsave(&client->state_lock, flags);
++			}
+ 		} else {
+ 			client->state = IPA_PM_ACTIVATE_IN_PROGRESS;
++			client->async_pending = true;
+ 			spin_unlock_irqrestore(&client->state_lock, flags);
+ 			return -EINPROGRESS;
+ 		}
+@@ -975,9 +984,30 @@ static int ipa_pm_activate_helper(struct ipa_pm_client *client, bool sync)
+ 	if (!client->skip_clk_vote) {
+ 		if (sync) {
+ 			client->state = IPA_PM_ACTIVATE_IN_PROGRESS;
++			client->async_pending = false;
++			reinit_completion(&client->complete);
+ 			spin_unlock_irqrestore(&client->state_lock, flags);
+ 			IPA_ACTIVE_CLIENTS_INC_SPECIAL(client->name);
+ 			spin_lock_irqsave(&client->state_lock, flags);
++			if (client->state == IPA_PM_DEACTIVATE_IN_PROGRESS) {
++				spin_unlock_irqrestore(&client->state_lock, flags);
++				IPA_ACTIVE_CLIENTS_DEC_SPECIAL(client->name);
++				spin_lock_irqsave(&client->state_lock, flags);
++				if (client->state == IPA_PM_ACTIVATE_IN_PROGRESS) {
++					queue_work(ipa_pm_ctx->wq,
++						   &client->activate_work);
++					spin_unlock_irqrestore(&client->state_lock,
++							       flags);
++					return 0;
++				}
++				client->state = IPA_PM_DEACTIVATED;
++				client->async_pending = false;
++				IPA_PM_DBG_STATE(client->hdl, client->name,
++						 client->state);
++				spin_unlock_irqrestore(&client->state_lock, flags);
++				complete_all(&client->complete);
++				return 0;
++			}
+ 		} else
+ 			result = ipa3_inc_client_enable_clks_no_block
+ 				 (&log_info);
+@@ -985,11 +1015,23 @@ static int ipa_pm_activate_helper(struct ipa_pm_client *client, bool sync)
+ 
+ 	/* we got the clocks */
+ 	if (result == 0) {
++		bool notify_cb = sync && client->async_pending;
++
++		client->async_pending = false;
+ 		client->state = IPA_PM_ACTIVATED;
+ 		if (client->group == IPA_PM_GROUP_APPS)
+ 			__pm_stay_awake(client->wlock);
+ 		spin_unlock_irqrestore(&client->state_lock, flags);
+ 		activate_client(client->hdl);
++		if (sync && !client->skip_clk_vote)
++			complete_all(&client->complete);
++		if (notify_cb) {
++			mutex_lock(&ipa_pm_ctx->client_mutex);
++			if (client->callback)
++				client->callback(client->callback_params,
++						 IPA_PM_CLIENT_ACTIVATED);
++			mutex_unlock(&ipa_pm_ctx->client_mutex);
++		}
+ 		if (sync)
+ 			do_clk_scaling();
+ 		else
+@@ -1000,6 +1042,7 @@ static int ipa_pm_activate_helper(struct ipa_pm_client *client, bool sync)
+ 	}
+ 
+ 	client->state = IPA_PM_ACTIVATE_IN_PROGRESS;
++	client->async_pending = false;
+ 	reinit_completion(&client->complete);
+ 	queue_work(ipa_pm_ctx->wq, &client->activate_work);
+ 	spin_unlock_irqrestore(&client->state_lock, flags);
+@@ -1148,14 +1191,15 @@ int ipa_pm_deactivate_all_deferred(void)
+ 
+ 		cancel_delayed_work_sync(&client->deactivate_work);
+ 
++		spin_lock_irqsave(&client->state_lock, flags);
++		IPA_PM_DBG_STATE(client->hdl, client->name, client->state);
++
+ 		if (IPA_PM_STATE_IN_PROGRESS(client->state)) {
++			spin_unlock_irqrestore(&client->state_lock, flags);
+ 			wait_for_completion(&client->complete);
+ 			continue;
+ 		}
+ 
+-		spin_lock_irqsave(&client->state_lock, flags);
+-		IPA_PM_DBG_STATE(client->hdl, client->name, client->state);
+-
+ 		if (client->state == IPA_PM_ACTIVATED_TIMER_SET) {
+ 			client->state = IPA_PM_ACTIVATED;
+ 			IPA_PM_DBG_STATE(client->hdl, client->name,
+@@ -1166,7 +1210,9 @@ int ipa_pm_deactivate_all_deferred(void)
+ 			client->state ==
+ 				IPA_PM_ACTIVATED_PENDING_RESCHEDULE) {
+ 			run_algorithm = true;
+-			client->state = IPA_PM_DEACTIVATED;
++			client->state = IPA_PM_DEACTIVATE_IN_PROGRESS;
++			client->async_pending = false;
++			reinit_completion(&client->complete);
+ 			IPA_PM_DBG_STATE(client->hdl, client->name,
+ 				client->state);
+ 			spin_unlock_irqrestore(&client->state_lock, flags);
+@@ -1176,6 +1222,22 @@ int ipa_pm_deactivate_all_deferred(void)
+ 					__pm_relax(client->wlock);
+ 			}
+ 			deactivate_client(client->hdl);
++			spin_lock_irqsave(&client->state_lock, flags);
++			if (client->state == IPA_PM_ACTIVATE_IN_PROGRESS) {
++				queue_work(ipa_pm_ctx->wq,
++					   &client->activate_work);
++				IPA_PM_DBG_STATE(client->hdl, client->name,
++					client->state);
++				spin_unlock_irqrestore(&client->state_lock,
++					flags);
++			} else {
++				client->state = IPA_PM_DEACTIVATED;
++				IPA_PM_DBG_STATE(client->hdl, client->name,
++					client->state);
++				spin_unlock_irqrestore(&client->state_lock,
++					flags);
++				complete_all(&client->complete);
++			}
+ 		} else /* if activated or deactivated, we do nothing */
+ 			spin_unlock_irqrestore(&client->state_lock, flags);
+ 	}
+@@ -1211,10 +1273,12 @@ int ipa_pm_deactivate_sync(u32 hdl)
+ 
+ 	cancel_delayed_work_sync(&client->deactivate_work);
+ 
+-	if (IPA_PM_STATE_IN_PROGRESS(client->state))
+-		wait_for_completion(&client->complete);
+-
+ 	spin_lock_irqsave(&client->state_lock, flags);
++	while (IPA_PM_STATE_IN_PROGRESS(client->state)) {
++		spin_unlock_irqrestore(&client->state_lock, flags);
++		wait_for_completion(&client->complete);
++		spin_lock_irqsave(&client->state_lock, flags);
++	}
+ 	IPA_PM_DBG_STATE(hdl, client->name, client->state);
+ 
+ 	if (client->state == IPA_PM_DEACTIVATED) {
+@@ -1222,6 +1286,10 @@ int ipa_pm_deactivate_sync(u32 hdl)
+ 		return 0;
+ 	}
+ 
++	client->state = IPA_PM_DEACTIVATE_IN_PROGRESS;
++	client->async_pending = false;
++	reinit_completion(&client->complete);
++	IPA_PM_DBG_STATE(hdl, client->name, client->state);
+ 	spin_unlock_irqrestore(&client->state_lock, flags);
+ 
+ 	/* else case (Deactivates all Activated cases)*/
+@@ -1231,13 +1299,21 @@ int ipa_pm_deactivate_sync(u32 hdl)
+ 			__pm_relax(client->wlock);
+ 	}
+ 
++	/*Check any delayed work queue scheduled*/
++	cancel_delayed_work_sync(&client->deactivate_work);
++	deactivate_client(hdl);
++
+ 	spin_lock_irqsave(&client->state_lock, flags);
++	if (client->state == IPA_PM_ACTIVATE_IN_PROGRESS) {
++		queue_work(ipa_pm_ctx->wq, &client->activate_work);
++		IPA_PM_DBG_STATE(hdl, client->name, client->state);
++		spin_unlock_irqrestore(&client->state_lock, flags);
++		return 0;
++	}
+ 	client->state = IPA_PM_DEACTIVATED;
+ 	IPA_PM_DBG_STATE(hdl, client->name, client->state);
+ 	spin_unlock_irqrestore(&client->state_lock, flags);
+-	/*Check any delayed work queue scheduled*/
+-	cancel_delayed_work_sync(&client->deactivate_work);
+-	deactivate_client(hdl);
++	complete_all(&client->complete);
+ 	do_clk_scaling();
+ 
+ 	return 0;
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_qmi_service.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_qmi_service.c
+index 34225d5..700eafe 100644
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_qmi_service.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_qmi_service.c
+@@ -40,9 +40,12 @@
+ static struct qmi_handle *ipa3_svc_handle;
+ static struct workqueue_struct *ipa_clnt_req_workqueue;
+ static bool ipa3_qmi_modem_init_fin, ipa3_qmi_indication_fin;
+-static struct work_struct ipa3_qmi_service_init_work;
++static void ipa3_qmi_service_init_worker(struct work_struct *work);
++static DECLARE_WORK(ipa3_qmi_service_init_work, ipa3_qmi_service_init_worker);
+ static uint32_t ipa_wan_platform;
+ struct ipa3_qmi_context *ipa3_qmi_ctx;
++static bool cache_filter_max_flag;
++static bool cache_max_flag;
+ static bool workqueues_stopped;
+ static bool ipa3_modem_init_cmplt;
+ static bool first_time_handshake;
+@@ -843,7 +846,6 @@ int ipa3_qmi_filter_request_ex_send(
+ 	struct ipa_msg_desc req_desc, resp_desc;
+ 	int rc;
+ 	int i;
+-	static bool cache_filter_max_flag = false;
+ 
+ 	/* check if modem up */
+ 	if (!ipa3_qmi_indication_fin ||
+@@ -1185,10 +1187,15 @@ int ipa3_qmi_rmv_offload_request_send(
+ 
+ 	/* clean the Dl rules  in the cache if flag is set */
+ 	if (req->clean_all_rules) {
+-		for (i = 0; i < QMI_IPA_MAX_FILTERS_V01; i++)
+-			if (ipa3_qmi_ctx->ipa_offload_cache[i].valid)
+-				ipa3_qmi_ctx->ipa_offload_cache[i].valid =
+-				false;
++		mutex_lock(&ipa3_qmi_lock);
++		if (ipa3_qmi_ctx) {
++			for (i = 0; i < QMI_IPA_MAX_FILTERS_V01; i++)
++				if (ipa3_qmi_ctx->ipa_offload_cache[i].valid)
++					ipa3_qmi_ctx->ipa_offload_cache[i].valid =
++						false;
++			ipa3_qmi_ctx->num_ipa_offload_connection = 0;
++		}
++		mutex_unlock(&ipa3_qmi_lock);
+ 	}
+ 
+ 
+@@ -1225,7 +1232,6 @@ int ipa3_qmi_ul_filter_request_send(
+ 	struct ipa_configure_ul_firewall_rules_resp_msg_v01 resp;
+ 	struct ipa_msg_desc req_desc, resp_desc;
+ 	int rc, i;
+-	static bool cache_max_flag = false;
+ 
+ 	IPAWANDBG("IPACM pass %u rules to Q6\n",
+ 		req->firewall_rules_list_len);
+@@ -2065,7 +2071,7 @@ static void ipa3_q6_clnt_svc_arrive(struct work_struct *work)
+ 	int rc;
+ 	struct ipa_master_driver_init_complt_ind_msg_v01 ind;
+ 
+-	if (unlikely(!ipa_q6_clnt)) {
++	if (unlikely(!ipa_q6_clnt || !ipa3_qmi_ctx)) {
+ 		IPAWANERR("Invalid q6 clnt.Ignore sending ind.\n");
+ 		return;
+ 	}
+@@ -2096,22 +2102,28 @@ static void ipa3_q6_clnt_svc_arrive(struct work_struct *work)
+ 	rc = ipa3_qmi_init_modem_send_sync_msg();
+ 	if ((rc == -ENETRESET) || (rc == -ENODEV) || (rc == -ECONNRESET) ||
+ 		atomic_read(&ipa3_ctx->is_ssr)) {
++		struct qmi_handle *clnt;
++
+ 		IPAWANERR(
+ 		"ipa3_qmi_init_modem_send_sync_msg failed due to SSR!\n");
+ 		/* Cleanup when ipa3_wwan_remove is called */
+ 		mutex_lock(&ipa3_qmi_lock);
+-		if (ipa_q6_clnt != NULL) {
+-			qmi_handle_release(ipa_q6_clnt);
+-			vfree(ipa_q6_clnt);
+-			ipa_q6_clnt = NULL;
+-		}
++		clnt = ipa_q6_clnt;
++		ipa_q6_clnt = NULL;
+ 		mutex_unlock(&ipa3_qmi_lock);
++		if (clnt != NULL) {
++			qmi_handle_release(clnt);
++			vfree(clnt);
++		}
+ 		IPAWANERR("Exit from service arrive fun\n");
+ 		return;
+ 	}
+ 
+ 	if (rc != 0) {
+-		IPAWANERR("ipa3_qmi_init_modem_send_sync_msg failed\n");
++		IPAWANERR("ipa3_qmi_init_modem_send_sync_msg failed rc=%d\n",
++			  rc);
++		if (ipa3_rmnet_ctx.ipa_rmnet_ssr)
++			return;
+ 		/*
+ 		 * Hardware not responding.
+ 		 * This is a very unexpected scenario
+@@ -2497,36 +2509,55 @@ int ipa3_qmi_service_init(uint32_t wan_platform_type)
+ 
+ void ipa3_qmi_service_exit(void)
+ {
++	struct qmi_handle *svc;
++	struct qmi_handle *clnt;
++	int i;
+ 
+ 	workqueues_stopped = true;
+ 
+ 	IPADBG("Entry\n");
++	cancel_work_sync(&ipa3_qmi_service_init_work);
++	cancel_delayed_work_sync(&ipa3_work_svc_arrive);
++	cancel_delayed_work_sync(&ipa3_work_svc_exit);
++
+ 	/* qmi-service */
+-	if (ipa3_svc_handle != NULL) {
+-		qmi_handle_release(ipa3_svc_handle);
+-		vfree(ipa3_svc_handle);
+-		ipa3_svc_handle = NULL;
++	mutex_lock(&ipa3_qmi_lock);
++	svc = ipa3_svc_handle;
++	ipa3_svc_handle = NULL;
++	clnt = ipa_q6_clnt;
++	ipa_q6_clnt = NULL;
++	mutex_unlock(&ipa3_qmi_lock);
++
++	if (svc != NULL) {
++		qmi_handle_release(svc);
++		vfree(svc);
+ 	}
+ 
+ 	/* Release client handle */
+-	mutex_lock(&ipa3_qmi_lock);
+-	if (ipa_q6_clnt != NULL) {
+-		qmi_handle_release(ipa_q6_clnt);
+-		vfree(ipa_q6_clnt);
+-		ipa_q6_clnt = NULL;
+-		mutex_unlock(&ipa3_qmi_lock);
+-		if (ipa_clnt_req_workqueue) {
+-			destroy_workqueue(ipa_clnt_req_workqueue);
+-			ipa_clnt_req_workqueue = NULL;
+-		}
+-		mutex_lock(&ipa3_qmi_lock);
++	if (clnt != NULL) {
++		qmi_handle_release(clnt);
++		vfree(clnt);
++	}
++
++	cancel_delayed_work_sync(&ipa3_work_svc_arrive);
++	cancel_delayed_work_sync(&ipa3_work_svc_exit);
++	if (ipa_clnt_req_workqueue) {
++		destroy_workqueue(ipa_clnt_req_workqueue);
++		ipa_clnt_req_workqueue = NULL;
+ 	}
+ 
+ 	/* clean the QMI msg cache */
++	mutex_lock(&ipa3_qmi_lock);
+ 	if (ipa3_qmi_ctx != NULL) {
++		for (i = 0; i < MAX_NUM_QMI_RULE_CACHE; i++) {
++			vfree(ipa3_qmi_ctx->ipa_install_fltr_rule_req_ex_msg_cache_ptr[i]);
++			vfree(ipa3_qmi_ctx->ipa_configure_ul_firewall_rules_req_msg_cache_ptr[i]);
++		}
+ 		vfree(ipa3_qmi_ctx);
+ 		ipa3_qmi_ctx = NULL;
+ 	}
++	cache_filter_max_flag = false;
++	cache_max_flag = false;
+ 	mutex_unlock(&ipa3_qmi_lock);
+ 
+ 	ipa3_qmi_modem_init_fin = false;
+@@ -2544,8 +2575,9 @@ void ipa3_qmi_stop_workqueues(void)
+ 	workqueues_stopped = true;
+ 
+ 	/* Making sure that the current scheduled work won't be executed */
+-	cancel_delayed_work(&ipa3_work_svc_arrive);
+-	cancel_delayed_work(&ipa3_work_svc_exit);
++	cancel_work_sync(&ipa3_qmi_service_init_work);
++	cancel_delayed_work_sync(&ipa3_work_svc_arrive);
++	cancel_delayed_work_sync(&ipa3_work_svc_exit);
+ }
+ 
+ /* voting for bus BW to ipa_rm*/
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c
+index e33a853..c1fc812 100644
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c
+@@ -1372,7 +1372,8 @@ static int __ipa_wwan_close(struct net_device *dev)
+ 
+ 	if (wwan_ptr->device_status == WWAN_DEVICE_ACTIVE) {
+ 		wwan_ptr->device_status = WWAN_DEVICE_INACTIVE;
+-		if (ipa3_rmnet_res.ipa_napi_enable) {
++		if (ipa3_rmnet_res.ipa_napi_enable &&
++		    ipa3_ctx->rmnet_napi_enable) {
+ 			napi_disable(&wwan_ptr->napi);
+ 			ipa3_ctx->rmnet_napi_enable = false;
+ 		}
+@@ -1545,7 +1546,8 @@ send:
+ 				dev->name);
+ 			dev_kfree_skb_any(skb);
+ 			dev->stats.tx_dropped++;
+-			return NETDEV_TX_OK;
++			ret = NETDEV_TX_OK;
++			goto out;
+ 		}
+ 		ret = NETDEV_TX_BUSY;
+ 		goto out;
+diff --git a/qcom/opensource/datarmnet-ext/shs/rmnet_shs_config.c b/qcom/opensource/datarmnet-ext/shs/rmnet_shs_config.c
+index 3c8703e..2d28e01 100644
+--- a/qcom/opensource/datarmnet-ext/shs/rmnet_shs_config.c
++++ b/qcom/opensource/datarmnet-ext/shs/rmnet_shs_config.c
+@@ -66,6 +66,7 @@ qmi_rmnet_ps_ind_deregister(DATARMNETecc0627c70.port,&DATARMNETecc0627c70.
+ rmnet_idl_ind_cb);rmnet_map_dl_ind_deregister(DATARMNETecc0627c70.port,&
+ DATARMNETecc0627c70.DATARMNET08dbb5ab35);rmnet_map_pb_ind_deregister(
+ DATARMNETecc0627c70.port,&DATARMNETecc0627c70.DATARMNET6b783c98fe);
++synchronize_rcu();
+ DATARMNETeacad8334e();DATARMNET90fe3a4b56();DATARMNET9f4bc49c6f=
+ DATARMNET02cdd9b125();if(DATARMNETecc0627c70.DATARMNET9c869c1ec2)
+ DATARMNET7fcf8c178f();DATARMNETf7dcab9a9e();DATARMNET9297340f58(
+diff --git a/qcom/opensource/datarmnet-ext/shs/rmnet_shs_freq.c b/qcom/opensource/datarmnet-ext/shs/rmnet_shs_freq.c
+index 503b9d8..eb886dd 100644
+--- a/qcom/opensource/datarmnet-ext/shs/rmnet_shs_freq.c
++++ b/qcom/opensource/datarmnet-ext/shs/rmnet_shs_freq.c
+@@ -111,21 +111,26 @@ DATARMNETe24d518157=per_cpu_ptr(DATARMNETc4b1be7898.DATARMNET9dd9bc4abb,i);
+ DATARMNETddcafd8b91=&per_cpu(DATARMNET17d6a9530a,i);policy=cpufreq_cpu_get(i);if
+ (!policy){pr_err(
+ "\x25\x73\x3a\x20\x63\x70\x75\x66\x72\x65\x71\x20\x70\x6f\x6c\x69\x63\x79\x20\x6e\x6f\x74\x20\x66\x6f\x75\x6e\x64\x20\x66\x6f\x72\x20\x63\x70\x75\x25\x64" "\n"
+-,__func__,i);return-ESRCH;}ret=freq_qos_add_request(&policy->constraints,
+-DATARMNETddcafd8b91,FREQ_QOS_MIN,MIN_FREQ);if(ret<(0xd2d+202-0xdf7)){pr_err(
++,__func__,i);ret=-ESRCH;goto err;}ret=freq_qos_add_request(&policy->constraints,
++DATARMNETddcafd8b91,FREQ_QOS_MIN,MIN_FREQ);cpufreq_cpu_put(policy);if(ret<
++(0xd2d+202-0xdf7)){pr_err(
+ "\x25\x73\x3a\x20\x46\x61\x69\x6c\x65\x64\x20\x74\x6f\x20\x61\x64\x64\x20\x66\x72\x65\x71\x20\x63\x6f\x6e\x73\x74\x72\x61\x69\x6e\x74\x20\x28\x25\x64\x29" "\n"
+-,__func__,ret);return ret;}DATARMNETddcafd8b91=&per_cpu(DATARMNET68a4af61b9,i);
++,__func__,ret);goto err;}DATARMNETddcafd8b91=&per_cpu(DATARMNET68a4af61b9,i);
+ policy=cpufreq_cpu_get(i);if(!policy){pr_err(
+ "\x25\x73\x3a\x20\x63\x70\x75\x66\x72\x65\x71\x20\x70\x6f\x6c\x69\x63\x79\x20\x6e\x6f\x74\x20\x66\x6f\x75\x6e\x64\x20\x66\x6f\x72\x20\x70\x62\x20\x63\x70\x75\x25\x64" "\n"
+-,__func__,i);return-ESRCH;}ret=freq_qos_add_request(&policy->constraints,
+-DATARMNETddcafd8b91,FREQ_QOS_MIN,MIN_FREQ);if(ret<(0xd2d+202-0xdf7)){pr_err(
++,__func__,i);ret=-ESRCH;goto err;}ret=freq_qos_add_request(&policy->constraints,
++DATARMNETddcafd8b91,FREQ_QOS_MIN,MIN_FREQ);cpufreq_cpu_put(policy);if(ret<
++(0xd2d+202-0xdf7)){pr_err(
+ "\x25\x73\x3a\x20\x46\x61\x69\x6c\x65\x64\x20\x74\x6f\x20\x61\x64\x64\x20\x70\x62\x20\x66\x72\x65\x71\x20\x63\x6f\x6e\x73\x74\x72\x61\x69\x6e\x74\x20\x28\x25\x64\x29" "\n"
+-,__func__,ret);return ret;}}INIT_WORK(&DATARMNETbfcbb4b8ac,DATARMNETb90d2272b4);
++,__func__,ret);goto err;}}INIT_WORK(&DATARMNETbfcbb4b8ac,DATARMNETb90d2272b4);
+ INIT_WORK(&DATARMNET3dc8e3c69f,DATARMNET5a406b068f);DATARMNET82d7f4ffa2();return
+-(0xd2d+202-0xdf7);err:DATARMNET82d7f4ffa2();free_percpu(DATARMNETc4b1be7898.
+-DATARMNET9dd9bc4abb);free_percpu(DATARMNET7cf8d49bd5.DATARMNETde47bee4ac);if(
+-DATARMNETde8f350999){destroy_workqueue(DATARMNETde8f350999);DATARMNETde8f350999=
+-NULL;}return ret;}int DATARMNETdf74db7e38(void){DATARMNET009d37d173();if(
+-DATARMNETde8f350999){destroy_workqueue(DATARMNETde8f350999);DATARMNETde8f350999=
+-NULL;}free_percpu(DATARMNETc4b1be7898.DATARMNET9dd9bc4abb);free_percpu(
+-DATARMNET7cf8d49bd5.DATARMNETde47bee4ac);return(0xd2d+202-0xdf7);}
++(0xd2d+202-0xdf7);err:if(DATARMNETde8f350999){destroy_workqueue(
++DATARMNETde8f350999);DATARMNETde8f350999=NULL;}DATARMNET009d37d173();
++DATARMNET82d7f4ffa2();free_percpu(DATARMNETc4b1be7898.DATARMNET9dd9bc4abb);
++DATARMNETc4b1be7898.DATARMNET9dd9bc4abb=NULL;free_percpu(DATARMNET7cf8d49bd5.
++DATARMNETde47bee4ac);DATARMNET7cf8d49bd5.DATARMNETde47bee4ac=NULL;return ret;}
++int DATARMNETdf74db7e38(void){if(DATARMNETde8f350999){destroy_workqueue(
++DATARMNETde8f350999);DATARMNETde8f350999=NULL;}DATARMNET009d37d173();
++free_percpu(DATARMNETc4b1be7898.DATARMNET9dd9bc4abb);DATARMNETc4b1be7898.
++DATARMNET9dd9bc4abb=NULL;free_percpu(DATARMNET7cf8d49bd5.DATARMNETde47bee4ac);
++DATARMNET7cf8d49bd5.DATARMNETde47bee4ac=NULL;return(0xd2d+202-0xdf7);}
+diff --git a/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c b/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c
+index 6c320db..376fe61 100644
+--- a/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c
++++ b/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c
+@@ -139,7 +139,8 @@ GFP_ATOMIC);if(!map){free_cpumask_var(mask);return-ENOMEM;}map->cpus[
+ DATARMNETbc3c416b77)DATARMNETb7ddf3c5dd[DATARMNET975060d6b5]++;else 
+ DATARMNETb7ddf3c5dd[DATARMNET0e398136dc]++;rcu_read_lock();DATARMNETaeb4918e65=
+ rcu_dereference(DATARMNETb4180393e4->rps_map);rcu_assign_pointer(
+-DATARMNETb4180393e4->rps_map,map);kfree(DATARMNETaeb4918e65);free_cpumask_var(
++DATARMNETb4180393e4->rps_map,map);if(DATARMNETaeb4918e65)kfree_rcu(
++DATARMNETaeb4918e65,rcu);free_cpumask_var(
+ mask);rcu_read_unlock();return(0xd2d+202-0xdf7);}int DATARMNET9303cec796(struct 
+ sk_buff*skb,u8*ret){int DATARMNETbd864aa442=(0xd2d+202-0xdf7);struct iphdr*ip4h,
+ DATARMNETc00baf31c3;struct ipv6hdr*ip6h,DATARMNETcf1d9e2c1e;const struct 
+@@ -722,33 +723,7 @@ int i;DATARMNET12565c8f98=(0xd2d+202-0xdf7);for(i=(0xd2d+202-0xdf7);i<
+ DATARMNETc6782fed88;i++){hrtimer_cancel(&DATARMNETba5ea4329f(i));
+ cancel_work_sync(&DATARMNETecc0627c70.DATARMNET132b9c7dc4[i].DATARMNET33110a3ff5
+ );}cancel_work_sync(&shs_rx_work.DATARMNET33110a3ff5);return DATARMNET9f4bc49c6f
+-;}int DATARMNET82e88dbb56(struct sk_buff_head*list,int cpu){struct sk_buff*skb;
+-struct softnet_data*DATARMNETe95ad852b4=&per_cpu(softnet_data,cpu);rtnl_lock();
+-while((skb=skb_dequeue_tail(list))!=NULL){if(rmnet_is_real_dev_registered(skb->
+-dev)){DATARMNET68d84e7b98[DATARMNETf8de7cb644]++;dev_core_stats_rx_dropped_inc(
+-skb->dev);
+-#if (KERNEL_VERSION((0xd03+244-0xdf1), 9, (0xd2d+202-0xdf7)) <= \
+-LINUX_VERSION_CODE)
+-rps_input_queue_head_incr(DATARMNETe95ad852b4);atomic_inc(&DATARMNETe95ad852b4->
+-dropped);
+-#else
+-input_queue_head_incr(DATARMNETe95ad852b4);DATARMNETe95ad852b4->dropped++;
+-#endif
+-kfree_skb(skb);}}rtnl_unlock();return(0xd2d+202-0xdf7);}static int 
+-DATARMNET2aa4ef6ff9(struct notifier_block*DATARMNETea991f24f2,unsigned long 
+-DATARMNET7ee7b05b93,void*DATARMNETe53e117dd2){int DATARMNETc3193054f2,
+-DATARMNET25fc1e341e,cpu;int*DATARMNETc628e18b55=(int*)DATARMNETe53e117dd2;struct
+- sk_buff_head*DATARMNET49115bea94;struct sk_buff_head*DATARMNETaf21dd6000;
+-for_each_possible_cpu(cpu){DATARMNET49115bea94=&DATARMNET3de2536baf(cpu);
+-DATARMNETaf21dd6000=&DATARMNET832731a933(cpu);DATARMNETc3193054f2=skb_queue_len(
+-DATARMNET49115bea94);DATARMNET25fc1e341e=skb_queue_len(DATARMNETaf21dd6000);if(
+-DATARMNET1ad396a890&&(DATARMNETc3193054f2+DATARMNET25fc1e341e)>=
+-DATARMNET1ad396a890){DATARMNET82e88dbb56(&per_cpu(softnet_data,cpu).
+-input_pkt_queue,cpu);DATARMNETc3193054f2=skb_queue_len(DATARMNET49115bea94);
+-DATARMNET25fc1e341e=skb_queue_len(DATARMNETaf21dd6000);if(DATARMNET25fc1e341e>=
+-DATARMNET1ad396a890){DATARMNET82e88dbb56(DATARMNET49115bea94,cpu);}(*
+-DATARMNETc628e18b55)++;}}return(0xd2d+202-0xdf7);}static struct notifier_block 
+-DATARMNET105c85d84c={.notifier_call=DATARMNET2aa4ef6ff9,};void 
++;}void
+ DATARMNET4684d6c911(struct rmnet_map_pb_ind_hdr*DATARMNET4e61dda775){struct 
+ hrtimer*DATARMNET9c579dacb5;DATARMNETda96251102(DATARMNETb77d87790d,
+ DATARMNETae009376be,DATARMNET4e61dda775->le.seq_num,DATARMNET4e61dda775->le.
+@@ -781,7 +756,7 @@ DATARMNETecc0627c70.DATARMNETa2e32cdd3a>(0xd2d+202-0xdf7)&&!spin_is_locked(&
+ DATARMNET3764d083f0)){DATARMNET14ed771dfb[DATARMNET84a9e136b8]++;
+ DATARMNETa4bf9fbf64((0xd2d+202-0xdf7),DATARMNET0b15fd8b54);}}void 
+ DATARMNET45d8cdb224(struct net_device*dev,struct net_device*vnd){struct rps_map*
+-map;int rc;u8 DATARMNET0e4304d903;u8 map_mask;u8 map_len;if(DATARMNETecc0627c70.
++map;u8 DATARMNET0e4304d903;u8 map_mask;u8 map_len;if(DATARMNETecc0627c70.
+ DATARMNETfc89d842ae)return;map=rcu_dereference(vnd->_rx->rps_map);if(!map){
+ map_mask=(0xd2d+202-0xdf7);map_len=(0xd2d+202-0xdf7);}else{map_mask=
+ DATARMNET928c931df9(map);map_len=DATARMNET310c3eb16e(map_mask);}
+@@ -795,10 +770,7 @@ DATARMNET637025ccc1=(0xeb7+705-0x1115);DATARMNETecc0627c70.DATARMNET2f954f58f8=
+ (0xd11+230-0xdf3);for(DATARMNET0e4304d903=(0xd2d+202-0xdf7);DATARMNET0e4304d903<
+ DATARMNETc6782fed88;DATARMNET0e4304d903++)INIT_LIST_HEAD(&DATARMNET0997c5650d[
+ DATARMNET0e4304d903].DATARMNET3dc4262f53);DATARMNETe6e8431304();
+-DATARMNET44499733f2();rc=register_oom_notifier(&DATARMNET105c85d84c);if(rc<
+-(0xd2d+202-0xdf7)){pr_info(
+-"\x52\x6d\x6e\x65\x74\x5f\x73\x68\x73\x5f\x6f\x6f\x6d\x20\x72\x65\x67\x69\x73\x74\x65\x72\x20\x66\x61\x69\x6c\x75\x72\x65" "\n"
+-);}pr_info(
++DATARMNET44499733f2();pr_info(
+ "\x72\x6d\x6e\x65\x74\x5f\x73\x68\x73\x20\x69\x6e\x69\x74\x20\x77\x69\x74\x68\x20\x25\x78" "\n"
+ ,DATARMNETecc0627c70.map_mask);DATARMNETecc0627c70.ws=wakeup_source_register(
+ NULL,"\x52\x4d\x4e\x45\x54\x5f\x53\x48\x53");DATARMNETecc0627c70.
+@@ -990,11 +962,12 @@ DATARMNET2594c2fa60,};void DATARMNETa871eeb7e7(void){
+ rmnet_module_hook_unregister_no_sync(&DATARMNET28a9685974,(0xd26+209-0xdf6));}
+ void DATARMNET8f9da46b14(void){rmnet_module_hook_register(&DATARMNET28a9685974,
+ (0xd26+209-0xdf6));}void DATARMNET9297340f58(unsigned int DATARMNET9f4bc49c6f){
+-DATARMNETdf74db7e38();DATARMNET90fe3a4b56();DATARMNETecc0627c70.
+-DATARMNET9c869c1ec2=(0xd2d+202-0xdf7);unregister_oom_notifier(&
+-DATARMNET105c85d84c);hrtimer_cancel(&DATARMNETecc0627c70.DATARMNET6fd692fc7a);
++synchronize_rcu();hrtimer_cancel(&DATARMNETecc0627c70.DATARMNET6fd692fc7a);
+ hrtimer_cancel(&DATARMNETecc0627c70.DATARMNET645fb3b468);hrtimer_cancel(&
+-DATARMNETecc0627c70.hrtimer_wake);wakeup_source_unregister(DATARMNETecc0627c70.
+-ws);memset(&DATARMNETecc0627c70,(0xd2d+202-0xdf7),sizeof(DATARMNETecc0627c70));
+-DATARMNETecc0627c70.port=NULL;DATARMNETecc0627c70.DATARMNETfc89d842ae=
+-(0xd2d+202-0xdf7);DATARMNET12565c8f98=DATARMNET9f4bc49c6f;}
++DATARMNETecc0627c70.hrtimer_wake);hrtimer_cancel(&DATARMNETecc0627c70.
++DATARMNET533dba0f29);DATARMNETdf74db7e38();DATARMNET90fe3a4b56();
++DATARMNETecc0627c70.DATARMNET9c869c1ec2=(0xd2d+202-0xdf7);
++wakeup_source_unregister(DATARMNETecc0627c70.ws);memset(&DATARMNETecc0627c70,
++(0xd2d+202-0xdf7),sizeof(DATARMNETecc0627c70));DATARMNETecc0627c70.port=NULL;
++DATARMNETecc0627c70.DATARMNETfc89d842ae=(0xd2d+202-0xdf7);DATARMNET12565c8f98=
++DATARMNET9f4bc49c6f;}
+diff --git a/qcom/opensource/datarmnet/core/qmi_rmnet.c b/qcom/opensource/datarmnet/core/qmi_rmnet.c
+index 53c35ff..690f795 100644
+--- a/qcom/opensource/datarmnet/core/qmi_rmnet.c
++++ b/qcom/opensource/datarmnet/core/qmi_rmnet.c
+@@ -630,12 +630,6 @@ qmi_rmnet_setup_client(void *port, struct qmi_info *qmi, struct tcmsg *tcm)
+ 			return -ENOMEM;
+ 
+ 		rmnet_init_qmi_pt(port, qmi);
+-		/* pm-register is only needed once when first client is setup
+-		 * and not per client
+-		 */
+-		((struct rmnet_port *)port)->dfc_pm_notifier.notifier_call
+-					 = qmi_rmnet_pm_notify_cb;
+-		register_pm_notifier(&(((struct rmnet_port *)port)->dfc_pm_notifier));
+ 	}
+ 
+ 	qmi->flag = tcm->tcm_ifindex;
+@@ -724,7 +718,6 @@ int qmi_rmnet_change_link(struct net_device *dev, void *port, void *tcm_pt,
+ {
+ 	struct qmi_info *qmi = (struct qmi_info *)rmnet_get_qmi_pt(port);
+ 	struct tcmsg *tcm = (struct tcmsg *)tcm_pt;
+-	struct notifier_block *nb;
+ 	void *wda_data = NULL;
+ 	int rc = 0;
+ 
+@@ -758,8 +751,6 @@ int qmi_rmnet_change_link(struct net_device *dev, void *port, void *tcm_pt,
+ 			if (qmi &&
+ 			    !qmi_rmnet_has_client(qmi) &&
+ 			    !qmi_rmnet_has_pending(qmi)) {
+-				nb = &(((struct rmnet_port *)port)->dfc_pm_notifier);
+-				unregister_pm_notifier(nb);
+ 				rmnet_reset_qmi_pt(port);
+ 				kfree(qmi);
+ 			}
+@@ -1247,11 +1238,14 @@ static int qmi_rmnet_pm_notify_cb(struct notifier_block *notifier,
+ 
+ 	port = container_of(notifier, struct rmnet_port, dfc_pm_notifier);
+ 	qmi = port->qmi_info;
++	if (!qmi)
++		return NOTIFY_DONE;
+ 
+ 	trace_dfc_pm_event(pm_event);
+ 	switch (pm_event) {
+ 	case PM_SUSPEND_PREPARE:
+-		cancel_delayed_work_sync(&rmnet_work->work);
++		if (rmnet_work)
++			cancel_delayed_work_sync(&rmnet_work->work);
+ 		if (!qmi->ps_enabled) {
+ 			qmi->ps_ignore_grant = true;
+ 			qmi->ps_enabled = true;
+@@ -1507,6 +1501,10 @@ void qmi_rmnet_work_init(void *port)
+ 	rmnet_work_quit = false;
+ 	qmi_rmnet_work_set_active(rmnet_work->port, 0);
+ 	rmnet_work_inited = true;
++
++	((struct rmnet_port *)port)->dfc_pm_notifier.notifier_call =
++		qmi_rmnet_pm_notify_cb;
++	register_pm_notifier(&(((struct rmnet_port *)port)->dfc_pm_notifier));
+ }
+ EXPORT_SYMBOL(qmi_rmnet_work_init);
+ 
+diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c b/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c
+index be9f89f..c415d90 100644
+--- a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c
++++ b/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c
+@@ -44,6 +44,13 @@ static void rmnet_ll_ipa_tx_pending(struct tasklet_struct *t)
+ 
+ 	spin_lock_bh(&rmnet_ll_tx_lock);
+ 
++	if (!rmnet_ll_ipa_ep) {
++		while ((skb = __skb_dequeue(&tx_pending_list)))
++			kfree_skb(skb);
++		spin_unlock_bh(&rmnet_ll_tx_lock);
++		return;
++	}
++
+ 	while ((skb = __skb_dequeue(&tx_pending_list))) {
+ 		rc = ipa_rmnet_ll_xmit(skb);
+ 		if (rc == -EAGAIN) {
+@@ -78,6 +85,10 @@ static void rmnet_ll_ipa_rx(void *arg, void *rx_data)
+ 	}
+ 
+ 	skb = rx_data;
++	if (unlikely(!ll_ep || !ll_ep->phys_dev)) {
++		kfree_skb(skb);
++		return;
++	}
+ 	/* Odds are IPA does this, but just to be safe */
+ 	skb->dev = ll_ep->phys_dev;
+ 	skb->protocol = htons(ETH_P_MAP);
+@@ -114,22 +125,33 @@ static void rmnet_ll_ipa_probe(void *arg)
+ 		return;
+ 	}
+ 
++	spin_lock_bh(&rmnet_ll_tx_lock);
+ 	*((struct rmnet_ll_endpoint **)arg) = ll_ep;
++	spin_unlock_bh(&rmnet_ll_tx_lock);
+ }
+ 
+ static void rmnet_ll_ipa_remove(void *arg)
+ {
+ 	struct rmnet_ll_endpoint **ll_ep = arg;
++	struct rmnet_ll_endpoint *ep = NULL;
+ 	struct sk_buff *skb;
+ 
+-	dev_put((*ll_ep)->phys_dev);
+-	kfree(*ll_ep);
+-	*ll_ep = NULL;
+-
+ 	spin_lock_bh(&rmnet_ll_tx_lock);
++	if (ll_ep) {
++		ep = *ll_ep;
++		*ll_ep = NULL;
++	}
+ 	while ((skb = __skb_dequeue(&tx_pending_list)))
+ 		kfree_skb(skb);
+ 	spin_unlock_bh(&rmnet_ll_tx_lock);
++
++	tasklet_kill(&tx_pending_task);
++
++	if (ep) {
++		if (ep->phys_dev)
++			dev_put(ep->phys_dev);
++		kfree(ep);
++	}
+ }
+ 
+ static void rmnet_ll_ipa_ready(void * __unused)
+@@ -161,8 +183,10 @@ static int rmnet_ll_ipa_tx(struct sk_buff *skb)
+ 	struct rmnet_ll_stats *stats = rmnet_ll_get_stats();
+ 	int rc;
+ 
+-	if (!rmnet_ll_ipa_ep)
++	if (!rmnet_ll_ipa_ep) {
++		kfree_skb(skb);
+ 		return -ENODEV;
++	}
+ 
+ 	if (!skb_queue_empty(&tx_pending_list))
+ 		goto queue_skb;
+diff --git a/qcom/opensource/datarmnet/core/rmnet_map_data.c b/qcom/opensource/datarmnet/core/rmnet_map_data.c
+index 157a132..2f147f7 100644
+--- a/qcom/opensource/datarmnet/core/rmnet_map_data.c
++++ b/qcom/opensource/datarmnet/core/rmnet_map_data.c
+@@ -1385,11 +1385,13 @@ static struct page *rmnet_get_agg_pages(struct rmnet_aggregation_state *state)
+ 			page_ref_inc(agg_page->page);
+ 
+ 			state->stats->ul_agg_reuse++;
+-			state->agg_head = list_next_entry(agg_page, list);
++			state->agg_head = list_next_entry_circular(
++				agg_page, &state->agg_list, list);
+ 			break;
+ 		}
+ 
+-		state->agg_head = list_next_entry(agg_page, list);
++		state->agg_head = list_next_entry_circular(
++			agg_page, &state->agg_list, list);
+ 		i++;
+ 	} while (i <= 5);
+ 
+diff --git a/qcom/opensource/dsp-kernel/dsp/fastrpc.c b/qcom/opensource/dsp-kernel/dsp/fastrpc.c
+index 9302a0b..95cf2d8 100644
+--- a/qcom/opensource/dsp-kernel/dsp/fastrpc.c
++++ b/qcom/opensource/dsp-kernel/dsp/fastrpc.c
+@@ -2073,7 +2073,7 @@ static void fastrpc_wait_for_completion(struct fastrpc_invoke_ctx *ctx,
+ 		default:
+ 			*ptr_interrupted = -EBADR;
+ 			pr_err("unsupported response type:0x%x\n", ctx->rsp_flags);
+-			break;
++			return;
+ 		}
+ 	} while (!ctx->is_work_done);
+ }
+@@ -3431,7 +3431,7 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
+ 	struct fastrpc_buf *buf, *b;
+ 	int i;
+ 	unsigned long flags, irq_flags;
+-	bool locked = false, is_driver_registered = false;
++	bool locked = false, is_driver_registered = false, cnt_updated = false;
+ 	spinlock_t *glock = &g_frpc.glock;
+ 	int err = 0;
+ 	struct fastrpc_notif_rsp *inotif, *n1;
+@@ -3455,6 +3455,7 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
+ 		 * the channel resources, while it is still being used by this thread.
+ 		 */
+ 		fastrpc_channel_update_invoke_cnt(cctx, true);
++		cnt_updated = true;
+ 	}
+ 	if (fl->device) {
+ 		fl->device->dev_close = true;
+@@ -3570,7 +3571,8 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
+ 	kfree(fl);
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);
+-	fastrpc_channel_update_invoke_cnt(cctx, false);
++	if (cnt_updated)
++		fastrpc_channel_update_invoke_cnt(cctx, false);
+ 	spin_unlock_irqrestore(&cctx->lock, flags);
+ 	fastrpc_channel_ctx_put(cctx);
+ 	file->private_data = NULL;
+@@ -3646,11 +3648,22 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
+ 	}
+ 
+ 	spin_lock_irqsave(&cctx->lock, flags);
++	if (atomic_read(&cctx->teardown)) {
++		spin_unlock_irqrestore(&cctx->lock, flags);
++		err = -EPIPE;
++		goto error;
++	}
+ 	list_add_tail(&fl->user, &cctx->users);
+ 	spin_unlock_irqrestore(&cctx->lock, flags);
+ 
+ 	return 0;
+ error:
++	filp->private_data = NULL;
++	kfree(fl->dev_pm_qos_req);
++	if (fl->tgid_frpc != -1)
++		ida_free(&cctx->tgid_frpc_ida,
++			 fl->tgid_frpc - (cctx->domain_id * FASTRPC_UNIQUE_ID_CONST));
++	mutex_destroy(&fl->pm_qos_mutex);
+ 	mutex_destroy(&fl->remote_map_mutex);
+ 	mutex_destroy(&fl->map_mutex);
+ 	mutex_destroy(&fl->signal_create_mutex);
+@@ -3837,22 +3850,17 @@ void fastrpc_queue_pd_status(struct fastrpc_user *fl, int domain, int status, in
+ 
+ static void fastrpc_notif_find_process(int domain, struct fastrpc_channel_ctx *cctx, struct dsp_notif_rsp *notif)
+ {
+-	bool is_process_found = false;
+ 	unsigned long irq_flags = 0;
+ 	struct fastrpc_user *user;
+ 
+ 	spin_lock_irqsave(&cctx->lock, irq_flags);
+ 	list_for_each_entry(user, &cctx->users, user) {
+ 		if (user->tgid_frpc == notif->pid) {
+-			is_process_found = true;
++			fastrpc_queue_pd_status(user, domain, notif->status, user->sessionid);
+ 			break;
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&cctx->lock, irq_flags);
+-
+-	if (!is_process_found)
+-		return;
+-	fastrpc_queue_pd_status(user, domain, notif->status, user->sessionid);
+ }
+ 
+ static int fastrpc_wait_on_notif_queue(
+@@ -3985,6 +3993,13 @@ static int fastrpc_internal_control(struct fastrpc_user *fl,
+ 			if (err < 0) {
+ 				dev_err(fl->cctx->dev, "QoS with lat %u failed for CPU %d, err %d, req %d\n",
+ 					latency, cpu, err, fl->qos_request);
++				if (!fl->qos_request) {
++					while (cpu > 0) {
++						cpu--;
++						if (dev_pm_qos_request_active(&fl->dev_pm_qos_req[cpu]))
++							dev_pm_qos_remove_request(&fl->dev_pm_qos_req[cpu]);
++					}
++				}
+ 				break;
+ 			}
+ 		}
+@@ -4682,10 +4697,14 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
+ 			 * unmap in progress only if there is no other ongoing unmap.
+ 			 */
+ 			if (atomic_cmpxchg(&iterm->state, FD_DSP_MAP_COMPLETE,
+-				FD_DSP_UNMAP_IN_PROGRESS) != FD_DSP_MAP_COMPLETE)
++				FD_DSP_UNMAP_IN_PROGRESS) != FD_DSP_MAP_COMPLETE) {
+ 				err = -EALREADY;
+-			else
++			} else if (fastrpc_map_get(iterm)) {
++				atomic_set(&iterm->state, FD_DSP_MAP_COMPLETE);
++				err = -ENOENT;
++			} else {
+ 				map = iterm;
++			}
+ 			break;
+ 		}
+ 	}
+@@ -4700,11 +4719,15 @@ static int fastrpc_req_munmap(struct fastrpc_user *fl, char __user *argp)
+ 		dev_err(dev, "unmmap\tpt fd = %d, 0x%09llx error\n",  map->fd, map->raddr);
+ 		/* Revert the map state to map complete */
+ 		atomic_set(&map->state, FD_DSP_MAP_COMPLETE);
++		mutex_lock(&fl->map_mutex);
++		fastrpc_map_put(map);
++		mutex_unlock(&fl->map_mutex);
+ 	} else {
+ 		/* Set the map state to default on successful unmapping */
+ 		atomic_set(&map->state, FD_MAP_DEFAULT);
+ 		mutex_lock(&fl->map_mutex);
+ 		fastrpc_map_put(map);
++		fastrpc_map_put(map);
+ 		mutex_unlock(&fl->map_mutex);
+ 	}
+ 
+@@ -5230,6 +5253,7 @@ long fastrpc_dev_map_dma(struct fastrpc_device *dev,
+ {
+ 	int err = 0;
+ 	bool is_cnt_updated = false;
++	bool map_locked = false;
+ 	union fastrpc_dev_param p;
+ 	struct fastrpc_user *fl = NULL;
+ 	struct fastrpc_map *map = NULL;
+@@ -5278,6 +5302,7 @@ long fastrpc_dev_map_dma(struct fastrpc_device *dev,
+ 
+ 	/* Map DMA buffer on SMMU device*/
+ 	mutex_lock(&fl->remote_map_mutex);
++	map_locked = true;
+ 	mutex_lock(&fl->map_mutex);
+ 	err = fastrpc_map_create(fl, -1, 0, p.map->buf,
+ 				p.map->size, p.map->attrs,
+@@ -5313,6 +5338,8 @@ error:
+ 		fastrpc_map_put(map);
+ 		mutex_unlock(&fl->map_mutex);
+ 	}
++	if (map_locked)
++		mutex_unlock(&fl->remote_map_mutex);
+ 
+ 	spin_lock_irqsave(&cctx->lock, irq_flags);
+ 	if (fl) {
+@@ -5325,7 +5352,6 @@ error:
+ 		}
+ 		fl->is_dma_invoke_pend = false;
+ 	}
+-	mutex_unlock(&fl->remote_map_mutex);
+ 	if (is_cnt_updated)
+ 		fastrpc_channel_update_invoke_cnt(cctx, false);
+ 	spin_unlock_irqrestore(&cctx->lock, irq_flags);
+@@ -5348,6 +5374,7 @@ long fastrpc_dev_unmap_dma(struct fastrpc_device *dev,
+ {
+ 	int err = 0;
+ 	bool is_cnt_updated = false;
++	bool map_locked = false;
+ 	union fastrpc_dev_param p;
+ 	struct fastrpc_user *fl = NULL;
+ 	struct fastrpc_map *map = NULL;
+@@ -5393,16 +5420,20 @@ long fastrpc_dev_unmap_dma(struct fastrpc_device *dev,
+ 	spin_unlock_irqrestore(&cctx->lock, irq_flags);
+ 
+ 	mutex_lock(&fl->remote_map_mutex);
++	map_locked = true;
+ 	mutex_lock(&fl->map_mutex);
+ 	err = fastrpc_map_lookup(fl, -1, 0, 0, p.unmap->buf,
+-				ADSP_MMAP_DMA_BUFFER, &map, false);
+-	 /*
+-	  * Check if DSP mapping is complete, then move the state to
+-	  * unmap in progress only if there is no other ongoing unmap.
+-	  */
++				ADSP_MMAP_DMA_BUFFER, &map, true);
++	/*
++	 * Check if DSP mapping is complete, then move the state to
++	 * unmap in progress only if there is no other ongoing unmap.
++	 */
+ 	if (!err && atomic_cmpxchg(&map->state, FD_DSP_MAP_COMPLETE,
+-		FD_DSP_UNMAP_IN_PROGRESS) != FD_DSP_MAP_COMPLETE)
++		FD_DSP_UNMAP_IN_PROGRESS) != FD_DSP_MAP_COMPLETE) {
++		fastrpc_map_put(map);
++		map = NULL;
+ 		err = -EALREADY;
++	}
+ 	mutex_unlock(&fl->map_mutex);
+ 	if (err)
+ 		goto error;
+@@ -5413,15 +5444,21 @@ long fastrpc_dev_unmap_dma(struct fastrpc_device *dev,
+ 			map->phys, map->raddr, map->size);
+ 		/* Revert the map state to map complete */
+ 		atomic_set(&map->state, FD_DSP_MAP_COMPLETE);
++		mutex_lock(&fl->map_mutex);
++		fastrpc_map_put(map);
++		mutex_unlock(&fl->map_mutex);
+ 		goto error;
+ 	}
+ 	/* Set the map state to default on successful unmapping */
+ 	atomic_set(&map->state, FD_MAP_DEFAULT);
+ 	mutex_lock(&fl->map_mutex);
+ 	fastrpc_map_put(map);
++	fastrpc_map_put(map);
+ 	mutex_unlock(&fl->map_mutex);
+ 
+ error:
++	if (map_locked)
++		mutex_unlock(&fl->remote_map_mutex);
+ 	spin_lock_irqsave(&cctx->lock, irq_flags);
+ 	if (fl) {
+ 		if (atomic_read(&fl->state) >= DSP_EXIT_START && fl->is_dma_invoke_pend) {
+@@ -5433,7 +5470,6 @@ error:
+ 		}
+ 		fl->is_dma_invoke_pend = false;
+ 	}
+-	mutex_unlock(&fl->remote_map_mutex);
+ 	if (is_cnt_updated)
+ 		fastrpc_channel_update_invoke_cnt(cctx, false);
+ 	spin_unlock_irqrestore(&cctx->lock, irq_flags);
+@@ -5865,7 +5901,7 @@ static int fastrpc_cb_probe(struct platform_device *pdev)
+ 
+ 	/* Set SMMU context bank, min and max allocation range */
+ 	if (!of_property_read_u32_array(dev->of_node, "alloc-size-range",
+-							smmu_alloc_range, sizeof(smmu_alloc_range))) {
++					smmu_alloc_range, ARRAY_SIZE(smmu_alloc_range))) {
+ 		smmucb->minallocsize = smmu_alloc_range[0];
+ 		smmucb->maxallocsize = smmu_alloc_range[1];
+ 	}
+@@ -6208,17 +6244,37 @@ static void fastrpc_handle_signal_rpmsg(uint64_t msg, struct fastrpc_channel_ctx
+ {
+ 	u32 pid = msg >> 32;
+ 	u32 signal_id = msg & 0xffffffff;
+-	struct fastrpc_user *fl ;
+-	unsigned long irq_flags = 0;
++	struct fastrpc_user *fl;
++	unsigned long irq_flags = 0, sig_flags = 0;
+ 	bool process_found = false;
+ 
+-	if (signal_id >=FASTRPC_DSPSIGNAL_NUM_SIGNALS)
++	if (signal_id >= FASTRPC_DSPSIGNAL_NUM_SIGNALS)
+ 		return;
+ 
+ 	spin_lock_irqsave(&cctx->lock, irq_flags);
+ 	list_for_each_entry(fl, &cctx->users, user) {
+ 		if (fl->tgid_frpc == pid && atomic_read(&fl->state) < DSP_EXIT_START) {
+ 			process_found = true;
++			spin_lock_irqsave(&fl->dspsignals_lock, sig_flags);
++			if (fl->signal_groups[signal_id / FASTRPC_DSPSIGNAL_GROUP_SIZE]) {
++				struct fastrpc_dspsignal *group =
++					fl->signal_groups[signal_id / FASTRPC_DSPSIGNAL_GROUP_SIZE];
++				struct fastrpc_dspsignal *sig =
++					&group[signal_id % FASTRPC_DSPSIGNAL_GROUP_SIZE];
++				if ((sig->state == DSPSIGNAL_STATE_PENDING) ||
++					(sig->state == DSPSIGNAL_STATE_SIGNALED)) {
++					trace_fastrpc_dspsignal("complete", signal_id, sig->state, 0);
++					complete(&sig->comp);
++					sig->state = DSPSIGNAL_STATE_SIGNALED;
++				} else if (sig->state == DSPSIGNAL_STATE_UNUSED) {
++					pr_err("Received unknown signal %u for PID %u\n",
++							signal_id, pid);
++				}
++			} else {
++				pr_err("Received unknown signal %u for PID %u\n",
++						signal_id, pid);
++			}
++			spin_unlock_irqrestore(&fl->dspsignals_lock, sig_flags);
+ 			break;
+ 		}
+ 	}
+@@ -6227,29 +6283,7 @@ static void fastrpc_handle_signal_rpmsg(uint64_t msg, struct fastrpc_channel_ctx
+ 	if (!process_found) {
+ 		pr_warn("Warning: %s: no active processes found for pid %u, signal id %u",
+ 			__func__, pid, signal_id);
+-		return;
+-	}
+-
+-	spin_lock_irqsave(&fl->dspsignals_lock, irq_flags);
+-	if (fl->signal_groups[signal_id /FASTRPC_DSPSIGNAL_GROUP_SIZE]) {
+-		struct fastrpc_dspsignal *group =
+-			fl->signal_groups[signal_id /FASTRPC_DSPSIGNAL_GROUP_SIZE];
+-		struct fastrpc_dspsignal *sig =
+-			&group[signal_id %FASTRPC_DSPSIGNAL_GROUP_SIZE];
+-		if ((sig->state == DSPSIGNAL_STATE_PENDING) ||
+-			(sig->state == DSPSIGNAL_STATE_SIGNALED)) {
+-			trace_fastrpc_dspsignal("complete", signal_id, sig->state, 0);
+-			complete(&sig->comp);
+-			sig->state = DSPSIGNAL_STATE_SIGNALED;
+-		} else if (sig->state == DSPSIGNAL_STATE_UNUSED) {
+-			pr_err("Received unknown signal %u for PID %u\n",
+-					signal_id, pid);
+-		}
+-	} else {
+-		pr_err("Received unknown signal %u for PID %u\n",
+-				signal_id, pid);
+ 	}
+-	spin_unlock_irqrestore(&fl->dspsignals_lock, irq_flags);
+ }
+ 
+ int fastrpc_handle_rpc_response(struct fastrpc_channel_ctx *cctx, void *data, int len)
+diff --git a/qcom/opensource/securemsm-kernel/qseecom/qseecom.c b/qcom/opensource/securemsm-kernel/qseecom/qseecom.c
+index 7f18ec9..a5f83a5 100644
+--- a/qcom/opensource/securemsm-kernel/qseecom/qseecom.c
++++ b/qcom/opensource/securemsm-kernel/qseecom/qseecom.c
+@@ -3360,7 +3360,6 @@ static int qseecom_prepare_unload_app(struct qseecom_dev_handle *data)
+ 				data->client.attach, data->client.dmabuf);
+ 		}
+ 		data->released = true;
+-		__qseecom_free_tzbuf(&data->sglistinfo_shm);
+ 		return 0;
+ 	}
+ 
+@@ -3379,8 +3378,7 @@ static int qseecom_prepare_unload_app(struct qseecom_dev_handle *data)
+ 
+ static void __wakeup_unload_app_kthread(void)
+ {
+-	atomic_set(&qseecom.unload_app_kthread_state,
+-				UNLOAD_APP_KT_WAKEUP);
++	atomic_inc(&qseecom.unload_app_kthread_state);
+ 	wake_up_interruptible(&qseecom.unload_app_kthread_wq);
+ }
+ 
+@@ -3439,13 +3437,13 @@ static int __qseecom_unload_app_kthread_func(void *data)
+ 	while (!kthread_should_stop()) {
+ 		wait_event_interruptible(
+ 			qseecom.unload_app_kthread_wq,
+-			atomic_read(&qseecom.unload_app_kthread_state)
+-				== UNLOAD_APP_KT_WAKEUP);
+-		pr_debug("kthread to unload app is called, state %d\n",
+-			atomic_read(&qseecom.unload_app_kthread_state));
+-		__qseecom_processing_pending_unload_app();
+-		atomic_set(&qseecom.unload_app_kthread_state,
+-				UNLOAD_APP_KT_SLEEP);
++			atomic_read(&qseecom.unload_app_kthread_state) > 0 ||
++			kthread_should_stop());
++		while (atomic_dec_if_positive(&qseecom.unload_app_kthread_state) >= 0) {
++			pr_debug("kthread to unload app is called, pending %d\n",
++				atomic_read(&qseecom.unload_app_kthread_state));
++			__qseecom_processing_pending_unload_app();
++		}
+ 	}
+ 	pr_warn("kthread to unload app stopped\n");
+ 	return 0;
+@@ -4346,6 +4344,19 @@ static int __qseecom_allocate_sg_list_buffer(struct qseecom_dev_handle *data,
+ 	return 0;
+ }
+ 
++static void __qseecom_free_sec_buf_fd(struct qseecom_dev_handle *data, int idx)
++{
++	if (data->client.sec_buf_fd[idx].is_sec_buf_fd &&
++	    data->client.sec_buf_fd[idx].vbase) {
++		dma_free_coherent(qseecom.dev,
++				  data->client.sec_buf_fd[idx].size,
++				  data->client.sec_buf_fd[idx].vbase,
++				  data->client.sec_buf_fd[idx].pbase);
++		memset(&data->client.sec_buf_fd[idx], 0,
++		       sizeof(struct qseecom_sec_buf_fd_info));
++	}
++}
++
+ static int __qseecom_update_cmd_buf_64(void *msg, bool cleanup,
+ 			struct qseecom_dev_handle *data)
+ {
+@@ -4358,7 +4369,7 @@ static int __qseecom_update_cmd_buf_64(void *msg, bool cleanup,
+ 	struct qseecom_send_modfd_listener_resp *lstnr_resp = NULL;
+ 	struct qseecom_registered_listener_list *this_lstnr = NULL;
+ 	uint32_t offset;
+-	struct sg_table *sg_ptr;
++	struct sg_table *sg_ptr = NULL;
+ 	int ion_fd = -1;
+ 	struct dma_buf *dmabuf = NULL;
+ 	struct dma_buf_attachment *attach = NULL;
+@@ -4411,13 +4422,11 @@ static int __qseecom_update_cmd_buf_64(void *msg, bool cleanup,
+ 			pr_warn(" (%d) is greater than %d\n",
+ 				sg_ptr->nents, QSEECOM_MAX_SG_ENTRY);
+ 			if (cleanup) {
+-				if (data->client.sec_buf_fd[i].is_sec_buf_fd &&
+-					data->client.sec_buf_fd[i].vbase)
+-					dma_free_coherent(qseecom.dev,
+-					data->client.sec_buf_fd[i].size,
+-					data->client.sec_buf_fd[i].vbase,
+-					data->client.sec_buf_fd[i].pbase);
++				__qseecom_free_sec_buf_fd(data, i);
+ 			} else {
++				if (__boundary_checks_offset(req, lstnr_resp, data, i,
++						QSEECOM_SG_LIST_BUF_HDR_SZ_64BIT))
++					goto err;
+ 				ret = __qseecom_allocate_sg_list_buffer(data,
+ 						field, i, sg_ptr);
+ 				if (ret) {
+@@ -4506,12 +4515,7 @@ cleanup:
+ 	return ret;
+ err:
+ 	for (i = 0; i < MAX_ION_FD; i++)
+-		if (data->client.sec_buf_fd[i].is_sec_buf_fd &&
+-			data->client.sec_buf_fd[i].vbase)
+-			dma_free_coherent(qseecom.dev,
+-				data->client.sec_buf_fd[i].size,
+-				data->client.sec_buf_fd[i].vbase,
+-				data->client.sec_buf_fd[i].pbase);
++		__qseecom_free_sec_buf_fd(data, i);
+ 	if (!IS_ERR_OR_NULL(sg_ptr)) {
+ 		qseecom_dmabuf_unmap(sg_ptr, attach, dmabuf);
+ 		MAKE_NULL(sg_ptr, attach, dmabuf);
+@@ -4593,8 +4597,11 @@ static int __qseecom_send_modfd_cmd(struct qseecom_dev_handle *data,
+ 		if (ret)
+ 			goto out;
+ 		ret = __qseecom_send_cmd(data, &send_cmd_req, true);
+-		if (ret)
++		if (ret) {
++			for (i = 0; i < MAX_ION_FD; i++)
++				__qseecom_free_sec_buf_fd(data, i);
+ 			goto out;
++		}
+ 		ret = __qseecom_update_cmd_buf_64(&req, true, data);
+ 		if (ret)
+ 			goto out;
+@@ -8589,11 +8596,13 @@ static int qseecom_release(struct inode *inode, struct file *file)
+ 			pr_debug("release app %d (%s)\n",
+ 				data->client.app_id, data->client.app_name);
+ 			if (data->client.app_id) {
+-				free_private_data = false;
+ 				mutex_lock(&unload_app_pending_list_lock);
+ 				ret = qseecom_prepare_unload_app(data);
++				if (data->client.unload_pending)
++					free_private_data = false;
+ 				mutex_unlock(&unload_app_pending_list_lock);
+-				__wakeup_unload_app_kthread();
++				if (!free_private_data)
++					__wakeup_unload_app_kthread();
+ 			}
+ 			break;
+ 		case QSEECOM_SECURE_SERVICE:
+diff --git a/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c b/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
+index 695f4ae..cedd9d7 100644
+--- a/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
++++ b/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c
+@@ -2847,7 +2847,7 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
+ 		 * new cb requests.
+ 		 */
+ 		if (!cb_txn) {
+-			smci_err_ratelimited("txn %llu either invalid or removed from Q\n",
++			pr_debug_ratelimited("txn %llu either invalid or removed from Q\n",
+ 					user_args.txn_id);
+ 			goto start_waiting_for_requests;
+ 		}
+@@ -2893,7 +2893,7 @@ start_waiting_for_requests:
+ 			mutex_lock(&g_smcinvoke_lock);
+ 
+ 			if(freezing(current)) {
+-				smci_err_ratelimited("Server id :%d interrupted probaby due to suspend, pid:%d\n",
++				pr_debug_ratelimited("Server id :%d interrupted probaby due to suspend, pid:%d\n",
+ 					server_info->server_id, current->pid);
+ 				/*
+ 				 * Each accept thread is identified by bits ranging from

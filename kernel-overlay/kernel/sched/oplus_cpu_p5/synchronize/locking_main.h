@@ -44,14 +44,16 @@ struct lk_futex_uinfo {
 #define LK_FUTEX_ENABLE		BIT(2)
 #define LK_OSQ_ENABLE		BIT(3)
 #define LK_PIFUTEX_ENABLE	BIT(4)
-#define LK_PROTECT_ENABLE	BIT(5)
-#define LK_MONITOR_ENABLE	BIT(6)
-#define LK_SCHED_ENABLE		BIT(15)
+#define LK_PROTECT_ENABLE		BIT(5)
+#define LK_MONITOR_ENABLE		BIT(6)
+#define LK_RWSEM_PRIORITY_ENABLE	BIT(12)
+#define LK_SCHED_ENABLE			BIT(15)
 
 #define LK_FEATURE_MASK		(LK_MUTEX_ENABLE | LK_RWSEM_ENABLE | \
 				 LK_FUTEX_ENABLE | LK_OSQ_ENABLE | \
 				 LK_PIFUTEX_ENABLE | LK_PROTECT_ENABLE | \
-				 LK_MONITOR_ENABLE | LK_SCHED_ENABLE)
+				 LK_MONITOR_ENABLE | \
+				 LK_RWSEM_PRIORITY_ENABLE | LK_SCHED_ENABLE)
 
 /* Monitor control level bits (bits 8..10, mutually exclusive). */
 #define LK_MONITOR_SHIFT	(8)
@@ -135,6 +137,8 @@ void rwsem_osq_get_stats(u64 *attempts, u64 *taken, u64 *timeouts,
 void rwsem_osq_get_cfg(unsigned int *non_ux_ns, unsigned int *ux_ns);
 int rwsem_osq_set_cfg(unsigned int non_ux_ns, unsigned int ux_ns);
 void rwsem_get_trylock_fail_stats(u64 *ux_fail, u64 *rt_fail, u64 *ot_fail);
+int rwsem_priority_create_procs(void);
+void rwsem_priority_remove_procs(void);
 
 int futex_stats_alloc(void);
 void futex_stats_free(void);

@@ -1,0 +1,1294 @@
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_core/cam_context_utils.c b/qcom/opensource/camera-kernel/drivers/cam_core/cam_context_utils.c
+index 115d006..da5db29 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_core/cam_context_utils.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_core/cam_context_utils.c
+@@ -474,6 +474,7 @@ int32_t cam_context_prepare_dev_to_hw(struct cam_context *ctx,
+ 	struct cam_packet *packet;
+ 	size_t remain_len = 0;
+ 	int32_t i = 0, j = 0;
++	int in_flight = 0;
+ 
+ 	if (!ctx || !cmd) {
+ 		CAM_ERR(CAM_CTXT, "Invalid input params %pK %pK", ctx, cmd);
+@@ -617,7 +618,7 @@ int32_t cam_context_prepare_dev_to_hw(struct cam_context *ctx,
+ 						req->request_id);
+ 
+ 				cam_context_putref(ctx);
+-				goto put_ref;
++				goto deregister_cb;
+ 			}
+ 			CAM_DBG(CAM_CTXT, "register in fence cb: %d ret = %d",
+ 				req->in_map_entries[j].sync_id, rc);
+@@ -625,12 +626,30 @@ int32_t cam_context_prepare_dev_to_hw(struct cam_context *ctx,
+ 	}
+ 
+ 	return rc;
++deregister_cb:
++	req->flushed = 1;
++	for (--j; j >= 0; j--) {
++		if (!cam_sync_deregister_callback(
++				cam_context_sync_callback,
++				(void *)req,
++				req->in_map_entries[j].sync_id))
++			cam_context_putref(ctx);
++		else
++			in_flight++;
++	}
+ put_ref:
+ 	for (--i; i >= 0; i--) {
+ 		if (cam_sync_put_obj_ref(req->out_map_entries[i].sync_id))
+ 			CAM_ERR(CAM_CTXT, "Failed to put ref of fence %d",
+ 				req->out_map_entries[i].sync_id);
+ 	}
++	if (in_flight) {
++		int unaccounted = req->num_in_map_entries - in_flight;
++
++		if (atomic_add_return(unaccounted, &req->num_in_acked) <
++			req->num_in_map_entries)
++			return rc;
++	}
+ free_req:
+ 	spin_lock(&ctx->lock);
+ 	list_add_tail(&req->list, &ctx->free_req_list);
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_cust/cam_custom_context.c b/qcom/opensource/camera-kernel/drivers/cam_cust/cam_custom_context.c
+index b5dd218..d8648eb 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_cust/cam_custom_context.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_cust/cam_custom_context.c
+@@ -1218,6 +1218,25 @@ static int __cam_custom_ctx_config_dev(struct cam_context *ctx,
+ 	req_custom->num_acked = 0;
+ 	req_custom->hw_update_data.num_cfg = cfg.num_out_map_entries;
+ 
++	req->request_id = packet->header.request_id;
++	req->status = 1;
++
++	if (req_custom->hw_update_data.packet_opcode_type ==
++		CAM_CUSTOM_PACKET_INIT_DEV) {
++		if (ctx->state >= CAM_CTX_ACTIVATED) {
++			rc = -EINVAL;
++			CAM_ERR(CAM_CUSTOM, "Recevied INIT pkt in wrong state");
++			goto free_req;
++		}
++	} else {
++		if ((ctx->state == CAM_CTX_FLUSHED) ||
++			(ctx->state < CAM_CTX_READY)) {
++			rc = -EINVAL;
++			CAM_ERR(CAM_CUSTOM, "Recevied Update in wrong state");
++			goto free_req;
++		}
++	}
++
+ 	for (i = 0; i < req_custom->num_fence_map_out; i++) {
+ 		rc = cam_sync_get_obj_ref(req_custom->fence_map_out[i].sync_id);
+ 		if (rc) {
+@@ -1232,9 +1251,6 @@ static int __cam_custom_ctx_config_dev(struct cam_context *ctx,
+ 		req_custom->num_cfg, req_custom->num_fence_map_out,
+ 		req_custom->num_fence_map_in);
+ 
+-	req->request_id = packet->header.request_id;
+-	req->status = 1;
+-
+ 	CAM_DBG(CAM_CUSTOM, "Packet request id %lld packet opcode:%d",
+ 		packet->header.request_id,
+ 		req_custom->hw_update_data.packet_opcode_type);
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_isp/cam_isp_context.c b/qcom/opensource/camera-kernel/drivers/cam_isp/cam_isp_context.c
+index 88aae07..ace8a39 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_isp/cam_isp_context.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_isp/cam_isp_context.c
+@@ -5998,6 +5998,26 @@ static int __cam_isp_ctx_config_dev_in_top_state(
+ 	req_isp->cdm_reset_before_apply = false;
+ 	req_isp->hw_update_data.packet = packet;
+ 
++	req->request_id = packet->header.request_id;
++	req->status = 1;
++
++	if (req_isp->hw_update_data.packet_opcode_type ==
++		CAM_ISP_PACKET_INIT_DEV) {
++		if (ctx->state >= CAM_CTX_ACTIVATED) {
++			rc = -EINVAL;
++			CAM_ERR(CAM_ISP, "Recevied INIT pkt in wrong state:%d",
++				ctx->state);
++			goto free_req;
++		}
++	} else {
++		if ((ctx->state == CAM_CTX_FLUSHED) || (ctx->state < CAM_CTX_READY)) {
++			rc = -EINVAL;
++			CAM_ERR(CAM_ISP, "Received update req %lld in wrong state:%d",
++				req->request_id, ctx->state);
++			goto free_req;
++		}
++	}
++
+ 	for (i = 0; i < req_isp->num_fence_map_out; i++) {
+ 		rc = cam_sync_get_obj_ref(req_isp->fence_map_out[i].sync_id);
+ 		if (rc) {
+@@ -6012,9 +6032,6 @@ static int __cam_isp_ctx_config_dev_in_top_state(
+ 		packet->header.request_id, req_isp->hw_update_data.packet_opcode_type,
+ 		req_isp->num_cfg, req_isp->num_fence_map_out, req_isp->num_fence_map_in);
+ 
+-	req->request_id = packet->header.request_id;
+-	req->status = 1;
+-
+ 	if (req_isp->hw_update_data.packet_opcode_type ==
+ 		CAM_ISP_PACKET_INIT_DEV) {
+ 		if (ctx->state < CAM_CTX_ACTIVATED) {
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_mem_mgr.c b/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_mem_mgr.c
+index 750be62..1ae0b95 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_mem_mgr.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_mem_mgr.c
+@@ -801,7 +801,10 @@ static int cam_mem_util_buffer_alloc(size_t len, uint32_t flags,
+ 	return rc;
+ 
+ put_buf:
++	/* Release both the get_dma_buf() ref and the initial allocation ref */
+ 	dma_buf_put(*dmabuf);
++	dma_buf_put(*dmabuf);
++	*dmabuf = NULL;
+ 	return rc;
+ }
+ 
+@@ -887,17 +890,19 @@ static int cam_mem_util_map_hw_va(uint32_t flags,
+ 		fd, flags, dir, num_hdls);
+ 
+ 	for (i = 0; i < num_hdls; i++) {
++		enum cam_smmu_region_id cur_region = region;
++
+ 		/* If 36-bit enabled, check for ICP cmd buffers and map them within the shared region */
+ 		if (cam_smmu_is_expanded_memory() &&
+ 			cam_smmu_supports_shared_region(mmu_hdls[i]) &&
+ 			(flags & CAM_MEM_FLAG_CMD_BUF_TYPE))
+-			region = CAM_SMMU_REGION_SHARED;
++			cur_region = CAM_SMMU_REGION_SHARED;
+ 
+ 		if (flags & CAM_MEM_FLAG_PROTECTED_MODE)
+ 			rc = cam_smmu_map_stage2_iova(mmu_hdls[i], fd, dmabuf, dir, hw_vaddr, len);
+ 		else
+ 			rc = cam_smmu_map_user_iova(mmu_hdls[i], fd, dmabuf, dis_delayed_unmap, dir,
+-				hw_vaddr, len, region, is_internal);
++				hw_vaddr, len, cur_region, is_internal);
+ 		if (rc) {
+ 			CAM_ERR(CAM_MEM,
+ 					"Failed %s map to smmu, i=%d, fd=%d, dir=%d, mmu_hdl=%d, rc=%d",
+@@ -909,11 +914,18 @@ static int cam_mem_util_map_hw_va(uint32_t flags,
+ 
+ 	return rc;
+ multi_map_fail:
+-	for (--i; i>= 0; i--) {
++	for (--i; i >= 0; i--) {
++		enum cam_smmu_region_id cur_region = region;
++
++		if (cam_smmu_is_expanded_memory() &&
++			cam_smmu_supports_shared_region(mmu_hdls[i]) &&
++			(flags & CAM_MEM_FLAG_CMD_BUF_TYPE))
++			cur_region = CAM_SMMU_REGION_SHARED;
++
+ 		if (flags & CAM_MEM_FLAG_PROTECTED_MODE)
+ 			cam_smmu_unmap_stage2_iova(mmu_hdls[i], fd, dmabuf);
+ 		else
+-			cam_smmu_unmap_user_iova(mmu_hdls[i], fd, dmabuf, CAM_SMMU_REGION_IO);
++			cam_smmu_unmap_user_iova(mmu_hdls[i], fd, dmabuf, cur_region);
+ 	}
+ 
+ 	return rc;
+@@ -930,6 +942,8 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
+ 	uintptr_t kvaddr = 0;
+ 	size_t klen;
+ 	unsigned long i_ino = 0;
++	enum cam_smmu_region_id region = CAM_SMMU_REGION_IO;
++	bool hw_mapped = false;
+ 
+ 	if (!atomic_read(&cam_mem_mgr_state)) {
+ 		CAM_ERR(CAM_MEM, "failed. mem_mgr not initialized");
+@@ -984,8 +998,6 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
+ 		(cmd->flags & CAM_MEM_FLAG_HW_SHARED_ACCESS) ||
+ 		(cmd->flags & CAM_MEM_FLAG_PROTECTED_MODE)) {
+ 
+-		enum cam_smmu_region_id region;
+-
+ 		if (cmd->flags & CAM_MEM_FLAG_HW_READ_WRITE)
+ 			region = CAM_SMMU_REGION_IO;
+ 
+@@ -1018,6 +1030,7 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
+ 			}
+ 			goto map_hw_fail;
+ 		}
++		hw_mapped = true;
+ 	}
+ 
+ 	mutex_lock(&tbl.bufq[idx].q_lock);
+@@ -1072,7 +1085,29 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
+ 	return rc;
+ 
+ map_kernel_fail:
++	tbl.bufq[idx].fd = -1;
++	tbl.bufq[idx].i_ino = 0;
++	tbl.bufq[idx].flags = 0;
++	tbl.bufq[idx].buf_handle = -1;
++	tbl.bufq[idx].is_internal = false;
+ 	mutex_unlock(&tbl.bufq[idx].q_lock);
++	if (hw_mapped) {
++		int i;
++
++		for (i = 0; i < cmd->num_hdl; i++) {
++			enum cam_smmu_region_id cur_region = region;
++
++			if (cam_smmu_is_expanded_memory() &&
++				cam_smmu_supports_shared_region(cmd->mmu_hdls[i]) &&
++				(cmd->flags & CAM_MEM_FLAG_CMD_BUF_TYPE))
++				cur_region = CAM_SMMU_REGION_SHARED;
++
++			if (cmd->flags & CAM_MEM_FLAG_PROTECTED_MODE)
++				cam_smmu_unmap_stage2_iova(cmd->mmu_hdls[i], fd, dmabuf);
++			else
++				cam_smmu_unmap_user_iova(cmd->mmu_hdls[i], fd, dmabuf, cur_region);
++		}
++	}
+ map_hw_fail:
+ 	cam_mem_put_slot(idx);
+ slot_fail:
+@@ -1789,7 +1824,7 @@ int cam_mem_mgr_release_mem(struct cam_mem_mgr_memory_desc *inp)
+ 	if (!tbl.bufq[idx].active) {
+ 		if (tbl.bufq[idx].vaddr == 0) {
+ 			CAM_ERR(CAM_MEM, "buffer is released already");
+-			return 0;
++			goto end;
+ 		}
+ 		CAM_ERR(CAM_MEM, "Released buffer state should be active");
+ 		rc = -EINVAL;
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_req_mgr_core.c b/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_req_mgr_core.c
+index b7703c7..389dd7b 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_req_mgr_core.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_req_mgr_core.c
+@@ -4534,12 +4534,19 @@ static int __cam_req_mgr_unlink(
+ 	/* Destroy timer of link */
+ 	crm_timer_exit(&link->watchdog);
+ 	spin_unlock_bh(&link->link_state_spin_lock);
++	/*
++	 * Release link mutex before session mutex and workq destroy, then
++	 * re-acquire in canonical order (session->lock -> link->lock) to
++	 * prevent ABBA deadlock with concurrent unlink/link_control/destroy.
++	 */
++	mutex_unlock(&link->lock);
+ 	/* Release session mutex for workq processing */
+ 	mutex_unlock(&session->lock);
+ 	/* Destroy workq of link */
+ 	cam_req_mgr_workq_destroy(&link->workq);
+-	/* Acquire session mutex after workq flush */
++	/* Acquire session mutex and link mutex after workq flush */
+ 	mutex_lock(&session->lock);
++	mutex_lock(&link->lock);
+ 	/* Cleanup request tables and unlink devices */
+ 	__cam_req_mgr_destroy_link_info(link);
+ 	/* Free memory holding data of linked devs */
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sync/cam_sync.c b/qcom/opensource/camera-kernel/drivers/cam_sync/cam_sync.c
+index 84ad868..57fc5ec 100644
+--- a/qcom/opensource/camera-kernel/drivers/cam_sync/cam_sync.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_sync/cam_sync.c
+@@ -29,6 +29,13 @@ struct sync_device *sync_dev;
+  */
+ static bool trigger_cb_without_switch;
+ 
++/*
++ * Track pending signal state when cam_sync_signal() decrements ref_cnt on a
++ * shared fence and other holders remain. Protected by row_spinlocks[idx].
++ */
++static uint32_t row_pending_status[CAM_SYNC_MAX_OBJS];
++static uint32_t row_pending_cause[CAM_SYNC_MAX_OBJS];
++
+ static void cam_sync_print_fence_table(void)
+ {
+ 	int idx;
+@@ -67,6 +74,8 @@ int cam_sync_create(int32_t *sync_obj, const char *name)
+ 	} while (bit);
+ 
+ 	spin_lock_bh(&sync_dev->row_spinlocks[idx]);
++	row_pending_status[idx] = 0;
++	row_pending_cause[idx] = 0;
+ 	rc = cam_sync_init_row(sync_dev->sync_table, idx, name,
+ 		CAM_SYNC_TYPE_INDV);
+ 	if (rc) {
+@@ -192,14 +201,56 @@ int cam_sync_deregister_callback(sync_callback cb_func,
+ 	return found ? 0 : -ENOENT;
+ }
+ 
+-int cam_sync_signal(int32_t sync_obj, uint32_t status, uint32_t event_cause)
++static void cam_sync_signal_parents(struct list_head *parents_list,
++	uint32_t status, uint32_t event_cause)
+ {
+-	struct sync_table_row *row = NULL;
+ 	struct sync_table_row *parent_row = NULL;
+ 	struct sync_parent_info *parent_info, *temp_parent_info;
+-	struct list_head parents_list;
+ 	int rc = 0;
+ 
++	if (list_empty(parents_list))
++		return;
++
++	/*
++	 * Now iterate over all parents of this object and if they too need to
++	 * be signaled dispatch cb's
++	 */
++	list_for_each_entry_safe(parent_info,
++		temp_parent_info,
++		parents_list,
++		list) {
++		parent_row = sync_dev->sync_table + parent_info->sync_id;
++		spin_lock_bh(&sync_dev->row_spinlocks[parent_info->sync_id]);
++		parent_row->remaining--;
++
++		rc = cam_sync_util_update_parent_state(
++			parent_row,
++			status);
++		if (rc) {
++			CAM_ERR(CAM_SYNC, "Invalid parent state %d",
++				parent_row->state);
++			spin_unlock_bh(
++				&sync_dev->row_spinlocks[parent_info->sync_id]);
++			kfree(parent_info);
++			continue;
++		}
++
++		if (!parent_row->remaining)
++			cam_sync_util_dispatch_signaled_cb(
++				parent_info->sync_id, parent_row->state,
++				event_cause);
++
++		spin_unlock_bh(&sync_dev->row_spinlocks[parent_info->sync_id]);
++		list_del_init(&parent_info->list);
++		kfree(parent_info);
++	}
++}
++
++int cam_sync_signal(int32_t sync_obj, uint32_t status, uint32_t event_cause)
++{
++	struct sync_table_row *row = NULL;
++	struct list_head parents_list;
++
+ 	if (sync_obj >= CAM_SYNC_MAX_OBJS || sync_obj <= 0) {
+ 		CAM_ERR(CAM_SYNC, "Error: Out of range sync obj (0 <= %d < %d)",
+ 			sync_obj, CAM_SYNC_MAX_OBJS);
+@@ -244,11 +295,19 @@ int cam_sync_signal(int32_t sync_obj, uint32_t status, uint32_t event_cause)
+ 		return -EINVAL;
+ 	}
+ 
+-	if (!atomic_dec_and_test(&row->ref_cnt)) {
++	if (atomic_read(&row->ref_cnt) > 0 &&
++		!atomic_dec_and_test(&row->ref_cnt)) {
++		if (!row_pending_status[sync_obj] ||
++			row_pending_status[sync_obj] == CAM_SYNC_STATE_SIGNALED_SUCCESS) {
++			row_pending_status[sync_obj] = status;
++			row_pending_cause[sync_obj] = event_cause;
++		}
+ 		spin_unlock_bh(&sync_dev->row_spinlocks[sync_obj]);
+ 		return 0;
+ 	}
+ 
++	row_pending_status[sync_obj] = 0;
++	row_pending_cause[sync_obj] = 0;
+ 	row->state = status;
+ 	cam_sync_util_dispatch_signaled_cb(sync_obj, status, event_cause);
+ 
+@@ -257,42 +316,7 @@ int cam_sync_signal(int32_t sync_obj, uint32_t status, uint32_t event_cause)
+ 	list_splice_init(&row->parents_list, &parents_list);
+ 	spin_unlock_bh(&sync_dev->row_spinlocks[sync_obj]);
+ 
+-	if (list_empty(&parents_list))
+-		return 0;
+-
+-	/*
+-	 * Now iterate over all parents of this object and if they too need to
+-	 * be signaled dispatch cb's
+-	 */
+-	list_for_each_entry_safe(parent_info,
+-		temp_parent_info,
+-		&parents_list,
+-		list) {
+-		parent_row = sync_dev->sync_table + parent_info->sync_id;
+-		spin_lock_bh(&sync_dev->row_spinlocks[parent_info->sync_id]);
+-		parent_row->remaining--;
+-
+-		rc = cam_sync_util_update_parent_state(
+-			parent_row,
+-			status);
+-		if (rc) {
+-			CAM_ERR(CAM_SYNC, "Invalid parent state %d",
+-				parent_row->state);
+-			spin_unlock_bh(
+-				&sync_dev->row_spinlocks[parent_info->sync_id]);
+-			kfree(parent_info);
+-			continue;
+-		}
+-
+-		if (!parent_row->remaining)
+-			cam_sync_util_dispatch_signaled_cb(
+-				parent_info->sync_id, parent_row->state,
+-				event_cause);
+-
+-		spin_unlock_bh(&sync_dev->row_spinlocks[parent_info->sync_id]);
+-		list_del_init(&parent_info->list);
+-		kfree(parent_info);
+-	}
++	cam_sync_signal_parents(&parents_list, status, event_cause);
+ 
+ 	return 0;
+ }
+@@ -362,10 +386,10 @@ int cam_sync_get_obj_ref(int32_t sync_obj)
+ 
+ 	row = sync_dev->sync_table + sync_obj;
+ 
+-	spin_lock(&sync_dev->row_spinlocks[sync_obj]);
++	spin_lock_bh(&sync_dev->row_spinlocks[sync_obj]);
+ 
+ 	if (row->state != CAM_SYNC_STATE_ACTIVE) {
+-		spin_unlock(&sync_dev->row_spinlocks[sync_obj]);
++		spin_unlock_bh(&sync_dev->row_spinlocks[sync_obj]);
+ 		CAM_ERR(CAM_SYNC,
+ 			"Error: accessing an uninitialized sync obj = %s[%d]",
+ 			row->name,
+@@ -374,7 +398,7 @@ int cam_sync_get_obj_ref(int32_t sync_obj)
+ 	}
+ 
+ 	atomic_inc(&row->ref_cnt);
+-	spin_unlock(&sync_dev->row_spinlocks[sync_obj]);
++	spin_unlock_bh(&sync_dev->row_spinlocks[sync_obj]);
+ 	CAM_DBG(CAM_SYNC, "get ref for obj %d", sync_obj);
+ 
+ 	return 0;
+@@ -383,12 +407,52 @@ int cam_sync_get_obj_ref(int32_t sync_obj)
+ int cam_sync_put_obj_ref(int32_t sync_obj)
+ {
+ 	struct sync_table_row *row = NULL;
++	struct list_head parents_list;
++	uint32_t pending_status = 0;
++	uint32_t pending_cause = 0;
+ 
+ 	if (sync_obj >= CAM_SYNC_MAX_OBJS || sync_obj <= 0)
+ 		return -EINVAL;
+ 
+ 	row = sync_dev->sync_table + sync_obj;
+-	atomic_dec(&row->ref_cnt);
++
++	spin_lock_bh(&sync_dev->row_spinlocks[sync_obj]);
++	if (row->state != CAM_SYNC_STATE_ACTIVE) {
++		spin_unlock_bh(&sync_dev->row_spinlocks[sync_obj]);
++		CAM_DBG(CAM_SYNC,
++			"Sync obj %s[%d] not active (state=%u), skip put ref",
++			row->name, sync_obj, row->state);
++		return 0;
++	}
++
++	if (atomic_read(&row->ref_cnt) <= 0) {
++		spin_unlock_bh(&sync_dev->row_spinlocks[sync_obj]);
++		CAM_ERR(CAM_SYNC,
++			"Error: put ref on sync obj %s[%d] with ref_cnt=%d",
++			row->name, sync_obj, atomic_read(&row->ref_cnt));
++		return -EINVAL;
++	}
++
++	if (atomic_dec_and_test(&row->ref_cnt) &&
++		row_pending_status[sync_obj] &&
++		row->type != CAM_SYNC_TYPE_GROUP) {
++		pending_status = row_pending_status[sync_obj];
++		pending_cause = row_pending_cause[sync_obj];
++		row_pending_status[sync_obj] = 0;
++		row_pending_cause[sync_obj] = 0;
++		row->state = pending_status;
++		cam_sync_util_dispatch_signaled_cb(sync_obj,
++			pending_status, pending_cause);
++		INIT_LIST_HEAD(&parents_list);
++		list_splice_init(&row->parents_list, &parents_list);
++		spin_unlock_bh(&sync_dev->row_spinlocks[sync_obj]);
++		cam_sync_signal_parents(&parents_list,
++			pending_status, pending_cause);
++		CAM_DBG(CAM_SYNC, "put last ref and signaled obj %d", sync_obj);
++		return 0;
++	}
++
++	spin_unlock_bh(&sync_dev->row_spinlocks[sync_obj]);
+ 	CAM_DBG(CAM_SYNC, "put ref for obj %d", sync_obj);
+ 
+ 	return 0;
+@@ -420,6 +484,8 @@ int cam_sync_destroy(int32_t sync_obj)
+ 		CAM_DBG(CAM_SYNC,
+ 			"Destroying an active sync object name:%s id:%i",
+ 			row->name, row->sync_id);
++	row_pending_status[sync_obj] = 0;
++	row_pending_cause[sync_obj] = 0;
+ 	row->state = CAM_SYNC_STATE_INVALID;
+ 	complete_all(&row->signaled);
+ 	spin_unlock_bh(&sync_dev->row_spinlocks[sync_obj]);
+@@ -910,17 +976,27 @@ static int cam_sync_close(struct file *filep)
+ 		for (i = 1; i < CAM_SYNC_MAX_OBJS; i++) {
+ 			struct sync_table_row *row =
+ 			sync_dev->sync_table + i;
++			bool should_signal = false;
+ 
+ 			/*
+-			 * Signal all ACTIVE objects as ERR, but we don't
+-			 * care about the return status here apart from logging
+-			 * it.
++			 * Signal all ACTIVE individual objects as ERR, skipping
++			 * GROUP objects (signaled via children) and clamping
++			 * ref_cnt to 1 so ref_cnt == 0 cannot underflow and
++			 * shared objects actually complete signaling on close.
+ 			 */
+-			if (row->state == CAM_SYNC_STATE_ACTIVE) {
++			spin_lock_bh(&sync_dev->row_spinlocks[i]);
++			if (row->state == CAM_SYNC_STATE_ACTIVE &&
++				row->type != CAM_SYNC_TYPE_GROUP) {
++				atomic_set(&row->ref_cnt, 1);
++				should_signal = true;
++			}
++			spin_unlock_bh(&sync_dev->row_spinlocks[i]);
++
++			if (should_signal) {
+ 				rc = cam_sync_signal(i,
+ 					CAM_SYNC_STATE_SIGNALED_ERROR,
+ 					CAM_SYNC_COMMON_RELEASE_EVENT);
+-				if (rc < 0)
++				if (rc < 0 && rc != -EALREADY)
+ 					CAM_ERR(CAM_SYNC,
+ 					  "Cleanup signal fail idx:%d\n",
+ 					  i);
+@@ -949,11 +1025,13 @@ static int cam_sync_close(struct file *filep)
+ 					  i);
+ 			}
+ 		}
++
++		spin_lock_bh(&sync_dev->cam_sync_eventq_lock);
++		if (sync_dev->cam_sync_eventq == filep->private_data)
++			sync_dev->cam_sync_eventq = NULL;
++		spin_unlock_bh(&sync_dev->cam_sync_eventq_lock);
+ 	}
+ 	mutex_unlock(&sync_dev->table_lock);
+-	spin_lock_bh(&sync_dev->cam_sync_eventq_lock);
+-	sync_dev->cam_sync_eventq = NULL;
+-	spin_unlock_bh(&sync_dev->cam_sync_eventq_lock);
+ 	v4l2_fh_release(filep);
+ 
+ 	return rc;
+diff --git a/qcom/opensource/display-drivers/msm/msm_atomic.c b/qcom/opensource/display-drivers/msm/msm_atomic.c
+index a13e243..29ecae3 100644
+--- a/qcom/opensource/display-drivers/msm/msm_atomic.c
++++ b/qcom/opensource/display-drivers/msm/msm_atomic.c
+@@ -564,11 +564,11 @@ struct dma_fence *msm_dma_resv_get_excl(struct drm_plane_state *new_plane_state,
+ {
+ 	enum dma_resv_usage usage;
+ 	struct dma_fence *fence;
+-	struct dma_fence *new;
++	struct dma_fence *new = NULL;
+ 	int ret;
+ 
+ 	if (!msm_obj)
+-		return NULL;
++		return new_plane_state ? dma_fence_get(new_plane_state->fence) : NULL;
+ 
+ 	fence = dma_fence_get(new_plane_state->fence);
+ 	usage = fence ? DMA_RESV_USAGE_KERNEL : DMA_RESV_USAGE_WRITE;
+@@ -580,10 +580,8 @@ struct dma_fence *msm_dma_resv_get_excl(struct drm_plane_state *new_plane_state,
+ 	if (new && fence) {
+ 		struct dma_fence_chain *chain = dma_fence_chain_alloc();
+ 
+-		if (!chain) {
+-			ret = -ENOMEM;
++		if (!chain)
+ 			goto error;
+-		}
+ 
+ 		dma_fence_chain_init(chain, fence, new, 1);
+ 		fence = &chain->base;
+@@ -591,9 +589,11 @@ struct dma_fence *msm_dma_resv_get_excl(struct drm_plane_state *new_plane_state,
+ 		fence = new;
+ 	}
+ 
++	return fence;
++
+ error:
+-	dma_fence_put(fence);
+-	return NULL;
++	dma_fence_put(new);
++	return fence;
+ }
+ #endif
+ 
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_kms.c b/qcom/opensource/display-drivers/msm/sde/sde_kms.c
+index 998d138..1909e45 100644
+--- a/qcom/opensource/display-drivers/msm/sde/sde_kms.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_kms.c
+@@ -741,7 +741,7 @@ static int sde_kms_prepare_secure_transition(struct msm_kms *kms,
+ 				if (!funcs)
+ 					continue;
+ 
+-				if (funcs->prepare_fb(plane, plane_state)) {
++				if (funcs->prepare_fb) {
+ 					ret = funcs->prepare_fb(plane,
+ 							plane_state);
+ 					if (ret)
+diff --git a/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_buf.c b/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_buf.c
+index 11faaa1..2244bd4 100644
+--- a/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_buf.c
++++ b/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_buf.c
+@@ -337,6 +337,7 @@ int msm_cvp_unmap_buf_dsp(struct msm_cvp_inst *inst, struct eva_kmd_buffer *buf)
+ 	list_for_each_entry(cbuf, &inst->cvpdspbufs.list, list) {
+ 		if (cbuf->fd == buf->fd) {
+ 			found = true;
++			list_del_init(&cbuf->list);
+ 			break;
+ 		}
+ 	}
+@@ -351,10 +352,6 @@ int msm_cvp_unmap_buf_dsp(struct msm_cvp_inst *inst, struct eva_kmd_buffer *buf)
+ 		msm_cvp_smem_put_dma_buf(cbuf->smem->dma_buf);
+ 	}
+ 
+-	mutex_lock(&inst->cvpdspbufs.lock);
+-	list_del(&cbuf->list);
+-	mutex_unlock(&inst->cvpdspbufs.lock);
+-
+ 	kmem_cache_free(cvp_driver->smem_cache, cbuf->smem);
+ 	kmem_cache_free(cvp_driver->buf_cache, cbuf);
+ 	return rc;
+diff --git a/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_core.c b/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_core.c
+index c2e2420..fa34bec 100644
+--- a/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_core.c
++++ b/qcom/opensource/eva-kernel-v1/msm/eva/msm_cvp_core.c
+@@ -247,6 +247,7 @@ static void msm_cvp_clean_sess_queue(struct msm_cvp_inst *inst,
+ 		struct cvp_session_queue *sq)
+ {
+ 	struct cvp_session_msg *mptr, *dummy;
++	LIST_HEAD(clean_list);
+ 	u64 ktid;
+ 
+ 	spin_lock(&sq->lock);
+@@ -254,14 +255,19 @@ static void msm_cvp_clean_sess_queue(struct msm_cvp_inst *inst,
+ 		list_for_each_entry_safe(mptr, dummy, &sq->msgs, node) {
+ 			ktid = mptr->pkt.client_data.kdata;
+ 			if (ktid) {
+-				list_del_init(&mptr->node);
++				list_move_tail(&mptr->node, &clean_list);
+ 				sq->msg_count--;
+-				msm_cvp_unmap_frame(inst, ktid);
+-				kmem_cache_free(cvp_driver->msg_cache, mptr);
+ 			}
+ 		}
+ 	}
+ 	spin_unlock(&sq->lock);
++
++	list_for_each_entry_safe(mptr, dummy, &clean_list, node) {
++		list_del_init(&mptr->node);
++		ktid = mptr->pkt.client_data.kdata;
++		msm_cvp_unmap_frame(inst, ktid);
++		kmem_cache_free(cvp_driver->msg_cache, mptr);
++	}
+ }
+ 
+ static void msm_cvp_cleanup_instance(struct msm_cvp_inst *inst)
+diff --git a/qcom/opensource/eva-kernel-v1/msm/eva/msm_smem.c b/qcom/opensource/eva-kernel-v1/msm/eva/msm_smem.c
+index 4f6826b..92b70be 100644
+--- a/qcom/opensource/eva-kernel-v1/msm/eva/msm_smem.c
++++ b/qcom/opensource/eva-kernel-v1/msm/eva/msm_smem.c
+@@ -29,7 +29,11 @@ static void * __cvp_dma_buf_vmap(struct dma_buf *dbuf)
+ 	void *dma_map;
+ 	int err;
+ 
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
++	err = dma_buf_vmap_unlocked(dbuf, &map);
++#else
+ 	err = dma_buf_vmap(dbuf, &map);
++#endif
+ 	dma_map = err ? NULL : map.vaddr;
+ 	if (!dma_map)
+ 		dprintk(CVP_ERR, "map to kvaddr failed\n");
+@@ -49,8 +53,12 @@ static void __cvp_dma_buf_vunmap(struct dma_buf *dbuf, void *vaddr)
+ 	};
+ 
+ 	if (vaddr)
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
++		dma_buf_vunmap_unlocked(dbuf, &map);
++#else
+ 		dma_buf_vunmap(dbuf, &map);
+ #endif
++#endif
+ }
+ 
+ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
+@@ -102,7 +110,11 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
+ 			attach->dma_map_attrs |=
+ 				DMA_ATTR_SYS_CACHE;
+ 
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
++		table = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
++#else
+ 		table = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
++#endif
+ 		if (IS_ERR_OR_NULL(table)) {
+ 			rc = PTR_ERR(table) ?: -ENOMEM;
+ 			dprintk(CVP_ERR, "Failed to map table\n");
+@@ -133,7 +145,11 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
+ 
+ 	return 0;
+ mem_map_sg_failed:
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
++	dma_buf_unmap_attachment_unlocked(attach, table, DMA_BIDIRECTIONAL);
++#else
+ 	dma_buf_unmap_attachment(attach, table, DMA_BIDIRECTIONAL);
++#endif
+ mem_map_table_failed:
+ 	dma_buf_detach(dbuf, attach);
+ mem_buf_attach_failed:
+@@ -158,8 +174,13 @@ static int msm_dma_put_device_address(u32 flags,
+ 		return -EINVAL;
+ 	}
+ 
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
++	dma_buf_unmap_attachment_unlocked(mapping_info->attach,
++		mapping_info->table, DMA_BIDIRECTIONAL);
++#else
+ 	dma_buf_unmap_attachment(mapping_info->attach,
+ 		mapping_info->table, DMA_BIDIRECTIONAL);
++#endif
+ 	dma_buf_detach(mapping_info->buf, mapping_info->attach);
+ 
+ 	mapping_info->dev = NULL;
+@@ -244,6 +265,7 @@ int msm_cvp_map_smem(struct msm_cvp_inst *inst,
+ 	temp = (u32)iova;
+ 	if ((dma_addr_t)temp != iova) {
+ 		dprintk(CVP_ERR, "iova(%pa) truncated to %#x", &iova, temp);
++		msm_dma_put_device_address(smem->flags, &smem->mapping_info);
+ 		rc = -EINVAL;
+ 		goto exit;
+ 	}
+@@ -286,6 +308,28 @@ exit:
+ 	return rc;
+ }
+ 
++static DEFINE_MUTEX(cvp_dma_heap_lock);
++static struct dma_heap *cvp_system_heap;
++
++/*
++ * Cache the qcom,system heap handle once rather than calling dma_heap_find()
++ * per allocation (dma_heap_put is not exported in Android GKI KMI).
++ */
++static struct dma_heap *msm_cvp_get_system_heap(void)
++{
++	struct dma_heap *heap;
++
++	mutex_lock(&cvp_dma_heap_lock);
++	if (!cvp_system_heap) {
++		heap = dma_heap_find("qcom,system");
++		if (!IS_ERR_OR_NULL(heap))
++			cvp_system_heap = heap;
++	}
++	heap = cvp_system_heap;
++	mutex_unlock(&cvp_dma_heap_lock);
++	return heap;
++}
++
+ static int alloc_dma_mem(size_t size, u32 align, int map_kernel,
+ 	struct msm_cvp_platform_resources *res, struct msm_cvp_smem *mem)
+ {
+@@ -306,7 +350,7 @@ static int alloc_dma_mem(size_t size, u32 align, int map_kernel,
+ 	size = ALIGN(size, SZ_4K);
+ 
+ 	if (is_iommu_present(res)) {
+-		heap = dma_heap_find("qcom,system");
++		heap = msm_cvp_get_system_heap();
+ 		dprintk(CVP_MEM, "%s size %zx align %d flag %d\n",
+ 		__func__, size, align, mem->flags);
+ 	} else {
+@@ -315,6 +359,13 @@ static int alloc_dma_mem(size_t size, u32 align, int map_kernel,
+ 		size, align);
+ 	}
+ 
++	if (!heap) {
++		dprintk(CVP_ERR,
++			"Failed to find qcom,system dma heap\n");
++		rc = -ENOENT;
++		goto fail_shared_mem_alloc;
++	}
++
+ 	dbuf = dma_heap_buffer_alloc(heap, size, 0, 0);
+ 	if (IS_ERR_OR_NULL(dbuf)) {
+ 		dprintk(CVP_ERR,
+@@ -361,7 +412,8 @@ static int alloc_dma_mem(size_t size, u32 align, int map_kernel,
+ 	if ((dma_addr_t)mem->device_addr != iova) {
+ 		dprintk(CVP_ERR, "iova(%pa) truncated to %#x",
+ 			&iova, mem->device_addr);
+-		goto fail_device_address;
++		rc = -EFAULT;
++		goto fail_put_device_address;
+ 	}
+ 
+ 	if (map_kernel) {
+@@ -384,7 +436,11 @@ static int alloc_dma_mem(size_t size, u32 align, int map_kernel,
+ fail_map:
+ 	if (map_kernel)
+ 		dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL);
++fail_put_device_address:
++	msm_dma_put_device_address(mem->flags, &mem->mapping_info);
++	mem->device_addr = 0;
+ fail_device_address:
++	mem->dma_buf = NULL;
+ 	dma_heap_buffer_free(dbuf);
+ fail_shared_mem_alloc:
+ 	return rc;
+diff --git a/qcom/opensource/graphics-kernel/adreno_hwsched.c b/qcom/opensource/graphics-kernel/adreno_hwsched.c
+index 35c8a80..b625da1 100644
+--- a/qcom/opensource/graphics-kernel/adreno_hwsched.c
++++ b/qcom/opensource/graphics-kernel/adreno_hwsched.c
+@@ -2402,7 +2402,7 @@ u32 adreno_hwsched_parse_payload(struct payload_section *payload, u32 key)
+ 	u32 i;
+ 
+ 	/* Each key-value pair is 2 dwords */
+-	for (i = 0; i < payload->dwords; i += 2) {
++	for (i = 0; i + 1 < payload->dwords; i += 2) {
+ 		if (payload->data[i] == key)
+ 			return payload->data[i + 1];
+ 	}
+@@ -2453,32 +2453,46 @@ static void adreno_hwsched_lookup_key_value(struct adreno_device *adreno_dev,
+ 		u32 type, u32 key, u32 *ptr, u32 num_values)
+ {
+ 	struct hfi_context_bad_cmd *cmd = adreno_dev->hwsched.ctxt_bad;
+-	u32 i = 0, payload_bytes;
++	u32 i = 0, cmd_bytes, payload_bytes;
+ 	void *start;
+ 
+-	if (!cmd->hdr)
++	if (!cmd || !cmd->hdr || !num_values)
+ 		return;
+ 
+-	payload_bytes = (MSG_HDR_GET_SIZE(cmd->hdr) << 2) -
++	cmd_bytes = MSG_HDR_GET_SIZE(cmd->hdr) << 2;
++	if (cmd_bytes <= offsetof(struct hfi_context_bad_cmd, payload) ||
++	    cmd_bytes > HFI_MAX_MSG_SIZE)
++		return;
++
++	payload_bytes = cmd_bytes -
+ 			offsetof(struct hfi_context_bad_cmd, payload);
+ 
+ 	start = &cmd->payload[0];
+ 
+-	while (i < payload_bytes) {
++	while (i + sizeof(struct payload_section) <= payload_bytes) {
+ 		struct payload_section *payload = start + i;
++		u32 max_dwords = (payload_bytes - i - sizeof(*payload)) / sizeof(u32);
++		u32 dwords = payload->dwords;
++
++		if (dwords > max_dwords)
++			break;
+ 
+ 		/* key-value pair is 'num_values + 1' dwords */
+-		if ((payload->type == type) && (payload->data[i] == key)) {
+-			u32 j = 1;
++		if (payload->type == type && num_values < dwords) {
++			u32 k;
++
++			for (k = 0; k + num_values < dwords; k += num_values + 1) {
++				if (payload->data[k] == key) {
++					u32 j;
+ 
+-			while (num_values--) {
+-				ptr[j - 1] = payload->data[i + j];
+-				j++;
++					for (j = 0; j < num_values; j++)
++						ptr[j] = payload->data[k + 1 + j];
++					return;
++				}
+ 			}
+-			break;
+ 		}
+ 
+-		i += struct_size(payload, data, payload->dwords);
++		i += struct_size(payload, data, dwords);
+ 	}
+ }
+ 
+@@ -2489,7 +2503,7 @@ bool adreno_hwsched_log_nonfatal_gpu_fault(struct adreno_device *adreno_dev,
+ 
+ 	switch (error) {
+ 	case GMU_CP_AHB_ERROR: {
+-		u32 err_details[2];
++		u32 err_details[2] = { 0 };
+ 
+ 		adreno_hwsched_lookup_key_value(adreno_dev, PAYLOAD_FAULT_REGS,
+ 						KEY_CP_AHB_ERROR, err_details, 2);
+@@ -2517,7 +2531,7 @@ bool adreno_hwsched_log_nonfatal_gpu_fault(struct adreno_device *adreno_dev,
+ 		dev_crit_ratelimited(dev, "UCHE: Trap interrupt\n");
+ 		break;
+ 	case GMU_TSB_WRITE_ERROR: {
+-		u32 addr[2];
++		u32 addr[2] = { 0 };
+ 
+ 		adreno_hwsched_lookup_key_value(adreno_dev, PAYLOAD_FAULT_REGS,
+ 						KEY_TSB_WRITE_ERROR, addr, 2);
+diff --git a/qcom/opensource/graphics-kernel/kgsl_drawobj.c b/qcom/opensource/graphics-kernel/kgsl_drawobj.c
+index 8bf7640..f1182db 100644
+--- a/qcom/opensource/graphics-kernel/kgsl_drawobj.c
++++ b/qcom/opensource/graphics-kernel/kgsl_drawobj.c
+@@ -1110,6 +1110,7 @@ err:
+ 
+ 	kvfree(timelineobj->timelines);
+ 	timelineobj->timelines = NULL;
++	timelineobj->count = 0;
+ 	return ret;
+ }
+ 
+diff --git a/qcom/opensource/graphics-kernel/kgsl_sync.c b/qcom/opensource/graphics-kernel/kgsl_sync.c
+index e24cad9..dfe949c 100644
+--- a/qcom/opensource/graphics-kernel/kgsl_sync.c
++++ b/qcom/opensource/graphics-kernel/kgsl_sync.c
+@@ -425,12 +425,14 @@ static int _add_fence_event(struct kgsl_device *device,
+ /* Only to be used if creating a related event failed */
+ static void kgsl_sync_cancel(struct kgsl_sync_fence *kfence)
+ {
+-	spin_lock(&kfence->parent->lock);
++	unsigned long flags;
++
++	spin_lock_irqsave(&kfence->parent->lock, flags);
+ 	if (!list_empty(&kfence->child_list)) {
+ 		list_del_init(&kfence->child_list);
+ 		dma_fence_put(&kfence->fence);
+ 	}
+-	spin_unlock(&kfence->parent->lock);
++	spin_unlock_irqrestore(&kfence->parent->lock, flags);
+ }
+ 
+ /**
+@@ -955,19 +957,32 @@ static void kgsl_syncsource_cleanup(struct kgsl_process_private *private,
+ 				struct kgsl_syncsource *syncsource)
+ {
+ 	struct kgsl_syncsource_fence *sfence, *next;
++	LIST_HEAD(signal_list);
+ 	unsigned long flags;
+ 
+-	/* Signal all fences to release any callbacks */
++	/* Signal all live fences to release any callbacks without risking
++	 * recursive syncsource->lock acquisition from dma_fence_put().
++	 */
+ 	spin_lock_irqsave(&syncsource->lock, flags);
+ 
+ 	list_for_each_entry_safe(sfence, next, &syncsource->child_list_head,
+ 				child_list) {
+-		dma_fence_signal_locked(&sfence->fence);
+-		list_del_init(&sfence->child_list);
++		if (kref_get_unless_zero(&sfence->fence.refcount))
++			list_move_tail(&sfence->child_list, &signal_list);
++		else
++			list_del_init(&sfence->child_list);
+ 	}
+ 
++	list_for_each_entry(sfence, &signal_list, child_list)
++		dma_fence_signal_locked(&sfence->fence);
++
+ 	spin_unlock_irqrestore(&syncsource->lock, flags);
+ 
++	list_for_each_entry_safe(sfence, next, &signal_list, child_list) {
++		list_del_init(&sfence->child_list);
++		dma_fence_put(&sfence->fence);
++	}
++
+ 	/* put reference from syncsource creation */
+ 	kgsl_syncsource_put(syncsource);
+ }
+@@ -1084,8 +1099,8 @@ static int kgsl_syncsource_signal(struct kgsl_syncsource *syncsource,
+ 	list_for_each_entry_safe(sfence, next, &syncsource->child_list_head,
+ 				child_list) {
+ 		if (fence == &sfence->fence) {
+-			dma_fence_signal_locked(fence);
+ 			list_del_init(&sfence->child_list);
++			dma_fence_signal_locked(fence);
+ 
+ 			ret = 0;
+ 			break;
+@@ -1131,7 +1146,8 @@ static void kgsl_syncsource_fence_release(struct dma_fence *fence)
+ 			(struct kgsl_syncsource_fence *)fence;
+ 
+ 	/* Signal if it's not signaled yet */
+-	kgsl_syncsource_signal(sfence->parent, fence);
++	if (!dma_fence_is_signaled(fence))
++		kgsl_syncsource_signal(sfence->parent, fence);
+ 
+ 	/* Release the refcount on the syncsource */
+ 	kgsl_syncsource_put(sfence->parent);
+diff --git a/qcom/opensource/graphics-kernel/kgsl_timeline.c b/qcom/opensource/graphics-kernel/kgsl_timeline.c
+index ac710af..eae166b 100644
+--- a/qcom/opensource/graphics-kernel/kgsl_timeline.c
++++ b/qcom/opensource/graphics-kernel/kgsl_timeline.c
+@@ -574,6 +574,7 @@ long kgsl_ioctl_timeline_destroy(struct kgsl_device_private *dev_priv,
+ 	struct kgsl_timeline_fence *fence, *tmp;
+ 	struct kgsl_timeline *timeline;
+ 	struct list_head temp;
++	unsigned long flags;
+ 	u32 *param = data;
+ 
+ 	if (*param == 0)
+@@ -601,12 +602,12 @@ long kgsl_ioctl_timeline_destroy(struct kgsl_device_private *dev_priv,
+ 
+ 	INIT_LIST_HEAD(&temp);
+ 
+-	spin_lock(&timeline->fence_lock);
++	spin_lock_irqsave(&timeline->fence_lock, flags);
+ 	list_for_each_entry_safe(fence, tmp, &timeline->fences, node)
+ 		if (!kref_get_unless_zero(&fence->base.refcount))
+ 			list_del_init(&fence->node);
+ 	list_replace_init(&timeline->fences, &temp);
+-	spin_unlock(&timeline->fence_lock);
++	spin_unlock_irqrestore(&timeline->fence_lock, flags);
+ 
+ 	spin_lock_irq(&timeline->lock);
+ 	list_for_each_entry_safe(fence, tmp, &temp, node) {
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
+index 056cc35..fe55eba 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
+@@ -215,6 +215,8 @@ static int brl_power_on(struct goodix_ts_core *cd, bool on)
+ 	int iovdd_gpio = cd->board_data.iovdd_gpio;
+ 	int avdd_gpio = cd->board_data.avdd_gpio;
+ 	int reset_gpio = cd->board_data.reset_gpio;
++	bool iovdd_enabled = !on;
++	bool avdd_enabled = !on;
+ 
+ 	if (on) {
+ 		if (iovdd_gpio > 0) {
+@@ -232,6 +234,7 @@ static int brl_power_on(struct goodix_ts_core *cd, bool on)
+ 				ts_err("Failed to enable iovdd:%d", ret);
+ 				goto power_off;
+ 			}
++			iovdd_enabled = true;
+ 		}
+ 		usleep_range(3000, 3100);
+ 		if (avdd_gpio > 0) {
+@@ -241,13 +244,13 @@ static int brl_power_on(struct goodix_ts_core *cd, bool on)
+ 				ret = regulator_set_load(cd->avdd, REG_RESUME_CURRENT);
+ 				if (ret) {
+ 					ts_err("vdd regulator set_load failed ret=%d", ret);
+-					return ret;
++					goto power_off;
+ 				}
+ 				ret = regulator_set_voltage(cd->avdd, REG_RESUME_MIN_VOLTAGE,
+ 							REG_RESUME_MAX_VOLTAGE);
+ 				if (ret) {
+ 					ts_err("vdd regulator set_vtg failed ret=%d", ret);
+-					return ret;
++					goto power_off;
+ 				}
+ 			}
+ 			ret = regulator_enable(cd->avdd);
+@@ -255,6 +258,7 @@ static int brl_power_on(struct goodix_ts_core *cd, bool on)
+ 				ts_err("Failed to enable avdd:%d", ret);
+ 				goto power_off;
+ 			}
++			avdd_enabled = true;
+ 		}
+ 
+ 		gpio_direction_output(cd->board_data.reset_gpio, 0);
+@@ -276,14 +280,14 @@ power_off:
+ 	gpio_direction_output(reset_gpio, 0);
+ 	if (iovdd_gpio > 0)
+ 		gpio_direction_output(iovdd_gpio, 0);
+-	else if (cd->iovdd) {
++	else if (cd->iovdd && iovdd_enabled) {
+ 		regulator_disable(cd->iovdd);
+ 		if (regulator_count_voltages(cd->iovdd) > 0)
+ 			regulator_set_load(cd->iovdd, REG_SUSPEND_CURRENT);
+ 	}
+ 	if (avdd_gpio > 0)
+ 		gpio_direction_output(avdd_gpio, 0);
+-	else if (cd->avdd)
++	else if (cd->avdd && avdd_enabled)
+ 		regulator_disable(cd->avdd);
+ 	return ret;
+ }
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c
+index d50b3f8..5ff6f52 100644
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c
+@@ -277,7 +277,7 @@ const char *allow_name(enum msm_vidc_allow allow)
+ {
+ 	const char *name = "UNKNOWN";
+ 
+-	if (allow > ARRAY_SIZE(inst_allow_name_arr))
++	if (allow >= ARRAY_SIZE(inst_allow_name_arr))
+ 		goto exit;
+ 
+ 	if (inst_allow_name_arr[allow].allow != allow)
+@@ -3477,16 +3477,22 @@ int msm_vidc_queue_deferred_buffers(struct msm_vidc_inst *inst, enum msm_vidc_bu
+ 		if (!(buf->attr & MSM_VIDC_ATTR_DEFERRED))
+ 			continue;
+ 
+-		if (is_outbuf_fence_enabled(inst)) {
++		fence = NULL;
++		if (is_outbuf_fence_enabled(inst) && is_output_buffer(buf->type)) {
+ 			fence = msm_vidc_fence_create(inst);
+ 			if (!fence)
+-				return -EINVAL;
++				return -ENOMEM;
+ 			buf->fence_id = fence->dma_fence.seqno;
+ 		}
+ 
+ 		rc = msm_vidc_queue_buffer(inst, buf);
+-		if (rc)
++		if (rc) {
++			if (fence) {
++				msm_vidc_fence_destroy(inst, (u32)fence->dma_fence.seqno);
++				buf->fence_id = 0;
++			}
+ 			return rc;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -3508,14 +3514,6 @@ int msm_vidc_queue_buffer_single(struct msm_vidc_inst *inst, struct vb2_buffer *
+ 	if (!buf)
+ 		return -EINVAL;
+ 
+-	if (inst->capabilities->cap[META_OUTBUF_FENCE].value &&
+-		is_output_buffer(buf->type)) {
+-		fence = msm_vidc_fence_create(inst);
+-		if (!fence)
+-			return rc;
+-		buf->fence_id = fence->dma_fence.seqno;
+-	}
+-
+ 	allow = msm_vidc_allow_qbuf(inst, vb2->type);
+ 	if (allow == MSM_VIDC_DISALLOW) {
+ 		i_vpr_e(inst, "%s: qbuf not allowed\n", __func__);
+@@ -3527,6 +3525,16 @@ int msm_vidc_queue_buffer_single(struct msm_vidc_inst *inst, struct vb2_buffer *
+ 		goto exit;
+ 	}
+ 
++	if (inst->capabilities->cap[META_OUTBUF_FENCE].value &&
++		is_output_buffer(buf->type)) {
++		fence = msm_vidc_fence_create(inst);
++		if (!fence) {
++			rc = -ENOMEM;
++			goto exit;
++		}
++		buf->fence_id = fence->dma_fence.seqno;
++	}
++
+ 	msm_vidc_scale_power(inst, is_input_buffer(buf->type));
+ 
+ 	rc = msm_vidc_queue_buffer(inst, buf);
+@@ -3536,8 +3544,10 @@ int msm_vidc_queue_buffer_single(struct msm_vidc_inst *inst, struct vb2_buffer *
+ exit:
+ 	if (rc) {
+ 		i_vpr_e(inst, "%s: qbuf failed\n", __func__);
+-		if (fence)
++		if (fence) {
+ 			msm_vidc_fence_destroy(inst, (u32)fence->dma_fence.seqno);
++			buf->fence_id = 0;
++		}
+ 	}
+ 	return rc;
+ }
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_fence.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_fence.c
+index 6067232..a9b26fe 100644
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_fence.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_fence.c
+@@ -3,6 +3,9 @@
+  * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+  */
+ 
++#include <linux/rcupdate.h>
++#include <linux/slab.h>
++
+ #include "msm_vidc_fence.h"
+ #include "msm_vidc_debug.h"
+ #include "msm_vidc_driver.h"
+@@ -38,7 +41,7 @@ static void msm_vidc_dma_fence_release(struct dma_fence *df)
+ 	if (df) {
+ 		fence = container_of(df, struct msm_vidc_fence, dma_fence);
+ 		d_vpr_l("%s: name %s\n", __func__, fence->name);
+-		msm_vidc_vmem_free((void **)&fence);
++		kfree_rcu(fence, dma_fence.rcu);
+ 	} else {
+ 		d_vpr_e("%s: invalid fence\n", __func__);
+ 	}
+@@ -53,15 +56,14 @@ static const struct dma_fence_ops msm_vidc_dma_fence_ops = {
+ struct msm_vidc_fence *msm_vidc_fence_create(struct msm_vidc_inst *inst)
+ {
+ 	struct msm_vidc_fence *fence = NULL;
+-	int rc = 0;
+ 
+ 	if (!inst) {
+ 		d_vpr_e("%s: invalid params\n", __func__);
+ 		return NULL;
+ 	}
+ 
+-	rc = msm_vidc_vmem_alloc(sizeof(*fence), (void **)&fence, __func__);
+-	if (rc)
++	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
++	if (!fence)
+ 		return NULL;
+ 
+ 	fence->fd = INVALID_FD;
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_memory.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_memory.c
+index 1f8f78e..6f83437 100644
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_memory.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_memory.c
+@@ -43,7 +43,7 @@ struct context_bank_info *get_context_bank(struct msm_vidc_core *core,
+ 		{MSM_VIDC_SECURE_BITSTREAM,     "venus_sec_bitstream"  },
+ 	};
+ 
+-	if (!region || region > ARRAY_SIZE(buf_region_name))
++	if (!region || region >= ARRAY_SIZE(buf_region_name))
+ 		goto exit;
+ 
+ 	if (buf_region_name[region].region != region)
+@@ -357,6 +357,46 @@ void msm_vidc_vmem_free(void **addr)
+ 	}
+ }
+ 
++struct msm_vidc_dma_heap_entry {
++	const char *name;
++	struct dma_heap *heap;
++};
++
++static DEFINE_MUTEX(msm_vidc_heap_lock);
++static struct msm_vidc_dma_heap_entry msm_vidc_dma_heaps[] = {
++	{ "qcom,system", NULL },
++	{ "qcom,system-uncached", NULL },
++	{ "qcom,secure-pixel", NULL },
++	{ "qcom,secure-non-pixel", NULL },
++};
++
++/*
++ * Cache static dma_heap handles once rather than calling dma_heap_find()
++ * per allocation (dma_heap_put is not exported in Android GKI KMI).
++ */
++static struct dma_heap *msm_vidc_get_dma_heap(const char *heap_name)
++{
++	struct dma_heap *heap = NULL;
++	int i;
++
++	mutex_lock(&msm_vidc_heap_lock);
++	for (i = 0; i < ARRAY_SIZE(msm_vidc_dma_heaps); i++) {
++		if (!strcmp(msm_vidc_dma_heaps[i].name, heap_name)) {
++			if (!msm_vidc_dma_heaps[i].heap) {
++				heap = dma_heap_find(heap_name);
++				if (!IS_ERR_OR_NULL(heap))
++					msm_vidc_dma_heaps[i].heap = heap;
++			}
++			heap = msm_vidc_dma_heaps[i].heap;
++			mutex_unlock(&msm_vidc_heap_lock);
++			return heap;
++		}
++	}
++	mutex_unlock(&msm_vidc_heap_lock);
++
++	return dma_heap_find(heap_name);
++}
++
+ int msm_vidc_memory_alloc(struct msm_vidc_core *core, struct msm_vidc_alloc *mem)
+ {
+ 	int rc = 0;
+@@ -396,8 +436,8 @@ int msm_vidc_memory_alloc(struct msm_vidc_core *core, struct msm_vidc_alloc *mem
+ 			heap_name = "qcom,system";
+ 	}
+ 
+-	heap = dma_heap_find(heap_name);
+-	if (!heap) {
++	heap = msm_vidc_get_dma_heap(heap_name);
++	if (IS_ERR_OR_NULL(heap)) {
+ 		d_vpr_e("%s: No heap named %s\n", __func__, heap_name);
+ 		rc = -ENOMEM;
+ 		goto error;

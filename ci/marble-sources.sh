@@ -131,6 +131,11 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/marble-optfix26-wlan-ipa-rmnet.patch"
     git -C modules apply "$repo/patches/drivers/marble-optfix27-drv.patch"
     git -C modules apply "$repo/patches/drivers/marble-optfix28-wifi-drv.patch"
+    git -C modules apply "$repo/patches/drivers/marble-optfix29-voice-audio-bt.patch"
+    git -C modules apply "$repo/patches/drivers/marble-optfix29-fr-ipa-rmnet-dsp.patch"
+    git -C modules apply "$repo/patches/drivers/marble-optfix29-fr-wlan-bt-nfc.patch"
+    git -C modules apply "$repo/patches/drivers/marble-optfix29-fr-disp-gpu-cam.patch"
+    git -C modules apply "$repo/patches/drivers/marble-optfix29-panel-0d0b-esd.patch"
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"
@@ -263,6 +268,8 @@ git -C src apply "$repo/patches/kernel/marble-optfix26-intree-hw.patch"
 git -C src apply "$repo/patches/kernel/marble-optfix27-intree-hw.patch"
 git -C src apply "$repo/patches/kernel/marble-optfix27-mm-net.patch"
 git -C src apply "$repo/patches/kernel/marble-optfix28-wifi-core.patch"
+git -C src apply "$repo/patches/kernel/marble-sm8975-mm-swappiness.patch"
+git -C src apply "$repo/patches/kernel/marble-optfix29-fr-intree.patch"
 cp "$repo/config/kernels/abi_symbollist.raw" src/
 cat "$repo/config/kernels/marble-devinfo-providers.symbols" >> src/abi_symbollist.raw
 mkdir out

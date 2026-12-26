@@ -70,8 +70,8 @@ def check_static_invariants() -> None:
     assert "(s->id == OBS_NODE_UX_FLAG) ? &obs_ux_flag_ops" in bsys
 
     bsched = BINDER_SCHED_C.read_text()
-    assert "marble_sa_set_binder_ux_flag(task, (u8)enable);" in bsched
-    assert "marble_sa_set_binder_ux_flag(evict_t, 0);" in bsched
+    assert "marble_sa_set_binder_ux_mode(task, (u8)enable);" in bsched
+    assert "marble_sa_set_binder_ux_mode(evict_t, 0);" in bsched
     assert "marble_sa_clear_all_binder_ux_flag();" in bsched
     assert "Reclaim exited or PID-reused entries before evicting a live task" in bsched
     assert "marble_sa_unset_inherit_ux(st, MSA_INH_BINDER_ASYNC);" in bsched
@@ -79,8 +79,8 @@ def check_static_invariants() -> None:
 
     sab = SA_BINDER_C.read_text()
     assert "bflag = marble_sa_binder_ux_flag(current);" in sab
-    assert "if (prio < 0 && !bflag)" in sab
-    assert "if (prio >= 0 || bflag >= 2U)" in sab
+    assert "if (prio < 0 && !bflag && !relay)" in sab
+    assert "if (prio >= 0 || bflag == 2U)" in sab
     assert "tag |= MBUX_INSERT_HEAD;" in sab
     # Ensure bit 0 (BINDER_TXN_OEM_UI_INHERIT_RT) is never written.
     assert "BIT_ULL(0)" not in sab
@@ -405,6 +405,97 @@ def check_static_invariants() -> None:
     assert "if (!info->send_nl_msg)" in opt27_mn
     assert "kobject_uevent(idletimer_tg_kobj, KOBJ_ADD);" in opt27_mn
 
+    # SM8975 Slice-1 invariants (D1-B fg_todo + HANS RCU bridge, D1-C mode=3 + poll_idle,
+    # D1-D HANS -9000/-9001/-200/-100, D3-A F2FS checkpoint UX inherit)
+    sa_core = (REPO / "kernel-overlay/kernel/sched/marble_sa_core.c").read_text()
+    obs_h = (REPO / "kernel-overlay/kernel/sched/oplus_cpu_p5/ipc/obs_internal.h").read_text()
+
+    # D3-A: MSA_INH_IO=5 + F2FS checkpoint hooks
+    assert "MSA_INH_IO = 5," in sa_h
+    assert "MSA_INH_MAX = 6," in sa_h
+    assert "#define MSA_INH_ANY_MASK\tGENMASK_ULL(23, 0)" in sa_h
+    assert "marble_sa_try_inc_io_inherit(" in sa_h
+    assert "register_trace_android_vh_f2fs_improve_priority(sa_f2fs_improve_priority, NULL)" in sal_c
+    assert "register_trace_android_vh_f2fs_restore_priority(sa_f2fs_restore_priority, NULL)" in sal_c
+    assert "unregister_trace_android_vh_f2fs_restore_priority(sa_f2fs_restore_priority, NULL)" in sal_c
+    assert "unregister_trace_android_vh_f2fs_improve_priority(sa_f2fs_improve_priority, NULL)" in sal_c
+    f2fs_imp = extract_func(sal_c, "static void sa_f2fs_improve_priority(")
+    assert "if (!marble_sa_normal(p))" in f2fs_imp
+    assert f2fs_imp.index("if (!marble_sa_normal(p))") < f2fs_imp.index("*skip = true;")
+    assert "rt_task(current)" in f2fs_imp and "MSA_PRIO_MAX" in f2fs_imp
+    assert "marble_sa_unset_inherit_ux(p, MSA_INH_IO);" in sal_c
+
+    # D1-B: Binder fg_todo + built-in RCU bridge + HANS fg_todo scan
+    assert "struct marble_binder_fg_ops {" in sa_h
+    assert "marble_register_binder_fg_ops(" in sa_h
+    assert "marble_unregister_binder_fg_ops(" in sa_h
+    assert "marble_binder_fg_list_head(" in sa_h
+    assert "EXPORT_SYMBOL_GPL(marble_register_binder_fg_ops);" in sa_core
+    assert "EXPORT_SYMBOL_GPL(marble_unregister_binder_fg_ops);" in sa_core
+    assert "EXPORT_SYMBOL_GPL(marble_binder_fg_list_head);" in sa_core
+    for hook in (
+        "android_vh_binder_preset",
+        "android_vh_binder_list_add_work",
+        "android_vh_binder_has_special_work_ilocked",
+        "android_vh_binder_has_proc_work_ilocked",
+        "android_vh_binder_select_special_worklist",
+        "android_vh_binder_release_special_work",
+        "android_vh_binder_free_proc",
+        "android_vh_binder_special_task",
+    ):
+        assert f"register_trace_{hook}(" in bsched, f"Missing register for {hook}"
+        assert f"unregister_trace_{hook}(" in bsched, f"Missing unregister for {hook}"
+    assert "unsigned int obs_fg_list_enable;" in bsched
+    assert "kzalloc(sizeof(*obp), GFP_KERNEL)" in bsched
+    assert "GFP_ATOMIC" not in bsched
+    assert "list_first_entry_or_null(&proc->todo," in bsched
+    assert "list_first_entry(&proc->todo," not in bsched
+    assert "list_splice_tail_init(&obp->fg_todo, &proc->todo);" in bsched
+    assert "obs_wakeup_proc_ilocked(proc);" in bsched
+    assert "marble_register_binder_fg_ops(&obs_binder_fg_ops)" in bsched
+    assert "marble_unregister_binder_fg_ops(&obs_binder_fg_ops);" in bsched
+    assert "obs_fg_list_set_enable(val);" in bsys
+    # binder_sched.c must NEVER touch binder_transaction::android_oem_data1
+    oem_refs = re.findall(r"\b(\w+)->android_oem_data1\b", bsched)
+    assert oem_refs and set(oem_refs) <= {"proc", "w"}, f"Unexpected oem_data1 owners in binder_sched.c: {oem_refs}"
+    # 0 B static percpu across all Slice-1 files
+    for s1_txt, s1_name in (
+        (sa_core, "marble_sa_core.c"),
+        (sal_c, "sa_locking.c"),
+        (sab, "sa_binder_async.c"),
+        (hans_c, "oplus_hans.c"),
+        (bsched, "binder_sched.c"),
+        (bsys, "binder_sysfs.c"),
+    ):
+        assert "DEFINE_PER_CPU" not in s1_txt, f"Static DEFINE_PER_CPU forbidden in {s1_name}"
+
+    # D1-C: ux_flag mode=3 multi-level async relay + poll_idle fallback
+    assert "OBS_ASYNC_UX_MULTI_LEVEL = 3," in obs_h
+    assert "OBS_ASYNC_UX_MAX = 4," in obs_h
+    assert "#define OBS_BINDER_LOOPER_STATE_POLL\t0x20" in obs_h
+    assert "#define MSA_BINDER_MULTI_RELAY\tBIT_ULL(58)" in sa_h
+    assert "marble_sa_set_binder_ux_mode(" in sa_h
+    assert "#define MBUX_MULTI_LEVEL\tBIT_ULL(5)" in sab
+    assert "marble_sa_set_binder_multi_relay(" in sab
+    assert "OBS_BINDER_LOOPER_STATE_POLL" in bsched
+    assert "poll_nodes < OBS_CHECK_MAX_NODES" in bsched
+
+    # D1-D + D1-B HANS invariants (0 hard dep on oplus_binder_strategy, -9000/-9001/-8000/-200/-100)
+    assert "SKIP_TRANS_BINDER_REPLY\t\t(-9000)" in hans_c
+    assert "UNSKIP_TRANS_BINDER_REPLY\t(-9001)" in hans_c
+    assert "HANS_TRANS_BINDER_REPLY\t\t(-100)" in hans_c
+    assert "HANS_TRANS_BINDER_TRANSACTION\t(-200)" in hans_c
+    assert "marble_binder_fg_list_head(proc)" in hans_c
+    assert '"FROZEN_TRANS_FG_PROC2"' in hans_c and '"FROZEN_TRANS_FG_PROC"' in hans_c
+    assert "oplus_binder_strategy" not in hans_c and "obs_fg_" not in hans_c
+    hans_chk = extract_func(hans_c, "static int hans_check(")
+    neg_guard = hans_chk.index("if (req->target_uid < 0)")
+    assert hans_chk.index("CHECK_KERN_SUPPORT_CGRPV2") < neg_guard
+    assert hans_chk.index("SKIP_TRANS_BINDER_REPLY") < neg_guard
+    assert hans_chk.index("UNSKIP_TRANS_BINDER_REPLY") < neg_guard
+    assert "FROZEN_TRANS_FG_PROTECT" in hans_c and "FROZEN_TRANS_AUDIO_PROTECT" in hans_c
+    assert "DEFINE_KFIFO(hans_events" in hans_c
+
 
 def run_host_c_tests() -> None:
     sa_h = SA_H.read_text()
@@ -442,6 +533,19 @@ def run_host_c_tests() -> None:
         if ln.startswith("+") and not ln.startswith("+++")
     ]
     fg_grp_fn = extract_func("\n".join(fgio_lines), "static bool marble_fg_group(")
+    bsched_c = BINDER_SCHED_C.read_text()
+    obs_seq_before_fn = extract_func(bsched_c, "static inline bool obs_seq_before(")
+    obs_fg_dec_fn = extract_func(bsched_c, "static bool obs_fg_select_decision(")
+    msa_fair_fn = extract_func(sa_h, "static inline bool marble_sa_fair_alive(")
+    msa_norm_fn = extract_func(sa_h, "static inline bool marble_sa_normal(")
+    msa_inh_w_fn = extract_func(sa_h, "static inline u64 marble_sa_inherit_word(")
+    msa_bf_get_fn = extract_func(sa_h, "static inline u8 marble_sa_binder_ux_flag(")
+    msa_mr_get_fn = extract_func(sa_h, "static inline bool marble_sa_binder_multi_relay(")
+    msa_mr_set_fn = extract_func(sa_h, "static inline void marble_sa_set_binder_multi_relay(")
+    msa_mode_set_fn = extract_func(sa_h, "static inline void marble_sa_set_binder_ux_mode(")
+    msa_io_inc_fn = extract_func(sa_h, "static inline bool marble_sa_try_inc_io_inherit(")
+    hans_c_src = (REPO / "kernel-overlay/kernel/sched/walt/oplus_hans.c").read_text()
+    hans_inc_fn = extract_func(hans_c_src, "static bool hans_incoming(")
     enum_boost = re.search(r"enum fbg_boost_type \{.*?\};", fbg_h, re.S).group(0)
     struct_stune = re.search(r"struct ofb_stune_data \{.*?\};", fbg_h, re.S).group(0)
 
@@ -494,6 +598,8 @@ static struct fbg_group_rt fbg_rt[MAX_NUM_FBG_ID];
 {ed_boost_u}
 
 typedef int64_t s64;
+typedef uint8_t u8;
+typedef int32_t s32;
 typedef int pid_t;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -501,9 +607,41 @@ typedef int pid_t;
 #define unlikely(x) (x)
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define __ffs(x) (__builtin_ctz(x))
-struct walt_task_struct {{ u64 last_wake_ts; u32 sa_im; }};
+#define BIT_ULL(n) (1ULL << (n))
+#define GENMASK_ULL(h, l) (((~0ULL) - (1ULL << (l)) + 1ULL) & (~0ULL >> (63 - (h))))
+#define SCHED_NORMAL 0
+#define SCHED_FIFO 1
+#define MAX_RT_PRIO 100
+#define PF_EXITING 0x00000004U
+#define PF_KTHREAD 0x00200000U
+#define MSA_PRIO_MAX 10U
+#define MSA_INH_IO 5U
+#define MSA_INH_SHIFT(t) ((unsigned int)(t) * 4U)
+#define MSA_INH_MASK(t) (0xFULL << MSA_INH_SHIFT(t))
+#define MSA_INH_ANY_MASK GENMASK_ULL(23, 0)
+#define MSA_INH_DEPTH_SHIFT 40U
+#define MSA_INH_DEPTH_MASK GENMASK_ULL(43, 40)
+#define MSA_INH_DEPTH_MAX 5U
+#define MSA_INH_PRIO_SHIFT 44U
+#define MSA_INH_PRIO_MASK GENMASK_ULL(47, 44)
+#define MSA_BINDER_UX_SHIFT 56U
+#define MSA_BINDER_UX_MASK GENMASK_ULL(57, 56)
+#define MSA_BINDER_MULTI_RELAY BIT_ULL(58)
+#define MSA_WALT_SA_MVP_MIN 4
+#define MSA_WALT_SA_MVP_MAX 13
+typedef struct {{ s64 counter; }} atomic64_t;
+static inline s64 atomic64_read(const atomic64_t *v) {{ return v->counter; }}
+static inline void atomic64_set(atomic64_t *v, s64 i) {{ v->counter = i; }}
+static inline void atomic64_or(s64 i, atomic64_t *v) {{ v->counter |= i; }}
+static inline void atomic64_andnot(s64 i, atomic64_t *v) {{ v->counter &= ~i; }}
+static inline bool atomic64_try_cmpxchg(atomic64_t *v, s64 *oldp, s64 newv) {{
+    if (v->counter == *oldp) {{ v->counter = newv; return true; }}
+    *oldp = v->counter;
+    return false;
+}}
+struct walt_task_struct {{ u64 last_wake_ts; u32 sa_im; atomic64_t sa_inherit_ux; int mvp_prio; }};
 struct marble_p1_task_ext {{ u64 fbg_wake_ts; u32 fbg_state; }};
-struct task_struct {{ struct walt_task_struct wts; struct marble_p1_task_ext ext; bool is_ux; }};
+struct task_struct {{ struct walt_task_struct wts; struct marble_p1_task_ext ext; bool is_ux; unsigned int policy; int prio; unsigned int flags; }};
 static inline struct walt_task_struct *marble_sa_wts(struct task_struct *p) {{ return &p->wts; }}
 static inline struct marble_p1_task_ext *marble_p1_ext(struct task_struct *p) {{ return &p->ext; }}
 static bool fbg_sysctl_enabled(void) {{ return true; }}
@@ -512,10 +650,7 @@ static bool fbg_sysctl_enabled(void) {{ return true; }}
 
 #define HZ 250
 #define GAME_REPORT_COOLDOWN_JIFFIES (HZ / 4)
-typedef struct {{ s64 counter; }} atomic64_t;
 static int s_report_lock;
-static inline s64 atomic64_read(const atomic64_t *v) {{ return v->counter; }}
-static inline void atomic64_set(atomic64_t *v, s64 i) {{ v->counter = i; }}
 static inline bool time_before(unsigned long a, unsigned long b) {{ return (long)(a - b) < 0; }}
 {gf_claim_fn}
 
@@ -605,6 +740,49 @@ static void cb_defer_debug_log(int cid, unsigned int idx, unsigned int freq)
 {cb_bypass_fn}
 {cb_upd_fn}
 {cb_cap_fn}
+
+/* SM8975 Slice-1 production helpers (marble_sa.h, binder_sched.c, oplus_hans.c) */
+{msa_fair_fn}
+{msa_norm_fn}
+{msa_inh_w_fn}
+{msa_bf_get_fn}
+{msa_mr_get_fn}
+{msa_mr_set_fn}
+{msa_mode_set_fn}
+{msa_io_inc_fn}
+
+#define OBS_MAX_CONTINUOUS_FG 3
+{obs_seq_before_fn}
+{obs_fg_dec_fn}
+
+#define TF_ONE_WAY 0x01U
+#define HANS_TRANS_BINDER_REPLY (-100)
+#define HANS_TRANS_BINDER_TRANSACTION (-200)
+#define HANS_STACK_TIMEOUT_MS (30 * 60 * 1000)
+typedef int64_t ktime_t;
+static inline ktime_t ktime_get(void) {{ return 1000000LL; }}
+static inline int64_t ktime_ms_delta(ktime_t later, ktime_t earlier) {{ return (later - earlier) / 1000000LL; }}
+static int hans_skip_trans_binder_reply = 0;
+typedef struct {{ s32 val; }} kuid_t;
+static inline s32 __kuid_val(kuid_t uid) {{ return uid.val; }}
+#define spin_lock(l) do {{ (void)(l); }} while (0)
+#define spin_unlock(l) do {{ (void)(l); }} while (0)
+struct binder_thread {{ int dummy; }};
+struct binder_transaction {{
+    unsigned int flags;
+    unsigned int need_reply;
+    struct binder_thread *to_thread;
+    ktime_t start_time;
+    kuid_t sender_euid;
+    int from_pid;
+    int lock;
+}};
+struct hans_message {{
+    s32 type, port, caller_uid, caller_pid, target_pid, target_uid, pkg_cmd, code;
+    char rpc_name[140];
+    s32 persistent;
+}};
+{hans_inc_fn}
 
 int main(void) {{
     unsigned int cmd = _IOC(_IOC_WRITE, 'i', 0, 'z');
@@ -887,7 +1065,97 @@ int main(void) {{
         assert(c->limit_idx == 3);
         assert(marble_cb_cap(&pol, 2496000) == 2496000);
     }}
-    puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost 2-tier ED, stune sentinels, KGSL, vetted Opt18, OptFix19, FullReviewFix22 & kcomp/cb/ra fixes");
+    /* SM8975 Slice-1 Test 10: D3-A F2FS checkpoint kthread MSA_INH_IO refcount & marble_sa_normal */
+    {{
+        struct task_struct kworker = {{ .policy = SCHED_NORMAL, .prio = 120, .flags = PF_KTHREAD, .wts = {{ .mvp_prio = -1 }} }};
+        struct task_struct ckpt = {{ .policy = SCHED_NORMAL, .prio = 112, .flags = PF_KTHREAD, .wts = {{ .mvp_prio = -1 }} }};
+        struct task_struct rt_ckpt = {{ .policy = SCHED_FIFO, .prio = 50, .flags = PF_KTHREAD, .wts = {{ .mvp_prio = -1 }} }};
+        struct task_struct exiting = {{ .policy = SCHED_NORMAL, .prio = 120, .flags = PF_EXITING, .wts = {{ .mvp_prio = -1 }} }};
+        assert(!marble_sa_normal(&kworker));
+        assert(!marble_sa_normal(&ckpt));
+        assert(!marble_sa_try_inc_io_inherit(&rt_ckpt, 10, 0));
+        assert(!marble_sa_try_inc_io_inherit(&exiting, 10, 0));
+        assert(!marble_sa_try_inc_io_inherit(&ckpt, 10, MSA_INH_DEPTH_MAX));
+        /* 15 concurrent UX waiters succeed (1:1 refcount); 16th fails without setting *skip! */
+        for (int w = 1; w <= 15; w++) {{
+            assert(marble_sa_try_inc_io_inherit(&ckpt, 10, 0));
+            u64 word = marble_sa_inherit_word(&ckpt);
+            assert(((word & MSA_INH_MASK(MSA_INH_IO)) >> MSA_INH_SHIFT(MSA_INH_IO)) == (u64)w);
+            assert(marble_sa_normal(&ckpt));
+        }}
+        assert(!marble_sa_try_inc_io_inherit(&ckpt, 10, 0));
+        assert(((marble_sa_inherit_word(&ckpt) & MSA_INH_MASK(MSA_INH_IO)) >> MSA_INH_SHIFT(MSA_INH_IO)) == 15ULL);
+        /* Simulate MVP active during unset -> refresh deactivation -> back to non-normal kthread */
+        ckpt.wts.mvp_prio = 13;
+        atomic64_set(&ckpt.wts.sa_inherit_ux, 0);
+        assert(marble_sa_normal(&ckpt));
+        ckpt.wts.mvp_prio = -1;
+        assert(!marble_sa_normal(&ckpt));
+    }}
+    /* SM8975 Slice-1 Test 11: D1-C ux_flag mode=3 preservation & MSA_BINDER_MULTI_RELAY isolation */
+    {{
+        struct task_struct app = {{ .policy = SCHED_NORMAL, .prio = 120, .wts = {{ .mvp_prio = -1 }} }};
+        assert(marble_sa_try_inc_io_inherit(&app, 6, 0));
+        marble_sa_set_binder_ux_mode(&app, 3);
+        assert(marble_sa_binder_ux_flag(&app) == 3);
+        marble_sa_set_binder_multi_relay(&app, true);
+        assert(marble_sa_binder_multi_relay(&app));
+        assert(marble_sa_binder_ux_flag(&app) == 3);
+        marble_sa_set_binder_multi_relay(&app, false);
+        assert(!marble_sa_binder_multi_relay(&app));
+        assert(marble_sa_binder_ux_flag(&app) == 3);
+        assert(((marble_sa_inherit_word(&app) & MSA_INH_MASK(MSA_INH_IO)) >> MSA_INH_SHIFT(MSA_INH_IO)) == 1ULL);
+        marble_sa_set_binder_ux_mode(&app, 9);
+        assert(marble_sa_binder_ux_flag(&app) == 3);
+        marble_sa_set_binder_ux_mode(&app, 0);
+        assert(marble_sa_binder_ux_flag(&app) == 0);
+    }}
+    /* SM8975 Slice-1 Test 12: D1-B fg_todo selection fairness, empty proc->todo safety & wrap-safe seq */
+    {{
+        int cont = 0;
+        /* Empty proc->todo always picks fg_todo without consuming continuous_fg */
+        assert(obs_fg_select_decision(true, 10, 0, false, false, false, false, &cont));
+        assert(cont == 0);
+        /* Up to OBS_MAX_CONTINUOUS_FG (3) consecutive FG picks ahead of older normal proc->todo */
+        assert(obs_fg_select_decision(false, 20, 10, true, false, false, false, &cont) && cont == 1);
+        assert(obs_fg_select_decision(false, 21, 10, true, false, false, false, &cont) && cont == 2);
+        assert(obs_fg_select_decision(false, 22, 10, true, false, false, false, &cont) && cont == 3);
+        /* 4th pick yields to older proc->todo and resets continuous_fg */
+        assert(!obs_fg_select_decision(false, 23, 10, true, false, false, false, &cont) && cont == 0);
+        /* At cap=3, newer proc->todo still yields to older fg_todo */
+        cont = 3;
+        assert(obs_fg_select_decision(false, 5, 10, true, false, false, false, &cont) && cont == 4);
+        /* Older UX/RT txn on proc->todo preempts fg_todo immediately */
+        cont = 0;
+        assert(!obs_fg_select_decision(false, 20, 10, true, false, true, false, &cont) && cont == 0);
+        /* fg_list_async_first=true lets older async proc->todo go first; false keeps fg_todo */
+        assert(obs_fg_select_decision(false, 20, 10, true, true, false, false, &cont) && cont == 1);
+        assert(!obs_fg_select_decision(false, 20, 10, true, true, false, true, &cont) && cont == 0);
+        /* Wrap-safe seq comparison */
+        assert(obs_seq_before(UINT64_MAX, 1ULL));
+        assert(!obs_seq_before(1ULL, UINT64_MAX));
+    }}
+    /* SM8975 Slice-1 Test 13: D1-D HANS need_reply (-200/-100) and SKIP_TRANS_BINDER_REPLY filtering */
+    {{
+        struct binder_transaction req_t = {{ .flags = 0, .need_reply = 1, .sender_euid = {{ 1000 }}, .from_pid = 500 }};
+        struct binder_transaction rep_t = {{ .flags = 0, .need_reply = 0, .sender_euid = {{ 1000 }}, .from_pid = 500 }};
+        struct binder_transaction oneway_t = {{ .flags = TF_ONE_WAY, .need_reply = 0, .sender_euid = {{ 1000 }}, .from_pid = 500 }};
+        struct hans_message msg = {{ .target_uid = 10234, .code = 1 }};
+        hans_skip_trans_binder_reply = 0;
+        assert(!hans_incoming(&oneway_t, NULL, &msg, true, 900) && msg.code == 1);
+        assert(hans_incoming(&req_t, NULL, &msg, true, 900) && msg.code == HANS_TRANS_BINDER_TRANSACTION);
+        assert(hans_incoming(&rep_t, NULL, &msg, true, 900) && msg.code == HANS_TRANS_BINDER_REPLY);
+        /* With SKIP_TRANS_BINDER_REPLY=1, reply-only txns are skipped while real sync txns still report -200 */
+        hans_skip_trans_binder_reply = 1;
+        msg.code = 1;
+        assert(!hans_incoming(&rep_t, NULL, &msg, true, 900) && msg.code == 1);
+        assert(hans_incoming(&req_t, NULL, &msg, true, 900) && msg.code == HANS_TRANS_BINDER_TRANSACTION);
+        /* Self-UID detail filter rejects before mutating code */
+        msg.target_uid = 1000;
+        msg.code = 1;
+        assert(!hans_incoming(&req_t, NULL, &msg, true, 900) && msg.code == 1);
+    }}
+    puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost 2-tier ED, stune sentinels, KGSL, vetted Opt18, OptFix19, FullReviewFix22, kcomp/cb/ra & SM8975 Slice-1 checks");
     return 0;
 }}
 """

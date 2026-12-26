@@ -97,10 +97,12 @@ static int obs_proc_show(struct seq_file *m, void *unused)
 		break;
 	case OBS_NODE_SCHED_DEBUG:
 		obs_sched_get_stats(&ss);
-		seq_printf(m, "mask=%llu last_async_ux_hit=%llu after_pending_hit=%llu sync_insert_hit=%llu random_task_boost=%llu inh_granted=%llu inh_released=%llu inh_full=%llu\n",
+		seq_printf(m, "mask=%llu last_async_ux_hit=%llu after_pending_hit=%llu sync_insert_hit=%llu random_task_boost=%llu poll_idle_fallback=%llu fg_enqueued=%llu fg_selected=%llu inh_granted=%llu inh_released=%llu inh_full=%llu\n",
 			   READ_ONCE(obs_sched_debug),
 			   ss.last_async_ux_hit, ss.async_after_pending_hit,
 			   ss.sync_insert_hit, ss.random_task_boost,
+			   ss.poll_idle_fallback, ss.fg_list_enqueued,
+			   ss.fg_list_selected,
 			   ss.inh_granted, ss.inh_released, ss.inh_table_full);
 		break;
 	case OBS_NODE_UNSET_UX_MATCH_T:
@@ -282,7 +284,7 @@ static ssize_t obs_proc_write(struct file *file, const char __user *buf,
 		WRITE_ONCE(obs_sync_insert_queue, val);
 		break;
 	case OBS_NODE_FG_LIST_ENABLE:
-		WRITE_ONCE(obs_fg_list_enable, val);
+		obs_fg_list_set_enable(val);
 		break;
 	case OBS_NODE_FG_LIST_ASYNC_FIRST:
 		WRITE_ONCE(obs_fg_list_async_first, val);

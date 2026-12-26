@@ -574,6 +574,17 @@ int game_rt_task_init(struct proc_dir_entry *root)
 		goto err_multi;
 	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
+	/* ColorOS 17 canonical multi_task control nodes alongside compat aliases. */
+	e = proc_create("multi_rt_ctrl", 0660, multi_dir, &grt_ctrl_ops);
+	if (!e)
+		goto err_multi;
+	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+
+	e = proc_create("multi_task_ctrl", 0660, multi_dir, &grt_ctrl_ops);
+	if (!e)
+		goto err_multi;
+	proc_set_user(e, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+
 	e = proc_create_data("multi_task_util_enable", 0660, multi_dir,
 			     &grt_ops, (void *)GRT_MULTI_UTIL_EN);
 	if (!e)

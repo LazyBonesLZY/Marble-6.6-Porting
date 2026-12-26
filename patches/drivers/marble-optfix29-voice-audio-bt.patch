@@ -1,0 +1,1414 @@
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
+index 2cabdf8..3918a07 100755
+--- a/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/aw882xx/src/aw882xx.c
+@@ -478,7 +478,7 @@ static void aw882xx_start_pa(struct aw882xx *aw882xx)
+ 	aw_dev_info(aw882xx->dev, "enter");
+ 
+ 	if (aw882xx->fw_status == AW_DEV_FW_OK) {
+-		if (aw882xx->allow_pw == false) {
++		if (aw882xx->allow_pw == false || aw882xx->pstream == false) {
+ 			aw_dev_info(aw882xx->dev, "dev can not allow power ");
+ 			return;
+ 		}
+@@ -533,19 +533,25 @@ static int aw882xx_mute(struct snd_soc_dai *dai, int mute, int stream)
+ 	}
+ 
+ 	if (mute) {
++		mutex_lock(&aw882xx->lock);
+ 		aw882xx->pstream = false;
++		mutex_unlock(&aw882xx->lock);
++
+ 		cancel_delayed_work_sync(&aw882xx->dc_work);
+ 		cancel_delayed_work_sync(&aw882xx->start_work);
++
+ 		mutex_lock(&aw882xx->lock);
+-		aw882xx_device_stop(aw882xx->aw_pa);
++		if (!aw882xx->pstream)
++			aw882xx_device_stop(aw882xx->aw_pa);
+ 		mutex_unlock(&aw882xx->lock);
+ 	} else {
++		mutex_lock(&aw882xx->lock);
+ 		if (aw882xx->fw_status == AW_DEV_FW_FAILED) {
+ 			aw_dev_info(aw882xx->dev, "fw_load failed ,can not start PA");
++			mutex_unlock(&aw882xx->lock);
+ 			return 0;
+ 		}
+ 		aw882xx->pstream = true;
+-		mutex_lock(&aw882xx->lock);
+ 		aw882xx_start_pa(aw882xx);
+ 		/*queue_delayed_work(aw882xx->work_queue,
+ 				&aw882xx->start_work, 0);*/
+@@ -693,7 +699,9 @@ static int aw882xx_switch_get(struct snd_kcontrol *kcontrol,
+ 	struct aw882xx *aw882xx =
+ 		aw_componet_codec_ops.codec_get_drvdata(codec);
+ 
++	mutex_lock(&aw882xx->lock);
+ 	ucontrol->value.integer.value[0] = aw882xx->allow_pw;
++	mutex_unlock(&aw882xx->lock);
+ 
+ 	return 0;
+ 
+@@ -706,32 +714,34 @@ static int aw882xx_switch_set(struct snd_kcontrol *kcontrol,
+ 		aw_componet_codec_ops.kcontrol_codec(kcontrol);
+ 	struct aw882xx *aw882xx =
+ 		aw_componet_codec_ops.codec_get_drvdata(codec);
++	bool enable = !!ucontrol->value.integer.value[0];
+ 
+-	if (aw882xx->pstream) {
+-		if (ucontrol->value.integer.value[0] == 0) {
+-			cancel_delayed_work_sync(&aw882xx->dc_work);
+-			cancel_delayed_work_sync(&aw882xx->start_work);
+-			mutex_lock(&aw882xx->lock);
++	if (!enable) {
++		mutex_lock(&aw882xx->lock);
++		aw882xx->allow_pw = false;
++		mutex_unlock(&aw882xx->lock);
++
++		cancel_delayed_work_sync(&aw882xx->dc_work);
++		cancel_delayed_work_sync(&aw882xx->start_work);
++
++		mutex_lock(&aw882xx->lock);
++		if (!aw882xx->allow_pw &&
++		    aw882xx->aw_pa->status != AW_DEV_PW_OFF) {
+ 			aw882xx_device_stop(aw882xx->aw_pa);
+-			aw882xx->allow_pw = false;
+-			mutex_unlock(&aw882xx->lock);
+ 			aw_dev_info(aw882xx->dev, "stop pa");
+-		} else {
+-			cancel_delayed_work_sync(&aw882xx->start_work);
+-			mutex_lock(&aw882xx->lock);
+-			aw882xx->allow_pw = true;
++		}
++		mutex_unlock(&aw882xx->lock);
++	} else {
++		cancel_delayed_work_sync(&aw882xx->start_work);
++
++		mutex_lock(&aw882xx->lock);
++		aw882xx->allow_pw = true;
++		if (aw882xx->pstream) {
+ 			if (aw882xx->fw_status == AW_DEV_FW_OK)
+ 				aw882xx_start_pa(aw882xx);
+ 			else
+ 				aw_dev_info(aw882xx->dev, "fw_load failed ,can not start PA");
+-			mutex_unlock(&aw882xx->lock);
+ 		}
+-	} else {
+-		mutex_lock(&aw882xx->lock);
+-		if (ucontrol->value.integer.value[0])
+-			aw882xx->allow_pw = true;
+-		else
+-			aw882xx->allow_pw = false;
+ 		mutex_unlock(&aw882xx->lock);
+ 	}
+ 
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c b/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
+index c0cd049..0bbd9dd 100644
+--- a/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
+@@ -132,12 +132,14 @@ struct lpass_cdc_tx_macro_priv {
+ 	bool dapm_mclk_enable;
+ 	struct mutex mclk_lock;
+ 	struct mutex wlock;
++	struct mutex hs_mute_lock;
+ 	struct snd_soc_component *component;
+ 	struct hpf_work tx_hpf_work[NUM_DECIMATORS];
+ 	struct tx_mute_work tx_mute_dwork[NUM_DECIMATORS];
+ 	struct delayed_work tx_hs_unmute_dwork;
+ 	u16 dmic_clk_div;
+ 	u16 reg_before_mute;
++	bool hs_muted;
+ 	u32 version;
+ 	unsigned long active_ch_mask[LPASS_CDC_TX_MACRO_MAX_DAIS];
+ 	unsigned long active_ch_cnt[LPASS_CDC_TX_MACRO_MAX_DAIS];
+@@ -675,10 +677,21 @@ static void tx_macro_hs_unmute_dwork(struct work_struct *work)
+ 	lpass_cdc_tx_priv =
+ 		container_of(delayed_work, struct lpass_cdc_tx_macro_priv,
+ 			     tx_hs_unmute_dwork);
++
++	mutex_lock(&lpass_cdc_tx_priv->hs_mute_lock);
++	if (!lpass_cdc_tx_priv->hs_muted ||
++	    delayed_work_pending(&lpass_cdc_tx_priv->tx_hs_unmute_dwork) ||
++	    !lpass_cdc_tx_priv->component) {
++		mutex_unlock(&lpass_cdc_tx_priv->hs_mute_lock);
++		return;
++	}
+ 	component = lpass_cdc_tx_priv->component;
+ 	snd_soc_component_update_bits(component, LPASS_CDC_TX0_TX_VOL_CTL, 0xff,
+ 				      lpass_cdc_tx_priv->reg_before_mute);
+ 	reg_val = snd_soc_component_read(component, LPASS_CDC_TX0_TX_VOL_CTL);
++	lpass_cdc_tx_priv->hs_muted = false;
++	mutex_unlock(&lpass_cdc_tx_priv->hs_mute_lock);
++
+ 	dev_info(lpass_cdc_tx_priv->dev,
+ 		 "%s: the reg value after unmute is: %#x \n", __func__,
+ 		 reg_val);
+@@ -689,21 +702,34 @@ void lpass_cdc_tx_macro_mute_hs(void)
+ 	struct snd_soc_component *component = NULL;
+ 	u16 reg_val = 0;
+ 	int tx_unmute_delay = 1200;
++
+ 	if (!g_lpass_cdc_tx_priv)
+ 		return;
+ 
++	mutex_lock(&g_lpass_cdc_tx_priv->hs_mute_lock);
+ 	component = g_lpass_cdc_tx_priv->component;
+-	g_lpass_cdc_tx_priv->reg_before_mute =
+-		snd_soc_component_read(component, LPASS_CDC_TX0_TX_VOL_CTL);
+-	dev_info(component->dev, "%s: the reg value before mute is: %#x \n",
+-		 __func__, g_lpass_cdc_tx_priv->reg_before_mute);
++	if (!component) {
++		mutex_unlock(&g_lpass_cdc_tx_priv->hs_mute_lock);
++		return;
++	}
++	if (!g_lpass_cdc_tx_priv->hs_muted &&
++	    !delayed_work_pending(&g_lpass_cdc_tx_priv->tx_hs_unmute_dwork)) {
++		g_lpass_cdc_tx_priv->reg_before_mute =
++			snd_soc_component_read(component,
++					       LPASS_CDC_TX0_TX_VOL_CTL);
++		dev_info(component->dev,
++			 "%s: the reg value before mute is: %#x \n",
++			 __func__, g_lpass_cdc_tx_priv->reg_before_mute);
++	}
++	g_lpass_cdc_tx_priv->hs_muted = true;
+ 	snd_soc_component_update_bits(component, LPASS_CDC_TX0_TX_VOL_CTL, 0xff,
+ 				      0xac);
+ 	reg_val = snd_soc_component_read(component, LPASS_CDC_TX0_TX_VOL_CTL);
+ 	dev_info(component->dev, "%s: the reg value after mute is: %#x \n",
+ 		 __func__, reg_val);
+-	schedule_delayed_work(&g_lpass_cdc_tx_priv->tx_hs_unmute_dwork,
+-			      msecs_to_jiffies(tx_unmute_delay));
++	mod_delayed_work(system_wq, &g_lpass_cdc_tx_priv->tx_hs_unmute_dwork,
++			 msecs_to_jiffies(tx_unmute_delay));
++	mutex_unlock(&g_lpass_cdc_tx_priv->hs_mute_lock);
+ 	return;
+ }
+ EXPORT_SYMBOL(lpass_cdc_tx_macro_mute_hs);
+@@ -2065,7 +2091,11 @@ static int lpass_cdc_tx_macro_deinit(struct snd_soc_component *component)
+ 	if (!lpass_cdc_tx_macro_get_data(component, &tx_dev, &tx_priv, __func__))
+ 		return -EINVAL;
+ 
++	mutex_lock(&tx_priv->hs_mute_lock);
+ 	tx_priv->component = NULL;
++	tx_priv->hs_muted = false;
++	mutex_unlock(&tx_priv->hs_mute_lock);
++	cancel_delayed_work_sync(&tx_priv->tx_hs_unmute_dwork);
+ 	return 0;
+ }
+ 
+@@ -2104,6 +2134,8 @@ static int lpass_cdc_tx_macro_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 	platform_set_drvdata(pdev, tx_priv);
+ 
++	mutex_init(&tx_priv->hs_mute_lock);
++	tx_priv->hs_muted = false;
+ 	g_lpass_cdc_tx_priv = tx_priv;
+ 	tx_priv->dev = &pdev->dev;
+ 	ret = of_property_read_u32(pdev->dev.of_node, "reg",
+@@ -2156,8 +2188,10 @@ static int lpass_cdc_tx_macro_probe(struct platform_device *pdev)
+ 
+ 	return 0;
+ err_reg_macro:
++	g_lpass_cdc_tx_priv = NULL;
+ 	mutex_destroy(&tx_priv->mclk_lock);
+ 	mutex_destroy(&tx_priv->wlock);
++	mutex_destroy(&tx_priv->hs_mute_lock);
+ 	return ret;
+ }
+ 
+@@ -2175,6 +2209,8 @@ static int lpass_cdc_tx_macro_remove(struct platform_device *pdev)
+ 	mutex_destroy(&tx_priv->mclk_lock);
+ 	mutex_destroy(&tx_priv->wlock);
+ 	lpass_cdc_unregister_macro(&pdev->dev, TX_MACRO);
++	g_lpass_cdc_tx_priv = NULL;
++	mutex_destroy(&tx_priv->hs_mute_lock);
+ 	return 0;
+ }
+ 
+diff --git a/qcom/opensource/audio-kernel/asoc/msm_common.c b/qcom/opensource/audio-kernel/asoc/msm_common.c
+index 3f1bd2b..91029f7 100644
+--- a/qcom/opensource/audio-kernel/asoc/msm_common.c
++++ b/qcom/opensource/audio-kernel/asoc/msm_common.c
+@@ -387,6 +387,16 @@ int mi2s_tdm_hw_vote_req(struct msm_common_pdata *pdata, int enable)
+ 	return ret;
+ }
+ 
++static inline bool msm_common_substream_valid(struct msm_common_pdata *pdata,
++					      struct snd_soc_pcm_runtime *rtd,
++					      struct snd_pcm_substream *substream)
++{
++	return pdata && rtd && substream &&
++	       rtd->num >= 0 && rtd->num < pdata->num_aud_devs &&
++	       substream->stream >= 0 &&
++	       substream->stream <= SNDRV_PCM_STREAM_CAPTURE;
++}
++
+ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
+ 				struct snd_pcm_hw_params *params)
+ {
+@@ -401,6 +411,9 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
+ 	struct msm_common_pdata *pdata = msm_common_get_pdata(card);
+ 	int index = get_mi2s_tdm_auxpcm_intf_index(stream_name);
+ 	struct clk_cfg intf_clk_cfg;
++	bool valid;
++	bool hw_vote_taken = false;
++	u8 stream_bit;
+ 
+ 	dev_dbg(rtd->card->dev,
+ 		"%s: substream = %s  stream = %d\n",
+@@ -411,15 +424,22 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
+ 		return -EINVAL;
+ 	}
+ 
++	valid = msm_common_substream_valid(pdata, rtd, substream);
++	stream_bit = valid ? BIT(substream->stream) : 0;
++
+ 	if (index >= 0) {
+ 		mutex_lock(&pdata->lock[index]);
++		if (valid && pdata->intf_clk_enabled &&
++		    (pdata->intf_clk_enabled[rtd->num] & stream_bit))
++			goto done;
++
+ 		if (atomic_read(&pdata->lpass_intf_clk_ref_cnt[index]) == 0) {
+ 			if ((strnstr(stream_name, "TDM", strlen(stream_name)))) {
+ 				slots = pdata->tdm_max_slots;
+ 				rate = params_rate(params);
+ 
+ 				ret = get_tdm_clk_id(index);
+-				if ( ret < 0)
++				if (ret < 0)
+ 					goto done;
+ 
+ 				intf_clk_cfg.clk_id = ret;
+@@ -428,7 +448,7 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
+ 					CLOCK_ATTRIBUTE_INVERT_COUPLE_NO;
+ 				intf_clk_cfg.clk_root = 0;
+ 
+-				if (pdata->is_audio_hw_vote_required[index]  &&
++				if (pdata->is_audio_hw_vote_required[index] &&
+ 					is_fractional_sample_rate(rate)) {
+ 					ret = mi2s_tdm_hw_vote_req(pdata, 1);
+ 					if (ret < 0) {
+@@ -436,6 +456,7 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
+ 							__func__, ret);
+ 						goto done;
+ 					}
++					hw_vote_taken = true;
+ 				}
+ 				pr_debug("%s: clk_id :%d clk freq %d\n", __func__,
+ 					intf_clk_cfg.clk_id, intf_clk_cfg.clk_freq_in_hz);
+@@ -443,15 +464,18 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
+ 				if (ret < 0) {
+ 					pr_err("%s: prm lpass tdm clk cfg set failed ret %d\n",
+ 						__func__, ret);
++					if (hw_vote_taken)
++						mi2s_tdm_hw_vote_req(pdata, 0);
+ 					goto done;
+ 				}
++				pdata->intf_hw_vote_active[index] = hw_vote_taken;
+ 			} else if ((strnstr(stream_name, "MI2S", strlen(stream_name)))) {
+ 
+-				ret =  get_mi2s_clk_id(index);
++				ret = get_mi2s_clk_id(index);
+ 				if (ret < 0)
+ 					goto done;
+ 
+-				intf_clk_cfg.clk_id =  ret;
++				intf_clk_cfg.clk_id = ret;
+ 				rate = params_rate(params);
+ 				switch (params_format(params)) {
+ 				case SNDRV_PCM_FORMAT_S24_LE:
+@@ -471,7 +495,7 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
+ 				intf_clk_cfg.clk_attri = pdata->mi2s_clk_attribute[index];
+ 				intf_clk_cfg.clk_root = CLOCK_ROOT_DEFAULT;
+ 
+-				if (pdata->is_audio_hw_vote_required[index]  &&
++				if (pdata->is_audio_hw_vote_required[index] &&
+ 					is_fractional_sample_rate(rate)) {
+ 					ret = mi2s_tdm_hw_vote_req(pdata, 1);
+ 					if (ret < 0) {
+@@ -479,6 +503,7 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
+ 						__func__, ret);
+ 						goto done;
+ 					}
++					hw_vote_taken = true;
+ 				}
+ 				pr_debug("%s: mi2s clk_id :%d clk freq %d\n", __func__,
+ 					intf_clk_cfg.clk_id, intf_clk_cfg.clk_freq_in_hz);
+@@ -486,8 +511,11 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
+ 				if (ret < 0) {
+ 					pr_err("%s: prm lpass mi2s clk cfg set failed ret %d\n",
+ 						__func__, ret);
++					if (hw_vote_taken)
++						mi2s_tdm_hw_vote_req(pdata, 0);
+ 					goto done;
+ 				}
++				pdata->intf_hw_vote_active[index] = hw_vote_taken;
+ 			} else {
+ 				pr_err("%s: unsupported stream name: %s\n",
+ 					__func__, stream_name);
+@@ -495,6 +523,8 @@ int msm_common_snd_hw_params(struct snd_pcm_substream *substream,
+ 			}
+ 		}
+ 		atomic_inc(&pdata->lpass_intf_clk_ref_cnt[index]);
++		if (valid && pdata->intf_clk_enabled)
++			pdata->intf_clk_enabled[rtd->num] |= stream_bit;
+ done:
+ 		mutex_unlock(&pdata->lock[index]);
+ 	}
+@@ -509,6 +539,8 @@ int msm_common_snd_startup(struct snd_pcm_substream *substream)
+ 	struct msm_common_pdata *pdata = msm_common_get_pdata(card);
+ 	const char *stream_name = rtd->dai_link->stream_name;
+ 	int index = get_mi2s_tdm_auxpcm_intf_index(stream_name);
++	bool valid;
++	u8 stream_bit;
+ 
+ 	dev_dbg(rtd->card->dev,
+ 		"%s: substream = %s  stream = %d\n",
+@@ -522,19 +554,28 @@ int msm_common_snd_startup(struct snd_pcm_substream *substream)
+ 	if (!rtd->dai_link->no_pcm)
+ 		snd_soc_set_runtime_hwparams(substream, &dummy_dma_hardware);
+ 
++	valid = msm_common_substream_valid(pdata, rtd, substream);
++	stream_bit = valid ? BIT(substream->stream) : 0;
++
+ 	if (index >= 0) {
+ 		mutex_lock(&pdata->lock[index]);
+ 		if (pdata->mi2s_gpio_p[index]) {
++			if (valid && pdata->mi2s_gpio_enabled &&
++			    (pdata->mi2s_gpio_enabled[rtd->num] & stream_bit))
++				goto done;
++
+ 			if (atomic_read(&(pdata->mi2s_gpio_ref_cnt[index])) == 0) {
+ 				ret = msm_cdc_pinctrl_select_active_state(
+ 						pdata->mi2s_gpio_p[index]);
+ 				if (ret) {
+-				  pr_err("%s:pinctrl set actve fail with %d\n",
++					pr_err("%s:pinctrl set actve fail with %d\n",
+ 							__func__, ret);
+ 					goto done;
+ 				}
+ 			}
+ 			atomic_inc(&(pdata->mi2s_gpio_ref_cnt[index]));
++			if (valid && pdata->mi2s_gpio_enabled)
++				pdata->mi2s_gpio_enabled[rtd->num] |= stream_bit;
+ 		}
+ done:
+ 		mutex_unlock(&pdata->lock[index]);
+@@ -548,11 +589,13 @@ void msm_common_snd_shutdown(struct snd_pcm_substream *substream)
+ 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
+ 	struct snd_soc_card *card = rtd->card;
+ 	struct msm_common_pdata *pdata = msm_common_get_pdata(card);
+-	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	const char *stream_name = rtd->dai_link->stream_name;
+ 	int index = get_mi2s_tdm_auxpcm_intf_index(stream_name);
+ 	struct clk_cfg intf_clk_cfg;
+-	unsigned int rate = runtime->rate;
++	bool valid;
++	bool should_disable_clk;
++	bool should_disable_gpio;
++	u8 stream_bit;
+ 
+ 	memset(&intf_clk_cfg, 0, sizeof(struct clk_cfg));
+ 	pr_debug("%s(): substream = %s  stream = %d\n", __func__,
+@@ -565,52 +608,65 @@ void msm_common_snd_shutdown(struct snd_pcm_substream *substream)
+ 
+ 	check_userspace_service_state(rtd, pdata);
+ 
++	valid = msm_common_substream_valid(pdata, rtd, substream);
++	stream_bit = valid ? BIT(substream->stream) : 0;
++
+ 	if (index >= 0) {
+ 		mutex_lock(&pdata->lock[index]);
+-		atomic_dec(&pdata->lpass_intf_clk_ref_cnt[index]);
+-		if (atomic_read(&pdata->lpass_intf_clk_ref_cnt[index]) == 0) {
+-			if ((strnstr(stream_name, "TDM", strlen(stream_name)))) {
+-				ret = get_tdm_clk_id(index);
+-				if (ret > 0) {
+-					intf_clk_cfg.clk_id = ret;
+-					ret = audio_prm_set_lpass_clk_cfg(&intf_clk_cfg, 0);
+-					if (ret < 0)
+-						pr_err("%s: prm tdm clk cfg set failed ret %d\n",
+-						__func__, ret);
+-				}
+-			} else if((strnstr(stream_name, "MI2S", strlen(stream_name)))) {
+-				ret = get_mi2s_clk_id(index);
+-				if (ret > 0) {
+-					intf_clk_cfg.clk_id = ret;
+-					ret = audio_prm_set_lpass_clk_cfg(&intf_clk_cfg, 0);
+-					if (ret < 0)
+-						pr_err("%s: prm mi2s clk cfg disable failed ret %d\n",
++		should_disable_clk = !valid || !pdata->intf_clk_enabled ||
++			!!(pdata->intf_clk_enabled[rtd->num] & stream_bit);
++		if (should_disable_clk) {
++			if (valid && pdata->intf_clk_enabled)
++				pdata->intf_clk_enabled[rtd->num] &= ~stream_bit;
++
++			if (atomic_read(&pdata->lpass_intf_clk_ref_cnt[index]) > 0 &&
++			    atomic_dec_and_test(&pdata->lpass_intf_clk_ref_cnt[index])) {
++				if ((strnstr(stream_name, "TDM", strlen(stream_name)))) {
++					ret = get_tdm_clk_id(index);
++					if (ret > 0) {
++						intf_clk_cfg.clk_id = ret;
++						ret = audio_prm_set_lpass_clk_cfg(&intf_clk_cfg, 0);
++						if (ret < 0)
++							pr_err("%s: prm tdm clk cfg set failed ret %d\n",
+ 							__func__, ret);
++					}
++				} else if ((strnstr(stream_name, "MI2S", strlen(stream_name)))) {
++					ret = get_mi2s_clk_id(index);
++					if (ret > 0) {
++						intf_clk_cfg.clk_id = ret;
++						ret = audio_prm_set_lpass_clk_cfg(&intf_clk_cfg, 0);
++						if (ret < 0)
++							pr_err("%s: prm mi2s clk cfg disable failed ret %d\n",
++								__func__, ret);
++					}
++				} else {
++					pr_err("%s: unsupported stream name: %s\n",
++						__func__, stream_name);
+ 				}
+-			} else {
+-				pr_err("%s: unsupported stream name: %s\n",
+-					__func__, stream_name);
+-			}
+ 
+-			if (pdata->is_audio_hw_vote_required[index]  &&
+-				is_fractional_sample_rate(rate)) {
+-				ret = mi2s_tdm_hw_vote_req(pdata, 0);
++				if (pdata->intf_hw_vote_active[index]) {
++					mi2s_tdm_hw_vote_req(pdata, 0);
++					pdata->intf_hw_vote_active[index] = false;
++				}
+ 			}
+-		} else if (atomic_read(&pdata->lpass_intf_clk_ref_cnt[index]) < 0) {
+-			atomic_set(&pdata->lpass_intf_clk_ref_cnt[index], 0);
+ 		}
+ 
+ 		if (pdata->mi2s_gpio_p[index]) {
+-			atomic_dec(&pdata->mi2s_gpio_ref_cnt[index]);
+-			if (atomic_read(&pdata->mi2s_gpio_ref_cnt[index]) == 0)  {
+-				ret = msm_cdc_pinctrl_select_sleep_state(
+-					pdata->mi2s_gpio_p[index]);
+-				if (ret)
+-					dev_err(card->dev,
+-					"%s: pinctrl set actv fail %d\n",
+-					__func__, ret);
+-			} else if (atomic_read(&pdata->mi2s_gpio_ref_cnt[index]) < 0) {
+-				atomic_set(&pdata->mi2s_gpio_ref_cnt[index], 0);
++			should_disable_gpio = !valid || !pdata->mi2s_gpio_enabled ||
++				!!(pdata->mi2s_gpio_enabled[rtd->num] & stream_bit);
++			if (should_disable_gpio) {
++				if (valid && pdata->mi2s_gpio_enabled)
++					pdata->mi2s_gpio_enabled[rtd->num] &= ~stream_bit;
++
++				if (atomic_read(&pdata->mi2s_gpio_ref_cnt[index]) > 0 &&
++				    atomic_dec_and_test(&pdata->mi2s_gpio_ref_cnt[index])) {
++					ret = msm_cdc_pinctrl_select_sleep_state(
++						pdata->mi2s_gpio_p[index]);
++					if (ret)
++						dev_err(card->dev,
++						"%s: pinctrl set actv fail %d\n",
++						__func__, ret);
++				}
+ 			}
+ 		}
+ 		mutex_unlock(&pdata->lock[index]);
+@@ -693,6 +749,8 @@ int msm_common_snd_init(struct platform_device *pdev, struct snd_soc_card *card)
+ 	for (count = 0; count < MI2S_TDM_AUXPCM_MAX; count++) {
+ 		mutex_init(&common_pdata->lock[count]);
+ 		atomic_set(&common_pdata->mi2s_gpio_ref_cnt[count], 0);
++		atomic_set(&common_pdata->lpass_intf_clk_ref_cnt[count], 0);
++		common_pdata->intf_hw_vote_active[count] = false;
+ 	}
+ 
+ 	ret = of_property_read_u32(pdev->dev.of_node, "qcom,tdm-max-slots",
+@@ -778,6 +836,22 @@ int msm_common_snd_init(struct platform_device *pdev, struct snd_soc_card *card)
+ 			"qcom,sen-mi2s-gpios", 0);
+ 	common_pdata->aud_dev_state = devm_kcalloc(&pdev->dev, card->num_links,
+ 						sizeof(uint8_t), GFP_KERNEL);
++	common_pdata->intf_clk_enabled = devm_kcalloc(&pdev->dev,
++						      card->num_links,
++						      sizeof(uint8_t),
++						      GFP_KERNEL);
++	common_pdata->mi2s_gpio_enabled = devm_kcalloc(&pdev->dev,
++						       card->num_links,
++						       sizeof(uint8_t),
++						       GFP_KERNEL);
++	if (!common_pdata->aud_dev_state ||
++	    !common_pdata->intf_clk_enabled ||
++	    !common_pdata->mi2s_gpio_enabled) {
++		for (count = 0; count < MI2S_TDM_AUXPCM_MAX; count++)
++			mutex_destroy(&common_pdata->lock[count]);
++		kfree(common_pdata);
++		return -ENOMEM;
++	}
+ 	dev_info(&pdev->dev, "num_links %d \n", card->num_links);
+ 	common_pdata->num_aud_devs = card->num_links;
+ 
+diff --git a/qcom/opensource/audio-kernel/asoc/msm_common.h b/qcom/opensource/audio-kernel/asoc/msm_common.h
+index 1d965ba..8ef6666 100644
+--- a/qcom/opensource/audio-kernel/asoc/msm_common.h
++++ b/qcom/opensource/audio-kernel/asoc/msm_common.h
+@@ -57,6 +57,9 @@ struct msm_common_pdata {
+ 	uint32_t is_audio_hw_vote_required[MI2S_TDM_AUXPCM_MAX];
+ 	uint32_t tdm_clk_attribute[MI2S_TDM_AUXPCM_MAX];
+ 	uint32_t mi2s_clk_attribute[MI2S_TDM_AUXPCM_MAX];
++	uint8_t *intf_clk_enabled;
++	uint8_t *mi2s_gpio_enabled;
++	bool intf_hw_vote_active[MI2S_TDM_AUXPCM_MAX];
+ };
+ 
+ int snd_card_notify_user(snd_card_status_t card_status);
+diff --git a/qcom/opensource/audio-kernel/dsp/audio_prm.c b/qcom/opensource/audio-kernel/dsp/audio_prm.c
+index 661d080..069dfa6 100644
+--- a/qcom/opensource/audio-kernel/dsp/audio_prm.c
++++ b/qcom/opensource/audio-kernel/dsp/audio_prm.c
+@@ -24,6 +24,9 @@
+ #define TIMEOUT_MS 500
+ #define MAX_RETRY_COUNT 3
+ #define APM_READY_WAIT_DURATION 2
++#define GPR_SEND_MAX_RETRIES 5
++#define GPR_SEND_RETRY_MIN_US 1000
++#define GPR_SEND_RETRY_MAX_US 2000
+ 
+ struct audio_prm {
+ 	struct gpr_device *adev;
+@@ -112,7 +115,14 @@ static int prm_gpr_send_pkt(struct gpr_pkt *pkt, wait_queue_head_t *wait)
+ 		pr_info("%s: apm ready check done\n", __func__);
+ 	}
+ 	g_prm.resp_received = false;
+-	ret = gpr_send_pkt(g_prm.adev, pkt);
++	for (retry = 0; retry < GPR_SEND_MAX_RETRIES; retry++) {
++		ret = gpr_send_pkt(g_prm.adev, pkt);
++		if (ret != -EBUSY && ret != -EAGAIN)
++			break;
++		if (retry + 1 < GPR_SEND_MAX_RETRIES)
++			usleep_range(GPR_SEND_RETRY_MIN_US,
++				     GPR_SEND_RETRY_MAX_US);
++	}
+ 	if (ret < 0) {
+ 		pr_err("%s: packet not transmitted %d\n", __func__, ret);
+ 		mutex_unlock(&g_prm.lock);
+diff --git a/qcom/opensource/audio-kernel/ipc/audio-pkt.c b/qcom/opensource/audio-kernel/ipc/audio-pkt.c
+index 2bc3bc5..54937db 100755
+--- a/qcom/opensource/audio-kernel/ipc/audio-pkt.c
++++ b/qcom/opensource/audio-kernel/ipc/audio-pkt.c
+@@ -27,6 +27,8 @@
+ #include <linux/fs.h>
+ #include <linux/uaccess.h>
+ #include <linux/termios.h>
++#include <linux/delay.h>
++#include <linux/sched/signal.h>
+ #include <ipc/gpr-lite.h>
+ #include <dsp/spf-core.h>
+ #include <dsp/msm_audio_ion.h>
+@@ -64,6 +66,9 @@ do {									      \
+ #define AUDPKT_DRIVER_NAME "aud_pasthru_adsp"
+ #define CHANNEL_NAME "adsp_apps"
+ #define MAX_PACKET_SIZE 4096
++#define AUDIO_PKT_SEND_MAX_RETRIES 5
++#define AUDIO_PKT_SEND_RETRY_MIN_US 1000
++#define AUDIO_PKT_SEND_RETRY_MAX_US 2000
+ 
+ enum audio_pkt_state {
+ 	AUDIO_PKT_INIT,
+@@ -340,6 +345,7 @@ ssize_t audio_pkt_write(struct file *file, const char __user *buf,
+ 	struct gpr_hdr *audpkt_hdr = NULL;
+ 	void *kbuf;
+ 	int ret;
++	int retry, max_retries;
+ 
+ 	if (!audpkt_dev)  {
+ 		AUDIO_PKT_ERR("invalid device handle\n");
+@@ -385,23 +391,37 @@ ssize_t audio_pkt_write(struct file *file, const char __user *buf,
+ 		}
+ 	}
+ 
+-	if (mutex_lock_interruptible(&audpkt_dev->lock)) {
+-		ret = -ERESTARTSYS;
++	if (count < sizeof(struct gpr_pkt)) {
++		AUDIO_PKT_ERR("Invalid count %zu\n", count);
++		ret = -EINVAL;
+ 		goto free_kbuf;
+ 	}
+-	if (count < sizeof(struct gpr_pkt )) {
+-		AUDIO_PKT_ERR("Invalid count %zu\n",count);
+-		ret = -EINVAL;
++
++	max_retries = (file->f_flags & O_NONBLOCK) ?
++		      1 : AUDIO_PKT_SEND_MAX_RETRIES;
++	for (retry = 0; retry < max_retries; retry++) {
++		if (mutex_lock_interruptible(&audpkt_dev->lock)) {
++			ret = -ERESTARTSYS;
++			goto free_kbuf;
++		}
++		ret = gpr_send_pkt(ap_priv->adev, (struct gpr_pkt *) kbuf);
+ 		mutex_unlock(&audpkt_dev->lock);
+-		goto free_kbuf;
++		if (ret != -EBUSY && ret != -EAGAIN)
++			break;
++		if (retry + 1 < max_retries) {
++			if (signal_pending(current)) {
++				ret = -ERESTARTSYS;
++				break;
++			}
++			usleep_range(AUDIO_PKT_SEND_RETRY_MIN_US,
++				     AUDIO_PKT_SEND_RETRY_MAX_US);
++		}
+ 	}
+-	ret = gpr_send_pkt(ap_priv->adev,(struct gpr_pkt *) kbuf);
+ 	if (ret < 0) {
+ 		AUDIO_PKT_ERR("APR Send Packet Failed ret -%d\n", ret);
+ 		if (ret == -ECONNRESET)
+ 			ret = -ENETRESET;
+ 	}
+-	mutex_unlock(&audpkt_dev->lock);
+ 
+ free_kbuf:
+ 	kfree(kbuf);
+diff --git a/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c b/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c
+index 2f0c8c5..df90e36 100644
+--- a/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c
++++ b/qcom/opensource/audio-kernel/soc/swr-mstr-ctrl.c
+@@ -987,6 +987,32 @@ static int swrm_cmd_fifo_wr_cmd(struct swr_mstr_ctrl *swrm, u8 cmd_data,
+ 	return ret;
+ }
+ 
++static int swrm_pm_runtime_get_sync(struct swr_mstr_ctrl *swrm)
++{
++	int ret;
++
++	ret = pm_runtime_get_sync(swrm->dev);
++	if (ret < 0) {
++		dev_err(swrm->dev, "%s: pm_runtime_get_sync failed %d\n",
++			__func__, ret);
++		pm_runtime_put_noidle(swrm->dev);
++#ifdef CONFIG_PM
++		if (swrm->dev->power.runtime_error &&
++		    swrm->state != SWR_MSTR_UP)
++			pm_runtime_set_suspended(swrm->dev);
++#endif
++		return ret;
++	}
++	if (swrm->state == SWR_MSTR_DOWN) {
++		dev_err(swrm->dev, "%s: swr master still down after resume\n",
++			__func__);
++		pm_runtime_mark_last_busy(swrm->dev);
++		pm_runtime_put_autosuspend(swrm->dev);
++		return -EIO;
++	}
++	return 0;
++}
++
+ static int swrm_read(struct swr_master *master, u8 dev_num, u16 reg_addr,
+ 		     void *buf, u32 len)
+ {
+@@ -1010,16 +1036,22 @@ static int swrm_read(struct swr_master *master, u8 dev_num, u16 reg_addr,
+ 	}
+ 	mutex_unlock(&swrm->devlock);
+ 
+-	pm_runtime_get_sync(swrm->dev);
+-	if (swrm->req_clk_switch)
+-		swrm_runtime_resume(swrm->dev);
++	ret = swrm_pm_runtime_get_sync(swrm);
++	if (ret < 0)
++		return ret;
++	if (swrm->req_clk_switch) {
++		ret = swrm_runtime_resume(swrm->dev);
++		if (ret < 0)
++			goto err_put;
++	}
+ 	ret = swrm_cmd_fifo_rd_cmd(swrm, &val, dev_num, 0, reg_addr, len);
+ 
+ 	if (!ret)
+ 		*reg_val = (u8)val;
+ 
+-	pm_runtime_put_autosuspend(swrm->dev);
++err_put:
+ 	pm_runtime_mark_last_busy(swrm->dev);
++	pm_runtime_put_autosuspend(swrm->dev);
+ 	return ret;
+ }
+ 
+@@ -1045,13 +1077,19 @@ static int swrm_write(struct swr_master *master, u8 dev_num, u16 reg_addr,
+ 	}
+ 	mutex_unlock(&swrm->devlock);
+ 
+-	pm_runtime_get_sync(swrm->dev);
+-	if (swrm->req_clk_switch)
+-		swrm_runtime_resume(swrm->dev);
++	ret = swrm_pm_runtime_get_sync(swrm);
++	if (ret < 0)
++		return ret;
++	if (swrm->req_clk_switch) {
++		ret = swrm_runtime_resume(swrm->dev);
++		if (ret < 0)
++			goto err_put;
++	}
+ 	ret = swrm_cmd_fifo_wr_cmd(swrm, reg_val, dev_num, 0, reg_addr);
+ 
+-	pm_runtime_put_autosuspend(swrm->dev);
++err_put:
+ 	pm_runtime_mark_last_busy(swrm->dev);
++	pm_runtime_put_autosuspend(swrm->dev);
+ 	return ret;
+ }
+ 
+@@ -1077,7 +1115,9 @@ static int swrm_bulk_write(struct swr_master *master, u8 dev_num, void *reg,
+ 	}
+ 	mutex_unlock(&swrm->devlock);
+ 
+-	pm_runtime_get_sync(swrm->dev);
++	ret = swrm_pm_runtime_get_sync(swrm);
++	if (ret < 0)
++		return ret;
+ 	if (dev_num) {
+ 		swr_fifo_reg = kcalloc(len, sizeof(u32), GFP_KERNEL);
+ 		if (!swr_fifo_reg) {
+@@ -1794,6 +1834,7 @@ static int swrm_connect_port(struct swr_master *master,
+ 	struct swr_mstr_ctrl *swrm = swr_get_ctrl_data(master);
+ 	struct swrm_mports *mport;
+ 	u8 mstr_port_id, mstr_ch_msk;
++	bool pm_got = false;
+ 
+ 	dev_dbg(&master->dev, "%s: enter\n", __func__);
+ 	if (!portinfo)
+@@ -1815,8 +1856,20 @@ static int swrm_connect_port(struct swr_master *master,
+ 		return -EINVAL;
+ 	}
+ 	mutex_unlock(&swrm->devlock);
+-	if (!swrm_is_port_en(master))
+-		pm_runtime_get_sync(swrm->dev);
++	if (!swrm_is_port_en(master)) {
++		ret = swrm_pm_runtime_get_sync(swrm);
++		if (ret < 0) {
++			swr_port_response(master, portinfo->tid);
++			mutex_unlock(&swrm->mlock);
++			return ret;
++		}
++		pm_got = true;
++	} else if (swrm->state == SWR_MSTR_DOWN) {
++		dev_err(&master->dev, "%s: swr master is down\n", __func__);
++		swr_port_response(master, portinfo->tid);
++		mutex_unlock(&swrm->mlock);
++		return -EIO;
++	}
+ 
+ 	for (i = 0; i < portinfo->num_port; i++) {
+ 		ret = swrm_get_master_port(swrm, &mstr_port_id, &mstr_ch_msk,
+@@ -1890,6 +1943,10 @@ mem_fail:
+ 	swr_port_response(master, portinfo->tid);
+ 	/* cleanup  port reqs in error condition */
+ 	swrm_cleanup_disabled_port_reqs(master);
++	if (pm_got) {
++		pm_runtime_mark_last_busy(swrm->dev);
++		pm_runtime_put_autosuspend(swrm->dev);
++	}
+ 	mutex_unlock(&swrm->mlock);
+ 	return ret;
+ }
+@@ -2329,9 +2386,10 @@ static irqreturn_t swrm_wakeup_interrupt(int irq, void *dev)
+ 			disable_irq_nosync(swrm->wake_irq);
+ 		mutex_unlock(&swrm->irq_lock);
+ 	}
+-	pm_runtime_get_sync(swrm->dev);
+-	pm_runtime_mark_last_busy(swrm->dev);
+-	pm_runtime_put_autosuspend(swrm->dev);
++	if (swrm_pm_runtime_get_sync(swrm) >= 0) {
++		pm_runtime_mark_last_busy(swrm->dev);
++		pm_runtime_put_autosuspend(swrm->dev);
++	}
+ 	swrm_unlock_sleep(swrm);
+ exit:
+ 	return ret;
+@@ -2358,9 +2416,10 @@ static void swrm_wakeup_work(struct work_struct *work)
+ 		dev_err(swrm->dev, "%s Failed to hold suspend\n", __func__);
+ 		goto exit;
+ 	}
+-	pm_runtime_get_sync(swrm->dev);
+-	pm_runtime_mark_last_busy(swrm->dev);
+-	pm_runtime_put_autosuspend(swrm->dev);
++	if (swrm_pm_runtime_get_sync(swrm) >= 0) {
++		pm_runtime_mark_last_busy(swrm->dev);
++		pm_runtime_put_autosuspend(swrm->dev);
++	}
+ 	swrm_unlock_sleep(swrm);
+ exit:
+ 	pm_relax(swrm->dev);
+@@ -2400,7 +2459,10 @@ static int swrm_get_logical_dev_num(struct swr_master *mstr, u64 dev_id,
+ 	}
+ 	mutex_unlock(&swrm->devlock);
+ 
+-	pm_runtime_get_sync(swrm->dev);
++	ret = swrm_pm_runtime_get_sync(swrm);
++	if (ret < 0)
++		return ret;
++	ret = -EINVAL;
+ 	for (i = 1; i < (num_dev + 1); i++) {
+ 		id = ((u64)(swr_master_read(swrm,
+ 			    SWRM_ENUMERATOR_SLAVE_DEV_ID_2(i))) << 32);
+@@ -2480,7 +2542,13 @@ static void swrm_device_wakeup_vote(struct swr_master *mstr)
+ 		dev_err(swrm->dev, "%s:lpass audio hw enable failed\n",
+ 			__func__);
+ 
+-	pm_runtime_get_sync(swrm->dev);
++	if (pm_runtime_get_sync(swrm->dev) < 0) {
++#ifdef CONFIG_PM
++		if (swrm->dev->power.runtime_error &&
++		    swrm->state != SWR_MSTR_UP)
++			pm_runtime_set_suspended(swrm->dev);
++#endif
++	}
+ }
+ 
+ static void swrm_device_wakeup_unvote(struct swr_master *mstr)
+@@ -3153,6 +3221,7 @@ static int swrm_runtime_resume(struct device *dev)
+ 	int ret = 0;
+ 	bool swrm_clk_req_err = false;
+ 	bool hw_core_err = false, aud_core_err = false;
++	bool wake_irq_disabled = false, resumed = false;
+ 	struct swr_master *mstr = &swrm->master;
+ 	struct swr_device *swr_dev;
+ 	u32 temp = 0, val = 0;
+@@ -3162,17 +3231,20 @@ static int swrm_runtime_resume(struct device *dev)
+ 	mutex_lock(&swrm->runtime_lock);
+ 	mutex_lock(&swrm->reslock);
+ 
+-	if (swrm_request_hw_vote(swrm, LPASS_HW_CORE, true)) {
+-		dev_err(dev, "%s:lpass core hw enable failed\n",
+-			__func__);
++	ret = swrm_request_hw_vote(swrm, LPASS_HW_CORE, true);
++	if (ret) {
++		dev_err(dev, "%s:lpass core hw enable failed %d\n",
++			__func__, ret);
+ 		hw_core_err = true;
++		if (ret > 0)
++			ret = -EIO;
+ 		pm_runtime_set_autosuspend_delay(&pdev->dev,
+ 				ERR_AUTO_SUSPEND_TIMER_VAL);
+ 		if (swrm->req_clk_switch)
+ 			swrm->req_clk_switch = false;
+ 		mutex_unlock(&swrm->reslock);
+ 		mutex_unlock(&swrm->runtime_lock);
+-		return 0;
++		return ret;
+ 	}
+ 
+ 	if (swrm_request_hw_vote(swrm, LPASS_AUDIO_CORE, true)) {
+@@ -3189,14 +3261,15 @@ static int swrm_runtime_resume(struct device *dev)
+ 				    (swrm->wake_irq))) {
+ 					pr_err("%s: irq data is NULL\n",
+ 						__func__);
+-					mutex_unlock(&swrm->reslock);
+-					mutex_unlock(&swrm->runtime_lock);
+-					return IRQ_NONE;
++					ret = -EINVAL;
++					goto exit;
+ 				}
+ 				mutex_lock(&swrm->irq_lock);
+ 				if (!irqd_irq_disabled(
+-				    irq_get_irq_data(swrm->wake_irq)))
++				    irq_get_irq_data(swrm->wake_irq))) {
+ 					disable_irq_nosync(swrm->wake_irq);
++					wake_irq_disabled = true;
++				}
+ 				mutex_unlock(&swrm->irq_lock);
+ 			}
+ 			if (swrm->ipc_wakeup)
+@@ -3205,11 +3278,14 @@ static int swrm_runtime_resume(struct device *dev)
+ 			//		SWR_WAKE_IRQ_DEREGISTER, (void *)swrm);
+ 		}
+ 
+-		if (swrm_clk_request(swrm, true)) {
++		ret = swrm_clk_request(swrm, true);
++		if (ret) {
+ 			/*
+ 			 * Set autosuspend timer to 1 for
+ 			 * master to enter into suspend.
+ 			 */
++			if (ret > 0)
++				ret = -EIO;
+ 			swrm_clk_req_err = true;
+ 			goto exit;
+ 		}
+@@ -3271,9 +3347,17 @@ static int swrm_runtime_resume(struct device *dev)
+ 					__func__);
+ 		}
+ 		swrm->state = SWR_MSTR_UP;
++		resumed = true;
+ 	}
+ exit:
+-	if (swrm->is_always_on && !aud_core_err)
++	if (ret && wake_irq_disabled) {
++		mutex_lock(&swrm->irq_lock);
++		if (irq_get_irq_data(swrm->wake_irq) &&
++		    irqd_irq_disabled(irq_get_irq_data(swrm->wake_irq)))
++			enable_irq(swrm->wake_irq);
++		mutex_unlock(&swrm->irq_lock);
++	}
++	if ((swrm->is_always_on || ret || !resumed) && !aud_core_err)
+ 		swrm_request_hw_vote(swrm, LPASS_AUDIO_CORE, false);
+ 
+ 	if (!hw_core_err)
+@@ -3435,7 +3519,7 @@ static int swrm_device_suspend(struct device *dev)
+ 		}
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int swrm_device_down(struct device *dev)
+@@ -3691,7 +3775,11 @@ int swrm_wcd_notify(struct platform_device *pdev, u32 id, void *data)
+ 		mutex_unlock(&swrm->devlock);
+ 		mutex_lock(&swrm->mlock);
+ 		pm_runtime_mark_last_busy(&pdev->dev);
+-		pm_runtime_get_sync(&pdev->dev);
++		ret = swrm_pm_runtime_get_sync(swrm);
++		if (ret < 0) {
++			mutex_unlock(&swrm->mlock);
++			break;
++		}
+ 		mutex_lock(&swrm->reslock);
+ 		list_for_each_entry(swr_dev, &mstr->devices, dev_list) {
+ 			ret = swr_reset_device(swr_dev);
+@@ -3905,7 +3993,9 @@ static int swrm_suspend(struct device *dev)
+ 		 * runtime suspend, and then update the pm_state to ASLEEP.
+ 		 */
+ 		mutex_unlock(&swrm->pm_lock); /* release pm_lock before dev suspend */
+-		swrm_device_suspend(swrm->dev); /* runtime suspend the device */
++		ret = swrm_device_suspend(swrm->dev); /* runtime suspend the device */
++		if (ret)
++			goto check_ebusy;
+ 		mutex_lock(&swrm->pm_lock); /* acquire pm_lock and update state */
+ 		if (swrm->pm_state == SWRM_PM_SLEEPABLE) {
+ 			swrm->pm_state = SWRM_PM_ASLEEP;
+@@ -3964,7 +4054,21 @@ static int swrm_suspend(struct device *dev)
+ 			pm_runtime_disable(dev);
+ 			pm_runtime_set_suspended(dev);
+ 			pm_runtime_enable(dev);
++		} else {
++			/*
++			 * Runtime suspend refused (e.g. -EBUSY while ports are
++			 * active): do not leave pm_state stuck at SWRM_PM_ASLEEP
++			 * or SWR IRQs and wakeups will block 700ms in
++			 * swrm_lock_sleep().
++			 */
++			mutex_lock(&swrm->pm_lock);
++			if (swrm->pm_state == SWRM_PM_ASLEEP)
++				swrm->pm_state = SWRM_PM_SLEEPABLE;
++			mutex_unlock(&swrm->pm_lock);
++			wake_up_all(&swrm->pm_wq);
+ 		}
++	} else {
++		ret = 0;
+ 	}
+ check_ebusy:
+ 	if (ret == -EBUSY) {
+@@ -3988,7 +4092,7 @@ static int swrm_resume(struct device *dev)
+ 	struct swr_mstr_ctrl *swrm = platform_get_drvdata(pdev);
+ 
+ 	dev_dbg(dev, "%s: system resume, state: %d\n", __func__, swrm->state);
+-	if (!pm_runtime_enabled(dev) || !pm_runtime_suspend(dev)) {
++	if (!pm_runtime_enabled(dev) || !pm_runtime_suspended(dev)) {
+ 		ret = swrm_runtime_resume(dev);
+ 		if (!ret) {
+ 			pm_runtime_mark_last_busy(dev);
+diff --git a/qcom/opensource/bt-kernel/slimbus/btfm_slim.c b/qcom/opensource/bt-kernel/slimbus/btfm_slim.c
+index 563eca1..9f57fbd 100644
+--- a/qcom/opensource/bt-kernel/slimbus/btfm_slim.c
++++ b/qcom/opensource/bt-kernel/slimbus/btfm_slim.c
+@@ -94,11 +94,15 @@ int btfm_slim_read(struct btfmslim *btfmslim, uint32_t reg, uint8_t pgd)
+ 	return ret;
+ }
+ 
+-int btfm_slim_enable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
+-	uint8_t rxport, uint32_t rates, uint8_t nchan)
++int btfm_slim_enable_ch_params(struct btfmslim *btfmslim,
++	struct btfmslim_ch *ch, uint8_t rxport, uint32_t rates,
++	uint8_t nchan, uint16_t direction, uint32_t bps)
+ {
+ 	int ret = -1;
+ 	int i = 0;
++	int enabled_ports = 0;
++	bool prepare_attempted = false;
++	bool prepared = false;
+ 	struct btfmslim_ch *chan = ch;
+ 	int chipset_ver;
+ 
+@@ -107,18 +111,30 @@ int btfm_slim_enable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
+ 
+ 	BTFMSLIM_DBG("port: %d ch: %d", ch->port, ch->ch);
+ 
++	if (chan->dai.sruntime != NULL) {
++		BTFMSLIM_INFO("channel already enabled, port: %d ch: %d",
++			      ch->port, ch->ch);
++		return -EISCONN;
++	}
++
+ 	chan->dai.sruntime = slim_stream_allocate(btfmslim->slim_pgd, "BTFM_SLIM");
+-	if (chan->dai.sruntime == NULL) {
+-		BTFMSLIM_ERR("slim_stream_allocate failed");
+-		return -EINVAL;
++	if (IS_ERR_OR_NULL(chan->dai.sruntime)) {
++		ret = IS_ERR(chan->dai.sruntime) ?
++			PTR_ERR(chan->dai.sruntime) : -EINVAL;
++		chan->dai.sruntime = NULL;
++		BTFMSLIM_ERR("slim_stream_allocate failed %d", ret);
++		return ret;
+ 	}
+-	chan->dai.sconfig.bps = btfmslim->bps;
+-	chan->dai.sconfig.direction = btfmslim->direction;
++	chan->dai.sconfig.bps = bps;
++	chan->dai.sconfig.direction = direction;
+ 	chan->dai.sconfig.rate = rates;
+ 	chan->dai.sconfig.ch_count = nchan;
++	chan->dai.sconfig.port_mask = 0;
+ 	chan->dai.sconfig.chs = kcalloc(nchan, sizeof(unsigned int), GFP_KERNEL);
+-	if (!chan->dai.sconfig.chs)
+-		return -ENOMEM;
++	if (!chan->dai.sconfig.chs) {
++		ret = -ENOMEM;
++		goto error;
++	}
+ 
+ 	for (i = 0; i < nchan; i++, ch++) {
+ 		/* Enable port through registration setting */
+@@ -130,6 +146,7 @@ int btfm_slim_enable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
+ 					ret);
+ 				goto error;
+ 			}
++			enabled_ports++;
+ 		}
+ 		chan->dai.sconfig.chs[i] = ch->ch;
+ 		chan->dai.sconfig.port_mask |= BIT(ch->port);
+@@ -148,11 +165,13 @@ int btfm_slim_enable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
+ 		btfm_feedback_ch_setting = 0;
+ 	}
+ 
++	prepare_attempted = true;
+ 	ret = slim_stream_prepare(chan->dai.sruntime, &chan->dai.sconfig);
+ 	if (ret) {
+ 		BTFMSLIM_ERR("slim_stream_prepare failed = %d", ret);
+ 		goto error;
+ 	}
++	prepared = true;
+ 
+ 	ret = slim_stream_enable(chan->dai.sruntime);
+ 	if (ret) {
+@@ -167,11 +186,34 @@ int btfm_slim_enable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
+ error:
+ 	BTFMSLIM_INFO("error %d while opening port, btfm_num_ports_open: %d",
+ 			ret, btfm_num_ports_open);
++	if (chan->dai.sruntime) {
++		if (prepare_attempted)
++			slim_stream_unprepare_disconnect_port(
++				chan->dai.sruntime, prepared, true);
++		slim_stream_free(chan->dai.sruntime);
++		chan->dai.sruntime = NULL;
++	}
++	if (btfmslim->vendor_port_en) {
++		for (i = 0; i < enabled_ports; i++)
++			btfmslim->vendor_port_en(btfmslim, chan[i].port,
++						 rxport, 0);
++	}
++	chan->dai.sconfig.port_mask = 0;
+ 	kfree(chan->dai.sconfig.chs);
+ 	chan->dai.sconfig.chs = NULL;
+ 	return ret;
+ }
+ 
++int btfm_slim_enable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
++	uint8_t rxport, uint32_t rates, uint8_t nchan)
++{
++	if (!btfmslim)
++		return -EINVAL;
++
++	return btfm_slim_enable_ch_params(btfmslim, ch, rxport, rates, nchan,
++					  btfmslim->direction, btfmslim->bps);
++}
++
+ int btfm_slim_disable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
+ 			uint8_t rxport, uint8_t nchan)
+ {
+@@ -179,6 +221,8 @@ int btfm_slim_disable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
+ 	int i = 0;
+ 	struct btfmslim_ch *chan = ch;
+ 	int chipset_ver = 0;
++	uint32_t sample_rate;
++
+ 	if (!btfmslim || !ch)
+ 		return -EINVAL;
+ 
+@@ -188,8 +232,9 @@ int btfm_slim_disable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (rxport && (btfmslim->sample_rate == 44100 ||
+-		btfmslim->sample_rate == 88200)) {
++	sample_rate = ch->dai.sconfig.rate;
++	if (rxport && (sample_rate == 44100 ||
++		sample_rate == 88200)) {
+ 		BTFMSLIM_INFO("disconnecting the ports, removing the channel");
+ 		/* disconnect the ports of the stream */
+ 		ret = slim_stream_unprepare_disconnect_port(ch->dai.sruntime,
+@@ -201,7 +246,7 @@ int btfm_slim_disable_ch(struct btfmslim *btfmslim, struct btfmslim_ch *ch,
+ 	ret = slim_stream_disable(ch->dai.sruntime);
+ 	if (ret != 0) {
+ 		BTFMSLIM_ERR("slim_stream_disable failed returned val = %d", ret);
+-		if ((btfmslim->sample_rate != 44100) && (btfmslim->sample_rate != 88200)) {
++		if ((sample_rate != 44100) && (sample_rate != 88200)) {
+ 			/* disconnect the ports of the stream */
+ 			ret = slim_stream_unprepare_disconnect_port(ch->dai.sruntime,
+ 					true, false);
+@@ -331,15 +376,15 @@ int btfm_slim_hw_init(struct btfmslim *btfmslim)
+ 	if (!btfmslim)
+ 		return -EINVAL;
+ 
+-	if (btfmslim->enabled) {
+-		BTFMSLIM_DBG("Already enabled");
+-		return 0;
+-	}
+-
+ 	slim = btfmslim->slim_pgd;
+ 	slim_ifd = &btfmslim->slim_ifd;
+ 
+ 	mutex_lock(&btfmslim->io_lock);
++	if (btfmslim->enabled) {
++		BTFMSLIM_DBG("Already enabled");
++		mutex_unlock(&btfmslim->io_lock);
++		return 0;
++	}
+ 	BTFMSLIM_INFO(
+ 		"PGD Enum Addr: mfr id:%.02x prod code:%.02x dev ind:%.02x ins:%.02x",
+ 		slim->e_addr.manf_id, slim->e_addr.prod_code,
+@@ -490,18 +535,15 @@ int btfm_slim_hw_init(struct btfmslim *btfmslim)
+ 	/* Only when all registers read/write successfully, it set to
+ 	 * enabled status
+ 	 */
+-	btfmslim->enabled = 1;
++	if (!ret)
++		btfmslim->enabled = 1;
+ error:
+ 	mutex_unlock(&btfmslim->io_lock);
+ 	return ret;
+ }
+ 
+-
+-int btfm_slim_hw_deinit(struct btfmslim *btfmslim)
++int btfm_slim_hw_deinit_locked(struct btfmslim *btfmslim)
+ {
+-	int ret = 0;
+-
+-	BTFMSLIM_INFO("");
+ 	if (!btfmslim)
+ 		return -EINVAL;
+ 
+@@ -509,8 +551,27 @@ int btfm_slim_hw_deinit(struct btfmslim *btfmslim)
+ 		BTFMSLIM_DBG("Already disabled");
+ 		return 0;
+ 	}
+-	mutex_lock(&btfmslim->io_lock);
++
++	if (btfm_num_ports_open > 0) {
++		BTFMSLIM_INFO("Skipping hw_deinit while %d port(s) still open",
++			      btfm_num_ports_open);
++		return 0;
++	}
++
+ 	btfmslim->enabled = 0;
++	return 0;
++}
++
++int btfm_slim_hw_deinit(struct btfmslim *btfmslim)
++{
++	int ret;
++
++	BTFMSLIM_INFO("");
++	if (!btfmslim)
++		return -EINVAL;
++
++	mutex_lock(&btfmslim->io_lock);
++	ret = btfm_slim_hw_deinit_locked(btfmslim);
+ 	mutex_unlock(&btfmslim->io_lock);
+ 	return ret;
+ }
+diff --git a/qcom/opensource/bt-kernel/slimbus/btfm_slim.h b/qcom/opensource/bt-kernel/slimbus/btfm_slim.h
+index 632710d..3775d8e 100644
+--- a/qcom/opensource/bt-kernel/slimbus/btfm_slim.h
++++ b/qcom/opensource/bt-kernel/slimbus/btfm_slim.h
+@@ -70,7 +70,12 @@ struct btfmslim {
+ 	uint32_t num_rx_port;
+ 	uint32_t num_tx_port;
+ 	uint32_t sample_rate;
++	uint32_t rx_sample_rate;
++	uint32_t tx_sample_rate;
+ 	uint32_t bps;
++	uint32_t rx_bps;
++	uint32_t tx_bps;
++	uint32_t dai_bps[BTFM_SLIM_NUM_CODEC_DAIS];
+ 	uint16_t direction;
+ 	struct btfmslim_ch *rx_chs;
+ 	struct btfmslim_ch *tx_chs;
+@@ -99,6 +104,7 @@ int btfm_slim_hw_init(struct btfmslim *btfmslim);
+  * else: Fail
+  */
+ int btfm_slim_hw_deinit(struct btfmslim *btfmslim);
++int btfm_slim_hw_deinit_locked(struct btfmslim *btfmslim);
+ 
+ /**
+  * btfm_slim_write: write value to pgd or ifd device
+@@ -143,6 +149,10 @@ int btfm_slim_enable_ch(struct btfmslim *btfmslim,
+ 	struct btfmslim_ch *ch, uint8_t rxport, uint32_t rates,
+ 	uint8_t nchan);
+ 
++int btfm_slim_enable_ch_params(struct btfmslim *btfmslim,
++	struct btfmslim_ch *ch, uint8_t rxport, uint32_t rates,
++	uint8_t nchan, uint16_t direction, uint32_t bps);
++
+ /**
+  * btfm_slim_disable_ch: disable channel for slimbus slave port
+  * @btfmslim: slimbus slave device data pointer.
+diff --git a/qcom/opensource/bt-kernel/slimbus/btfm_slim_codec.c b/qcom/opensource/bt-kernel/slimbus/btfm_slim_codec.c
+index c530ef6..7fecf35 100644
+--- a/qcom/opensource/bt-kernel/slimbus/btfm_slim_codec.c
++++ b/qcom/opensource/bt-kernel/slimbus/btfm_slim_codec.c
+@@ -115,7 +115,10 @@ static void btfm_slim_dai_shutdown(struct snd_pcm_substream *substream,
+ 
+ 	BTFMSLIM_DBG("dai->name: %s, dai->id: %d, dai->rate: %d", dai->name,
+ 		dai->id, dai->rate);
++	if (!btfmslim)
++		return;
+ 
++	mutex_lock(&btfmslim->io_lock);
+ 	switch (dai->id) {
+ 	case BTFM_FM_SLIM_TX:
+ 		nchan = 2;
+@@ -134,6 +137,7 @@ static void btfm_slim_dai_shutdown(struct snd_pcm_substream *substream,
+ 	case BTFM_SLIM_NUM_CODEC_DAIS:
+ 	default:
+ 		BTFMSLIM_ERR("dai->id is invalid:%d", dai->id);
++		mutex_unlock(&btfmslim->io_lock);
+ 		return;
+ 	}
+ 	/* Search for dai->id matched port handler */
+@@ -145,11 +149,13 @@ static void btfm_slim_dai_shutdown(struct snd_pcm_substream *substream,
+ 	if ((ch->port == BTFM_SLIM_PGD_PORT_LAST) ||
+ 		(ch->id == BTFM_SLIM_NUM_CODEC_DAIS)) {
+ 		BTFMSLIM_ERR("ch is invalid!!");
++		mutex_unlock(&btfmslim->io_lock);
+ 		return;
+ 	}
+ 
+ 	btfm_slim_disable_ch(btfmslim, ch, rxport, nchan);
+-	btfm_slim_hw_deinit(btfmslim);
++	btfm_slim_hw_deinit_locked(btfmslim);
++	mutex_unlock(&btfmslim->io_lock);
+ }
+ 
+ static int btfm_slim_dai_hw_params(struct snd_pcm_substream *substream,
+@@ -157,12 +163,25 @@ static int btfm_slim_dai_hw_params(struct snd_pcm_substream *substream,
+ 			    struct snd_soc_dai *dai)
+ {
+ 	struct btfmslim *btfmslim;
++	uint32_t bps = params_width(params);
+ 
+ 	btfmslim = snd_soc_component_get_drvdata(dai->component);
+-	btfmslim->bps = params_width(params);
++	if (!btfmslim)
++		return -EINVAL;
++
++	mutex_lock(&btfmslim->io_lock);
++	if (dai->id >= 0 && dai->id < BTFM_SLIM_NUM_CODEC_DAIS)
++		btfmslim->dai_bps[dai->id] = bps;
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		btfmslim->rx_bps = bps;
++	else
++		btfmslim->tx_bps = bps;
++	btfmslim->bps = bps;
+ 	btfmslim->direction = substream->stream;
++	mutex_unlock(&btfmslim->io_lock);
++
+ 	BTFMSLIM_DBG("dai->name = %s DAI-ID %x rate %d bps %d num_ch %d",
+-		dai->name, dai->id, params_rate(params), params_width(params),
++		dai->name, dai->id, params_rate(params), bps,
+ 		params_channels(params));
+ 	return 0;
+ }
+@@ -174,16 +193,19 @@ static int btfm_slim_dai_prepare(struct snd_pcm_substream *substream,
+ 	int i = 0;
+ 	struct btfmslim_ch *ch;
+ 	uint8_t rxport, nchan = 1;
++	uint16_t direction = substream->stream;
++	uint32_t rate = dai->rate;
++	uint32_t bps;
+ 	struct btfmslim *btfmslim;
+ 
+ 	btfmslim = snd_soc_component_get_drvdata(dai->component);
+-	btfmslim->direction = substream->stream;
++	if (!btfmslim)
++		return -EINVAL;
++
++	mutex_lock(&btfmslim->io_lock);
+ 	bt_soc_enable_status = 0;
+ 	BTFMSLIM_INFO("dai->name: %s, dai->id: %d, dai->rate: %d direction: %d", dai->name,
+-		dai->id, dai->rate, btfmslim->direction);
+-
+-	/* save sample rate */
+-	btfmslim->sample_rate = dai->rate;
++		dai->id, rate, direction);
+ 
+ 	switch (dai->id) {
+ 	case BTFM_FM_SLIM_TX:
+@@ -203,6 +225,7 @@ static int btfm_slim_dai_prepare(struct snd_pcm_substream *substream,
+ 	case BTFM_SLIM_NUM_CODEC_DAIS:
+ 	default:
+ 		BTFMSLIM_ERR("dai->id is invalid:%d", dai->id);
++		mutex_unlock(&btfmslim->io_lock);
+ 		return ret;
+ 	}
+ 
+@@ -215,19 +238,40 @@ static int btfm_slim_dai_prepare(struct snd_pcm_substream *substream,
+ 	if ((ch->port == BTFM_SLIM_PGD_PORT_LAST) ||
+ 		(ch->id == BTFM_SLIM_NUM_CODEC_DAIS)) {
+ 		BTFMSLIM_ERR("ch is invalid!!");
++		mutex_unlock(&btfmslim->io_lock);
+ 		return ret;
+ 	}
+ 
+-	ret = btfm_slim_enable_ch(btfmslim, ch, rxport, dai->rate, nchan);
++	bps = btfmslim->dai_bps[dai->id];
++	if (!bps)
++		bps = rxport ? btfmslim->rx_bps : btfmslim->tx_bps;
++	if (!bps)
++		bps = btfmslim->bps;
++
++	/*
++	 * Keep per-direction and legacy fields updated under io_lock before
++	 * vendor_port_en() reads sample_rate during channel enable.
++	 */
++	btfmslim->direction = direction;
++	btfmslim->sample_rate = rate;
++	btfmslim->bps = bps;
++	if (rxport)
++		btfmslim->rx_sample_rate = rate;
++	else
++		btfmslim->tx_sample_rate = rate;
++
++	ret = btfm_slim_enable_ch_params(btfmslim, ch, rxport, rate, nchan,
++					 direction, bps);
+ 
+ 	/* save the enable channel status */
+-	if (ret == 0)
++	if (ret == 0 || ret == -EISCONN)
+ 		bt_soc_enable_status = 1;
+ 
+ 	if (ret == -EISCONN) {
+ 		BTFMSLIM_ERR("channel opened without closing, returning success");
+ 		ret = 0;
+ 	}
++	mutex_unlock(&btfmslim->io_lock);
+ 	return ret;
+ }
+ 

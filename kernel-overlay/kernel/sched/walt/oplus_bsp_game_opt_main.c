@@ -399,7 +399,7 @@ static int __init game_init(void)
 	ret = game_rt_task_init(root);
 	if (ret)
 		goto fail_qos;
-	ret = game_cpu_load_init(root);
+	ret = game_cpu_load_init(root, boost);
 	if (ret)
 		goto fail_rt;
 	ret = game_yield_rwsem_init(root);

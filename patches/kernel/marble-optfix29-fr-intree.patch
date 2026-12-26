@@ -1,0 +1,1629 @@
+diff --git a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
+index 07ff1ec..1843241 100644
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -989,7 +989,7 @@ int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
+ 
+ 	if (!ret) {
+ 		mhi_debug_reg_dump(mhi_cntrl);
+-		panic("Timedout waiting for M3 ACK");
++		MHI_ERR(dev, "Timed out waiting for M3 ACK\n");
+ 		return -EIO;
+ 	} else if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
+ 		MHI_ERR(dev,
+diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-haptics.c
+index 0309f57..6e73313 100644
+--- a/drivers/input/misc/qcom-hv-haptics.c
++++ b/drivers/input/misc/qcom-hv-haptics.c
+@@ -2859,12 +2859,15 @@ static int haptics_convert_sample_period(struct haptics_chip *chip,
+ 	return period;
+ }
+ 
++#define MAX_CUSTOM_FIFO_SAMPLES		65536
++
+ static int haptics_load_custom_effect(struct haptics_chip *chip,
+ 			s16 __user *data, u32 length, s16 magnitude)
+ {
+ 	struct haptics_play_info *play = &chip->play;
+ 	struct custom_fifo_data custom_data = {};
+ 	struct fifo_cfg *fifo;
++	u8 *samples;
+ 	int rc;
+ 
+ 	if (!chip->custom_effect || !chip->custom_effect->fifo)
+@@ -2874,7 +2877,13 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
+ 	if (copy_from_user(&custom_data, data, sizeof(custom_data)))
+ 		return -EFAULT;
+ 
+-	dev_dbg(chip->dev, "custom data length %d with play-rate %d Hz\n",
++	if (!custom_data.length || custom_data.length > MAX_CUSTOM_FIFO_SAMPLES) {
++		dev_err(chip->dev, "Invalid custom FIFO length: %u\n",
++			custom_data.length);
++		return -EINVAL;
++	}
++
++	dev_dbg(chip->dev, "custom data length %u with play-rate %u Hz\n",
+ 			custom_data.length, custom_data.play_rate_hz);
+ 	rc = haptics_convert_sample_period(chip, custom_data.play_rate_hz);
+ 	if (rc < 0) {
+@@ -2884,36 +2893,45 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
+ 	}
+ 
+ 	mutex_lock(&chip->play.lock);
+-	fifo->period_per_s = rc;
+-	/*
+-	 * Before allocating samples buffer, free the old sample
+-	 * buffer first if it's not been freed.
+-	 */
+-	kvfree(fifo->samples);
+-	fifo->samples = kvcalloc(custom_data.length, sizeof(u8), GFP_KERNEL);
+-	if (!fifo->samples) {
++	if (chip->play.in_calibration) {
++		dev_err(chip->dev, "calibration in progress, ignore playing custom effect\n");
++		rc = -EBUSY;
++		goto unlock;
++	}
++
++	if (atomic_read(&play->fifo_status.is_busy)) {
++		dev_err(chip->dev, "FIFO play is busy, ignore loading custom effect\n");
++		rc = -EBUSY;
++		goto unlock;
++	}
++
++	samples = kvcalloc(custom_data.length, sizeof(u8), GFP_KERNEL);
++	if (!samples) {
+ 		rc = -ENOMEM;
+ 		goto unlock;
+ 	}
+ 
+-	if (copy_from_user(fifo->samples,
++	if (copy_from_user(samples,
+ 				(u8 __user *)custom_data.data,
+ 				custom_data.length)) {
++		kvfree(samples);
+ 		rc = -EFAULT;
+-		goto cleanup;
++		goto unlock;
+ 	}
+ 
++	fifo->period_per_s = rc;
++	/*
++	 * Before replacing samples buffer, free the old sample
++	 * buffer first if it's not been freed.
++	 */
++	kvfree(fifo->samples);
++	fifo->samples = samples;
++
+ 	dev_dbg(chip->dev, "Copy custom FIFO samples successfully\n");
+ 	fifo->num_s = custom_data.length;
+ 	fifo->play_length_us = get_fifo_play_length_us(fifo,
+ 			chip->custom_effect->t_lra_us);
+ 
+-	if (chip->play.in_calibration) {
+-		dev_err(chip->dev, "calibration in progress, ignore playing custom effect\n");
+-		rc = -EBUSY;
+-		goto cleanup;
+-	}
+-
+ 	play->effect = chip->custom_effect;
+ 	play->brake = NULL;
+ 	play->vmax_mv = (magnitude * chip->custom_effect->vmax_mv) / 0x7fff;
+@@ -2942,6 +2960,7 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
+ cleanup:
+ 	kvfree(fifo->samples);
+ 	fifo->samples = NULL;
++	fifo->num_s = 0;
+ unlock:
+ 	mutex_unlock(&chip->play.lock);
+ 	return rc;
+@@ -3183,7 +3202,7 @@ static int haptics_upload_effect(struct input_dev *dev,
+ 		struct ff_effect *effect, struct ff_effect *old)
+ {
+ 	struct haptics_chip *chip = input_get_drvdata(dev);
+-	u32 length_ms, tmp;
++	u32 length_ms = 0, tmp;
+ 	s16 level;
+ 	u8 amplitude;
+ 	int rc = 0;
+@@ -3217,8 +3236,7 @@ static int haptics_upload_effect(struct input_dev *dev,
+ 		amplitude = tmp / 0x7fff;
+ 		dev_dbg(chip->dev, "upload constant effect, length = %dms, amplitude = %#x\n",
+ 				length_ms, amplitude);
+-		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(length_ms));
+-		haptics_load_constant_effect(chip, amplitude);
++		rc = haptics_load_constant_effect(chip, amplitude);
+ 		if (rc < 0) {
+ 			dev_err(chip->dev, "set direct play failed, rc=%d\n",
+ 					rc);
+@@ -3272,23 +3290,32 @@ static int haptics_upload_effect(struct input_dev *dev,
+ 	}
+ 
+ 	rc = haptics_wait_hboost_ready(chip);
+-	if (rc < 0 && chip->play.pattern_src == FIFO) {
+-		/*
+-		 * Call haptics_stop_fifo_play(chip) explicitly if hBoost is
+-		 * not ready for the FIFO play. This drops current FIFO play
+-		 * but it restores the SW back to initial status so that the
+-		 * following FIFO play requests can still be served.
+-		 */
+-		dev_dbg(chip->dev, "stop FIFO play explicitly to restore SW status\n");
+-		mutex_lock(&chip->play.lock);
+-		haptics_stop_fifo_play(chip);
+-		mutex_unlock(&chip->play.lock);
+-		goto restore;
++	if (rc < 0) {
++		if (chip->play.pattern_src == FIFO) {
++			/*
++			 * Call haptics_stop_fifo_play(chip) explicitly if hBoost is
++			 * not ready for the FIFO play. This drops current FIFO play
++			 * but it restores the SW back to initial status so that the
++			 * following FIFO play requests can still be served.
++			 */
++			dev_dbg(chip->dev, "stop FIFO play explicitly to restore SW status\n");
++			mutex_lock(&chip->play.lock);
++			haptics_stop_fifo_play(chip);
++			mutex_unlock(&chip->play.lock);
++		}
++		goto disable_hpwr;
+ 	}
+ 
++	if (effect->type == FF_CONSTANT)
++		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(length_ms));
++
+ 	return 0;
+ 
++disable_hpwr:
++	haptics_enable_hpwr_vreg(chip, false);
+ restore:
++	if (effect->type == FF_CONSTANT)
++		cancel_delayed_work_sync(&chip->stop_work);
+ 	if (chip->wa_flags & IGNORE_SWR_IN_SPMI_PLAY)
+ 		haptics_ignore_swr_play(chip, false);
+ auto_suspend:
+@@ -3432,9 +3459,10 @@ static int haptics_erase(struct input_dev *dev, int effect_id)
+ restore:
+ 	/* Restore Vmax headroom to 1.5V after SPMI play is done */
+ 	if (chip->wa_flags & RESTORE_VMAX_HDRM_1P5V) {
+-		rc = haptics_set_vmax_headroom_mv(chip, VMAX_HDRM_MV_DEFAULT);
+-		if (rc)
+-			return rc;
++		int hdrm_rc = haptics_set_vmax_headroom_mv(chip, VMAX_HDRM_MV_DEFAULT);
++
++		if (hdrm_rc && !rc)
++			rc = hdrm_rc;
+ 	}
+ 
+ 	/* Restore SWR play mode after SPMI play is done or any faults */
+@@ -6552,6 +6580,9 @@ static int haptics_remove(struct platform_device *pdev)
+ 	class_unregister(&chip->hap_class);
+ 	haptics_remove_debugfs(chip);
+ 	input_unregister_device(chip->input_dev);
++	cancel_work_sync(&chip->set_gain_work);
++	cancel_delayed_work_sync(&chip->stop_work);
++	hrtimer_cancel(&chip->hbst_off_timer);
+ 	dev_set_drvdata(chip->dev, NULL);
+ 
+ 	return 0;
+diff --git a/drivers/pci/controller/pci-msm.c b/drivers/pci/controller/pci-msm.c
+index f27b7ca..199b4a4 100644
+--- a/drivers/pci/controller/pci-msm.c
++++ b/drivers/pci/controller/pci-msm.c
+@@ -7400,6 +7400,8 @@ static bool msm_find_source_device(struct pci_dev *parent,
+ 	return true;
+ }
+ 
++static void msm_pcie_handle_linkdown(struct msm_pcie_dev_t *dev);
++
+ /**
+  * msm_handle_error_source - handle logging error into an event log
+  * @dev: pointer to pci_dev data structure of error source device
+@@ -7471,7 +7473,25 @@ skip:
+ 					PCI_EXP_DEVSTA_FED);
+ 	} else {
+ 		/* AER_FATAL */
+-		panic("AER error severity %d\n", info->severity);
++		if (rdev->panic_on_aer)
++			panic("AER error severity %d\n", info->severity);
++		PCIE_ERR(rdev,
++			 "PCIe: RC%d: AER fatal error (status=0x%x), triggering recovery\n",
++			 rdev->rc_idx, info->status);
++		if (aer) {
++			pci_read_config_dword(dev, aer + PCI_ERR_UNCOR_STATUS, &status);
++			pci_read_config_dword(dev, aer + PCI_ERR_UNCOR_SEVER, &sev);
++			status &= sev;
++			if (status)
++				pci_write_config_dword(dev, aer + PCI_ERR_UNCOR_STATUS, status);
++		}
++		pcie_capability_clear_and_set_word(dev, PCI_EXP_DEVSTA, 0,
++					PCI_EXP_DEVSTA_CED |
++					PCI_EXP_DEVSTA_NFED |
++					PCI_EXP_DEVSTA_FED);
++		if (!rdev->suspending &&
++		    rdev->link_status == MSM_PCIE_LINK_ENABLED)
++			msm_pcie_handle_linkdown(rdev);
+ 	}
+ 
+ 	pci_dev_put(dev);
+@@ -10373,6 +10393,11 @@ static int msm_pcie_pm_resume(struct pci_dev *dev,
+ 
+ 	ret = msm_pcie_enable(pcie_dev);
+ 	if (ret) {
++		spin_lock_irqsave(&pcie_dev->cfg_lock,
++					pcie_dev->irqsave_flags);
++		pcie_dev->cfg_access = false;
++		spin_unlock_irqrestore(&pcie_dev->cfg_lock,
++					pcie_dev->irqsave_flags);
+ 		PCIE_ERR(pcie_dev,
+ 			"PCIe: RC%d fail to enable PCIe link in resume.\n",
+ 			pcie_dev->rc_idx);
+@@ -11085,12 +11110,13 @@ static int msm_pcie_handle_pm_resume(struct msm_pcie_dev_t *pcie_dev,
+ 				      &pcie_dev->susp_ep_list);
+ 		}
+ 		mutex_unlock(&pcie_dev->enumerate_lock);
+-	}
+-	PCIE_DBG(pcie_dev,
+-		"PCIe: RC%d: user succeeded to resume the link.\n",
+-		pcie_dev->rc_idx);
++	} else {
++		PCIE_DBG(pcie_dev,
++			"PCIe: RC%d: user succeeded to resume the link.\n",
++			pcie_dev->rc_idx);
+ 
+-	pcie_dev->user_suspend = false;
++		pcie_dev->user_suspend = false;
++	}
+ 
+ 	mutex_unlock(&pcie_dev->recovery_lock);
+ 
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+index 41fc779..0414068 100644
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -951,12 +951,13 @@ static void battery_chg_update_usb_type_work(struct work_struct *work)
+ 		bcdev->usb_icl_ua = 0;
+ 
+ 	pr_debug("usb_adap_type: %u\n", pst->prop[USB_ADAP_TYPE]);
+-	switch (pst->prop[USB_ADAP_TYPE]) {
+-	if (bcdev->report_power_absent == 1
+-		&& pst->prop[USB_ADAP_TYPE] != POWER_SUPPLY_USB_TYPE_UNKNOWN) {
++	if (bcdev->report_power_absent == 1 &&
++	    pst->prop[USB_ADAP_TYPE] != POWER_SUPPLY_USB_TYPE_UNKNOWN) {
+ 		usb_psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
+-		break;
++		return;
+ 	}
++
++	switch (pst->prop[USB_ADAP_TYPE]) {
+ 	case POWER_SUPPLY_USB_TYPE_SDP:
+ 		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB;
+ 		break;
+diff --git a/drivers/regulator/rpmh-regulator.c b/drivers/regulator/rpmh-regulator.c
+index bc87eac..b77e7ce 100644
+--- a/drivers/regulator/rpmh-regulator.c
++++ b/drivers/regulator/rpmh-regulator.c
+@@ -674,7 +674,7 @@ static void rpmh_regulator_handle_disable_mode(struct rpmh_aggr_vreg *aggr_vreg,
+ 	if ((req->valid & BIT(RPMH_REGULATOR_REG_ENABLE))
+ 	   && !req->reg[RPMH_REGULATOR_REG_ENABLE]) {
+ 		req->reg[RPMH_REGULATOR_REG_VRM_MODE] = aggr_vreg->disable_pmic_mode;
+-		req->valid |= RPMH_REGULATOR_REG_VRM_MODE;
++		req->valid |= BIT(RPMH_REGULATOR_REG_VRM_MODE);
+ 	}
+ }
+ 
+diff --git a/drivers/remoteproc/qcom_q6v5_pas.c b/drivers/remoteproc/qcom_q6v5_pas.c
+index 91469ad..7eba1c6 100644
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -651,8 +651,41 @@ static int adsp_start(struct rproc *rproc)
+ 		if (rproc->recovery_disabled && ret)
+ 			panic("Panicking, remoteproc %s failed to bootup.\n", adsp->rproc->name);
+ 		else if (ret == -ETIMEDOUT) {
++			int pas_err;
++
+ 			dev_err(adsp->dev, "start timed out\n");
+-			goto release_pas_metadata;
++			adsp->q6v5.running = false;
++			pas_err = qcom_scm_pas_shutdown(adsp->pas_id);
++			if (pas_err && adsp->decrypt_shutdown)
++				pas_err = adsp_shutdown_poll_decrypt(adsp);
++			if (pas_err)
++				dev_err(adsp->dev,
++					"failed to shutdown remoteproc %s after timeout: %d\n",
++					rproc->name, pas_err);
++			if (adsp->dtb_pas_id && auth_reset_ret) {
++				err = qcom_scm_pas_shutdown(adsp->dtb_pas_id);
++				if (err)
++					dev_err(adsp->dev,
++						"failed to shutdown dtb %s after timeout: %d\n",
++						rproc->name, err);
++			}
++			qcom_scm_pas_metadata_release(&adsp->pas_metadata, dev);
++			qcom_q6v5_unprepare(&adsp->q6v5);
++			if (!adsp->q6v5.handover_issued) {
++				disable_regulators(adsp);
++				if (adsp->px_supply)
++					regulator_disable(adsp->px_supply);
++				if (adsp->cx_supply)
++					regulator_disable(adsp->cx_supply);
++				clk_disable_unprepare(adsp->aggre2_clk);
++				clk_disable_unprepare(adsp->xo);
++				adsp_pds_disable(adsp, adsp->proxy_pds, adsp->proxy_pd_count);
++			}
++			if (!pas_err) {
++				adsp->region_assigned = false;
++				adsp_unassign_memory_region(adsp);
++			}
++			goto exit_start;
+ 		}
+ 	}
+ 
+@@ -676,7 +709,6 @@ unlock_pas_metadata:
+ 			panic("Panicking, remoteproc %s failed to unlock pas_metadata.\n",
+ 			      rproc->name);
+ 	}
+-release_pas_metadata:
+ 	qcom_scm_pas_metadata_release(&adsp->pas_metadata, dev);
+ disable_regulator:
+ 	disable_regulators(adsp);
+diff --git a/drivers/rpmsg/glink_pkt.c b/drivers/rpmsg/glink_pkt.c
+index 63b29a4..fee2470 100644
+--- a/drivers/rpmsg/glink_pkt.c
++++ b/drivers/rpmsg/glink_pkt.c
+@@ -182,23 +182,30 @@ static void glink_pkt_kfree_skb(struct glink_pkt_device *gpdev, struct sk_buff *
+ 
+ static void glink_pkt_clear_queues(struct glink_pkt_device *gpdev)
+ {
++	struct sk_buff_head local_queue;
++	struct sk_buff *rskb = NULL;
+ 	struct sk_buff *skb;
+ 	unsigned long flags;
+ 
++	__skb_queue_head_init(&local_queue);
++
+ 	spin_lock_irqsave(&gpdev->queue_lock, flags);
+ 	if (gpdev->rskb) {
+-		glink_pkt_kfree_skb(gpdev, gpdev->rskb);
++		rskb = gpdev->rskb;
+ 		gpdev->rskb = NULL;
+ 		gpdev->rdata = NULL;
+ 		gpdev->rdata_len = 0;
+ 	}
+ 
+-	while ((skb = skb_dequeue(&gpdev->queue)))
+-		glink_pkt_kfree_skb(gpdev, skb);
+-	while ((skb = skb_dequeue(&gpdev->pending)))
+-		glink_pkt_kfree_skb(gpdev, skb);
+-
++	skb_queue_splice_tail_init(&gpdev->queue, &local_queue);
++	skb_queue_splice_tail_init(&gpdev->pending, &local_queue);
+ 	spin_unlock_irqrestore(&gpdev->queue_lock, flags);
++
++	if (rskb)
++		glink_pkt_kfree_skb(gpdev, rskb);
++
++	while ((skb = __skb_dequeue(&local_queue)))
++		glink_pkt_kfree_skb(gpdev, skb);
+ }
+ 
+ static int glink_pkt_rpdev_no_copy_cb(struct rpmsg_device *rpdev, void *buf,
+@@ -277,7 +284,14 @@ static int glink_pkt_rpdev_cb(struct rpmsg_device *rpdev, void *buf, int len,
+ 			      void *priv, u32 addr)
+ {
+ 	struct glink_pkt_device *gpdev = dev_get_drvdata(&rpdev->dev);
+-	rpmsg_rx_cb_t cb = (gpdev->rx_done) ? glink_pkt_rpdev_no_copy_cb : glink_pkt_rpdev_copy_cb;
++	rpmsg_rx_cb_t cb;
++
++	if (!gpdev) {
++		GLINK_PKT_ERR("channel is in reset\n");
++		return -ENETRESET;
++	}
++
++	cb = (gpdev->rx_done) ? glink_pkt_rpdev_no_copy_cb : glink_pkt_rpdev_copy_cb;
+ 
+ 	return cb(rpdev, buf, len, priv, addr);
+ }
+@@ -503,7 +517,6 @@ static ssize_t glink_pkt_read(struct file *file,
+ 	if (skb_queue_empty(&gpdev->queue) && !gpdev->rskb) {
+ 		if (file->f_flags & O_NONBLOCK) {
+ 			spin_unlock_irq(&gpdev->queue_lock);
+-			mutex_unlock(&gpdev->lock);
+ 			return -EAGAIN;
+ 		}
+ 
+diff --git a/drivers/rpmsg/qcom_glink_native.c b/drivers/rpmsg/qcom_glink_native.c
+index 88c0533..9e9ae92 100644
+--- a/drivers/rpmsg/qcom_glink_native.c
++++ b/drivers/rpmsg/qcom_glink_native.c
+@@ -2494,13 +2494,24 @@ static void qcom_glink_rx_close(struct qcom_glink *glink, unsigned int rcid)
+ 
+ 	qcom_glink_send_close_ack(glink, channel);
+ 
+-	/* Only clear rcid when channel is fully closed */
++	/* Only clear rcid (and lcid if present) when channel is fully closed */
+ 	if (is_fully_closed) {
++		bool had_lcid;
++
+ 		spin_lock_irqsave(&glink->idr_lock, flags);
+-		idr_remove(&glink->rcids, channel->rcid);
+-		channel->rcid = 0;
++		had_lcid = (channel->lcid != 0);
++		if (channel->rcid) {
++			idr_remove(&glink->rcids, channel->rcid);
++			channel->rcid = 0;
++		}
++		if (had_lcid) {
++			idr_remove(&glink->lcids, channel->lcid);
++			channel->lcid = 0;
++		}
+ 		spin_unlock_irqrestore(&glink->idr_lock, flags);
+ 		CH_INFO(channel, "Channel fully closed, rcid cleared\n");
++		if (had_lcid)
++			kref_put(&channel->refcount, qcom_glink_channel_release);
+ 		kref_put(&channel->refcount, qcom_glink_channel_release);
+ 	} else {
+ 		CH_INFO(channel, "Channel not fully closed yet, keeping rcid=%d\n", channel->rcid);
+@@ -2540,11 +2551,18 @@ static void qcom_glink_rx_close_ack(struct qcom_glink *glink, unsigned int lcid)
+ 
+ 	/* Only clear lcid when channel is fully closed (local and remote) */
+ 	if (is_fully_closed) {
++		bool had_lcid;
++
+ 		spin_lock_irqsave(&glink->idr_lock, flags);
+-		idr_remove(&glink->lcids, channel->lcid);
+-		channel->lcid = 0;
+-		idr_remove(&glink->rcids, channel->rcid);
+-		channel->rcid = 0;
++		had_lcid = (channel->lcid != 0);
++		if (had_lcid) {
++			idr_remove(&glink->lcids, channel->lcid);
++			channel->lcid = 0;
++		}
++		if (channel->rcid) {
++			idr_remove(&glink->rcids, channel->rcid);
++			channel->rcid = 0;
++		}
+ 		spin_unlock_irqrestore(&glink->idr_lock, flags);
+ 
+ 		/* Reinit any variables that are important to endpoint creation */
+@@ -2554,9 +2572,11 @@ static void qcom_glink_rx_close_ack(struct qcom_glink *glink, unsigned int lcid)
+ 		/* Decouple the potential rpdev from the channel */
+ 		qcom_glink_remove_rpmsg_device(glink, channel);
+ 
+-		kref_put(&channel->refcount, qcom_glink_channel_release);
+-
+ 		CH_INFO(channel, "Channel fully closed, lcid cleared\n");
++
++		if (had_lcid)
++			kref_put(&channel->refcount, qcom_glink_channel_release);
++		kref_put(&channel->refcount, qcom_glink_channel_release);
+ 	} else {
+ 		CH_INFO(channel, "Channel not fully closed yet, keeping lcid=%d\n", channel->lcid);
+ 	}
+diff --git a/drivers/soc/qcom/cdsprm.c b/drivers/soc/qcom/cdsprm.c
+index c402365..07dd4e0 100644
+--- a/drivers/soc/qcom/cdsprm.c
++++ b/drivers/soc/qcom/cdsprm.c
+@@ -291,6 +291,18 @@ static struct cdsprm gcdsprm;
+ static LIST_HEAD(cdsprm_list);
+ static DECLARE_WAIT_QUEUE_HEAD(cdsprm_wq);
+ 
++static int cdsprm_rpmsg_send(void *data, int len)
++{
++	int ret = -ENODEV;
++
++	mutex_lock(&gcdsprm.rpmsg_lock);
++	if (gcdsprm.rpmsgdev && gcdsprm.rpmsgdev->ept)
++		ret = rpmsg_send(gcdsprm.rpmsgdev->ept, data, len);
++	mutex_unlock(&gcdsprm.rpmsg_lock);
++
++	return ret;
++}
++
+ /**
+  * cdsprm_register_cdspl3gov() - Register a method to set L3 clock
+  *                               frequency
+@@ -341,15 +353,13 @@ int cdsprm_compute_core_set_priority(unsigned int priority_idx)
+ 
+ 	gcdsprm.compute_prio_idx = priority_idx;
+ 
+-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
++	if (READ_ONCE(gcdsprm.rpmsgdev) && gcdsprm.cdsp_version) {
+ 		rpmsg_msg_tx.feature_id =
+ 			SYSMON_CDSP_FEATURE_COMPUTE_PRIO_TX;
+ 		rpmsg_msg_tx.fs.compute_prio.priority_idx =
+ 				priority_idx;
+ 		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-		rpmsg_send(gcdsprm.rpmsgdev->ept,
+-			&rpmsg_msg_tx,
+-			sizeof(rpmsg_msg_tx));
++		cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 		pr_debug("Compute core priority set to %d\n",
+ 			priority_idx);
+ 	}
+@@ -364,14 +374,12 @@ int cdsprm_compute_vtcm_test(unsigned int vtcm_test_data)
+ 	int result = -EINVAL;
+ 	struct sysmon_msg_tx_v2 rpmsg_v2;
+ 
+-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version > 1) {
++	if (READ_ONCE(gcdsprm.rpmsgdev) && gcdsprm.cdsp_version > 1) {
+ 		rpmsg_v2.cdsp_ver_info = SYSMON_CDSP_GLINK_VERSION;
+ 		rpmsg_v2.feature_id = SYSMON_CDSP_FEATURE_VTCM_CONFIG;
+ 		rpmsg_v2.fs.vtcm_partition.command = VTCM_PARTITION_TEST;
+ 		rpmsg_v2.size = sizeof(rpmsg_v2);
+-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_v2,
+-				sizeof(rpmsg_v2));
++		result = cdsprm_rpmsg_send(&rpmsg_v2, sizeof(rpmsg_v2));
+ 		gcdsprm.b_vtcm_test_partitioning =
+ 		rpmsg_v2.fs.vtcm_partition.command;
+ 		if (result)
+@@ -392,7 +400,7 @@ int cdsprm_compute_vtcm_set_partition_map(unsigned int b_vtcm_partitioning)
+ 	int i, j, result = -EINVAL;
+ 	struct sysmon_msg_tx_v2 rpmsg_v2;
+ 
+-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version > 1) {
++	if (READ_ONCE(gcdsprm.rpmsgdev) && gcdsprm.cdsp_version > 1) {
+ 
+ 		rpmsg_v2.cdsp_ver_info = SYSMON_CDSP_GLINK_VERSION;
+ 		rpmsg_v2.feature_id = SYSMON_CDSP_FEATURE_VTCM_CONFIG;
+@@ -419,9 +427,7 @@ int cdsprm_compute_vtcm_set_partition_map(unsigned int b_vtcm_partitioning)
+ 		}
+ 
+ 		rpmsg_v2.size = sizeof(rpmsg_v2);
+-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_v2,
+-				sizeof(rpmsg_v2));
++		result = cdsprm_rpmsg_send(&rpmsg_v2, sizeof(rpmsg_v2));
+ 		gcdsprm.b_vtcm_partitioning =
+ 				rpmsg_v2.fs.vtcm_partition.command;
+ 
+@@ -442,14 +448,12 @@ int cdsprm_resmgr_pdkill_config(unsigned int b_enable)
+ 	int result = -EINVAL;
+ 	struct sysmon_msg_tx_v2 rpmsg_v2;
+ 
+-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version > 2) {
++	if (READ_ONCE(gcdsprm.rpmsgdev) && gcdsprm.cdsp_version > 2) {
+ 		rpmsg_v2.cdsp_ver_info = SYSMON_CDSP_GLINK_VERSION;
+ 		rpmsg_v2.feature_id = SYSMON_CDSP_FEATURE_CRM_PDKILL;
+ 		rpmsg_v2.fs.pdkill.b_enable = b_enable;
+ 		rpmsg_v2.size = sizeof(rpmsg_v2);
+-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_v2,
+-				sizeof(rpmsg_v2));
++		result = cdsprm_rpmsg_send(&rpmsg_v2, sizeof(rpmsg_v2));
+ 
+ 		if (result)
+ 			pr_info("Sending resmgr pdkill config failed: %d\n", result);
+@@ -486,7 +490,7 @@ int cdsprm_cxlimit_npu_activity_notify(unsigned int b_enabled)
+ 
+ 	gcdsprm.b_npu_enabled = b_enabled;
+ 
+-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
++	if (READ_ONCE(gcdsprm.rpmsgdev) && gcdsprm.cdsp_version) {
+ 		if (gcdsprm.b_npu_enabled)
+ 			gcdsprm.b_npu_activity_waiting++;
+ 		rpmsg_msg_tx.feature_id =
+@@ -494,9 +498,7 @@ int cdsprm_cxlimit_npu_activity_notify(unsigned int b_enabled)
+ 		rpmsg_msg_tx.fs.npu_activity.b_enabled =
+ 			gcdsprm.b_npu_enabled;
+ 		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_msg_tx,
+-				sizeof(rpmsg_msg_tx));
++		result = cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 		if (gcdsprm.b_npu_enabled && result)
+ 			gcdsprm.b_npu_activity_waiting--;
+ 	}
+@@ -529,7 +531,7 @@ enum cdsprm_npu_corner cdsprm_cxlimit_npu_corner_notify(
+ 	past_npu_corner = gcdsprm.npu_corner;
+ 	gcdsprm.npu_corner = corner;
+ 
+-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
++	if (READ_ONCE(gcdsprm.rpmsgdev) && gcdsprm.cdsp_version) {
+ 		if ((gcdsprm.npu_corner > past_npu_corner) ||
+ 			!gcdsprm.npu_corner)
+ 			gcdsprm.b_npu_corner_waiting++;
+@@ -538,9 +540,7 @@ enum cdsprm_npu_corner cdsprm_cxlimit_npu_corner_notify(
+ 		rpmsg_msg_tx.fs.npu_corner.corner =
+ 			(unsigned int)gcdsprm.npu_corner;
+ 		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_msg_tx,
+-				sizeof(rpmsg_msg_tx));
++		result = cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 		if (((gcdsprm.npu_corner > past_npu_corner) ||
+ 			!gcdsprm.npu_corner) && result)
+ 			gcdsprm.b_npu_corner_waiting--;
+@@ -573,15 +573,13 @@ int cdsprm_cxlimit_camera_activity_notify(unsigned int b_enabled)
+ 
+ 	gcdsprm.b_camera_enabled = b_enabled;
+ 
+-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
++	if (READ_ONCE(gcdsprm.rpmsgdev) && gcdsprm.cdsp_version) {
+ 		rpmsg_msg_tx.feature_id =
+ 			SYSMON_CDSP_FEATURE_CAMERA_ACTIVITY_TX;
+ 		rpmsg_msg_tx.fs.camera.b_enabled =
+ 				b_enabled;
+ 		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-		rpmsg_send(gcdsprm.rpmsgdev->ept,
+-			&rpmsg_msg_tx,
+-			sizeof(rpmsg_msg_tx));
++		cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 	}
+ 
+ 	return 0;
+@@ -595,16 +593,14 @@ static int cdsprm_thermal_cdsp_clk_limit(unsigned int level)
+ 
+ 	mutex_lock(&gcdsprm.thermal_lock);
+ 
+-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
++	if (READ_ONCE(gcdsprm.rpmsgdev) && gcdsprm.cdsp_version) {
+ 		rpmsg_msg_tx.feature_id =
+ 			SYSMON_CDSP_FEATURE_THERMAL_LIMIT_TX;
+ 		rpmsg_msg_tx.fs.thermal.hvx_level =
+ 			gcdsprm.thermal_hvx_level;
+ 		rpmsg_msg_tx.fs.thermal.cdsp_level = level;
+ 		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
+-					&rpmsg_msg_tx,
+-					sizeof(rpmsg_msg_tx));
++		result = cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 	}
+ 
+ 	if (result == 0)
+@@ -622,16 +618,14 @@ static int cdsprm_thermal_hvx_instruction_limit(unsigned int level)
+ 
+ 	mutex_lock(&gcdsprm.thermal_lock);
+ 
+-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version) {
++	if (READ_ONCE(gcdsprm.rpmsgdev) && gcdsprm.cdsp_version) {
+ 		rpmsg_msg_tx.feature_id =
+ 			SYSMON_CDSP_FEATURE_THERMAL_LIMIT_TX;
+ 		rpmsg_msg_tx.fs.thermal.hvx_level = level;
+ 		rpmsg_msg_tx.fs.thermal.cdsp_level =
+ 				gcdsprm.thermal_cdsp_level;
+ 		rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-		result = rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_msg_tx,
+-				sizeof(rpmsg_msg_tx));
++		result = cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 	}
+ 
+ 	if (result == 0)
+@@ -734,8 +728,15 @@ static void set_qos_latency(int latency)
+ 			}
+ 		}
+ 
+-		if (err >= 0)
++		if (err < 0) {
++			if (!gcdsprm.qos_request) {
++				while (ii--)
++					dev_pm_qos_remove_request(
++						&gcdsprm.dev_pm_qos_req[ii]);
++			}
++		} else {
+ 			gcdsprm.qos_request = true;
++		}
+ 	} else {
+ 		if (!gcdsprm.qos_request) {
+ 			cpu_latency_qos_add_request(&gcdsprm.pm_qos_req, latency);
+@@ -858,9 +859,7 @@ static void cdsprm_rpmsg_send_details(void)
+ 			rpmsg_msg_tx.fs.npu_corner.corner =
+ 				(unsigned int)gcdsprm.npu_corner;
+ 			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-			rpmsg_send(gcdsprm.rpmsgdev->ept,
+-					&rpmsg_msg_tx,
+-					sizeof(rpmsg_msg_tx));
++			cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 		}
+ 
+ 		if (gcdsprm.b_npu_enabled) {
+@@ -869,9 +868,7 @@ static void cdsprm_rpmsg_send_details(void)
+ 			rpmsg_msg_tx.fs.npu_activity.b_enabled =
+ 				gcdsprm.b_npu_enabled;
+ 			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-			rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_msg_tx,
+-				sizeof(rpmsg_msg_tx));
++			cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 		}
+ 
+ 		cdsprm_compute_core_set_priority(gcdsprm.compute_prio_idx);
+@@ -882,9 +879,7 @@ static void cdsprm_rpmsg_send_details(void)
+ 			rpmsg_msg_tx.fs.camera.b_enabled =
+ 					gcdsprm.b_camera_enabled;
+ 			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-			rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_msg_tx,
+-				sizeof(rpmsg_msg_tx));
++			cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 		}
+ 	}
+ 
+@@ -991,9 +986,8 @@ static int process_cdsp_request_thread(void *data)
+ 			}
+ 
+ 			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-			result = rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_msg_tx,
+-				sizeof(rpmsg_msg_tx));
++			result = cdsprm_rpmsg_send(&rpmsg_msg_tx,
++						   sizeof(rpmsg_msg_tx));
+ 
+ 			if (result)
+ 				pr_err("rpmsg send failed %d\n", result);
+@@ -1018,7 +1012,9 @@ static int cdsprm_rpmsg_probe(struct rpmsg_device *dev)
+ {
+ 	/* Populate child nodes as platform devices */
+ 	of_platform_populate(dev->dev.of_node, NULL, NULL, &dev->dev);
+-	gcdsprm.rpmsgdev = dev;
++	mutex_lock(&gcdsprm.rpmsg_lock);
++	WRITE_ONCE(gcdsprm.rpmsgdev, dev);
++	mutex_unlock(&gcdsprm.rpmsg_lock);
+ 	dev_dbg(&dev->dev, "rpmsg probe called for cdsp\n");
+ 
+ 	return 0;
+@@ -1026,8 +1022,10 @@ static int cdsprm_rpmsg_probe(struct rpmsg_device *dev)
+ 
+ static void cdsprm_rpmsg_remove(struct rpmsg_device *dev)
+ {
+-	gcdsprm.rpmsgdev = NULL;
++	mutex_lock(&gcdsprm.rpmsg_lock);
++	WRITE_ONCE(gcdsprm.rpmsgdev, NULL);
+ 	gcdsprm.cdsp_version = 0;
++	mutex_unlock(&gcdsprm.rpmsg_lock);
+ 
+ 	if (gcdsprm.b_cx_limit_en) {
+ 		mutex_lock(&gcdsprm.npu_activity_lock);
+@@ -1714,12 +1712,11 @@ static int cdsprm_get_dcvs_clients_votes(void)
+ 	int result = -EINVAL;
+ 	struct sysmon_msg_tx_v2 rpmsg;
+ 
+-	if (gcdsprm.rpmsgdev && gcdsprm.cdsp_version >= 5) {
++	if (READ_ONCE(gcdsprm.rpmsgdev) && gcdsprm.cdsp_version >= 5) {
+ 		rpmsg.cdsp_ver_info = SYSMON_CDSP_GLINK_VERSION;
+ 		rpmsg.feature_id = SYSMON_CDSP_FEATURE_GET_DCVS_CLIENTS;
+ 		rpmsg.size = sizeof(rpmsg);
+-		result = rpmsg_send(gcdsprm.rpmsgdev->ept, &rpmsg,
+-				    sizeof(rpmsg));
++		result = cdsprm_rpmsg_send(&rpmsg, sizeof(rpmsg));
+ 		if (result) {
+ 			pr_err("cdsprm_sysmon_dcvs_clients_votes failed. Error : %u\n", result);
+ 			result = DCVS_CLIENTS_VOTES_RPMSG_SEND_FAILED;
+@@ -2254,9 +2251,7 @@ static void __exit cdsprm_exit(void)
+ 				SYSMON_CDSP_FEATURE_NPU_ACTIVITY_TX;
+ 			rpmsg_msg_tx.fs.npu_activity.b_enabled = 0;
+ 			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-			rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_msg_tx,
+-				sizeof(rpmsg_msg_tx));
++			cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 			gcdsprm.b_npu_enabled = 0;
+ 		}
+ 
+@@ -2265,9 +2260,7 @@ static void __exit cdsprm_exit(void)
+ 				SYSMON_CDSP_FEATURE_NPU_CORNER_TX;
+ 			rpmsg_msg_tx.fs.npu_corner.corner = 0;
+ 			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-			rpmsg_send(gcdsprm.rpmsgdev->ept,
+-					&rpmsg_msg_tx,
+-					sizeof(rpmsg_msg_tx));
++			cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 			gcdsprm.npu_corner = 0;
+ 		}
+ 
+@@ -2276,9 +2269,7 @@ static void __exit cdsprm_exit(void)
+ 				SYSMON_CDSP_FEATURE_CAMERA_ACTIVITY_TX;
+ 			rpmsg_msg_tx.fs.camera.b_enabled = 0;
+ 			rpmsg_msg_tx.size = sizeof(rpmsg_msg_tx);
+-			rpmsg_send(gcdsprm.rpmsgdev->ept,
+-				&rpmsg_msg_tx,
+-				sizeof(rpmsg_msg_tx));
++			cdsprm_rpmsg_send(&rpmsg_msg_tx, sizeof(rpmsg_msg_tx));
+ 			gcdsprm.b_camera_enabled = 0;
+ 		}
+ 	}
+@@ -2295,8 +2286,10 @@ static void __exit cdsprm_exit(void)
+ 
+ 	if (gcdsprm.b_rpmsg_register) {
+ 		unregister_rpmsg_driver(&cdsprm_rpmsg_client);
+-		gcdsprm.rpmsgdev = NULL;
++		mutex_lock(&gcdsprm.rpmsg_lock);
++		WRITE_ONCE(gcdsprm.rpmsgdev, NULL);
+ 		gcdsprm.cdsp_version = 0;
++		mutex_unlock(&gcdsprm.rpmsg_lock);
+ 	}
+ 
+ 	if (gcdsprm.cdsprm_wq_task)
+diff --git a/drivers/soc/qcom/memshare/msm_memshare.c b/drivers/soc/qcom/memshare/msm_memshare.c
+index fb7f69d..6155cce 100644
+--- a/drivers/soc/qcom/memshare/msm_memshare.c
++++ b/drivers/soc/qcom/memshare/msm_memshare.c
+@@ -33,7 +33,6 @@ static uint64_t bootup_request;
+ struct memshare_driver {
+ 	struct device *dev;
+ 	struct mutex mem_share;
+-	struct mutex mem_free;
+ 	struct work_struct memshare_init_work;
+ };
+ 
+@@ -96,6 +95,7 @@ static void free_client(int id)
+ 	memblock[id].guarantee = 0;
+ 	memblock[id].sequence_id = -1;
+ 	memblock[id].memory_type = MEMORY_CMA;
++	memblock[id].hyp_mapping = 0;
+ }
+ 
+ static void fill_alloc_response(struct mem_alloc_generic_resp_msg_v01 *resp,
+@@ -140,8 +140,9 @@ static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
+ {
+ 	u64 source_vmids = 0;
+ 	int i, j, ret, size = 0;
+-	struct qcom_scm_vmperm dest_vmids[] = {{QCOM_SCM_VMID_HLOS},
+-					       {PERM_READ|PERM_WRITE|PERM_EXEC}};
++	struct qcom_scm_vmperm dest_vmids[] = {
++		{QCOM_SCM_VMID_HLOS, PERM_READ | PERM_WRITE | PERM_EXEC}
++	};
+ 	struct memshare_child *client_node = NULL;
+ 
+ 	mutex_lock(&memsh_drv->mem_share);
+@@ -192,6 +193,7 @@ static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
+ 				if (memblock[i].hyp_mapping) {
+ 					struct memshare_hyp_mapping *source;
+ 
++					source_vmids = 0;
+ 					source = &memblock[i].hyp_map_info;
+ 					for (j = 0; j < source->num_vmids; j++)
+ 						source_vmids |= BIT(source->vmids[j]);
+@@ -212,6 +214,7 @@ static int modem_notifier_cb(struct notifier_block *this, unsigned long code,
+ 						dev_err(memsh_drv->dev,
+ 							"memshare: failed to hypervisor unmap the memory region for client id: %d\n",
+ 							memblock[i].client_id);
++						continue;
+ 					} else {
+ 						memblock[i].hyp_mapping = 0;
+ 					}
+@@ -410,10 +413,11 @@ static void handle_free_generic_req(struct qmi_handle *handle,
+ 	struct memshare_child *client_node = NULL;
+ 	int rc, flag = 0, ret = 0, size = 0, i, j;
+ 	int index = DHMS_MEM_CLIENT_INVALID;
+-	struct qcom_scm_vmperm dest_vmids[] = {{QCOM_SCM_VMID_HLOS},
+-						{PERM_READ|PERM_WRITE|PERM_EXEC}};
++	struct qcom_scm_vmperm dest_vmids[] = {
++		{QCOM_SCM_VMID_HLOS, PERM_READ | PERM_WRITE | PERM_EXEC}
++	};
+ 
+-	mutex_lock(&memsh_drv->mem_free);
++	mutex_lock(&memsh_drv->mem_share);
+ 	free_req = (struct mem_free_generic_req_msg_v01 *)decoded_msg;
+ 	memset(&free_resp, 0, sizeof(free_resp));
+ 	free_resp.resp.error = QMI_ERR_INTERNAL_V01;
+@@ -442,7 +446,7 @@ static void handle_free_generic_req(struct qmi_handle *handle,
+ 	if (!client_node) {
+ 		dev_err(memsh_drv->dev,
+ 			"memshare_free: No valid client node found\n");
+-		mutex_unlock(&memsh_drv->mem_free);
++		mutex_unlock(&memsh_drv->mem_share);
+ 		goto resp_fill;
+ 	}
+ 
+@@ -454,27 +458,32 @@ static void handle_free_generic_req(struct qmi_handle *handle,
+ 	if (!flag && !memblock[index].guarantee &&
+ 				!memblock[index].client_request &&
+ 				memblock[index].allotted) {
+-		struct memshare_hyp_mapping *source;
+-
+-		dev_dbg(memsh_drv->dev,
+-			"memshare_free: hypervisor unmapping for free_req->client_id: %d - size: %d\n",
+-			free_req->client_id, memblock[index].size);
+-
+-		source = &memblock[index].hyp_map_info;
+-		for (j = 0; j < source->num_vmids; j++)
+-			source_vmids |= BIT(source->vmids[j]);
+-
+-		ret = qcom_scm_assign_mem(memblock[index].phy_addr, memblock[index].size,
+-				      &source_vmids,
+-				      dest_vmids, 1);
+-		if (ret && memblock[index].hyp_mapping == 1) {
+-		/*
+-		 * This is an error case as hyp mapping was successful
+-		 * earlier but during unmap it lead to failure.
+-		 */
+-			dev_err(memsh_drv->dev,
+-				"memshare_free: failed to unmap the region for client id:%d\n",
+-				index);
++		if (memblock[index].hyp_mapping) {
++			struct memshare_hyp_mapping *source;
++
++			dev_dbg(memsh_drv->dev,
++				"memshare_free: hypervisor unmapping for free_req->client_id: %d - size: %d\n",
++				free_req->client_id, memblock[index].size);
++
++			source_vmids = 0;
++			source = &memblock[index].hyp_map_info;
++			for (j = 0; j < source->num_vmids; j++)
++				source_vmids |= BIT(source->vmids[j]);
++
++			ret = qcom_scm_assign_mem(memblock[index].phy_addr, memblock[index].size,
++					      &source_vmids,
++					      dest_vmids, 1);
++			if (ret) {
++				/*
++				 * This is an error case as hyp mapping was successful
++				 * earlier but during unmap it lead to failure.
++				 */
++				dev_err(memsh_drv->dev,
++					"memshare_free: failed to unmap the region for client id:%d\n",
++					index);
++				goto out_unlock;
++			}
++			memblock[index].hyp_mapping = 0;
+ 		}
+ 		size = memblock[index].size;
+ 		if (memblock[index].guard_band) {
+@@ -504,7 +513,8 @@ static void handle_free_generic_req(struct qmi_handle *handle,
+ 		free_resp.resp.error = QMI_ERR_NONE_V01;
+ 	}
+ 
+-	mutex_unlock(&memsh_drv->mem_free);
++out_unlock:
++	mutex_unlock(&memsh_drv->mem_share);
+ 
+ resp_fill:
+ 	rc = qmi_send_response(mem_share_svc_handle, sq, txn,
+@@ -642,7 +652,7 @@ static void memshare_init_worker(struct work_struct *work)
+ 		return;
+ 
+ 	rc = qmi_handle_init(mem_share_svc_handle,
+-		sizeof(struct qmi_elem_info),
++		MEM_ALLOC_REQ_MAX_MSG_LEN_V01,
+ 		&server_ops, qmi_memshare_handlers);
+ 	if (rc < 0) {
+ 		dev_err(memsh_drv->dev,
+@@ -809,7 +819,6 @@ static int memshare_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, memsh_drv);
+ 
+ 	/* Memory allocation has been done successfully */
+-	mutex_init(&drv->mem_free);
+ 	mutex_init(&drv->mem_share);
+ 
+ 	INIT_WORK(&drv->memshare_init_work, memshare_init_worker);
+diff --git a/drivers/soc/qcom/pdr_interface.c b/drivers/soc/qcom/pdr_interface.c
+index a8ade8a..2fee044 100644
+--- a/drivers/soc/qcom/pdr_interface.c
++++ b/drivers/soc/qcom/pdr_interface.c
+@@ -291,11 +291,21 @@ static void pdr_indack_work(struct work_struct *work)
+ {
+ 	struct pdr_handle *pdr = container_of(work, struct pdr_handle,
+ 					      indack_work);
+-	struct pdr_list_node *ind, *tmp;
++	struct pdr_list_node *ind;
+ 	struct pdr_service *pds;
+ 	unsigned long timeout;
+ 
+-	list_for_each_entry_safe(ind, tmp, &pdr->indack_list, node) {
++	for (;;) {
++		mutex_lock(&pdr->list_lock);
++		ind = list_first_entry_or_null(&pdr->indack_list,
++					       struct pdr_list_node, node);
++		if (ind)
++			list_del(&ind->node);
++		mutex_unlock(&pdr->list_lock);
++
++		if (!ind)
++			break;
++
+ 		pds = ind->pds;
+ 
+ 		mutex_lock(&pdr->status_lock);
+@@ -312,10 +322,6 @@ static void pdr_indack_work(struct work_struct *work)
+ 		pr_info("PDR: Indication ack sent to %s, state: 0x%x, trans-id: %d\n",
+ 			pds->service_path, pds->state, ind->transaction_id);
+ 
+-		mutex_lock(&pdr->list_lock);
+-		list_del(&ind->node);
+-		mutex_unlock(&pdr->list_lock);
+-
+ 		kfree(ind);
+ 	}
+ }
+@@ -752,17 +758,14 @@ EXPORT_SYMBOL(pdr_handle_alloc);
+  */
+ void pdr_handle_release(struct pdr_handle *pdr)
+ {
++	struct pdr_list_node *ind, *ind_tmp;
+ 	struct pdr_service *pds, *tmp;
+ 
+ 	if (IS_ERR_OR_NULL(pdr))
+ 		return;
+ 
+-	mutex_lock(&pdr->list_lock);
+-	list_for_each_entry_safe(pds, tmp, &pdr->lookups, node) {
+-		list_del(&pds->node);
+-		kfree(pds);
+-	}
+-	mutex_unlock(&pdr->list_lock);
++	qmi_handle_release(&pdr->locator_hdl);
++	qmi_handle_release(&pdr->notifier_hdl);
+ 
+ 	cancel_work_sync(&pdr->locator_work);
+ 	cancel_work_sync(&pdr->notifier_work);
+@@ -771,8 +774,16 @@ void pdr_handle_release(struct pdr_handle *pdr)
+ 	destroy_workqueue(pdr->notifier_wq);
+ 	destroy_workqueue(pdr->indack_wq);
+ 
+-	qmi_handle_release(&pdr->locator_hdl);
+-	qmi_handle_release(&pdr->notifier_hdl);
++	mutex_lock(&pdr->list_lock);
++	list_for_each_entry_safe(ind, ind_tmp, &pdr->indack_list, node) {
++		list_del(&ind->node);
++		kfree(ind);
++	}
++	list_for_each_entry_safe(pds, tmp, &pdr->lookups, node) {
++		list_del(&pds->node);
++		kfree(pds);
++	}
++	mutex_unlock(&pdr->list_lock);
+ 
+ 	kfree(pdr);
+ }
+diff --git a/drivers/soc/qcom/qcom_pd_mapper.c b/drivers/soc/qcom/qcom_pd_mapper.c
+index 1b83d80..8306ce0 100644
+--- a/drivers/soc/qcom/qcom_pd_mapper.c
++++ b/drivers/soc/qcom/qcom_pd_mapper.c
+@@ -564,11 +564,11 @@ static const struct of_device_id qcom_pdm_domains[] __maybe_unused = {
+ 
+ static void qcom_pdm_stop(struct qcom_pdm_data *data)
+ {
+-	qcom_pdm_free_domains(data);
+-
+ 	/* The server is removed automatically */
+ 	qmi_handle_release(&data->handle);
+ 
++	qcom_pdm_free_domains(data);
++
+ 	kfree(data);
+ }
+ 
+@@ -670,8 +670,8 @@ static void qcom_pdm_remove(struct auxiliary_device *auxdev)
+ 
+ 	if (refcount_dec_and_mutex_lock(&data->refcnt, &qcom_pdm_mutex)) {
+ 		__qcom_pdm_data = NULL;
+-		qcom_pdm_stop(data);
+ 		mutex_unlock(&qcom_pdm_mutex);
++		qcom_pdm_stop(data);
+ 	}
+ }
+ 
+diff --git a/drivers/thermal/qcom/qmi_cooling.c b/drivers/thermal/qcom/qmi_cooling.c
+index 5b44a7b..0545dc6 100644
+--- a/drivers/thermal/qcom/qmi_cooling.c
++++ b/drivers/thermal/qcom/qmi_cooling.c
+@@ -433,6 +433,9 @@ static void qmi_tmd_cleanup(void)
+ 	struct qmi_cooling_device *qmi_cdev, *c_next;
+ 
+ 	for (; idx < tmd_inst_cnt; idx++) {
++		if (tmd[idx].handle.sock)
++			qmi_handle_release(&tmd[idx].handle);
++		cancel_work_sync(&tmd[idx].svc_arrive_work);
+ 		mutex_lock(&tmd[idx].mutex);
+ 		list_for_each_entry_safe(qmi_cdev, c_next,
+ 				&tmd[idx].tmd_cdev_list, qmi_node) {
+@@ -443,8 +446,6 @@ static void qmi_tmd_cleanup(void)
+ 
+ 			list_del(&qmi_cdev->qmi_node);
+ 		}
+-		qmi_handle_release(&tmd[idx].handle);
+-
+ 		mutex_unlock(&tmd[idx].mutex);
+ 	}
+ }
+@@ -507,6 +508,7 @@ static int of_get_qmi_tmd_platform_data(struct device *dev)
+ 			} else {
+ 				dev_err(dev, "Fail to parse dev name for %s\n",
+ 					cdev_np->name);
++				of_node_put(cdev_np);
+ 				break;
+ 			}
+ 			/* Check for supported qmi dev*/
+@@ -519,6 +521,7 @@ static int of_get_qmi_tmd_platform_data(struct device *dev)
+ 			if (i >= ARRAY_SIZE(device_clients)) {
+ 				dev_err(dev, "Not supported dev name for %s\n",
+ 					cdev_np->name);
++				of_node_put(cdev_np);
+ 				break;
+ 			}
+ 			qmi_cdev->tmd = &tmd[idx];
+@@ -528,7 +531,6 @@ static int of_get_qmi_tmd_platform_data(struct device *dev)
+ 		}
+ 		idx++;
+ 	}
+-	of_node_put(np);
+ 	tmd_instances = tmd;
+ 	tmd_inst_cnt = subsys_cnt;
+ 
+@@ -537,7 +539,6 @@ data_error:
+ 	of_node_put(cdev_np);
+ data_subsys_error:
+ 	of_node_put(subsys_np);
+-	of_node_put(np);
+ 
+ 	return ret;
+ }
+diff --git a/drivers/thermal/qcom/qmi_sensors_v2.c b/drivers/thermal/qcom/qmi_sensors_v2.c
+index e0779ed..9c2613b 100644
+--- a/drivers/thermal/qcom/qmi_sensors_v2.c
++++ b/drivers/thermal/qcom/qmi_sensors_v2.c
+@@ -422,6 +422,8 @@ static void thermal_qmi_net_reset(struct qmi_handle *qmi)
+ 		if (!qmi_sens->connection_active)
+ 			continue;
+ 		qmi_ts_request(qmi_sens, true);
++		if (!qmi_sens->tz_dev)
++			continue;
+ 		ret = qmi_ts_request(qmi_sens, false);
+ 		if (ret)
+ 			pr_err("Sensor:%s set high trip:%d low trip:%d err%d\n",
+@@ -476,6 +478,9 @@ static void qmi_ts_cleanup(void)
+ 
+ 	for (; idx < ts_inst_cnt; idx++) {
+ 		ts = &ts_instances[idx];
++		if (ts->handle.sock)
++			qmi_handle_release(&ts->handle);
++		cancel_work_sync(&ts->svc_arrive_work);
+ 		mutex_lock(&ts->mutex);
+ 		list_for_each_entry_safe(qmi_sens, c_next,
+ 			&ts->ts_sensor_list, ts_node) {
+@@ -483,8 +488,6 @@ static void qmi_ts_cleanup(void)
+ 
+ 			list_del(&qmi_sens->ts_node);
+ 		}
+-		qmi_handle_release(&ts->handle);
+-
+ 		mutex_unlock(&ts->mutex);
+ 	}
+ 	ts_inst_cnt = 0;
+diff --git a/drivers/tty/serial/msm_geni_serial.c b/drivers/tty/serial/msm_geni_serial.c
+index 0b6cce8..461ab0f 100644
+--- a/drivers/tty/serial/msm_geni_serial.c
++++ b/drivers/tty/serial/msm_geni_serial.c
+@@ -2466,7 +2466,7 @@ static void msm_geni_serial_start_tx(struct uart_port *uport)
+ 			port->uart_kpi_tx[port->kpi_idx].xfer_req_sw.len = port->xmit_size;
+ 			port->uart_kpi_tx[port->kpi_idx].xfer_req_sw.time_stamp = sched_clock();
+ 		}
+-		if (msm_geni_serial_prep_dma_tx(uport) == -EPERM) {
++		if (msm_geni_serial_prep_dma_tx(uport)) {
+ 			UART_LOG_DBG(port->ipc_log_tx, uport->dev, "%s: tx_en=0,\n",
+ 				     __func__);
+ 			goto exit_start_tx;
+@@ -3309,9 +3309,7 @@ static int msm_geni_serial_handle_dma_tx(struct uart_port *uport)
+ 	port->tx_dma = (dma_addr_t)NULL;
+ 	port->xmit_size = 0;
+ 
+-	if (!uart_circ_empty(xmit))
+-		msm_geni_serial_prep_dma_tx(uport);
+-	else {
++	if (uart_circ_empty(xmit) || msm_geni_serial_prep_dma_tx(uport)) {
+ 		/*
+ 		 * This will balance out the power vote put in during start_tx
+ 		 * allowing the device to suspend.
+@@ -3638,10 +3636,11 @@ static void msm_geni_wakeup_work(struct work_struct *work)
+ 	struct uart_port *uport;
+ 
+ 	port = container_of(work, struct msm_geni_serial_port, wakeup_irq_dwork.work);
++	reinit_completion(&port->wakeup_comp);
++	smp_mb();
+ 	if (!atomic_read(&port->check_wakeup_byte))
+ 		return;
+ 	uport = &port->uport;
+-	reinit_completion(&port->wakeup_comp);
+ 	if (msm_geni_serial_power_on(uport)) {
+ 		atomic_set(&port->check_wakeup_byte, 0);
+ 		UART_LOG_DBG(port->ipc_log_rx, uport->dev,
+@@ -3650,10 +3649,12 @@ static void msm_geni_wakeup_work(struct work_struct *work)
+ 	}
+ 	/* wait to receive wakeup byte in rx path */
+ 	if (!wait_for_completion_timeout(&port->wakeup_comp,
+-					 msecs_to_jiffies(WAKEBYTE_TIMEOUT_MSEC)))
++					 msecs_to_jiffies(WAKEBYTE_TIMEOUT_MSEC))) {
++		atomic_set(&port->check_wakeup_byte, 0);
+ 		UART_LOG_DBG(port->ipc_log_rx, uport->dev,
+ 			     "%s completion of wakeup_comp task timedout %dmsec\n",
+ 			     __func__, WAKEBYTE_TIMEOUT_MSEC);
++	}
+ 	msm_geni_serial_power_off(uport);
+ }
+ 
+@@ -3680,7 +3681,7 @@ static irqreturn_t msm_geni_wakeup_isr(int isr, void *dev)
+ 	 * UART port_open. Adding null check to ensure tty should
+ 	 * have a valid value before dereference it in wakeup_isr.
+ 	 */
+-	if (!tty) {
++	if (!tty || port->port_state != UART_PORT_OPEN) {
+ 		UART_LOG_DBG(port->ipc_log_rx, uport->dev,
+ 			     "%s: Unexpected wakeup ISR\n", __func__);
+ 		spin_unlock_irqrestore(&uport->lock, flags);
+@@ -3827,6 +3828,22 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
+ 		if (port->pm_auto_suspend_disable)
+ 			disable_irq(uport->irq);
+ 
++		if (port->wakeup_irq > 0) {
++			if (port->wakeup_enabled) {
++				ret = irq_set_irq_wake(port->wakeup_irq, 0);
++				if (unlikely(ret))
++					dev_err(uport->dev,
++						"%s:Failed to unset IRQ wake:%d\n",
++						__func__, ret);
++				disable_irq(port->wakeup_irq);
++				port->wakeup_enabled = false;
++			}
++			atomic_set(&port->check_wakeup_byte, 0);
++			smp_mb();
++			complete_all(&port->wakeup_comp);
++			cancel_delayed_work_sync(&port->wakeup_irq_dwork);
++		}
++
+ 		if (port->ioctl_count) {
+ 			UART_LOG_DBG(port->ipc_log_pwr, uport->dev,
+ 				     "%s: IOCTL vote present. Resetting ioctl count\n", __func__);
+@@ -3968,6 +3985,7 @@ static int msm_geni_serial_startup(struct uart_port *uport)
+ 
+ 	if (likely(!uart_console(uport))) {
+ 		port->resuming_from_deep_sleep = false;
++		atomic_set(&port->check_wakeup_byte, 0);
+ 
+ 		ret = msm_geni_serial_power_on(&port->uport);
+ 		if (ret) {
+@@ -5301,8 +5319,15 @@ static int msm_geni_serial_remove(struct platform_device *pdev)
+ 	 */
+ 	if (port->is_console && !con_enabled)
+ 		return 0;
+-	if (port->wakeup_irq > 0)
++	if (port->wakeup_irq > 0 && port->wakeup_irq_wq) {
++		devm_free_irq(port->uport.dev, port->wakeup_irq, &port->uport);
++		atomic_set(&port->check_wakeup_byte, 0);
++		smp_mb();
++		complete_all(&port->wakeup_comp);
++		cancel_delayed_work_sync(&port->wakeup_irq_dwork);
+ 		destroy_workqueue(port->wakeup_irq_wq);
++		port->wakeup_irq_wq = NULL;
++	}
+ 	if (!uart_console(&port->uport)) {
+ 		wakeup_source_unregister(port->geni_wake);
+ 		port->geni_wake = NULL;
+diff --git a/drivers/usb/typec/ucsi/ucsi_qti_glink.c b/drivers/usb/typec/ucsi/ucsi_qti_glink.c
+index 263e1f9..23dfbb1 100644
+--- a/drivers/usb/typec/ucsi/ucsi_qti_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_qti_glink.c
+@@ -259,7 +259,9 @@ static int handle_ucsi_notify(struct ucsi_dev *udev, void *data, size_t len)
+ 	ucsi_log(udev, "notify:", UCSI_CCI, (u8 *)&cci, sizeof(cci));
+ 
+ 	if (test_bit(CMD_PENDING, &udev->flags) &&
+-		cci & (UCSI_CCI_ACK_COMPLETE | UCSI_CCI_COMMAND_COMPLETE)) {
++		cci & (UCSI_CCI_ACK_COMPLETE | UCSI_CCI_COMMAND_COMPLETE |
++		       UCSI_CCI_BUSY | UCSI_CCI_RESET_COMPLETE |
++		       UCSI_CCI_CANCEL_COMPLETE)) {
+ 		pr_debug("received ack\n");
+ 		complete(&udev->sync_write_ack);
+ 	}
+@@ -346,8 +348,14 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+ 	reinit_completion(&udev->write_ack);
+ 
+ 	if (sync) {
+-		set_bit(CMD_PENDING, &udev->flags);
+ 		reinit_completion(&udev->sync_write_ack);
++		smp_wmb();
++		set_bit(CMD_PENDING, &udev->flags);
++	}
++	smp_mb();
++	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
++		rc = -ENOTCONN;
++		goto out;
+ 	}
+ 
+ 	rc = pmic_glink_write(udev->client, &ucsi_buf,
+@@ -363,6 +371,9 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+ 		pr_err("timed out\n");
+ 		rc = -ETIMEDOUT;
+ 		goto out;
++	} else if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
++		rc = -ENOTCONN;
++		goto out;
+ 	} else {
+ 		rc = 0;
+ 	}
+@@ -374,6 +385,9 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+ 			pr_err("timed out for sync_write_ack\n");
+ 			rc = -ETIMEDOUT;
+ 			goto out;
++		} else if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
++			rc = -ENOTCONN;
++			goto out;
+ 		} else {
+ 			rc = 0;
+ 		}
+@@ -507,6 +521,11 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
+ 
+ 	pr_debug("read offset %s len %zu\n", offset_to_name(offset), val_len);
+ 	reinit_completion(&udev->read_ack);
++	smp_mb();
++	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
++		rc = -ENOTCONN;
++		goto out;
++	}
+ 	rc = pmic_glink_write(udev->client, &ucsi_buf,
+ 					sizeof(ucsi_buf));
+ 	if (rc < 0) {
+@@ -520,6 +539,9 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
+ 		pr_err("timed out\n");
+ 		rc = -ETIMEDOUT;
+ 		goto out;
++	} else if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
++		rc = -ENOTCONN;
++		goto out;
+ 	} else {
+ 		rc = 0;
+ 	}
+@@ -618,6 +640,10 @@ static void ucsi_qti_state_cb(void *priv, enum pmic_glink_state state)
+ 
+ 	switch (state) {
+ 	case PMIC_GLINK_STATE_DOWN:
++		smp_mb();
++		complete_all(&udev->read_ack);
++		complete_all(&udev->write_ack);
++		complete_all(&udev->sync_write_ack);
+ 		cancel_work_sync(&udev->setup_work);
+ 		schedule_work(&udev->unregister_work);
+ 		break;
+diff --git a/drivers/virt/gunyah/gh_rm_iface.c b/drivers/virt/gunyah/gh_rm_iface.c
+index c535318..56ff089 100644
+--- a/drivers/virt/gunyah/gh_rm_iface.c
++++ b/drivers/virt/gunyah/gh_rm_iface.c
+@@ -444,6 +444,9 @@ int gh_rm_get_this_vmid(gh_vmid_t *vmid)
+ 		return 0;
+ 	}
+ 
++	if (!rm)
++		return -EINVAL;
++
+ 	ret = gh_rm_call(rm, GH_RM_RPC_MSG_ID_CALL_VM_GET_VMID, NULL, 0,
+ 			(void **)&resp, &resp_size);
+ 
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 8529843..7f89c30 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -6535,7 +6535,7 @@ void calculate_min_free_kbytes(void)
+ 	if (new_min_free_kbytes > user_min_free_kbytes)
+ 		min_free_kbytes = clamp(new_min_free_kbytes, 128, 262144);
+ 	else
+-		pr_warn("min_free_kbytes is not updated to %d because user defined value %d is preferred\n",
++		pr_warn_once("min_free_kbytes is not updated to %d because user defined value %d is preferred\n",
+ 				new_min_free_kbytes, user_min_free_kbytes);
+ 
+ }
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+index bd36957..ea8d95b 100644
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -760,7 +760,7 @@ static int qrtr_pad_word_pskb(struct sk_buff *skb)
+ 					count += p_len;
+ 					padding_len -= d_len;
+ 					skb->len += d_len;
+-					skb->data_len += padding_len;
++					skb->data_len += d_len;
+ 					continue;
+ 				}
+ 
+@@ -1479,7 +1479,7 @@ static void qrtr_fwd_del_proc(struct qrtr_node *src, unsigned int nid)
+ 
+ 		skb = qrtr_alloc_ctrl_packet(&pkt, GFP_KERNEL);
+ 		if (!skb)
+-			return;
++			break;
+ 
+ 		pkt->cmd = cpu_to_le32(QRTR_TYPE_DEL_PROC);
+ 		pkt->proc.rsvd = QRTR_DEL_PROC_MAGIC;
+@@ -1507,6 +1507,7 @@ void qrtr_endpoint_unregister(struct qrtr_endpoint *ep)
+ 	struct qrtr_tx_flow *flow;
+ 	struct sk_buff *skb;
+ 	unsigned long flags;
++	unsigned long next_index = 0;
+ 	void __rcu **slot;
+ 
+ 	mutex_lock(&node->ep_lock);
+@@ -1515,20 +1516,34 @@ void qrtr_endpoint_unregister(struct qrtr_endpoint *ep)
+ 
+ 	/* Notify the local controller about the event */
+ 	spin_lock_irqsave(&qrtr_nodes_lock, flags);
+-	radix_tree_for_each_slot(slot, &qrtr_nodes, &iter, 0) {
+-		if (*slot != node)
+-			continue;
+-		src.sq_node = iter.index;
++	for (;;) {
++		bool found = false;
++
++		radix_tree_for_each_slot(slot, &qrtr_nodes, &iter, next_index) {
++			if (*slot != node)
++				continue;
++			src.sq_node = iter.index;
++			next_index = iter.index + 1;
++			found = true;
++			break;
++		}
+ 		spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
++
++		if (!found)
++			break;
++
+ 		skb = qrtr_alloc_ctrl_packet(&pkt, GFP_KERNEL);
+ 		if (skb) {
+ 			pkt->cmd = cpu_to_le32(QRTR_TYPE_BYE);
+ 			qrtr_local_enqueue(NULL, skb, QRTR_TYPE_BYE, &src, &dst, 0);
+ 		}
+-		qrtr_fwd_del_proc(node, iter.index);
++		qrtr_fwd_del_proc(node, src.sq_node);
++
++		if (!next_index)
++			break;
++
+ 		spin_lock_irqsave(&qrtr_nodes_lock, flags);
+ 	}
+-	spin_unlock_irqrestore(&qrtr_nodes_lock, flags);
+ 
+ 	/* Wake up any transmitters waiting for resume-tx from the node */
+ 	mutex_lock(&node->qrtr_tx_lock);
+diff --git a/net/qrtr/mhi.c b/net/qrtr/mhi.c
+index 638c063..9adf5f2 100644
+--- a/net/qrtr/mhi.c
++++ b/net/qrtr/mhi.c
+@@ -21,6 +21,7 @@ struct qrtr_mhi_dev {
+ 	struct device *dev;
+ 	struct completion prepared;
+ 	struct completion ringfull;
++	atomic_t removing;
+ };
+ 
+ /* From MHI to QRTR */
+@@ -78,13 +79,23 @@ static int __qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
+ 	if (rc)
+ 		goto free_skb;
+ 
++	if (atomic_read(&qdev->removing)) {
++		rc = -ENODEV;
++		goto free_skb;
++	}
++
+ 	rc = skb_linearize(skb);
+ 	if (rc)
+ 		goto free_skb;
+ 
+ 	rc = mhi_queue_skb(qdev->mhi_dev, DMA_TO_DEVICE, skb, skb->len,
+ 			   MHI_EOT);
+-	if (rc && rc != -EAGAIN)
++	if (rc == -EAGAIN) {
++		if (skb->sk)
++			sock_put(skb->sk);
++		return rc;
++	}
++	if (rc)
+ 		goto free_skb;
+ 
+ 	return rc;
+@@ -104,9 +115,23 @@ static int qcom_mhi_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
+ 
+ 	do {
+ 		reinit_completion(&qdev->ringfull);
++		smp_mb();
++		if (atomic_read(&qdev->removing)) {
++			kfree_skb(skb);
++			return -ENODEV;
++		}
+ 		rc = __qcom_mhi_qrtr_send(ep, skb);
+-		if (rc == -EAGAIN)
++		if (rc == -EAGAIN) {
++			if (atomic_read(&qdev->removing)) {
++				kfree_skb(skb);
++				return -ENODEV;
++			}
+ 			wait_for_completion(&qdev->ringfull);
++			if (atomic_read(&qdev->removing)) {
++				kfree_skb(skb);
++				return -ENODEV;
++			}
++		}
+ 	} while (rc == -EAGAIN);
+ 
+ 	return rc;
+@@ -205,6 +230,10 @@ static int qcom_mhi_qrtr_probe(struct mhi_device *mhi_dev,
+ 	return 0;
+ 
+ err_unregister:
++	atomic_set(&qdev->removing, 1);
++	smp_mb();
++	complete_all(&qdev->prepared);
++	complete_all(&qdev->ringfull);
+ 	qrtr_endpoint_unregister(&qdev->ep);
+ err_unprepare:
+ 	mhi_unprepare_from_transfer(mhi_dev);
+@@ -216,6 +245,10 @@ static void qcom_mhi_qrtr_remove(struct mhi_device *mhi_dev)
+ {
+ 	struct qrtr_mhi_dev *qdev = dev_get_drvdata(&mhi_dev->dev);
+ 
++	atomic_set(&qdev->removing, 1);
++	smp_mb();
++	complete_all(&qdev->prepared);
++	complete_all(&qdev->ringfull);
+ 	qrtr_endpoint_unregister(&qdev->ep);
+ 	mhi_unprepare_from_transfer(mhi_dev);
+ 	dev_set_drvdata(&mhi_dev->dev, NULL);
+diff --git a/net/qrtr/ns.c b/net/qrtr/ns.c
+index 337ba6e..0a79c6d 100644
+--- a/net/qrtr/ns.c
++++ b/net/qrtr/ns.c
+@@ -80,6 +80,7 @@ struct qrtr_node {
+ 	unsigned int id;
+ 	struct xarray servers;
+ 	u32 server_count;
++	struct rcu_head rcu;
+ };
+ 
+ /* Max server limit is chosen based on the current platform requirements. If the
+@@ -118,7 +119,7 @@ static struct qrtr_node *node_get(unsigned int node_id)
+ 		return NULL;
+ 
+ 	node->id = node_id;
+-	xa_init(&node->servers);
++	xa_init_flags(&node->servers, XA_FLAGS_LOCK_IRQ);
+ 
+ 	if (xa_store(&nodes, node_id, node, GFP_ATOMIC)) {
+ 		kfree(node);
+@@ -135,21 +136,27 @@ int qrtr_get_service_id(unsigned int node_id, unsigned int port_id)
+ 	struct qrtr_server *srv;
+ 	struct qrtr_node *node;
+ 	unsigned long index;
++	unsigned long flags;
+ 	unsigned int svc_id;
+ 
++	rcu_read_lock();
+ 	node = xa_load(&nodes, node_id);
+-	if (!node)
++	if (!node) {
++		rcu_read_unlock();
+ 		return -EINVAL;
++	}
+ 
+-	xa_lock(&node->servers);
++	xa_lock_irqsave(&node->servers, flags);
+ 	xa_for_each(&node->servers, index, srv) {
+ 		if (srv->node == node_id && srv->port == port_id) {
+ 			svc_id = srv->service;
+-			xa_unlock(&node->servers);
++			xa_unlock_irqrestore(&node->servers, flags);
++			rcu_read_unlock();
+ 			return svc_id;
+ 		}
+ 	}
+-	xa_unlock(&node->servers);
++	xa_unlock_irqrestore(&node->servers, flags);
++	rcu_read_unlock();
+ 
+ 	return -EINVAL;
+ }
+@@ -321,7 +328,7 @@ static struct qrtr_server *server_add(unsigned int service,
+ 	srv->port = port;
+ 
+ 	/* Delete the old server on the same port */
+-	old = xa_store(&node->servers, port, srv, GFP_KERNEL);
++	old = xa_store_irq(&node->servers, port, srv, GFP_KERNEL);
+ 	if (old) {
+ 		if (xa_is_err(old)) {
+ 			pr_err("failed to add server [0x%x:0x%x] ret:%d\n",
+@@ -472,7 +479,7 @@ static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
+ 
+ delete_node:
+ 	xa_erase(&nodes, from->sq_node);
+-	kfree(node);
++	kfree_rcu(node, rcu);
+ 	node_count--;
+ 
+ 	return ret;

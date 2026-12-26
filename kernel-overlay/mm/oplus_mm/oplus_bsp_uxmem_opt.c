@@ -45,6 +45,8 @@ extern void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags
 #define KMALLOC_MAX_PAGES	8U
 #define NUM_ORDERS		2
 #define UX_SHRINK_BACKOFF_MS	5000U
+#define UX_MT_MAX_HIGH_ORDER0	(SZ_64M >> PAGE_SHIFT)
+#define UX_MT_MAX_HIGH_ORDER1	((SZ_16M >> PAGE_SHIFT) >> 1)
 
 enum pool_migratetype {
 	POOL_MT_UNMOVABLE = 0,
@@ -620,13 +622,38 @@ static int ux_proc_open(struct inode *inode, struct file *file)
 	return single_open(file, ux_proc_show, NULL);
 }
 
+static int ux_parse_pool_write(const char *str, int *mt_out, int *h0_out, int *h1_out)
+{
+	int mt, h0, h1;
+	char trailing;
+
+	if (sscanf(str, "%d %d %d %c", &mt, &h0, &h1, &trailing) == 3) {
+		if (mt < 0 || mt >= POOL_MT_SIZE || h0 < 0 || h1 < 0)
+			return -EINVAL;
+		*mt_out = mt;
+		*h0_out = clamp(h0, 0, (int)UX_MT_MAX_HIGH_ORDER0);
+		*h1_out = clamp(h1, 0, (int)UX_MT_MAX_HIGH_ORDER1);
+		return 3;
+	}
+	if (sscanf(str, "%d %d %c", &h0, &h1, &trailing) == 2) {
+		*mt_out = -1;
+		*h0_out = clamp(h0, 0, (int)(SZ_128M >> PAGE_SHIFT));
+		*h1_out = clamp(h1, 0, (int)(SZ_32M >> PAGE_SHIFT));
+		return 2;
+	}
+	return -EINVAL;
+}
+
 static ssize_t ux_proc_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
 {
 	char text[64];
-	int h0, h1, i;
+	char *trimmed;
+	int mt, h0, h1, parsed, i;
 	unsigned long flags;
 
-	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) && !uid_eq(current_uid(), KUIDT_INIT(1000)))
+	if (!uid_eq(current_uid(), GLOBAL_ROOT_UID) &&
+	    !uid_eq(current_uid(), KUIDT_INIT(1000)) &&
+	    !capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	if (!count || count >= sizeof(text))
 		return -EINVAL;
@@ -636,9 +663,35 @@ static ssize_t ux_proc_write(struct file *file, const char __user *buf, size_t c
 		return -EINVAL;
 	text[count] = '\0';
 
-	if (sscanf(strim(text), "%d %d", &h0, &h1) == 2) {
-		h0 = clamp(h0, 0, (int)(SZ_128M >> PAGE_SHIFT));
-		h1 = clamp(h1, 0, (int)(SZ_32M >> PAGE_SHIFT));
+	trimmed = strim(text);
+	if (strstr(trimmed, "fillthread_pause")) {
+		WRITE_ONCE(fillthread_enabled, false);
+		return count;
+	}
+	if (strstr(trimmed, "fillthread_resume")) {
+		WRITE_ONCE(fillthread_enabled, true);
+		wakeup_fillthread();
+		return count;
+	}
+
+	parsed = ux_parse_pool_write(trimmed, &mt, &h0, &h1);
+	if (parsed == 3) {
+		if (!pools[0] || !pools[1])
+			return -EINVAL;
+		spin_lock_irqsave(&pools[0]->lock, flags);
+		pools[0]->high[mt] = h0;
+		pools[0]->low[mt] = pools[0]->high[mt] / 2;
+		spin_unlock_irqrestore(&pools[0]->lock, flags);
+
+		spin_lock_irqsave(&pools[1]->lock, flags);
+		pools[1]->high[mt] = h1;
+		pools[1]->low[mt] = pools[1]->high[mt] / 2;
+		spin_unlock_irqrestore(&pools[1]->lock, flags);
+		return count;
+	}
+	if (parsed == 2) {
+		if (!pools[0] || !pools[1])
+			return -EINVAL;
 		for (i = 0; i < POOL_MT_SIZE; i++) {
 			spin_lock_irqsave(&pools[0]->lock, flags);
 			pools[0]->high[i] = h0 / POOL_MT_SIZE;
@@ -650,15 +703,6 @@ static ssize_t ux_proc_write(struct file *file, const char __user *buf, size_t c
 			pools[1]->low[i] = pools[1]->high[i] / 2;
 			spin_unlock_irqrestore(&pools[1]->lock, flags);
 		}
-		return count;
-	}
-	if (strstr(text, "fillthread_pause")) {
-		WRITE_ONCE(fillthread_enabled, false);
-		return count;
-	}
-	if (strstr(text, "fillthread_resume")) {
-		WRITE_ONCE(fillthread_enabled, true);
-		wakeup_fillthread();
 		return count;
 	}
 	return -EINVAL;

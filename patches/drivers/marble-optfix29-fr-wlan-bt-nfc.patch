@@ -1,0 +1,1731 @@
+diff --git a/nxp/opensource/driver/nfc/common.c b/nxp/opensource/driver/nfc/common.c
+index 0184c1e..aa2f812 100644
+--- a/nxp/opensource/driver/nfc/common.c
++++ b/nxp/opensource/driver/nfc/common.c
+@@ -781,13 +781,15 @@ int nfc_dev_flush(struct file *pfile, fl_owner_t id)
+ 	 * release blocked user thread waiting for pending read during close
+ 	 */
+ 	if (!mutex_trylock(&nfc_dev->read_mutex)) {
+-		nfc_dev->release_read = true;
++		WRITE_ONCE(nfc_dev->release_read, true);
++		smp_mb();
+ 		nfc_dev->nfc_disable_intr(nfc_dev);
+-		wake_up(&nfc_dev->read_wq);
++		wake_up_all(&nfc_dev->read_wq);
+ 		pr_debug("NxpDrv: %s: waiting for release of blocked read\n", __func__);
+ 		mutex_lock(&nfc_dev->read_mutex);
+-		nfc_dev->release_read = false;
++		WRITE_ONCE(nfc_dev->release_read, false);
+ 	} else {
++		WRITE_ONCE(nfc_dev->release_read, false);
+ 		pr_debug("NxpDrv: %s: read thread already released\n", __func__);
+ 	}
+ 	mutex_unlock(&nfc_dev->read_mutex);
+diff --git a/nxp/opensource/driver/nfc/ese_cold_reset.c b/nxp/opensource/driver/nfc/ese_cold_reset.c
+index 1e8a018..6ec64da 100644
+--- a/nxp/opensource/driver/nfc/ese_cold_reset.c
++++ b/nxp/opensource/driver/nfc/ese_cold_reset.c
+@@ -10,9 +10,15 @@
+ 
+ #include <linux/slab.h>
+ #include <linux/gpio.h>
++#include <linux/spinlock.h>
+ #include <linux/uaccess.h>
+ #include "common.h"
+ 
++static DEFINE_SPINLOCK(cold_reset_lock);
++static uint8_t cold_reset_expected_oid;
++static uint32_t cold_reset_seq;
++static int cold_reset_rsp_err;
++
+ /*
+  * Power management of the eSE
+  * eSE and NFCC both are powered using VEN gpio,
+@@ -108,30 +114,59 @@ int read_cold_reset_rsp(struct nfc_dev *nfc_dev, char *header)
+ {
+ 	int ret = -EPERM;
+ 	struct cold_reset *cold_rst = &nfc_dev->cold_reset;
+-	char *rsp_buf = NULL;
++	u8 *rsp_buf = NULL;
++	u8 expected_oid;
++	u8 payload_len;
++	uint16_t rsp_len;
++	uint32_t my_seq = 0;
++	unsigned long flags;
++	bool from_reader = (header != NULL);
++
++	spin_lock_irqsave(&cold_reset_lock, flags);
++	if (from_reader) {
++		if (!READ_ONCE(cold_rst->rsp_pending) ||
++		    (u8)header[0] != PROP_NCI_RSP_GID ||
++		    (u8)header[1] != cold_reset_expected_oid) {
++			spin_unlock_irqrestore(&cold_reset_lock, flags);
++			return -ENOENT;
++		}
++		my_seq = cold_reset_seq;
++		expected_oid = cold_reset_expected_oid;
++		cold_reset_expected_oid = 0;
++		rsp_len = cold_rst->rsp_len;
++	} else {
++		expected_oid = cold_reset_expected_oid;
++		rsp_len = cold_rst->rsp_len;
++	}
++	spin_unlock_irqrestore(&cold_reset_lock, flags);
+ 
+-	if (cold_rst->rsp_len < COLD_RESET_RSP_LEN) {
++	if (rsp_len < COLD_RESET_RSP_LEN) {
+ 		dev_err(nfc_dev->nfc_device,
+-				"%s: received cold reset rsp buffer length is invalid \n",
+-				__func__);
+-		return -EINVAL;
+-        }
++			"%s: received cold reset rsp buffer length is invalid\n",
++			__func__);
++		ret = -EINVAL;
++		goto complete_err;
++	}
+ 
+-	rsp_buf = kzalloc(cold_rst->rsp_len, GFP_DMA | GFP_KERNEL);
+-	if (!rsp_buf)
+-		return -ENOMEM;
++	rsp_buf = kzalloc(rsp_len, GFP_DMA | GFP_KERNEL);
++	if (!rsp_buf) {
++		ret = -ENOMEM;
++		goto complete_err;
++	}
+ 
+ 	/*
+ 	 * read header if NFC is disabled
+ 	 * for enable case, header is read by nfc read thread(for i2c)
+ 	 */
+-	if ((!cold_rst->is_nfc_enabled) &&
+-			(nfc_dev->interface == PLATFORM_IF_I2C)) {
+-		ret = i2c_master_recv(nfc_dev->i2c_dev.client, rsp_buf, NCI_HDR_LEN);
+-		if (ret <= 0) {
++	if (from_reader) {
++		memcpy(rsp_buf, header, NCI_HDR_LEN);
++	} else if (nfc_dev->interface == PLATFORM_IF_I2C) {
++		ret = i2c_master_recv(nfc_dev->i2c_dev.client, rsp_buf,
++				      NCI_HDR_LEN);
++		if (ret < NCI_HDR_LEN) {
+ 			dev_err(nfc_dev->nfc_device,
+ 				"%s: failure to read cold reset rsp header\n",
+-				 __func__);
++				__func__);
+ 			ret = -EIO;
+ 			goto error;
+ 		}
+@@ -140,54 +175,84 @@ int read_cold_reset_rsp(struct nfc_dev *nfc_dev, char *header)
+ 		 * if response's OID doesn't match with the CMD's OID
+ 		 */
+ 		if (!(rsp_buf[0] & NCI_RSP_PKT_TYPE) ||
+-			(!cold_rst->cmd_buf) ||
+-			(rsp_buf[1] != cold_rst->cmd_buf[1])) {
+-
++		    rsp_buf[1] != expected_oid) {
+ 			dev_err(nfc_dev->nfc_device,
+ 				"%s: - invalid cold reset response 0x%x 0x%x\n",
+-					__func__, rsp_buf[0], rsp_buf[1]);
++				__func__, rsp_buf[0], rsp_buf[1]);
+ 			ret = -EINVAL;
+ 			goto error;
+ 		}
+-	} else if (header) {
+-		memcpy(rsp_buf, header, NCI_HDR_LEN);
+ 	} else {
+ 		dev_err(nfc_dev->nfc_device,
+-				"%s: - invalid or NULL header\n", __func__);
++			"%s: - invalid or NULL header\n", __func__);
+ 		ret = -EINVAL;
+ 		goto error;
+ 	}
+ 
+-	if ((NCI_HDR_LEN + rsp_buf[NCI_PAYLOAD_LEN_IDX]) >
+-						cold_rst->rsp_len) {
++	payload_len = rsp_buf[NCI_PAYLOAD_LEN_IDX];
++	if (payload_len == 0 || (NCI_HDR_LEN + payload_len) > rsp_len) {
+ 		dev_err(nfc_dev->nfc_device,
+-			"%s: - no space for cold_reset resp\n", __func__);
+-		ret = -ENOMEM;
++			"%s: - invalid cold_reset resp payload len %u\n",
++			__func__, payload_len);
++		ret = -EINVAL;
+ 		goto error;
+ 	}
+ 
+ 	if (nfc_dev->interface == PLATFORM_IF_I2C) {
+-		ret = nfc_dev->nfc_read(nfc_dev,
+-			     &rsp_buf[NCI_PAYLOAD_IDX],
+-			     rsp_buf[NCI_PAYLOAD_LEN_IDX],
+-			     NCI_CMD_RSP_TIMEOUT_MS);
+-
+-		if (ret <= 0) {
++		ret = i2c_master_recv(nfc_dev->i2c_dev.client,
++				      &rsp_buf[NCI_PAYLOAD_IDX],
++				      payload_len);
++		if (ret < payload_len) {
+ 			dev_err(nfc_dev->nfc_device,
+ 				"%s: failure to read cold reset rsp payload\n",
+ 				__func__);
+ 			ret = -EIO;
+ 			goto error;
+ 		}
+-		ret = cold_rst->status = rsp_buf[NCI_PAYLOAD_IDX];
+ 
+ 		pr_debug("nfc ese rsp hdr 0x%x 0x%x 0x%x, payload byte0 0x%x\n",
+-				rsp_buf[0], rsp_buf[1], rsp_buf[2], rsp_buf[3]);
++			 rsp_buf[0], rsp_buf[1], rsp_buf[2], rsp_buf[3]);
++
++		spin_lock_irqsave(&cold_reset_lock, flags);
++		if (from_reader) {
++			if (cold_reset_seq == my_seq &&
++			    READ_ONCE(cold_rst->rsp_pending)) {
++				cold_rst->status = rsp_buf[NCI_PAYLOAD_IDX];
++				cold_reset_rsp_err = 0;
++				WRITE_ONCE(cold_rst->rsp_pending, false);
++				spin_unlock_irqrestore(&cold_reset_lock, flags);
++				wake_up_interruptible(&cold_rst->read_wq);
++			} else {
++				spin_unlock_irqrestore(&cold_reset_lock, flags);
++			}
++			ret = 0;
++		} else {
++			cold_rst->status = rsp_buf[NCI_PAYLOAD_IDX];
++			cold_reset_rsp_err = 0;
++			WRITE_ONCE(cold_rst->rsp_pending, false);
++			cold_reset_expected_oid = 0;
++			spin_unlock_irqrestore(&cold_reset_lock, flags);
++			ret = rsp_buf[NCI_PAYLOAD_IDX];
++		}
++		kfree(rsp_buf);
++		return ret;
+ 	}
+ 
+ error:
+ 	kfree(rsp_buf);
+-
++complete_err:
++	if (from_reader) {
++		spin_lock_irqsave(&cold_reset_lock, flags);
++		if (cold_reset_seq == my_seq &&
++		    READ_ONCE(cold_rst->rsp_pending)) {
++			cold_reset_rsp_err = ret;
++			WRITE_ONCE(cold_rst->rsp_pending, false);
++			spin_unlock_irqrestore(&cold_reset_lock, flags);
++			wake_up_interruptible(&cold_rst->read_wq);
++		} else {
++			spin_unlock_irqrestore(&cold_reset_lock, flags);
++		}
++	}
+ 	return ret;
+ }
+ 
+@@ -203,6 +268,8 @@ error:
+ int ese_cold_reset_ioctl(struct nfc_dev *nfc_dev, unsigned long arg)
+ {
+ 	int ret;
++	int rsp_err = 0;
++	unsigned long flags;
+ 	struct ese_ioctl_arg ioctl_arg;
+ 	struct ese_cold_reset_arg *cold_reset_arg = NULL;
+ 
+@@ -328,22 +395,65 @@ int ese_cold_reset_ioctl(struct nfc_dev *nfc_dev, unsigned long arg)
+ 				nfc_dev->cold_reset.cmd_buf[1],
+ 				nfc_dev->cold_reset.cmd_buf[2]);
+ 
++	spin_lock_irqsave(&cold_reset_lock, flags);
++	cold_reset_seq++;
++	cold_reset_expected_oid = (u8)nfc_dev->cold_reset.cmd_buf[1];
++	cold_reset_rsp_err = 0;
++	nfc_dev->cold_reset.status = 0;
++	WRITE_ONCE(nfc_dev->cold_reset.rsp_pending, true);
++	spin_unlock_irqrestore(&cold_reset_lock, flags);
++
+ 	ret = send_ese_cmd(nfc_dev);
+ 	if (ret <= 0) {
++		spin_lock_irqsave(&cold_reset_lock, flags);
++		WRITE_ONCE(nfc_dev->cold_reset.rsp_pending, false);
++		cold_reset_expected_oid = 0;
++		spin_unlock_irqrestore(&cold_reset_lock, flags);
+ 		pr_err("failed to send ese command\n");
++		if (ret == 0)
++			ret = -EIO;
+ 		goto err;
+ 	}
+ 
+-	nfc_dev->cold_reset.rsp_pending = true;
+-
+ 	/* check if NFC is enabled */
+ 	if (nfc_dev->cold_reset.is_nfc_enabled) {
+ 		/*
+ 		 * nfc_read thread will initiate cold reset response
+ 		 * and it will signal for data available
+ 		 */
+-		wait_event_interruptible(nfc_dev->cold_reset.read_wq,
+-			!nfc_dev->cold_reset.rsp_pending);
++		ret = wait_event_interruptible_timeout(
++			nfc_dev->cold_reset.read_wq,
++			!READ_ONCE(nfc_dev->cold_reset.rsp_pending),
++			msecs_to_jiffies(NCI_CMD_RSP_TIMEOUT_MS));
++		if (ret <= 0) {
++			bool completed = false;
++
++			spin_lock_irqsave(&cold_reset_lock, flags);
++			if (READ_ONCE(nfc_dev->cold_reset.rsp_pending)) {
++				WRITE_ONCE(nfc_dev->cold_reset.rsp_pending,
++					   false);
++				cold_reset_expected_oid = 0;
++			} else {
++				completed = true;
++				rsp_err = cold_reset_rsp_err;
++			}
++			spin_unlock_irqrestore(&cold_reset_lock, flags);
++
++			if (!completed) {
++				pr_err("%s: wait for cold reset rsp failed ret=%d\n",
++				       __func__, ret);
++				ret = (ret == 0) ? -ETIMEDOUT : ret;
++				goto err;
++			}
++		} else {
++			spin_lock_irqsave(&cold_reset_lock, flags);
++			rsp_err = cold_reset_rsp_err;
++			spin_unlock_irqrestore(&cold_reset_lock, flags);
++		}
++		if (rsp_err < 0) {
++			ret = rsp_err;
++			goto err;
++		}
+ 	} else {
+ 
+ 		/*
+@@ -351,16 +461,25 @@ int ese_cold_reset_ioctl(struct nfc_dev *nfc_dev, unsigned long arg)
+ 		 */
+ 
+ 		if (nfc_dev->interface == PLATFORM_IF_I2C) {
+-			ret =  is_nfc_data_available_for_read(nfc_dev);
++			ret = is_nfc_data_available_for_read(nfc_dev);
+ 			if (ret <= 0) {
+ 				nfc_dev->nfc_disable_intr(nfc_dev);
+-				nfc_dev->cold_reset.rsp_pending = false;
++				spin_lock_irqsave(&cold_reset_lock, flags);
++				WRITE_ONCE(nfc_dev->cold_reset.rsp_pending,
++					   false);
++				cold_reset_expected_oid = 0;
++				spin_unlock_irqrestore(&cold_reset_lock, flags);
++				ret = (ret == 0) ? -ETIMEDOUT : ret;
+ 				goto err;
+ 			}
+ 
+ 			ret = read_cold_reset_rsp(nfc_dev, NULL);
+-			nfc_dev->cold_reset.rsp_pending = false;
++			spin_lock_irqsave(&cold_reset_lock, flags);
++			WRITE_ONCE(nfc_dev->cold_reset.rsp_pending, false);
++			cold_reset_expected_oid = 0;
++			spin_unlock_irqrestore(&cold_reset_lock, flags);
+ 			if (ret < 0) {
++				nfc_dev->nfc_disable_intr(nfc_dev);
+ 				pr_err("%s rsp read err\n", __func__);
+ 				goto err;
+ 			}
+@@ -371,9 +490,39 @@ int ese_cold_reset_ioctl(struct nfc_dev *nfc_dev, unsigned long arg)
+ 			 */
+ 			nfc_dev->nfc_enable_intr(nfc_dev);
+ 
+-			wait_event_interruptible(
++			ret = wait_event_interruptible_timeout(
+ 				nfc_dev->cold_reset.read_wq,
+-				!nfc_dev->cold_reset.rsp_pending);
++				!READ_ONCE(nfc_dev->cold_reset.rsp_pending),
++				msecs_to_jiffies(NCI_CMD_RSP_TIMEOUT_MS));
++			if (ret <= 0) {
++				bool completed = false;
++
++				spin_lock_irqsave(&cold_reset_lock, flags);
++				if (READ_ONCE(nfc_dev->cold_reset.rsp_pending)) {
++					WRITE_ONCE(nfc_dev->cold_reset.rsp_pending,
++						   false);
++					cold_reset_expected_oid = 0;
++				} else {
++					completed = true;
++					rsp_err = cold_reset_rsp_err;
++				}
++				spin_unlock_irqrestore(&cold_reset_lock, flags);
++
++				if (!completed) {
++					nfc_dev->nfc_disable_intr(nfc_dev);
++					ret = (ret == 0) ? -ETIMEDOUT : ret;
++					goto err;
++				}
++			} else {
++				spin_lock_irqsave(&cold_reset_lock, flags);
++				rsp_err = cold_reset_rsp_err;
++				spin_unlock_irqrestore(&cold_reset_lock, flags);
++			}
++			if (rsp_err < 0) {
++				nfc_dev->nfc_disable_intr(nfc_dev);
++				ret = rsp_err;
++				goto err;
++			}
+ 		}
+ 
+ 		nfc_dev->nfc_disable_intr(nfc_dev);
+diff --git a/nxp/opensource/driver/nfc/i2c_drv.c b/nxp/opensource/driver/nfc/i2c_drv.c
+index 5890e70..ce29369 100644
+--- a/nxp/opensource/driver/nfc/i2c_drv.c
++++ b/nxp/opensource/driver/nfc/i2c_drv.c
+@@ -93,6 +93,18 @@ int i2c_enable_irq(struct nfc_dev *dev)
+ 	return 0;
+ }
+ 
++static bool i2c_is_irq_enabled(struct nfc_dev *dev)
++{
++	unsigned long flags;
++	bool enabled;
++
++	spin_lock_irqsave(&dev->i2c_dev.irq_enabled_lock, flags);
++	enabled = dev->i2c_dev.irq_enabled;
++	spin_unlock_irqrestore(&dev->i2c_dev.irq_enabled_lock, flags);
++
++	return enabled;
++}
++
+ static irqreturn_t i2c_irq_handler(int irq, void *dev_id)
+ {
+ 	struct nfc_dev *nfc_dev = dev_id;
+@@ -110,7 +122,6 @@ static irqreturn_t i2c_irq_handler(int irq, void *dev_id)
+ int i2c_read(struct nfc_dev *nfc_dev, char *buf, size_t count, int timeout)
+ {
+ 	int ret;
+-	struct i2c_dev *i2c_dev = &nfc_dev->i2c_dev;
+ 	struct platform_gpio *nfc_gpio = &nfc_dev->configs.gpio;
+ 	uint16_t i = 0;
+ 	uint16_t disp_len = GET_IPCLOG_MAX_PKT_LEN(count);
+@@ -123,20 +134,28 @@ int i2c_read(struct nfc_dev *nfc_dev, char *buf, size_t count, int timeout)
+ 	if (count > MAX_NCI_BUFFER_SIZE)
+ 		count = MAX_NCI_BUFFER_SIZE;
+ 
++	if (READ_ONCE(nfc_dev->release_read)) {
++		pr_debug("NxpDrv: %s: releasing read\n", __func__);
++		return 0;
++	}
++
+ 	if (!gpio_get_value(nfc_gpio->irq)) {
+ 		while (1) {
+ 			ret = 0;
+-			if (!i2c_dev->irq_enabled) {
+-				i2c_dev->irq_enabled = true;
+-				enable_irq(i2c_dev->client->irq);
++			if (READ_ONCE(nfc_dev->release_read)) {
++				pr_debug("NxpDrv: %s: releasing read\n", __func__);
++				return 0;
+ 			}
++			i2c_enable_irq(nfc_dev);
+ 			if (!gpio_get_value(nfc_gpio->irq)) {
+ 				if (timeout) {
+ 					ret = wait_event_interruptible_timeout(
+ 						nfc_dev->read_wq,
+-						!i2c_dev->irq_enabled,
++						!i2c_is_irq_enabled(nfc_dev) ||
++						READ_ONCE(nfc_dev->release_read),
+ 						msecs_to_jiffies(timeout));
+ 					if (ret <= 0) {
++						i2c_disable_irq(nfc_dev);
+ 						pr_err("NxpDrv: %s: timeout error\n",
+ 						       __func__);
+ 						goto err;
+@@ -144,8 +163,10 @@ int i2c_read(struct nfc_dev *nfc_dev, char *buf, size_t count, int timeout)
+ 				} else {
+ 					ret = wait_event_interruptible(
+ 						nfc_dev->read_wq,
+-						!i2c_dev->irq_enabled);
++						!i2c_is_irq_enabled(nfc_dev) ||
++						READ_ONCE(nfc_dev->release_read));
+ 					if (ret) {
++						i2c_disable_irq(nfc_dev);
+ 						pr_err("NxpDrv: %s: err wakeup of wq\n",
+ 						       __func__);
+ 						goto err;
+@@ -154,15 +175,6 @@ int i2c_read(struct nfc_dev *nfc_dev, char *buf, size_t count, int timeout)
+ 			}
+ 			i2c_disable_irq(nfc_dev);
+ 
+-			if (gpio_get_value(nfc_gpio->irq))
+-				break;
+-			if(!nfc_dev->secure_zone) {
+-				if (!gpio_get_value(nfc_gpio->ven)) {
+-					pr_info("NxpDrv: %s: releasing read\n", __func__);
+-					ret = -EIO;
+-					goto err;
+-				}
+-			}
+ 			/*
+ 			 * NFC service wanted to close the driver so,
+ 			 * release the calling reader thread asap.
+@@ -171,10 +183,19 @@ int i2c_read(struct nfc_dev *nfc_dev, char *buf, size_t count, int timeout)
+ 			 * eSE HAL in that case the NFC HAL reader thread
+ 			 * will again call read system call
+ 			 */
+-			if (nfc_dev->release_read) {
++			if (READ_ONCE(nfc_dev->release_read)) {
+ 				pr_debug("NxpDrv: %s: releasing read\n", __func__);
+ 				return 0;
+ 			}
++			if (gpio_get_value(nfc_gpio->irq))
++				break;
++			if (!nfc_dev->secure_zone) {
++				if (!gpio_get_value(nfc_gpio->ven)) {
++					pr_info("NxpDrv: %s: releasing read\n", __func__);
++					ret = -EIO;
++					goto err;
++				}
++			}
+ 			pr_warn("NxpDrv: %s: spurious interrupt detected\n", __func__);
+ 		}
+ 	}
+@@ -196,12 +217,9 @@ int i2c_read(struct nfc_dev *nfc_dev, char *buf, size_t count, int timeout)
+ 	 * NFC HAL process shouldn't receive this data as
+ 	 * command was sent by esepowermanager
+ 	 */
+-	if (nfc_dev->cold_reset.rsp_pending && nfc_dev->cold_reset.cmd_buf
+-		&& (buf[0] == PROP_NCI_RSP_GID)
+-		&& (buf[1] == nfc_dev->cold_reset.cmd_buf[1])) {
+-		read_cold_reset_rsp(nfc_dev, buf);
+-		nfc_dev->cold_reset.rsp_pending = false;
+-		wake_up_interruptible(&nfc_dev->cold_reset.read_wq);
++	if (ret >= NCI_HDR_LEN && (u8)buf[0] == PROP_NCI_RSP_GID &&
++	    READ_ONCE(nfc_dev->cold_reset.rsp_pending) &&
++	    read_cold_reset_rsp(nfc_dev, buf) != -ENOENT) {
+ 		/*
+ 		 * NFC process doesn't know about cold reset command
+ 		 * being sent as it was initiated by eSE process
+diff --git a/qcom/opensource/bt-kernel/pwr/btpower.c b/qcom/opensource/bt-kernel/pwr/btpower.c
+index c621f8d..e0f0858 100644
+--- a/qcom/opensource/bt-kernel/pwr/btpower.c
++++ b/qcom/opensource/bt-kernel/pwr/btpower.c
+@@ -47,6 +47,10 @@
+ #endif
+ #include <linux/fs.h>
+ #include <linux/nvmem-consumer.h>
++#include <linux/pid.h>
++#include <linux/rcupdate.h>
++#include <linux/sched/signal.h>
++#include <linux/spinlock.h>
+ 
+ #ifdef CONFIG_BT_HW_SECURE_DISABLE
+ #include "linux/smcinvoke_object.h"
+@@ -415,6 +419,91 @@ static bool probe_finished;
+ static struct fmdOperationStruct fmdStruct;
+ char *default_crash_reason = "Crash reason not found";
+ 
++struct btpower_file_ctx {
++	struct pid *bt_pid;
++	struct pid *uwb_pid;
++};
++
++static DEFINE_SPINLOCK(btpower_pid_lock);
++static struct pid *bt_client_pid;
++static struct pid *uwb_client_pid;
++static bool bt_gpio_sys_rst_requested;
++static bool bt_gpio_resetb_requested;
++static bool bt_gpio_debug_requested;
++
++static void btpower_send_sig_to_client(struct pid **pid_slot,
++				       struct kernel_siginfo *siginfo,
++				       const char *client_name)
++{
++	struct pid *pid;
++	struct task_struct *task;
++	unsigned long flags;
++	int rc = -ESRCH;
++
++	spin_lock_irqsave(&btpower_pid_lock, flags);
++	pid = get_pid(*pid_slot);
++	spin_unlock_irqrestore(&btpower_pid_lock, flags);
++
++	if (!pid) {
++		pr_info("%s: ignore signal, %s client not registered\n",
++			__func__, client_name);
++		return;
++	}
++
++	rcu_read_lock();
++	task = pid_task(pid, PIDTYPE_PID);
++	if (task)
++		rc = send_sig_info(siginfo->si_signo, siginfo, task);
++	rcu_read_unlock();
++
++	if (!task)
++		pr_info("%s: %s HAL task exited (PID-%d)\n", __func__,
++			client_name, pid_vnr(pid));
++	else if (rc < 0)
++		pr_err("%s: failed (%d) to send SIG to %s HAL(%d)\n", __func__,
++			rc, client_name, pid_vnr(pid));
++	else
++		pr_info("%s: Signal to %s HAL (PID-%d) successful\n", __func__,
++			client_name, pid_vnr(pid));
++
++	put_pid(pid);
++}
++
++static void btpower_clear_all_client_pids(void)
++{
++	struct pid *old_bt, *old_uwb;
++	unsigned long flags;
++
++	spin_lock_irqsave(&btpower_pid_lock, flags);
++	old_bt = bt_client_pid;
++	bt_client_pid = NULL;
++	old_uwb = uwb_client_pid;
++	uwb_client_pid = NULL;
++	spin_unlock_irqrestore(&btpower_pid_lock, flags);
++
++	put_pid(old_bt);
++	put_pid(old_uwb);
++}
++
++static void bt_free_requested_gpios(void)
++{
++	if (bt_gpio_sys_rst_requested &&
++	    gpio_is_valid(pwr_data->bt_gpio_sys_rst)) {
++		gpio_free(pwr_data->bt_gpio_sys_rst);
++		bt_gpio_sys_rst_requested = false;
++	}
++	if (bt_gpio_debug_requested &&
++	    gpio_is_valid(pwr_data->bt_gpio_debug)) {
++		gpio_free(pwr_data->bt_gpio_debug);
++		bt_gpio_debug_requested = false;
++	}
++	if (bt_gpio_resetb_requested &&
++	    gpio_is_valid(pwr_data->bt_gpio_resetb)) {
++		gpio_free(pwr_data->bt_gpio_resetb);
++		bt_gpio_resetb_requested = false;
++	}
++}
++
+ static int btpower_enable_ipa_vreg(struct platform_pwr_data *pdata);
+ static inline int btpower_get_retenion_mode_state(void);
+ static void bt_power_vote(struct work_struct *work);
+@@ -513,26 +602,16 @@ static irqreturn_t btpower_host_wake_isr(int irq, void *data)
+ 	struct kernel_siginfo siginfo;
+ 	int host_waking = (SIGIO_OOBS_SINGAL |
+ 			   gpio_get_value(drvdata->bt_gpio_host_wake));
+-	int rc = 0;
+ 
+ 	pr_debug("%s: bt-hostwake-gpio(%d) IRQ(%d) value(%d)\n", __func__,
+ 		drvdata->bt_gpio_host_wake, drvdata->irq, host_waking);
+ 
+-	if (drvdata->reftask_bt == NULL) {
+-		pr_info("%s: ignore BT-HOSTWAKE IRQ\n", __func__);
+-		return IRQ_HANDLED;
+-	}
+-
+ 	// Sending signal to HAL layer
+ 	memset(&siginfo, 0, sizeof(siginfo));
+ 	siginfo.si_signo = SIGIO;
+ 	siginfo.si_code = SI_QUEUE;
+ 	siginfo.si_int = host_waking;
+-	rc = send_sig_info(siginfo.si_signo, &siginfo, drvdata->reftask_bt);
+-	if (rc < 0) {
+-		pr_err("%s: failed (%d) to send SIG to HAL(%d)\n", __func__,
+-			rc, drvdata->reftask_bt->pid);
+-	}
++	btpower_send_sig_to_client(&bt_client_pid, &siginfo, "BT");
+ 	return IRQ_HANDLED;
+ }
+ #endif
+@@ -572,9 +651,9 @@ static int vreg_enable(struct vreg_data *vreg)
+ 	pr_debug("%s: vreg_en for : %s\n", __func__, vreg->name);
+ 
+ 	if (!vreg->is_enabled) {
+-		if (vreg_configure(vreg, false) < 0) {
++		rc = vreg_configure(vreg, false);
++		if (rc < 0)
+ 			return rc;
+-		}
+ 		rc = regulator_enable(vreg->reg);
+ 		if (rc < 0) {
+ 			pr_err("%s: regulator_enable(%s) failed. rc=%d\n",
+@@ -831,6 +910,7 @@ static int bt_configure_gpios(int on)
+ 					__func__, bt_reset_gpio, rc);
+ 			return rc;
+ 		}
++		bt_gpio_sys_rst_requested = true;
+ 		if (bt_resetb_gpio  >=  0) {
+ 			rc = gpio_request(bt_resetb_gpio, "bt_resetb_gpio_n");
+ 			if (rc) {
+@@ -838,6 +918,7 @@ static int bt_configure_gpios(int on)
+ 						__func__, bt_resetb_gpio, rc);
+ 				return rc;
+ 			}
++			bt_gpio_resetb_requested = true;
+ 		}
+ 
+ 		pr_info("BTON:Turn Bt OFF asserting BT_EN to low\n");
+@@ -960,6 +1041,7 @@ static int bt_configure_gpios(int on)
+ 			if  (rc)  {
+ 				pr_err("unable to request Debug Gpio\n");
+ 			}  else  {
++				bt_gpio_debug_requested = true;
+ 				rc = gpio_direction_output(bt_debug_gpio,  1);
+ 				if (rc)
+ 					pr_err("%s:Prob Set Debug-Gpio\n",
+@@ -998,7 +1080,7 @@ static int bt_configure_gpios(int on)
+ static int handle_pwr_disable_req(int core, int reg_num, int retenion_state, int fmd_state)
+ {
+ 	struct vreg_data *vregs;
+-	int rc;
++	int rc = 0;
+ 
+ 	for (int i = 0; i < reg_num; i++) {
+ 		if (core == BT_CORE)
+@@ -1025,7 +1107,7 @@ static int handle_pwr_disable_req(int core, int reg_num, int retenion_state, int
+ 
+ static int bt_regulators_pwr(int pwr_state)
+ {
+-	int i, log_indx, bt_num_vregs, rc = 0;
++	int i, log_indx, bt_num_vregs, rc = 0, err = 0;
+ 	struct vreg_data *bt_vregs = NULL;
+ 
+ 	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
+@@ -1057,6 +1139,7 @@ static int bt_regulators_pwr(int pwr_state)
+ 				if (rc < 0) {
+ 					pr_err("%s: bt_power regulators config failed\n",
+ 						__func__);
++					err = rc;
+ 					goto regulator_fail;
+ 				}
+ 				if (bt_vregs->is_enabled)
+@@ -1072,6 +1155,7 @@ static int bt_regulators_pwr(int pwr_state)
+ 			if (rc < 0) {
+ 				pr_err("%s: bt_power gpio config failed\n",
+ 					__func__);
++				err = rc;
+ 				goto gpio_fail;
+ 			}
+ 		}
+@@ -1088,20 +1172,18 @@ static int bt_regulators_pwr(int pwr_state)
+ 		}
+ gpio_fail:
+ 		if (!get_fmd_mode()) {
+-			if (pwr_data->bt_gpio_sys_rst > 0)
+-				gpio_free(pwr_data->bt_gpio_sys_rst);
+-			if (pwr_data->bt_gpio_debug  >  0)
+-				gpio_free(pwr_data->bt_gpio_debug);
+-			if (pwr_data->bt_chip_clk)
++			bt_free_requested_gpios();
++			if (pwr_data->bt_chip_clk &&
++			    pwr_data->bt_chip_clk->is_enabled)
+ 				bt_clk_disable(pwr_data->bt_chip_clk);
+-			if (pwr_data->bt_gpio_resetb  >  0)
+-				gpio_free(pwr_data->bt_gpio_resetb);
+ 		}
+ regulator_fail:
+ 		rc = handle_pwr_disable_req(BT_CORE,
+ 			bt_num_vregs,
+ 			btpower_get_retenion_mode_state(),
+ 			get_fmd_mode());
++		if (err < 0)
++			rc = err;
+ 	} else if (pwr_state == POWER_RETENTION) {
+ 		/* Retention mode */
+ 		for (i = 0; i < bt_num_vregs; i++) {
+@@ -1117,7 +1199,7 @@ regulator_fail:
+ 
+ static int uwb_regulators_pwr(int pwr_state)
+ {
+-	int i, log_indx, uwb_num_vregs, rc = 0;
++	int i, log_indx, uwb_num_vregs, rc = 0, err = 0;
+ 	struct vreg_data *uwb_vregs = NULL;
+ 
+ 	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
+@@ -1143,6 +1225,7 @@ static int uwb_regulators_pwr(int pwr_state)
+ 				if (rc < 0) {
+ 					pr_err("%s: UWB regulators config failed\n",
+ 						__func__);
++					err = rc;
+ 					goto regulator_failed;
+ 				}
+ 				if (uwb_vregs->is_enabled) {
+@@ -1158,6 +1241,8 @@ regulator_failed:
+ 			uwb_vregs = &pwr_data->uwb_vregs[i];
+ 			rc = vreg_disable(uwb_vregs);
+ 		}
++		if (err < 0)
++			rc = err;
+ 		break;
+ 	case POWER_RETENTION:
+ 		for (i = 0; i < uwb_num_vregs; i++) {
+@@ -1211,7 +1296,7 @@ static int vote_wlan_reg_for_fmd(void)
+ 
+ static int platform_regulators_pwr(int pwr_state)
+ {
+-	int i, log_indx, platform_num_vregs, rc = 0;
++	int i, log_indx, platform_num_vregs, rc = 0, err = 0;
+ 	struct vreg_data *platform_vregs = NULL;
+ 
+ 	rc = perisec_cnss_bt_hw_disable_check(pwr_data);
+@@ -1237,6 +1322,7 @@ static int platform_regulators_pwr(int pwr_state)
+ 				if (rc < 0) {
+ 					pr_err("%s: Platform regulators config failed\n",
+ 						__func__);
++					err = rc;
+ 					goto regulator_failed;
+ 				}
+ 				if (platform_vregs->is_enabled)
+@@ -1248,6 +1334,7 @@ static int platform_regulators_pwr(int pwr_state)
+ 		if (rc < 0) {
+ 			pr_err("%s: bt_power gpio config failed\n",
+ 				__func__);
++			err = rc;
+ 			goto gpio_failed;
+ 		}
+ 		break;
+@@ -1260,17 +1347,15 @@ static int platform_regulators_pwr(int pwr_state)
+ 			}
+ 		}
+ gpio_failed:
+-		if (!get_fmd_mode()) {
+-			if (pwr_data->bt_gpio_sys_rst > 0)
+-				gpio_free(pwr_data->bt_gpio_sys_rst);
+-			if (pwr_data->bt_gpio_debug  >  0)
+-				gpio_free(pwr_data->bt_gpio_debug);
+-		}
++		if (!get_fmd_mode())
++			bt_free_requested_gpios();
+ regulator_failed:
+ 		rc = handle_pwr_disable_req(PLATFORM_CORE,
+ 			platform_num_vregs,
+ 			btpower_get_retenion_mode_state(),
+ 			get_fmd_mode());
++		if (err < 0)
++			rc = err;
+ 		break;
+ 	case POWER_RETENTION:
+ 		for (i = 0; i < platform_num_vregs; i++) {
+@@ -1744,37 +1829,23 @@ static void bt_power_pdc_init_params(struct platform_pwr_data *pdata)
+ static void bt_signal_handler(struct work_struct *w_arg)
+ {
+ 	struct kernel_siginfo siginfo;
+-	int rc = 0;
+ 
+ 	memset(&siginfo, 0, sizeof(siginfo));
+ 	siginfo.si_signo = SIGIO;
+ 	siginfo.si_code = SI_QUEUE;
+-	siginfo.si_int = pwr_data->wrkq_signal_state;
+-	rc = send_sig_info(siginfo.si_signo, &siginfo, pwr_data->reftask_bt);
+-	if (rc < 0)
+-		pr_err("%s: failed (%d) to send SIG to HAL(%d)\n", __func__,
+-				rc, pwr_data->reftask_bt->pid);
+-	else
+-		pr_err("%s: Signal to BT HAL (PID-%d) succesfull\n", __func__,
+-				pwr_data->reftask_bt->pid);
++	siginfo.si_int = READ_ONCE(pwr_data->wrkq_signal_state);
++	btpower_send_sig_to_client(&bt_client_pid, &siginfo, "BT");
+ }
+ 
+ static void uwb_signal_handler(struct work_struct *w_arg)
+ {
+ 	struct kernel_siginfo siginfo;
+-	int rc = 0;
+ 
+ 	memset(&siginfo, 0, sizeof(siginfo));
+-	siginfo.si_signo =  SIGIO;
++	siginfo.si_signo = SIGIO;
+ 	siginfo.si_code = SI_QUEUE;
+-	siginfo.si_int = pwr_data->wrkq_signal_state;
+-	rc = send_sig_info(siginfo.si_signo, &siginfo, pwr_data->reftask_uwb);
+-	if (rc < 0)
+-		pr_err("%s: failed (%d) to send SIG to HAL(%d)\n", __func__,
+-				rc, pwr_data->reftask_uwb->pid);
+-	else
+-		pr_err("%s: Signal to UWB HAL (PID-%d) succesfull\n", __func__,
+-				pwr_data->reftask_uwb->pid);
++	siginfo.si_int = READ_ONCE(pwr_data->wrkq_signal_state);
++	btpower_send_sig_to_client(&uwb_client_pid, &siginfo, "UWB");
+ }
+ 
+ static int bt_power_probe(struct platform_device *pdev)
+@@ -1799,6 +1870,9 @@ static int bt_power_probe(struct platform_device *pdev)
+ 	pwr_data->pdev = pdev;
+ 	pwr_data->reftask_bt = NULL;
+ 	pwr_data->reftask_uwb = NULL;
++	bt_gpio_sys_rst_requested = false;
++	bt_gpio_resetb_requested = false;
++	bt_gpio_debug_requested = false;
+ 
+ 	struct device *devi = &pwr_data->pdev->dev;
+ 	int rc = 0;
+@@ -1910,7 +1984,10 @@ static int bt_power_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ free_pdata:
++	if (pwr_data->workq)
++		destroy_workqueue(pwr_data->workq);
+ 	kfree(pwr_data);
++	pwr_data = NULL;
+ 	return ret;
+ }
+ 
+@@ -1918,11 +1995,19 @@ static int bt_power_remove(struct platform_device *pdev)
+ {
+ 	dev_dbg(&pdev->dev, "%s\n", __func__);
+ 	probe_finished = false;
++	if (!pwr_data)
++		return 0;
++	btpower_clear_all_client_pids();
++	cancel_work_sync(&pwr_data->wq_pwr_voting);
++	if (pwr_data->workq)
++		destroy_workqueue(pwr_data->workq);
+ 	btpower_rfkill_remove(pdev);
+ 	bt_power_vreg_put();
+-	if (pwr_data->is_ganges_dt)
+-		destroy_workqueue(pwr_data->workq);
++	bt_gpio_sys_rst_requested = false;
++	bt_gpio_resetb_requested = false;
++	bt_gpio_debug_requested = false;
+ 	kfree(pwr_data);
++	pwr_data = NULL;
+ 	return 0;
+ }
+ 
+@@ -2073,17 +2158,25 @@ static void update_sub_state(int state)
+ 
+ int power_enable (enum SubSystem SubSystemType)
+ {
+-	int ret;
++	int ret = 0;
+ 
+ 	switch (get_pwr_state()) {
+ 	case IDLE:
+ 		ret = power_regulators(PLATFORM_CORE, POWER_ENABLE);
++		if (ret < 0)
++			break;
+ 		if (SubSystemType == BLUETOOTH) {
+ 			ret = power_regulators(BT_CORE, POWER_ENABLE);
+-			update_pwr_state(BT_ON);
++			if (!ret)
++				update_pwr_state(BT_ON);
++			else
++				power_regulators(PLATFORM_CORE, POWER_DISABLE);
+ 		} else {
+ 			ret = power_regulators(UWB_CORE, POWER_ENABLE);
+-			update_pwr_state(UWB_ON);
++			if (!ret)
++				update_pwr_state(UWB_ON);
++			else
++				power_regulators(PLATFORM_CORE, POWER_DISABLE);
+ 		}
+ 		break;
+ 	case BT_ON:
+@@ -2093,7 +2186,8 @@ int power_enable (enum SubSystem SubSystemType)
+ 			return 0;
+ 		}
+ 		ret = power_regulators(UWB_CORE, POWER_ENABLE);
+-		update_pwr_state(ALL_CLIENTS_ON);
++		if (!ret)
++			update_pwr_state(ALL_CLIENTS_ON);
+ 		break;
+ 	case UWB_ON:
+ 		if (SubSystemType == UWB) {
+@@ -2102,7 +2196,8 @@ int power_enable (enum SubSystem SubSystemType)
+ 			return 0;
+ 		}
+ 		ret = power_regulators(BT_CORE, POWER_ENABLE);
+-		update_pwr_state(ALL_CLIENTS_ON);
++		if (!ret)
++			update_pwr_state(ALL_CLIENTS_ON);
+ 		break;
+ 	case ALL_CLIENTS_ON:
+ 		pr_err("%s: Both BT and UWB Regulators already Voted-On\n",
+@@ -2114,16 +2209,24 @@ int power_enable (enum SubSystem SubSystemType)
+ 
+ void send_signal_to_subsystem(int SubSystemType, int state)
+ {
+-	pwr_data->wrkq_signal_state = state;
++	unsigned long flags;
++	bool registered;
++
++	WRITE_ONCE(pwr_data->wrkq_signal_state, state);
++	spin_lock_irqsave(&btpower_pid_lock, flags);
++	registered = (SubSystemType == BLUETOOTH) ?
++		(bt_client_pid != NULL) : (uwb_client_pid != NULL);
++	spin_unlock_irqrestore(&btpower_pid_lock, flags);
++
+ 	if (SubSystemType == BLUETOOTH) {
+-		if (!pwr_data->reftask_bt) {
++		if (!registered) {
+ 			pr_err("%s: BT client is not register to send signal\n",
+ 				__func__);
+ 			return;
+ 		}
+ 		queue_work(pwr_data->workq, &pwr_data->bt_wq);
+ 	} else {
+-		if (!pwr_data->reftask_uwb) {
++		if (!registered) {
+ 			pr_err("%s: UWB client is not register to send signal\n",
+ 				__func__);
+ 			return;
+@@ -2237,17 +2340,41 @@ static int client_state_notified(int SubSystemType)
+ 	return 0;
+ }
+ 
+-void btpower_register_client(int client, int cmd)
++static void btpower_register_client(struct file *file, int client, int cmd)
+ {
++	struct btpower_file_ctx *fctx = file ? file->private_data : NULL;
++	struct pid *new_pid, *old_global = NULL, *old_file = NULL;
++	unsigned long flags;
++
+ 	if (cmd == REG_BT_PID) {
+-		pwr_data->reftask_bt = get_current();
++		new_pid = get_task_pid(current, PIDTYPE_PID);
++		spin_lock_irqsave(&btpower_pid_lock, flags);
++		old_global = bt_client_pid;
++		bt_client_pid = new_pid;
++		if (fctx) {
++			old_file = fctx->bt_pid;
++			fctx->bt_pid = get_pid(new_pid);
++		}
++		spin_unlock_irqrestore(&btpower_pid_lock, flags);
++		put_pid(old_global);
++		put_pid(old_file);
+ 		pr_info("%s: Registering BT Service(PID-%d) with Power driver\n",
+-			__func__, pwr_data->reftask_bt->tgid);
++			__func__, task_tgid_nr(current));
+ 		return;
+ 	} else if (cmd == REG_UWB_PID) {
+-		pwr_data->reftask_uwb = get_current();
++		new_pid = get_task_pid(current, PIDTYPE_PID);
++		spin_lock_irqsave(&btpower_pid_lock, flags);
++		old_global = uwb_client_pid;
++		uwb_client_pid = new_pid;
++		if (fctx) {
++			old_file = fctx->uwb_pid;
++			fctx->uwb_pid = get_pid(new_pid);
++		}
++		spin_unlock_irqrestore(&btpower_pid_lock, flags);
++		put_pid(old_global);
++		put_pid(old_file);
+ 		pr_info("%s: Registering UWB Service(PID-%d) with Power driver\n",
+-			__func__, pwr_data->reftask_uwb->tgid);
++			__func__, task_tgid_nr(current));
+ 		return;
+ 	}
+ 
+@@ -2470,7 +2597,7 @@ static void bt_power_vote(struct work_struct *work)
+ 			ConvertGrantToString(btpower_get_grant_state()),
+ 			ConvertGrantToString(btpower_get_grant_pending_state()));
+ 
+-		pwr_data->wait_status[request] = ret;
++		WRITE_ONCE(pwr_data->wait_status[request], ret);
+ 		kfree_skb(skb);
+ 		wake_up_interruptible(&pwr_data->rsp_wait_q[request]);
+ 	}
+@@ -2482,6 +2609,7 @@ int schedule_client_voting(enum plt_pwr_state request)
+ 	wait_queue_head_t *rsp_wait_q;
+ 	int *status;
+ 	int ret = 0;
++	int wait_stat;
+ 	uint32_t req = (uint32_t)request;
+ 
+ 	mutex_lock(&pwr_data->pwr_mtx);
+@@ -2495,19 +2623,23 @@ int schedule_client_voting(enum plt_pwr_state request)
+ 
+ 	rsp_wait_q = &pwr_data->rsp_wait_q[(u8)request];
+ 	status = &pwr_data->wait_status[(u8)request];
+-	*status = PWR_WAITING_RSP;
++	WRITE_ONCE(*status, PWR_WAITING_RSP);
+ 	skb_put_data(skb, &req, sizeof(uint32_t));
+ 	skb_queue_tail(&pwr_data->rxq, skb);
+ 	queue_work(system_highpri_wq, &pwr_data->wq_pwr_voting);
+ 	mutex_unlock(&pwr_data->pwr_mtx);
+-	ret = wait_event_interruptible_timeout(*rsp_wait_q, (*status) != PWR_WAITING_RSP,
++	ret = wait_event_interruptible_timeout(*rsp_wait_q,
++					       READ_ONCE(*status) != PWR_WAITING_RSP,
+ 					       msecs_to_jiffies(BTPOWER_CONFIG_MAX_TIMEOUT));
+-	pr_err("%s: %d", __func__, *status);
++	wait_stat = READ_ONCE(*status);
++	pr_err("%s: %d", __func__, wait_stat);
+ 	if (ret == 0) {
+ 		pr_err("%s: failed to vote %d due to timeout", __func__, request);
+ 		ret = -ETIMEDOUT;
++	} else if (ret < 0) {
++		pr_err("%s: vote %d interrupted (%d)", __func__, request, ret);
+ 	} else {
+-		ret = *status;
++		ret = wait_stat;
+ 	}
+ 
+ 	return ret;
+@@ -2917,10 +3049,10 @@ static long bt_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 		break;
+ 	}
+ 	case BT_CMD_REGISTRATION:
+-		btpower_register_client(BLUETOOTH, (int)arg);
++		btpower_register_client(file, BLUETOOTH, (int)arg);
+ 		break;
+ 	case UWB_CMD_REGISTRATION:
+-		btpower_register_client(UWB, (int)arg);
++		btpower_register_client(file, UWB, (int)arg);
+ 		break;
+ 	case BT_CMD_ACCESS_CTRL:
+ 	case UWB_CMD_ACCESS_CTRL: {
+@@ -3032,7 +3164,60 @@ static struct platform_driver bt_power_driver = {
+ 	},
+ };
+ 
++static int bt_open(struct inode *inode, struct file *file)
++{
++	struct btpower_file_ctx *fctx;
++
++	fctx = kzalloc(sizeof(*fctx), GFP_KERNEL);
++	if (!fctx)
++		return -ENOMEM;
++
++	file->private_data = fctx;
++	return 0;
++}
++
++static int bt_release(struct inode *inode, struct file *file)
++{
++	struct btpower_file_ctx *fctx = file->private_data;
++	struct pid *put_bt_global = NULL, *put_bt_file = NULL;
++	struct pid *put_uwb_global = NULL, *put_uwb_file = NULL;
++	unsigned long flags;
++
++	if (!fctx)
++		return 0;
++
++	spin_lock_irqsave(&btpower_pid_lock, flags);
++	if (fctx->bt_pid) {
++		if (bt_client_pid == fctx->bt_pid) {
++			put_bt_global = bt_client_pid;
++			bt_client_pid = NULL;
++		}
++		put_bt_file = fctx->bt_pid;
++		fctx->bt_pid = NULL;
++	}
++	if (fctx->uwb_pid) {
++		if (uwb_client_pid == fctx->uwb_pid) {
++			put_uwb_global = uwb_client_pid;
++			uwb_client_pid = NULL;
++		}
++		put_uwb_file = fctx->uwb_pid;
++		fctx->uwb_pid = NULL;
++	}
++	spin_unlock_irqrestore(&btpower_pid_lock, flags);
++
++	put_pid(put_bt_global);
++	put_pid(put_bt_file);
++	put_pid(put_uwb_global);
++	put_pid(put_uwb_file);
++	kfree(fctx);
++	file->private_data = NULL;
++	return 0;
++}
++
+ static const struct file_operations bt_dev_fops = {
++	.owner = THIS_MODULE,
++	.open = bt_open,
++	.release = bt_release,
+ 	.unlocked_ioctl = bt_ioctl,
+ 	.compat_ioctl = bt_ioctl,
+ };
+diff --git a/qcom/opensource/wlan/platform/cnss_genl/cnss_nl.c b/qcom/opensource/wlan/platform/cnss_genl/cnss_nl.c
+index 1b93b0a..3fc0c1b 100644
+--- a/qcom/opensource/wlan/platform/cnss_genl/cnss_nl.c
++++ b/qcom/opensource/wlan/platform/cnss_genl/cnss_nl.c
+@@ -12,6 +12,7 @@
+ #endif
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/rwsem.h>
+ #include <linux/version.h>
+ 
+ #define CLD80211_GENL_NAME "cld80211"
+@@ -50,10 +51,13 @@ struct cld_ops {
+ };
+ 
+ struct cld80211_nl_data {
++	struct rw_semaphore ops_lock;
+ 	struct cld_ops cld_ops[CLD80211_MAX_COMMANDS];
+ };
+ 
+-static struct cld80211_nl_data nl_data;
++static struct cld80211_nl_data nl_data = {
++	.ops_lock = __RWSEM_INITIALIZER(nl_data.ops_lock),
++};
+ 
+ static inline struct cld80211_nl_data *get_local_ctx(void)
+ {
+@@ -79,14 +83,13 @@ static int cld80211_pre_doit(const struct genl_split_ops *ops,
+ 			     struct genl_info *info)
+ {
+ 	u8 cmd_id = ops->cmd;
+-	struct cld80211_nl_data *nl = get_local_ctx();
+ 
+ 	if (cmd_id < 1 || cmd_id > CLD80211_MAX_COMMANDS) {
+ 		pr_err("CLD80211: Command Not supported: %u\n", cmd_id);
+ 		return -EOPNOTSUPP;
+ 	}
+-	info->user_ptr[0] = nl->cld_ops[cmd_id - 1].cb;
+-	info->user_ptr[1] = nl->cld_ops[cmd_id - 1].cb_ctx;
++	info->user_ptr[0] = (void *)(unsigned long)cmd_id;
++	info->user_ptr[1] = NULL;
+ 
+ 	return 0;
+ }
+@@ -95,14 +98,13 @@ static int cld80211_pre_doit(const struct genl_ops *ops, struct sk_buff *skb,
+ 			     struct genl_info *info)
+ {
+ 	u8 cmd_id = ops->cmd;
+-	struct cld80211_nl_data *nl = get_local_ctx();
+ 
+ 	if (cmd_id < 1 || cmd_id > CLD80211_MAX_COMMANDS) {
+ 		pr_err("CLD80211: Command Not supported: %u\n", cmd_id);
+ 		return -EOPNOTSUPP;
+ 	}
+-	info->user_ptr[0] = nl->cld_ops[cmd_id - 1].cb;
+-	info->user_ptr[1] = nl->cld_ops[cmd_id - 1].cb_ctx;
++	info->user_ptr[0] = (void *)(unsigned long)cmd_id;
++	info->user_ptr[1] = NULL;
+ 
+ 	return 0;
+ }
+@@ -134,8 +136,10 @@ int register_cld_cmd_cb(u8 cmd_id, cld80211_cb func, void *cb_ctx)
+ 		return -EINVAL;
+ 	}
+ 
++	down_write(&nl->ops_lock);
+ 	nl->cld_ops[cmd_id - 1].cb = func;
+ 	nl->cld_ops[cmd_id - 1].cb_ctx = cb_ctx;
++	up_write(&nl->ops_lock);
+ 
+ 	return 0;
+ }
+@@ -151,8 +155,10 @@ int deregister_cld_cmd_cb(u8 cmd_id)
+ 		return -EINVAL;
+ 	}
+ 
++	down_write(&nl->ops_lock);
+ 	nl->cld_ops[cmd_id - 1].cb = NULL;
+ 	nl->cld_ops[cmd_id - 1].cb_ctx = NULL;
++	up_write(&nl->ops_lock);
+ 
+ 	return 0;
+ }
+@@ -166,16 +172,25 @@ EXPORT_SYMBOL(cld80211_get_genl_family);
+ 
+ static int cld80211_doit(struct sk_buff *skb, struct genl_info *info)
+ {
++	struct cld80211_nl_data *nl = get_local_ctx();
++	u8 cmd_id = (u8)(unsigned long)info->user_ptr[0];
+ 	cld80211_cb cld_cb;
+ 	void *cld_ctx;
++	int ret = 0;
+ 
+-	cld_cb = info->user_ptr[0];
++	if (!cmd_id || cmd_id > CLD80211_MAX_COMMANDS) {
++		pr_err("CLD80211: Not supported\n");
++		return -EOPNOTSUPP;
++	}
+ 
++	down_read(&nl->ops_lock);
++	cld_cb = nl->cld_ops[cmd_id - 1].cb;
+ 	if (!cld_cb) {
+ 		pr_err("CLD80211: Not supported\n");
+-		return -EOPNOTSUPP;
++		ret = -EOPNOTSUPP;
++		goto unlock;
+ 	}
+-	cld_ctx = info->user_ptr[1];
++	cld_ctx = nl->cld_ops[cmd_id - 1].cb_ctx;
+ 
+ 	if (info->attrs[CLD80211_ATTR_VENDOR_DATA]) {
+ 		cld_cb(nla_data(info->attrs[CLD80211_ATTR_VENDOR_DATA]),
+@@ -183,9 +198,12 @@ static int cld80211_doit(struct sk_buff *skb, struct genl_info *info)
+ 		       cld_ctx, info->snd_portid);
+ 	} else {
+ 		pr_err("CLD80211: No CLD80211_ATTR_VENDOR_DATA\n");
+-		return -EINVAL;
++		ret = -EINVAL;
+ 	}
+-	return 0;
++
++unlock:
++	up_read(&nl->ops_lock);
++	return ret;
+ }
+ 
+ static int __cld80211_init(void)
+diff --git a/qcom/opensource/wlan/platform/cnss_prealloc/cnss_prealloc.c b/qcom/opensource/wlan/platform/cnss_prealloc/cnss_prealloc.c
+index 1f2c177..ca9252b 100644
+--- a/qcom/opensource/wlan/platform/cnss_prealloc/cnss_prealloc.c
++++ b/qcom/opensource/wlan/platform/cnss_prealloc/cnss_prealloc.c
+@@ -335,7 +335,7 @@ static ssize_t active_allocations_show(struct kobject *kobj,
+ 	remaining -= len;
+ 
+ 	alloc_info = pool->alloc_info;
+-	if (alloc_info) {
++	if (alloc_info && pool->pool_ptrs) {
+ 		for (i = 0; i < pool->table_capacity; i++) {
+ 			if (remaining <= 0)
+ 				break;
+@@ -845,6 +845,8 @@ void wcnss_check_pool_lists(void)
+ 		count = cnss_pools[i].table_capacity;
+ 		pr_info("Max allocation #%d in %s pool:\n", count,
+ 			cnss_pools[i].name);
++		if (!pool)
++			continue;
+ 		for (ptr_idx = 0; ptr_idx < count; ptr_idx++) {
+ 			if (pool[ptr_idx]) {
+ 				pr_err("%p not freed in %s pool at index %zu\n",
+@@ -880,7 +882,9 @@ EXPORT_SYMBOL(wcnss_check_pool_lists);
+ static int wcnss_find_pool_table_slot(int pool, void *mem, size_t requested_size)
+ {
+ 	void **pool_table;
++	void **new_ptrs;
+ 	struct cnss_alloc_info *alloc_info;
++	struct cnss_alloc_info *new_info;
+ 	size_t ptr_idx;
+ 	int new_capacity;
+ 
+@@ -903,38 +907,37 @@ static int wcnss_find_pool_table_slot(int pool, void *mem, size_t requested_size
+ 
+ 	new_capacity = cnss_pools[pool].table_capacity + 1;
+ 
+-	cnss_pools[pool].pool_ptrs = krealloc(cnss_pools[pool].pool_ptrs,
+-					      new_capacity * sizeof(void *),
+-					      GFP_ATOMIC);
+-
+-	if (!cnss_pools[pool].pool_ptrs) {
++	new_ptrs = krealloc(cnss_pools[pool].pool_ptrs,
++			    new_capacity * sizeof(void *),
++			    GFP_ATOMIC);
++	if (!new_ptrs) {
+ 		pr_debug("%s pool is full, failed to increase table size to %d\n",
+ 			 cnss_pools[pool].name, cnss_pools[pool].table_capacity);
+ 		return -EPERM;
+ 	}
+-
+-	cnss_pools[pool].pool_ptrs[ptr_idx] = mem;
++	cnss_pools[pool].pool_ptrs = new_ptrs;
+ 
+ 	if (alloc_info) {
+-		cnss_pools[pool].alloc_info = krealloc(
+-				cnss_pools[pool].alloc_info,
+-				new_capacity * sizeof(struct cnss_alloc_info),
+-				GFP_ATOMIC);
+-		if (cnss_pools[pool].alloc_info) {
+-			/* Initialize the new alloc_info slot */
+-			memset(&cnss_pools[pool].alloc_info[ptr_idx], 0,
+-			       sizeof(struct cnss_alloc_info));
+-			cnss_pools[pool].alloc_info[ptr_idx].requested_size = requested_size;
+-			/* Record stack trace for this allocation */
+-			cnss_record_stack_trace(
+-				&cnss_pools[pool].alloc_info[ptr_idx],
+-				mem, cnss_pools[pool].name);
+-		} else {
++		new_info = krealloc(cnss_pools[pool].alloc_info,
++				    new_capacity * sizeof(struct cnss_alloc_info),
++				    GFP_ATOMIC);
++		if (!new_info) {
+ 			pr_info("Failed to increase alloc_info size for %s\n",
+ 				cnss_pools[pool].name);
++			return -EPERM;
+ 		}
++		cnss_pools[pool].alloc_info = new_info;
++		/* Initialize the new alloc_info slot */
++		memset(&cnss_pools[pool].alloc_info[ptr_idx], 0,
++		       sizeof(struct cnss_alloc_info));
++		cnss_pools[pool].alloc_info[ptr_idx].requested_size = requested_size;
++		/* Record stack trace for this allocation */
++		cnss_record_stack_trace(
++			&cnss_pools[pool].alloc_info[ptr_idx],
++			mem, cnss_pools[pool].name);
+ 	}
+ 
++	cnss_pools[pool].pool_ptrs[ptr_idx] = mem;
+ 	cnss_pools[pool].table_capacity += 1;
+ 
+ 	pr_debug("%s pool is full, increasing table size to %d\n",
+@@ -951,6 +954,8 @@ static int wcnss_free_pool_table_slot(struct cnss_pool mempool, void *mem)
+ 
+ 	pool_table = mempool.pool_ptrs;
+ 	alloc_info = mempool.alloc_info;
++	if (!pool_table)
++		return -EPERM;
+ 
+ 	for (ptr_idx = 0; ptr_idx < mempool.table_capacity; ptr_idx++) {
+ 		if (pool_table[ptr_idx] == mem) {
+diff --git a/qcom/opensource/wlan/platform/cnss_utils/cnss_plat_ipc_qmi.c b/qcom/opensource/wlan/platform/cnss_utils/cnss_plat_ipc_qmi.c
+index 8d44b01..4426e58 100644
+--- a/qcom/opensource/wlan/platform/cnss_utils/cnss_plat_ipc_qmi.c
++++ b/qcom/opensource/wlan/platform/cnss_utils/cnss_plat_ipc_qmi.c
+@@ -195,6 +195,7 @@ struct cnss_plat_ipc_file_data *cnss_plat_ipc_init_file_data(char *name,
+ {
+ 	struct cnss_plat_ipc_qmi_svc_ctx *svc = &plat_ipc_qmi_svc;
+ 	struct cnss_plat_ipc_file_data *fd;
++	int id;
+ 
+ 	fd = kmalloc(sizeof(*fd), GFP_KERNEL);
+ 	if (!fd)
+@@ -216,10 +217,12 @@ struct cnss_plat_ipc_file_data *cnss_plat_ipc_init_file_data(char *name,
+ 		fd->seg_len = 0;
+ 	init_completion(&fd->complete);
+ 	mutex_lock(&svc->file_idr_lock);
+-	fd->id = idr_alloc_cyclic(&svc->file_idr, fd, 0, U32_MAX, GFP_KERNEL);
+-	if (fd->id < 0) {
++	id = idr_alloc_cyclic(&svc->file_idr, fd, 0, INT_MAX, GFP_KERNEL);
++	if (id < 0) {
+ 		kfree(fd);
+ 		fd = NULL;
++	} else {
++		fd->id = (u32)id;
+ 	}
+ 	mutex_unlock(&svc->file_idr_lock);
+ end:
+@@ -229,10 +232,12 @@ end:
+ /**
+  * cnss_plat_ipc_deinit_file_data() - Release file transfer context data
+  * @fd: File data pointer
++ * @file_size: Optional output for transferred file size
+  *
+  * Return: 0 on success, negative error values otherwise
+  */
+-static int cnss_plat_ipc_deinit_file_data(struct cnss_plat_ipc_file_data *fd)
++static int cnss_plat_ipc_deinit_file_data(struct cnss_plat_ipc_file_data *fd,
++					  u32 *file_size)
+ {
+ 	struct cnss_plat_ipc_qmi_svc_ctx *svc = &plat_ipc_qmi_svc;
+ 	int ret = 0;
+@@ -242,10 +247,12 @@ static int cnss_plat_ipc_deinit_file_data(struct cnss_plat_ipc_file_data *fd)
+ 
+ 	mutex_lock(&svc->file_idr_lock);
+ 	idr_remove(&svc->file_idr, fd->id);
+-	mutex_unlock(&svc->file_idr_lock);
+-
++	if (file_size)
++		*file_size = fd->file_size;
+ 	if (!fd->end)
+ 		ret = -EINVAL;
++	mutex_unlock(&svc->file_idr_lock);
++
+ 	kfree(fd);
+ 	return ret;
+ }
+@@ -342,7 +349,7 @@ int cnss_plat_ipc_qmi_file_upload(enum cnss_plat_ipc_qmi_client_id_v01
+ 		cnss_plat_ipc_err("Timeout Uploading file: %s\n", fd->name);
+ 
+ end:
+-	ret = cnss_plat_ipc_deinit_file_data(fd);
++	ret = cnss_plat_ipc_deinit_file_data(fd, NULL);
+ 	cnss_plat_ipc_dbg("Status: %d\n", ret);
+ 
+ 	return ret;
+@@ -483,7 +490,7 @@ cnss_plat_ipc_qmi_file_upload_req_handler(struct qmi_handle *handle,
+ 					  const void *decoded_msg)
+ {
+ 	struct cnss_plat_ipc_qmi_file_upload_req_msg_v01 *req_msg;
+-	struct cnss_plat_ipc_qmi_file_upload_resp_msg_v01 *resp;
++	struct cnss_plat_ipc_qmi_file_upload_resp_msg_v01 *resp = NULL;
+ 	struct cnss_plat_ipc_qmi_svc_ctx *svc = &plat_ipc_qmi_svc;
+ 	int ret = 0;
+ 	struct cnss_plat_ipc_file_data *fd;
+@@ -497,21 +504,20 @@ cnss_plat_ipc_qmi_file_upload_req_handler(struct qmi_handle *handle,
+ 
+ 	mutex_lock(&svc->file_idr_lock);
+ 	fd = idr_find(&svc->file_idr, req_msg->file_id);
+-	mutex_unlock(&svc->file_idr_lock);
+ 	if (!fd) {
+ 		cnss_plat_ipc_err("Invalid File ID %d\n", req_msg->file_id);
+-		return;
++		goto end;
+ 	}
+ 
+ 	if (req_msg->seg_index != fd->seg_index) {
+ 		cnss_plat_ipc_err("File %s transfer segment failure\n", fd->name);
+ 		complete(&fd->complete);
+-		return;
++		goto end;
+ 	}
+ 
+ 	resp = vzalloc(sizeof(*resp));
+ 	if (!resp)
+-		return;
++		goto end;
+ 
+ 	resp->file_id = fd->id;
+ 	resp->seg_index = fd->seg_index++;
+@@ -553,6 +559,7 @@ cnss_plat_ipc_qmi_file_upload_req_handler(struct qmi_handle *handle,
+ 		complete(&fd->complete);
+ 	}
+ end:
++	mutex_unlock(&svc->file_idr_lock);
+ 	vfree(resp);
+ }
+ 
+@@ -614,8 +621,7 @@ int cnss_plat_ipc_qmi_file_download(enum cnss_plat_ipc_qmi_client_id_v01
+ 		cnss_plat_ipc_err("Timeout downloading file:%s\n", fd->name);
+ 
+ end:
+-	*size = fd->file_size;
+-	ret = cnss_plat_ipc_deinit_file_data(fd);
++	ret = cnss_plat_ipc_deinit_file_data(fd, size);
+ 	cnss_plat_ipc_dbg("Status: %d Size: %d\n", ret, *size);
+ 
+ 	return ret;
+@@ -658,10 +664,9 @@ cnss_plat_ipc_qmi_file_download_req_handler(struct qmi_handle *handle,
+ 
+ 	mutex_lock(&svc->file_idr_lock);
+ 	fd = idr_find(&svc->file_idr, req_msg->file_id);
+-	mutex_unlock(&svc->file_idr_lock);
+ 	if (!fd) {
+ 		cnss_plat_ipc_err("Invalid File ID: %d\n", req_msg->file_id);
+-		return;
++		goto unlock;
+ 	}
+ 
+ 	if (req_msg->file_size > fd->buf_size) {
+@@ -712,9 +717,11 @@ cnss_plat_ipc_qmi_file_download_req_handler(struct qmi_handle *handle,
+ 		complete(&fd->complete);
+ 	}
+ 
+-	return;
++	goto unlock;
+ file_error:
+ 	complete(&fd->complete);
++unlock:
++	mutex_unlock(&svc->file_idr_lock);
+ }
+ 
+ /**
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_reo.c b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_reo.c
+index 6071117..48d1a7f 100644
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_reo.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_reo.c
+@@ -68,20 +68,9 @@ QDF_STATUS dp_reo_send_cmd(struct dp_soc *soc, enum hal_reo_cmd_type type,
+ 		     struct hal_reo_cmd_params *params,
+ 		     void (*callback_fn), void *data)
+ {
+-	struct dp_reo_cmd_info *reo_cmd;
++	struct dp_reo_cmd_info *reo_cmd = NULL;
+ 	int num;
+ 
+-	num = hal_reo_send_cmd(soc->hal_soc, soc->reo_cmd_ring.hal_srng, type,
+-			       params);
+-	if (num < 0)
+-		return QDF_STATUS_E_INVAL;
+-
+-	dp_reo_cmd_srng_event_record(soc, type, num);
+-
+-	if (num < 0) {
+-		return QDF_STATUS_E_FAILURE;
+-	}
+-
+ 	if (callback_fn) {
+ 		reo_cmd = qdf_mem_malloc(sizeof(*reo_cmd));
+ 		if (!reo_cmd) {
+@@ -89,16 +78,30 @@ QDF_STATUS dp_reo_send_cmd(struct dp_soc *soc, enum hal_reo_cmd_type type,
+ 				   type);
+ 			return QDF_STATUS_E_NOMEM;
+ 		}
++	}
+ 
++	qdf_spin_lock_bh(&soc->rx.reo_cmd_lock);
++	num = hal_reo_send_cmd(soc->hal_soc, soc->reo_cmd_ring.hal_srng, type,
++			       params);
++	if (num < 0) {
++		qdf_spin_unlock_bh(&soc->rx.reo_cmd_lock);
++		dp_reo_cmd_srng_event_record(soc, type, num);
++		if (reo_cmd)
++			qdf_mem_free(reo_cmd);
++		return QDF_STATUS_E_INVAL;
++	}
++
++	if (reo_cmd) {
+ 		reo_cmd->cmd = num;
+ 		reo_cmd->cmd_type = type;
+ 		reo_cmd->handler = callback_fn;
+ 		reo_cmd->data = data;
+-		qdf_spin_lock_bh(&soc->rx.reo_cmd_lock);
+ 		TAILQ_INSERT_TAIL(&soc->rx.reo_cmd_list, reo_cmd,
+ 				  reo_cmd_list_elem);
+-		qdf_spin_unlock_bh(&soc->rx.reo_cmd_lock);
+ 	}
++	qdf_spin_unlock_bh(&soc->rx.reo_cmd_lock);
++
++	dp_reo_cmd_srng_event_record(soc, type, num);
+ 
+ 	return QDF_STATUS_SUCCESS;
+ }
+@@ -147,7 +150,7 @@ uint32_t dp_reo_status_ring_handler(struct dp_intr *int_ctx, struct dp_soc *soc)
+ 		}
+ 
+ next:
+-		reo_desc = hal_srng_dst_get_next(soc,
++		reo_desc = hal_srng_dst_get_next(soc->hal_soc,
+ 						soc->reo_status_ring.hal_srng);
+ 	} /* while */
+ 
+diff --git a/qcom/opensource/wlan/qcacld-3.0/components/umac/mlme/connection_mgr/core/src/wlan_cm_roam_offload_event.c b/qcom/opensource/wlan/qcacld-3.0/components/umac/mlme/connection_mgr/core/src/wlan_cm_roam_offload_event.c
+index fa6d39c..c13fb54 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/components/umac/mlme/connection_mgr/core/src/wlan_cm_roam_offload_event.c
++++ b/qcom/opensource/wlan/qcacld-3.0/components/umac/mlme/connection_mgr/core/src/wlan_cm_roam_offload_event.c
+@@ -490,8 +490,8 @@ QDF_STATUS cm_roam_sync_event_handler_cb(struct wlan_objmgr_vdev *vdev,
+ 		goto err;
+ 	}
+ 
+-	if (!QDF_IS_STATUS_SUCCESS(cm_fw_roam_sync_start_ind(vdev,
+-							     sync_ind))) {
++	status = cm_fw_roam_sync_start_ind(vdev, sync_ind);
++	if (!QDF_IS_STATUS_SUCCESS(status)) {
+ 		mlme_err("LFR3: CSR Roam synch cb failed");
+ 		wlan_cm_free_roam_synch_frame_ind(rso_cfg);
+ 		goto err;
+@@ -504,6 +504,7 @@ QDF_STATUS cm_roam_sync_event_handler_cb(struct wlan_objmgr_vdev *vdev,
+ 			(QDF_IEEE80211_3ADDR_HDR_LEN + MAC_B_PR_SSID_OFFSET);
+ 	} else {
+ 		mlme_err("LFR3: Invalid Beacon Length");
++		status = QDF_STATUS_E_INVAL;
+ 		goto err;
+ 	}
+ 
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/dp/txrx3.0/dp_rx_thread.c b/qcom/opensource/wlan/qcacld-3.0/core/dp/txrx3.0/dp_rx_thread.c
+index 0697f37..7ab1a35 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/dp/txrx3.0/dp_rx_thread.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/dp/txrx3.0/dp_rx_thread.c
+@@ -745,8 +745,8 @@ static int dp_rx_refill_thread_loop(void *arg)
+ 			QDF_DEBUG_PANIC("wait_event_interruptible returned -ERESTARTSYS");
+ 			break;
+ 		}
+-		dp_rx_refill_thread_sub_loop(rx_thread, &shutdown);
+ 		qdf_atomic_clear_bit(RX_REFILL_POST_EVENT, &rx_thread->event_flag);
++		dp_rx_refill_thread_sub_loop(rx_thread, &shutdown);
+ 	}
+ 
+ 	/* If we get here the scheduler thread must exit */
+@@ -1338,7 +1338,7 @@ static QDF_STATUS dp_rx_tm_shutdown(struct dp_rx_tm_handle *rx_tm_hdl)
+ 	int i;
+ 
+ 	for (i = 0; i < rx_tm_hdl->num_dp_rx_threads; i++) {
+-		if (!rx_tm_hdl->rx_thread[i])
++		if (!rx_tm_hdl->rx_thread[i] || !rx_tm_hdl->rx_thread[i]->task)
+ 			continue;
+ 		qdf_set_bit(RX_SHUTDOWN_EVENT,
+ 			    &rx_tm_hdl->rx_thread[i]->event_flag);
+@@ -1349,7 +1349,7 @@ static QDF_STATUS dp_rx_tm_shutdown(struct dp_rx_tm_handle *rx_tm_hdl)
+ 
+ 
+ 	for (i = 0; i < rx_tm_hdl->num_dp_rx_threads; i++) {
+-		if (!rx_tm_hdl->rx_thread[i])
++		if (!rx_tm_hdl->rx_thread[i] || !rx_tm_hdl->rx_thread[i]->task)
+ 			continue;
+ 		dp_debug("waiting for shutdown of thread %d", i);
+ 		qdf_wait_single_event(&rx_tm_hdl->rx_thread[i]->shutdown_event,
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_hostapd.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_hostapd.c
+index acd5461..7031170 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_hostapd.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_hostapd.c
+@@ -6680,6 +6680,7 @@ static int __wlan_hdd_cfg80211_stop_ap(struct wiphy *wiphy,
+ 				NULL);
+ 		if (!QDF_IS_STATUS_SUCCESS(status)) {
+ 			hdd_err("Stopping the BSS failed");
++			mutex_unlock(&hdd_ctx->sap_lock);
+ 			goto exit;
+ 		}
+ 		if (adapter->session.ap.beacon) {
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
+index 62184a0..c82f997 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
+@@ -73,6 +73,7 @@
+ #include "wlan_hdd_driver_ops.h"
+ #include <wlan_logging_sock_svc.h>
+ #include "scheduler_api.h"
++#include "scheduler_core.h"
+ #include "cds_utils.h"
+ #include "wlan_hdd_packet_filter_api.h"
+ #include "wlan_cfg80211_scan.h"
+@@ -2500,6 +2501,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
+ 	mac_handle_t mac_handle;
+ 	struct wlan_objmgr_vdev *vdev;
+ 	int rc;
++	bool wlan_suspend_attempted = false;
+ 	wlan_net_dev_ref_dbgid dbgid = NET_DEV_HOLD_CFG80211_SUSPEND_WLAN;
+ 	struct hdd_hostapd_state *hapd_state;
+ 	struct csr_del_sta_params params = {
+@@ -2657,6 +2659,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
+ 	}
+ 
+ 	/* Suspend control path scheduler */
++	reinit_completion(&hdd_ctx->mc_sus_event_var);
+ 	scheduler_register_hdd_suspend_callback(hdd_suspend_cb);
+ 	scheduler_set_event_mask(MC_SUSPEND_EVENT);
+ 	scheduler_wake_up_controller_thread();
+@@ -2665,15 +2668,33 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
+ 	rc = wait_for_completion_timeout(&hdd_ctx->mc_sus_event_var,
+ 		msecs_to_jiffies(WLAN_WAIT_TIME_MCTHREAD_SUSPEND));
+ 	if (!rc) {
+-		scheduler_clear_event_mask(MC_SUSPEND_EVENT);
++		struct scheduler_ctx *sched_ctx = scheduler_get_context();
++
++		if (sched_ctx &&
++		    !qdf_atomic_test_and_clear_bit(MC_SUSPEND_EVENT_MASK,
++						   &sched_ctx->sch_event_flag)) {
++			/*
++			 * MC thread already consumed MC_SUSPEND_EVENT_MASK and
++			 * will reset resume_sch_event, invoke hdd_suspend_cb(),
++			 * and block on resume_sch_event. Wait for its callback
++			 * before calling scheduler_resume() to avoid a lost
++			 * resume and permanent MC scheduler deadlock.
++			 */
++			wait_for_completion_timeout(
++				&hdd_ctx->mc_sus_event_var,
++				msecs_to_jiffies(WLAN_WAIT_TIME_MCTHREAD_SUSPEND));
++			scheduler_resume();
++		} else if (!sched_ctx) {
++			scheduler_clear_event_mask(MC_SUSPEND_EVENT);
++		}
+ 		hdd_err("Failed to stop mc thread");
+-		goto resume_tx;
++		goto resume_ipa;
+ 	}
+ 	hdd_ctx->is_scheduler_suspended = true;
+ 
+ 	if (hdd_ctx->enable_rxthread) {
+ 		if (wlan_hdd_rx_thread_suspend(hdd_ctx))
+-			goto resume_ol_rx;
++			goto resume_scheduler;
+ 	}
+ 
+ 	if (hdd_ctx->enable_dp_rx_threads) {
+@@ -2704,6 +2725,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
+ 		   TRACE_CODE_HDD_CFG80211_SUSPEND_WLAN,
+ 		   NO_SESSION, hdd_ctx->is_wiphy_suspended);
+ 
++	wlan_suspend_attempted = true;
+ 	if (hdd_suspend_wlan() < 0) {
+ 		hdd_err("Failed to suspend WLAN");
+ 		goto resume_dp_thread;
+@@ -2737,11 +2759,16 @@ resume_dp_thread:
+ 
+ resume_ol_rx:
+ 	/* Resume tlshim Rx thread */
+-	wlan_hdd_rx_thread_resume(hdd_ctx);
++	if (hdd_ctx->enable_rxthread)
++		wlan_hdd_rx_thread_resume(hdd_ctx);
++resume_scheduler:
+ 	scheduler_resume();
+ 	hdd_ctx->is_scheduler_suspended = false;
+-resume_tx:
+-	hdd_resume_wlan();
++resume_ipa:
++	if (wlan_suspend_attempted)
++		hdd_resume_wlan();
++	else
++		ucfg_ipa_resume(hdd_ctx->pdev);
+ resume_all_components:
+ 	ucfg_pmo_resume_all_components(hdd_ctx->psoc, QDF_SYSTEM_SUSPEND);
+ 

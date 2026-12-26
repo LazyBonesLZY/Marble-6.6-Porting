@@ -4,6 +4,7 @@
  * Never acquires rq->__lock under lock wait_lock / hb->lock; all MVP refreshes
  * are deferred via per-CPU irq_work in marble_p1_walt.c.
  */
+#include <linux/fs.h>
 #include <linux/futex.h>
 #include <linux/hash.h>
 #include <linux/irq_work.h>
@@ -15,9 +16,11 @@
 #include <linux/plist.h>
 #include <linux/rwsem.h>
 #include <linux/sched/prio.h>
+#include <linux/sched/rt.h>
 #include <linux/sched/signal.h>
 #include <linux/spinlock.h>
 #include <trace/hooks/dtask.h>
+#include <trace/hooks/fs.h>
 #include <trace/hooks/futex.h>
 #include <trace/hooks/rwsem.h>
 #include "sa_internal.h"
@@ -595,6 +598,53 @@ static void sa_alter_futex_plist_add(void *unused, struct plist_node *node,
 	*already_on_hb = true;
 }
 
+static void sa_f2fs_improve_priority(void *unused, struct task_struct *p,
+				     int *saved_prio, bool *skip)
+{
+	u8 prio, depth;
+
+	if (!p || !skip || !READ_ONCE(marble_sa.enabled) ||
+	    sa_skip_compress_thread(current))
+		return;
+	if (rt_task(current)) {
+		prio = MSA_PRIO_MAX;
+		depth = 0;
+	} else {
+		int cur_prio = marble_sa_ux_prio(current);
+
+		if (cur_prio < 0)
+			return;
+		depth = marble_sa_inherit_depth(current);
+		if (depth >= MSA_INH_DEPTH_MAX)
+			return;
+		prio = (u8)min_t(unsigned int, cur_prio, MSA_PRIO_MAX);
+	}
+	/*
+	 * Refcounted MSA_INH_IO boost on f2fs_issue_ckpt kthread. Only mark
+	 * *skip = true (prio_changed) when the refcount actually incremented
+	 * and marble_sa_normal(p) holds so improve/restore stay 1:1 balanced.
+	 */
+	if (!marble_sa_try_inc_io_inherit(p, prio, depth))
+		return;
+	if (!marble_sa_normal(p)) {
+		marble_sa_unset_inherit_ux(p, MSA_INH_IO);
+		return;
+	}
+	if (p != current)
+		marble_walt_sa_refresh_deferred(p);
+	if (saved_prio)
+		*saved_prio = 0;
+	*skip = true;
+}
+
+static void sa_f2fs_restore_priority(void *unused, struct task_struct *p,
+				     int saved_prio)
+{
+	(void)saved_prio;
+	if (p)
+		marble_sa_unset_inherit_ux(p, MSA_INH_IO);
+}
+
 int sa_locking_init(void)
 {
 	unsigned long flags;
@@ -640,8 +690,18 @@ int sa_locking_init(void)
 	ret = register_trace_android_vh_alter_futex_plist_add(sa_alter_futex_plist_add, NULL);
 	if (ret)
 		goto err_f_plist;
+	ret = register_trace_android_vh_f2fs_improve_priority(sa_f2fs_improve_priority, NULL);
+	if (ret)
+		goto err_f2fs_imp;
+	ret = register_trace_android_vh_f2fs_restore_priority(sa_f2fs_restore_priority, NULL);
+	if (ret)
+		goto err_f2fs_rest;
 	return 0;
 
+err_f2fs_rest:
+	unregister_trace_android_vh_f2fs_improve_priority(sa_f2fs_improve_priority, NULL);
+err_f2fs_imp:
+	unregister_trace_android_vh_alter_futex_plist_add(sa_alter_futex_plist_add, NULL);
 err_f_plist:
 	unregister_trace_android_vh_rwsem_wake_finish(sa_rwsem_release_inherit, NULL);
 err_rw_wk:
@@ -677,6 +737,8 @@ void sa_locking_exit(void)
 	unsigned int n_put, b, w;
 	unsigned long flags;
 
+	unregister_trace_android_vh_f2fs_restore_priority(sa_f2fs_restore_priority, NULL);
+	unregister_trace_android_vh_f2fs_improve_priority(sa_f2fs_improve_priority, NULL);
 	unregister_trace_android_vh_alter_futex_plist_add(sa_alter_futex_plist_add, NULL);
 	unregister_trace_android_vh_rwsem_wake_finish(sa_rwsem_release_inherit, NULL);
 	unregister_trace_android_vh_rwsem_downgrade_wake_finish(sa_rwsem_release_inherit, NULL);

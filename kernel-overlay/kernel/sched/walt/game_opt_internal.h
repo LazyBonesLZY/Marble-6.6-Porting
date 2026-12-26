@@ -19,7 +19,8 @@ void game_rt_task_on_frame(u64 until_ns, bool rescue, bool boost);
 void game_rt_task_clear_hints(void);
 
 /* game_cpu_load.c */
-int game_cpu_load_init(struct proc_dir_entry *root);
+int game_cpu_load_init(struct proc_dir_entry *root,
+		       struct proc_dir_entry *task_boost);
 void game_cpu_load_exit(void);
 void game_cpu_load_on_bind(pid_t game_tgid);
 void game_cpu_load_on_frame(u64 period_ns);

@@ -9,6 +9,7 @@
 #include <linux/sched/walt.h>
 
 #ifdef CONFIG_MARBLE_SA_CORE
+struct binder_proc;
 struct cpufreq_policy;
 struct cpumask;
 struct proc_dir_entry;
@@ -59,11 +60,13 @@ struct sock;
  *   bits  8..11 : FUTEX inherit refcount (0..15)
  *   bits 12..15 : BINDER sync inherit refcount (0..15)
  *   bits 16..19 : BINDER async inherit refcount (0..15)
+ *   bits 20..23 : IO (F2FS checkpoint) inherit refcount (0..15)
  *   bits 40..43 : inherit chain depth (0..5)
  *   bits 44..47 : inherited ux_prio (0..10)
  *   bits 48..50 : preferred cluster + 1 (0=none, 1=Silver, 2=Gold, 3=Prime)
  *   bits 52..55 : task_overload abnormal flags
- *   bits 56..57 : explicit async binder ux_flag (0=off, 1=enqueue, 2=insert_queue)
+ *   bits 56..57 : explicit async binder ux_flag (0=off, 1=enqueue, 2=insert_queue, 3=multi_level)
+ *   bit  58     : kernel multi-level async binder relay active
  */
 enum msa_inherit_type {
 	MSA_INH_MUTEX = 0,
@@ -71,12 +74,13 @@ enum msa_inherit_type {
 	MSA_INH_FUTEX = 2,
 	MSA_INH_BINDER = 3,
 	MSA_INH_BINDER_ASYNC = 4,
-	MSA_INH_MAX = 5,
+	MSA_INH_IO = 5,
+	MSA_INH_MAX = 6,
 };
 
 #define MSA_INH_SHIFT(t)	((unsigned int)(t) * 4U)
 #define MSA_INH_MASK(t)		(0xFULL << MSA_INH_SHIFT(t))
-#define MSA_INH_ANY_MASK	GENMASK_ULL(19, 0)
+#define MSA_INH_ANY_MASK	GENMASK_ULL(23, 0)
 #define MSA_INH_DEPTH_SHIFT	40U
 #define MSA_INH_DEPTH_MASK	GENMASK_ULL(43, 40)
 #define MSA_INH_DEPTH_MAX	5U
@@ -88,6 +92,11 @@ enum msa_inherit_type {
 #define MSA_ABNORMAL_MASK	GENMASK_ULL(55, 52)
 #define MSA_BINDER_UX_SHIFT	56U
 #define MSA_BINDER_UX_MASK	GENMASK_ULL(57, 56)
+#define MSA_BINDER_MULTI_RELAY	BIT_ULL(58)
+
+/* WALT MVP priority range exclusively assigned to marble_sa UX tasks (WALT_LL_MVP_BASE + 1..10). */
+#define MSA_WALT_SA_MVP_MIN	4
+#define MSA_WALT_SA_MVP_MAX	13
 
 #define MSA_ABNORMAL_OVERLOAD	BIT(0)
 #define MSA_DDL_QUEUED		BIT(0)
@@ -129,10 +138,30 @@ static inline struct walt_task_struct *marble_sa_wts(struct task_struct *p)
 	return (struct walt_task_struct *)p->android_vendor_data1;
 }
 
-static inline bool marble_sa_normal(struct task_struct *p)
+static inline bool marble_sa_fair_alive(struct task_struct *p)
 {
 	return READ_ONCE(p->policy) == SCHED_NORMAL && READ_ONCE(p->prio) >= MAX_RT_PRIO &&
-	       !(READ_ONCE(p->flags) & (PF_KTHREAD | PF_EXITING));
+	       !(READ_ONCE(p->flags) & PF_EXITING);
+}
+
+static inline bool marble_sa_normal(struct task_struct *p)
+{
+	if (!marble_sa_fair_alive(p))
+		return false;
+	if (unlikely(READ_ONCE(p->flags) & PF_KTHREAD)) {
+		struct walt_task_struct *wts = marble_sa_wts(p);
+		int mp = READ_ONCE(wts->mvp_prio);
+
+		/*
+		 * Only IO-checkpoint kthreads holding MSA_INH_IO (or draining
+		 * their exclusive marble_sa WALT MVP slot 4..13 right after
+		 * unset) may enter the UX/MVP path; all other kthreads stay out.
+		 */
+		return (((u64)atomic64_read(&wts->sa_inherit_ux) &
+			 MSA_INH_MASK(MSA_INH_IO)) != 0) ||
+		       (mp >= MSA_WALT_SA_MVP_MIN && mp <= MSA_WALT_SA_MVP_MAX);
+	}
+	return true;
 }
 
 /* Separate time-limited grants. The low bit distinguishes late-frame rescue. */
@@ -264,6 +293,82 @@ static inline u8 marble_sa_binder_ux_flag(struct task_struct *p)
 	return (u8)((w & MSA_BINDER_UX_MASK) >> MSA_BINDER_UX_SHIFT);
 }
 
+static inline bool marble_sa_binder_multi_relay(struct task_struct *p)
+{
+	return (marble_sa_inherit_word(p) & MSA_BINDER_MULTI_RELAY) != 0;
+}
+
+static inline void marble_sa_set_binder_multi_relay(struct task_struct *p, bool enable)
+{
+	struct walt_task_struct *wts;
+
+	if (!p)
+		return;
+	wts = marble_sa_wts(p);
+	if (enable)
+		atomic64_or((s64)MSA_BINDER_MULTI_RELAY, &wts->sa_inherit_ux);
+	else
+		atomic64_andnot((s64)MSA_BINDER_MULTI_RELAY, &wts->sa_inherit_ux);
+}
+
+/*
+ * Write explicit 2-bit async binder ux_flag (0..3) into sa_inherit_ux[57:56].
+ * Preserves mode 3 (OBS_ASYNC_UX_MULTI_LEVEL) without legacy >2 clamping.
+ */
+static inline void marble_sa_set_binder_ux_mode(struct task_struct *p, u8 mode)
+{
+	struct walt_task_struct *wts;
+	u64 old, next;
+
+	if (!p)
+		return;
+	if (mode > 3U)
+		mode = 3U;
+	wts = marble_sa_wts(p);
+	old = (u64)atomic64_read(&wts->sa_inherit_ux);
+	do {
+		next = (old & ~MSA_BINDER_UX_MASK) |
+		       (((u64)(mode & 0x3U)) << MSA_BINDER_UX_SHIFT);
+	} while (!atomic64_try_cmpxchg(&wts->sa_inherit_ux, (s64 *)&old, (s64)next));
+}
+
+/*
+ * Refcounted IO-checkpoint (F2FS f2fs_issue_ckpt kthread) UX inheritance.
+ * Returns true iff the 4-bit MSA_INH_IO refcount actually incremented so
+ * improve/restore callers maintain strict 1:1 refcount balance.
+ */
+static inline bool marble_sa_try_inc_io_inherit(struct task_struct *owner,
+						u8 ux_prio, u8 depth)
+{
+	struct walt_task_struct *wts;
+	u64 old, next, cnt, prio, cur_prio, cur_depth, new_depth;
+	const u64 shift = MSA_INH_SHIFT(MSA_INH_IO);
+	const u64 mask = MSA_INH_MASK(MSA_INH_IO);
+
+	if (!owner || depth >= MSA_INH_DEPTH_MAX ||
+	    !READ_ONCE(marble_sa.enabled) || !marble_sa_fair_alive(owner))
+		return false;
+	wts = marble_sa_wts(owner);
+	prio = min_t(u64, ux_prio, MSA_PRIO_MAX);
+	new_depth = min_t(u64, depth + 1U, MSA_INH_DEPTH_MAX);
+
+	old = (u64)atomic64_read(&wts->sa_inherit_ux);
+	do {
+		cnt = (old & mask) >> shift;
+		if (cnt >= 15ULL)
+			return false;
+		next = (old & ~mask) | ((cnt + 1ULL) << shift);
+		cur_prio = (old & MSA_INH_PRIO_MASK) >> MSA_INH_PRIO_SHIFT;
+		if (!(old & MSA_INH_ANY_MASK) || prio > cur_prio)
+			next = (next & ~MSA_INH_PRIO_MASK) | (prio << MSA_INH_PRIO_SHIFT);
+		cur_depth = (old & MSA_INH_DEPTH_MASK) >> MSA_INH_DEPTH_SHIFT;
+		if (!(old & MSA_INH_ANY_MASK) || new_depth < cur_depth)
+			next = (next & ~MSA_INH_DEPTH_MASK) | (new_depth << MSA_INH_DEPTH_SHIFT);
+	} while (!atomic64_try_cmpxchg(&wts->sa_inherit_ux, (s64 *)&old, (s64)next));
+
+	return true;
+}
+
 /* Unload-safe RCU hook tables registered into sched-walt.ko */
 struct marble_fbg_ops {
 	bool (*freq_policy_util)(unsigned int policy_flags,
@@ -308,6 +413,11 @@ struct marble_stune_ops {
 
 struct marble_net_rvh_ops {
 	void (*udp_recvmsg)(struct sock *sk);
+};
+
+struct marble_binder_fg_ops {
+	/* Called under proc->inner_lock and rcu_read_lock(); must not sleep. */
+	struct list_head *(*fg_list_head)(struct binder_proc *proc);
 };
 
 bool marble_walt_sa_ready(void);
@@ -367,6 +477,9 @@ bool marble_sa_ux_tl_enabled(void);
 void marble_sa_im_hit(enum msa_im_hit_cat cat);
 int marble_register_net_rvh_ops(const struct marble_net_rvh_ops *ops);
 void marble_unregister_net_rvh_ops(const struct marble_net_rvh_ops *ops);
+int marble_register_binder_fg_ops(const struct marble_binder_fg_ops *ops);
+void marble_unregister_binder_fg_ops(const struct marble_binder_fg_ops *ops);
+struct list_head *marble_binder_fg_list_head(struct binder_proc *proc);
 
 /* Integration exports between oplus_bsp_frame_boost.ko and oplus_bsp_uad.ko */
 int fbg_ua_get_util_info(unsigned long *prev, unsigned long *curr);
@@ -401,8 +514,13 @@ struct proc_dir_entry *oplus_uad_proc_dir(void);
 bool marble_sa_task_in_cpugrp(struct task_struct *p);
 bool afs_config_get_scene(int scene_type, int *anim_type, int *enhance_level);
 #else
+struct binder_proc;
 static inline bool marble_sa_task_ux(struct task_struct *p) { return false; }
 static inline int marble_sa_ux_prio(struct task_struct *p) { return -1; }
 static inline bool marble_sa_task_in_cpugrp(struct task_struct *p) { return false; }
+static inline struct list_head *marble_binder_fg_list_head(struct binder_proc *proc)
+{
+	return NULL;
+}
 #endif
 #endif

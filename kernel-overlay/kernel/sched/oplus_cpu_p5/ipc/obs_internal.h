@@ -53,12 +53,18 @@
 #define OBS_MAX_UX_FOR_RANDOM	5
 #define OBS_MAX_MEM_SCAN_NODES	256
 #define OBS_MAX_THR_SCAN_NODES	128
+#define OBS_MAX_WORKS_IN_FGLIST	10
+#define OBS_MAX_CONTINUOUS_FG	3
+
+/* Matches drivers/android/binder.c enum BINDER_LOOPER_STATE_POLL (0x20). */
+#define OBS_BINDER_LOOPER_STATE_POLL	0x20
 
 enum obs_async_ux_mode {
 	OBS_ASYNC_UX_DISABLE = 0,
 	OBS_ASYNC_UX_ENQUEUE = 1,
 	OBS_ASYNC_UX_INSERT_QUEUE = 2,
-	OBS_ASYNC_UX_MAX = 3,
+	OBS_ASYNC_UX_MULTI_LEVEL = 3,
+	OBS_ASYNC_UX_MAX = 4,
 };
 
 enum obs_sched_debug_bits {
@@ -76,6 +82,9 @@ struct obs_sched_stats {
 	u64 async_after_pending_hit;
 	u64 sync_insert_hit;
 	u64 random_task_boost;
+	u64 poll_idle_fallback;
+	u64 fg_list_enqueued;
+	u64 fg_list_selected;
 	u64 inh_granted;
 	u64 inh_released;
 	u64 inh_table_full;
@@ -138,6 +147,7 @@ int obs_ux_flag_set(pid_t pid, int enable);
 int obs_ux_flag_clear(pid_t pid);
 int obs_ux_flag_get_task(struct task_struct *task);
 void obs_ux_flag_dump_seq(struct seq_file *m);
+void obs_fg_list_set_enable(unsigned int enable);
 void obs_sched_get_stats(struct obs_sched_stats *out);
 
 /* trans_ctrl.c */

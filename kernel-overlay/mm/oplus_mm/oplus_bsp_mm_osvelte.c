@@ -14,6 +14,7 @@
  */
 #include <linux/atomic.h>
 #include <linux/compat.h>
+#include <linux/cpumask.h>
 #include <linux/cred.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
@@ -67,8 +68,8 @@ struct marble_ashmem_area {
 #define MARBLE_PF_MEMALLOC_BOOST	PF__HOLE__20000000
 
 #define OSVELTE_MAJOR		0
-#define OSVELTE_MINOR		2
-#define OSVELTE_PATCH_NUM	6
+#define OSVELTE_MINOR		3
+#define OSVELTE_PATCH_NUM	12
 #define OSVELTE_VERSION		((OSVELTE_MAJOR << 16) | OSVELTE_MINOR)
 
 /* 0xFA Common IOCTL */
@@ -361,12 +362,31 @@ static int osv_dev_release(struct inode *inode, struct file *file)
 }
 
 /* ---------------- Proc Memstat (0xFB) ---------------- */
+#define OSV_DMABUF_DEDUP_MAX	256U
+
 struct osv_fd_ctx {
 	u32 flags;
 	int nr_fds;
 	u64 ashmem_bytes;
 	u64 dmabuf_bytes;
+	const struct dma_buf **seen_dmabufs;
+	unsigned int seen_nr;
+	unsigned int seen_cap;
 };
+
+static bool osv_dmabuf_seen(struct osv_fd_ctx *ctx, const struct dma_buf *db)
+{
+	unsigned int i;
+
+	if (!ctx->seen_dmabufs || !ctx->seen_cap)
+		return false;
+	for (i = 0; i < ctx->seen_nr; i++)
+		if (ctx->seen_dmabufs[i] == db)
+			return true;
+	if (ctx->seen_nr < ctx->seen_cap)
+		ctx->seen_dmabufs[ctx->seen_nr++] = db;
+	return false;
+}
 
 static int osv_fd_cb(const void *data, struct file *file, unsigned int fd)
 {
@@ -376,7 +396,7 @@ static int osv_fd_cb(const void *data, struct file *file, unsigned int fd)
 	if ((ctx->flags & PROC_MS_DMABUF) && is_dma_buf_file(file)) {
 		struct dma_buf *db = file->private_data;
 
-		if (db)
+		if (db && !osv_dmabuf_seen(ctx, db))
 			ctx->dmabuf_bytes += db->size;
 	} else if ((ctx->flags & PROC_MS_ASHMEM) && is_ashmem_file(file)) {
 		struct marble_ashmem_area *asma = file->private_data;
@@ -387,7 +407,9 @@ static int osv_fd_cb(const void *data, struct file *file, unsigned int fd)
 	return 0;
 }
 
-static void osv_fill_proc_ms(struct task_struct *p, u32 flags, struct proc_ms *ms)
+static void osv_fill_proc_ms(struct task_struct *p, u32 flags, struct proc_ms *ms,
+			     const struct dma_buf **dedup_buf,
+			     unsigned int dedup_cap)
 {
 	struct mm_struct *mm;
 
@@ -434,12 +456,33 @@ static void osv_fill_proc_ms(struct task_struct *p, u32 flags, struct proc_ms *m
 	}
 
 	if (flags & PROC_MS_ITERATE_FD) {
+		const struct dma_buf **local_dedup = NULL;
 		struct osv_fd_ctx fctx = { .flags = flags };
+
+		if (flags & PROC_MS_DMABUF) {
+			if (dedup_buf && dedup_cap) {
+				fctx.seen_dmabufs = dedup_buf;
+				fctx.seen_cap = dedup_cap;
+			} else {
+				/*
+				 * iterate_fd() holds files->file_lock (atomic):
+				 * allocate bounded dedup array before task_lock().
+				 */
+				local_dedup = kcalloc(OSV_DMABUF_DEDUP_MAX,
+						      sizeof(*local_dedup),
+						      GFP_KERNEL);
+				if (local_dedup) {
+					fctx.seen_dmabufs = local_dedup;
+					fctx.seen_cap = OSV_DMABUF_DEDUP_MAX;
+				}
+			}
+		}
 
 		task_lock(p);
 		if (p->files)
 			iterate_fd(p->files, 0, osv_fd_cb, &fctx);
 		task_unlock(p);
+		kfree(local_dedup);
 		ms->nr_fds = fctx.nr_fds;
 		ms->ashmem = (u32)(fctx.ashmem_bytes >> PAGE_SHIFT);
 		ms->dmabuf = (u32)(fctx.dmabuf_bytes >> PAGE_SHIFT);
@@ -466,7 +509,7 @@ static long osv_proc_ms_ioctl(unsigned int cmd, unsigned long arg)
 		put_pid(id);
 		if (!p)
 			return -ESRCH;
-		osv_fill_proc_ms(p, req.flags, &req.ms);
+		osv_fill_proc_ms(p, req.flags, &req.ms, NULL, 0);
 		put_task_struct(p);
 		return copy_to_user((void __user *)arg, &req, sizeof(req)) ? -EFAULT : 0;
 	}
@@ -475,6 +518,7 @@ static long osv_proc_ms_ioctl(unsigned int cmd, unsigned long arg)
 		struct proc_size_ms hdr;
 		struct proc_ms *arr;
 		struct task_struct **tasks;
+		const struct dma_buf **dedup = NULL;
 		struct task_struct *p;
 		u32 cap, n = 0, i;
 		int ret = 0;
@@ -486,7 +530,10 @@ static long osv_proc_ms_ioctl(unsigned int cmd, unsigned long arg)
 			return -EINVAL;
 		tasks = kcalloc(cap, sizeof(*tasks), GFP_KERNEL);
 		arr = kvcalloc(cap, sizeof(*arr), GFP_KERNEL);
-		if (!tasks || !arr) {
+		if (hdr.flags & PROC_MS_DMABUF)
+			dedup = kcalloc(OSV_DMABUF_DEDUP_MAX, sizeof(*dedup), GFP_KERNEL);
+		if (!tasks || !arr || ((hdr.flags & PROC_MS_DMABUF) && !dedup)) {
+			kfree(dedup);
 			kfree(tasks);
 			kvfree(arr);
 			return -ENOMEM;
@@ -505,13 +552,15 @@ static long osv_proc_ms_ioctl(unsigned int cmd, unsigned long arg)
 		rcu_read_unlock();
 
 		for (i = 0; i < n; i++) {
-			osv_fill_proc_ms(tasks[i], hdr.flags, &arr[i]);
+			osv_fill_proc_ms(tasks[i], hdr.flags, &arr[i],
+					 dedup, dedup ? OSV_DMABUF_DEDUP_MAX : 0);
 			put_task_struct(tasks[i]);
 		}
 		hdr.size = n;
 		if (copy_to_user((void __user *)arg, &hdr, sizeof(hdr)) ||
 		    (n && copy_to_user((u8 __user *)arg + sizeof(hdr), arr, n * sizeof(*arr))))
 			ret = -EFAULT;
+		kfree(dedup);
 		kfree(tasks);
 		kvfree(arr);
 		return ret;
@@ -688,11 +737,16 @@ static int osv_dmabuf_procinfo_show(struct seq_file *m, void *unused)
 {
 	struct task_struct *p;
 	struct task_struct **tasks;
+	const struct dma_buf **dedup;
 	u32 n = 0, i;
 
 	tasks = kcalloc(PROC_MS_MAX_SIZE, sizeof(*tasks), GFP_KERNEL);
-	if (!tasks)
+	dedup = kcalloc(OSV_DMABUF_DEDUP_MAX, sizeof(*dedup), GFP_KERNEL);
+	if (!tasks || !dedup) {
+		kfree(dedup);
+		kfree(tasks);
 		return -ENOMEM;
+	}
 
 	rcu_read_lock();
 	for_each_process(p) {
@@ -707,7 +761,11 @@ static int osv_dmabuf_procinfo_show(struct seq_file *m, void *unused)
 
 	seq_puts(m, "pid    comm             dmabuf_kb\n");
 	for (i = 0; i < n; i++) {
-		struct osv_fd_ctx fctx = { .flags = PROC_MS_DMABUF };
+		struct osv_fd_ctx fctx = {
+			.flags = PROC_MS_DMABUF,
+			.seen_dmabufs = dedup,
+			.seen_cap = OSV_DMABUF_DEDUP_MAX,
+		};
 		char comm[TASK_COMM_LEN];
 
 		task_lock(tasks[i]);
@@ -721,6 +779,7 @@ static int osv_dmabuf_procinfo_show(struct seq_file *m, void *unused)
 		}
 		put_task_struct(tasks[i]);
 	}
+	kfree(dedup);
 	kfree(tasks);
 	return 0;
 }
@@ -812,7 +871,7 @@ static int osv_lowmem_dbg_show(struct seq_file *m, void *unused)
 			osv_fill_proc_ms(tasks[i],
 					 PROC_MS_PID | PROC_MS_COMM | PROC_MS_OOM_SCORE_ADJ |
 					 PROC_MS_ANON | PROC_MS_FILE | PROC_MS_SWAP | PROC_MS_GPU,
-					 &ms);
+					 &ms, NULL, 0);
 			if (ms.anon + ms.file + ms.swap >= 1024)
 				seq_printf(m, "%-6d %-5d %-8u %-8u %-8u %-8u %s\n",
 					   ms.pid, ms.oom_score_adj,
@@ -828,17 +887,100 @@ static int osv_lowmem_dbg_show(struct seq_file *m, void *unused)
 	return 0;
 }
 
+static const char * const osv_bg_kt_prefixes[] = {
+	"bp_prefill",
+	"bp_camera",
+	"hybridswapd",
+	"ux_page_pool_",
+};
+
+static const char * const osv_ks_kt_prefixes[] = {
+	"oom_reaper",
+	"kswapd",
+	"kcompactd",
+	"kshrink_slabd",
+	"kshrink_lruvecd",
+	"kcompressd",
+};
+
+static bool osv_kt_comm_match(const char *comm, bool kswapd_like)
+{
+	const char * const *arr = kswapd_like ? osv_ks_kt_prefixes : osv_bg_kt_prefixes;
+	size_t nr = kswapd_like ? ARRAY_SIZE(osv_ks_kt_prefixes) : ARRAY_SIZE(osv_bg_kt_prefixes);
+	size_t i;
+
+	for (i = 0; i < nr; i++) {
+		if (!strncmp(comm, arr[i], strlen(arr[i])))
+			return true;
+	}
+	return false;
+}
+
+static bool osv_pid_seen(const pid_t *seen, unsigned int seen_nr, pid_t pid)
+{
+	unsigned int i;
+
+	for (i = 0; i < seen_nr; i++)
+		if (seen[i] == pid)
+			return true;
+	return false;
+}
+
 static int osv_kt_show(struct seq_file *m, void *unused)
 {
 	bool kswapd_like = (bool)(unsigned long)m->private;
 	pid_t *arr = kswapd_like ? osv_ks_kthreads : osv_bg_kthreads;
 	unsigned int *nr = kswapd_like ? &osv_ks_kt_nr : &osv_bg_kt_nr;
-	unsigned int i;
+	pid_t manual[OSV_MAX_KTHREADS];
+	pid_t seen[OSV_MAX_KTHREADS * 2];
+	unsigned int manual_nr, seen_nr = 0, i;
+	struct task_struct *p;
 
 	mutex_lock(&osv_kt_lock);
-	for (i = 0; i < *nr; i++)
-		seq_printf(m, "%d\n", arr[i]);
+	manual_nr = min_t(unsigned int, *nr, OSV_MAX_KTHREADS);
+	memcpy(manual, arr, manual_nr * sizeof(manual[0]));
 	mutex_unlock(&osv_kt_lock);
+
+	seq_printf(m, "%-16s\t%-8s\t%-8s\n", "comm", "pid", "cpus");
+
+	rcu_read_lock();
+	for_each_process(p) {
+		char comm[TASK_COMM_LEN];
+		pid_t pid;
+
+		if (!(p->flags & PF_KTHREAD))
+			continue;
+		get_task_comm(comm, p);
+		if (!osv_kt_comm_match(comm, kswapd_like))
+			continue;
+		pid = task_tgid_vnr(p);
+		if (pid <= 0 || osv_pid_seen(seen, seen_nr, pid))
+			continue;
+		if (seen_nr < ARRAY_SIZE(seen))
+			seen[seen_nr++] = pid;
+		seq_printf(m, "%-16s\t%-8d\t%*pbl\n",
+			   comm, pid, cpumask_pr_args(&p->cpus_mask));
+	}
+
+	for (i = 0; i < manual_nr; i++) {
+		pid_t pid = manual[i];
+
+		if (pid <= 0 || osv_pid_seen(seen, seen_nr, pid))
+			continue;
+		if (seen_nr < ARRAY_SIZE(seen))
+			seen[seen_nr++] = pid;
+		p = find_task_by_vpid(pid);
+		if (p) {
+			char comm[TASK_COMM_LEN];
+
+			get_task_comm(comm, p);
+			seq_printf(m, "%-16s\t%-8d\t%*pbl\n",
+				   comm, pid, cpumask_pr_args(&p->cpus_mask));
+		} else {
+			seq_printf(m, "%-16s\t%-8d\t-\n", "manual", pid);
+		}
+	}
+	rcu_read_unlock();
 	return 0;
 }
 

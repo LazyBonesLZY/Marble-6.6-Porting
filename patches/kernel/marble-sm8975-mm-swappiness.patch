@@ -1,0 +1,45 @@
+diff --git a/mm/oplus_reclaim.c b/mm/oplus_reclaim.c
+--- a/mm/oplus_reclaim.c
++++ b/mm/oplus_reclaim.c
+@@ -179,11 +179,18 @@ static int dynamic_set(char *str)
+ 	return 0;
+ }
+ 
++int oplus_swapd_swappiness __read_mostly = 200;
++EXPORT_SYMBOL_GPL(oplus_swapd_swappiness);
++
+ static int para_show(struct seq_file *m, void *v)
+ {
+-	seq_printf(m, "vm_swappiness: %d\ndirect_swappiness: %d\n",
+-		   READ_ONCE(sysctl_marble_kswapd_swappiness) ?: READ_ONCE(vm_swappiness),
+-		   READ_ONCE(oplus_direct_swappiness));
++	int vm_swap = READ_ONCE(sysctl_marble_kswapd_swappiness) ?: READ_ONCE(vm_swappiness);
++
++	seq_printf(m, "vm_swappiness: %d\ndirect_swappiness: %d\nswapd_swappiness: %d\nkswapd_swappiness: %d\n",
++		   vm_swap,
++		   READ_ONCE(oplus_direct_swappiness),
++		   READ_ONCE(oplus_swapd_swappiness),
++		   oplus_kswapd_swappiness(vm_swap));
+ 	return 0;
+ }
+ 
+@@ -199,7 +206,7 @@ static int para_set(char *str)
+ 	else if (!strcmp(key, "direct_swappiness"))
+ 		WRITE_ONCE(oplus_direct_swappiness, val);
+ 	else if (!strcmp(key, "swapd_swappiness"))
+-		return -EOPNOTSUPP; /* No hybridswapd on this kernel. */
++		WRITE_ONCE(oplus_swapd_swappiness, val);
+ 	else
+ 		return -EINVAL;
+ 	return 0;
+diff --git a/mm/oplus_reclaim.h b/mm/oplus_reclaim.h
+--- a/mm/oplus_reclaim.h
++++ b/mm/oplus_reclaim.h
+@@ -9,6 +9,7 @@ extern int oplus_direct_swappiness;
+ void __lru_cache_activate_folio(struct folio *folio);
+ 
+ #if defined(CONFIG_SWAP) && defined(CONFIG_PROC_FS)
++extern int oplus_swapd_swappiness;
+ extern unsigned int oplus_fault_around;
+ extern unsigned int oplus_background_ra_pages;
+ extern unsigned int oplus_process_reclaim_min_adj;

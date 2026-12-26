@@ -38,7 +38,8 @@ static int locking_opt_sync_hooks_locked(void)
 	bool need_mutex = lk_initialized && !lk_exiting &&
 			  (en & (LK_OSQ_ENABLE | LK_MONITOR_ENABLE));
 	bool need_rwsem = lk_initialized && !lk_exiting &&
-			  (en & (LK_OSQ_ENABLE | LK_MONITOR_ENABLE | LK_RWSEM_ENABLE));
+			  (en & (LK_OSQ_ENABLE | LK_MONITOR_ENABLE |
+				 LK_RWSEM_ENABLE | LK_RWSEM_PRIORITY_ENABLE));
 	bool need_futex = lk_initialized && !lk_exiting &&
 			  (en & (LK_FUTEX_ENABLE | LK_MONITOR_ENABLE));
 	bool need_sched = lk_initialized && !lk_exiting &&
@@ -251,9 +252,13 @@ static int __init locking_opt_init(void)
 	if (ret)
 		goto err_lstat_procs;
 
-	ret = krn_reliab_init();
+	ret = rwsem_priority_create_procs();
 	if (ret)
 		goto err_sysfs;
+
+	ret = krn_reliab_init();
+	if (ret)
+		goto err_rwsem_prio_procs;
 
 	mutex_lock(&lk_hook_lock);
 	lk_exiting = false;
@@ -275,6 +280,8 @@ static int __init locking_opt_init(void)
 err_reliab:
 	krn_reliab_remove_procs();
 	krn_reliab_exit();
+err_rwsem_prio_procs:
+	rwsem_priority_remove_procs();
 err_sysfs:
 	lk_sysfs_exit();
 err_lstat_procs:
@@ -300,6 +307,7 @@ static void __exit locking_opt_exit(void)
 
 	/* 2. Remove proc entries first so no new userspace calls enter. */
 	krn_reliab_remove_procs();
+	rwsem_priority_remove_procs();
 	lk_sysfs_exit();
 	kern_lstat_remove_procs();
 

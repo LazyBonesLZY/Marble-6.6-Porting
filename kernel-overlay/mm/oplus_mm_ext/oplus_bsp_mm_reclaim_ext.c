@@ -39,6 +39,7 @@
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/seq_file.h>
+#include <linux/seqlock.h>
 #include <linux/signal.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -76,6 +77,16 @@ static bool ext_caller_allowed(void)
 	return capable(CAP_SYS_ADMIN) ||
 	       uid_eq(current_uid(), GLOBAL_ROOT_UID) ||
 	       uid_eq(current_uid(), KUIDT_INIT(1000));
+}
+
+static bool task_is_im_sf(struct task_struct *tsk)
+{
+	struct walt_task_struct *wts;
+
+	if (!tsk)
+		return false;
+	wts = marble_sa_wts(tsk);
+	return marble_sa_current(wts) && (READ_ONCE(wts->sa_im) & MSA_IM_SF);
 }
 
 static bool task_is_fg_ux(struct task_struct *tsk)
@@ -754,10 +765,46 @@ static int sigkill_reason_show(struct seq_file *m, void *unused)
 }
 
 /* ---------------- zram_opt (6.6-compatible) ---------------- */
+#if IS_ENABLED(CONFIG_OPLUS_HYBRIDSWAP)
+extern bool free_zram_is_ok(void);
+#else
+static inline bool free_zram_is_ok(void)
+{
+	return true;
+}
+#endif
+
+struct dynamic_direct_swap_cfg {
+	unsigned int swappiness;
+	unsigned int threshold_mb;
+};
+
+static DEFINE_SEQLOCK(dyn_direct_swap_lock);
+static struct dynamic_direct_swap_cfg dyn_direct_swap __read_mostly;
 static atomic64_t zram_swap_zeroed = ATOMIC64_INIT(0);
 static atomic64_t zram_throttle_bypassed = ATOMIC64_INIT(0);
 static atomic64_t zram_ra_order_bypassed = ATOMIC64_INIT(0);
 static atomic64_t mglru_abort_bypassed = ATOMIC64_INIT(0);
+
+static struct dynamic_direct_swap_cfg read_dyn_direct_swap(void)
+{
+	struct dynamic_direct_swap_cfg cfg;
+	unsigned int seq;
+
+	do {
+		seq = read_seqbegin(&dyn_direct_swap_lock);
+		cfg = dyn_direct_swap;
+	} while (read_seqretry(&dyn_direct_swap_lock, seq));
+	return cfg;
+}
+
+static bool task_is_direct_swap_protected(struct task_struct *tsk)
+{
+	if (!tsk)
+		return false;
+	return task_is_fg_ux(tsk) || tsk->prio == MAX_RT_PRIO ||
+	       task_is_im_sf(tsk);
+}
 
 static bool free_swap_is_ok(void)
 {
@@ -789,7 +836,7 @@ static void vh_tune_swappiness(void *unused, int *swappiness)
 	(void)unused;
 	if (!swappiness)
 		return;
-	if (!free_swap_is_ok()) {
+	if (!free_swap_is_ok() || !free_zram_is_ok()) {
 		*swappiness = 0;
 		atomic64_inc(&zram_swap_zeroed);
 		return;
@@ -803,15 +850,28 @@ static void vh_tune_swappiness(void *unused, int *swappiness)
 			base = *swappiness;
 		if (base > 0)
 			*swappiness = oplus_kswapd_swappiness(base);
-	} else {
-		int direct = READ_ONCE(oplus_direct_swappiness);
-		unsigned long nr_file = global_node_page_state(NR_ACTIVE_FILE) +
-					global_node_page_state(NR_INACTIVE_FILE);
+	} else if (!strncmp(current->comm, "hybridswapd:",
+			    sizeof("hybridswapd:") - 1)) {
+		*swappiness = READ_ONCE(oplus_swapd_swappiness);
+	} else if (!(current->flags & PF_MEMALLOC)) {
+		struct dynamic_direct_swap_cfg dcfg = read_dyn_direct_swap();
+		unsigned long nr_inactive_file =
+			global_node_page_state(NR_INACTIVE_FILE);
 
-		/* Match OPlus upstream zram_opt.c: preserve swappiness when file cache <= 512 MiB. */
-		if (direct > 0 && !(current->flags & PF_MEMALLOC) &&
-		    nr_file > (SZ_512M >> PAGE_SHIFT))
-			*swappiness = direct;
+		if (dcfg.threshold_mb &&
+		    nr_inactive_file >= ((unsigned long)dcfg.threshold_mb << (20 - PAGE_SHIFT)) &&
+		    task_is_direct_swap_protected(current)) {
+			*swappiness = (int)dcfg.swappiness;
+		} else {
+			int direct = READ_ONCE(oplus_direct_swappiness);
+			unsigned long nr_file =
+				global_node_page_state(NR_ACTIVE_FILE) +
+				nr_inactive_file;
+
+			/* Match OPlus upstream zram_opt.c: preserve swappiness when file cache <= 512 MiB. */
+			if (direct > 0 && nr_file > (SZ_512M >> PAGE_SHIFT))
+				*swappiness = direct;
+		}
 	}
 }
 
@@ -820,6 +880,7 @@ static void vh_throttle_direct_reclaim_bypass(void *unused, bool *bypass)
 	if (*bypass)
 		return;
 	if (task_is_fg_ux(current) || current->prio == MAX_RT_PRIO ||
+	    task_is_im_sf(current) ||
 	    marble_osvelte_test_scene(MM_SCENE_CAMERA)) {
 		*bypass = true;
 		atomic64_inc(&zram_throttle_bypassed);
@@ -978,11 +1039,75 @@ static const struct proc_ops zram_opt_stat_ops = {
 	.proc_release = single_release,
 };
 
+static int dyn_direct_swap_show(struct seq_file *m, void *unused)
+{
+	struct dynamic_direct_swap_cfg cfg = read_dyn_direct_swap();
+
+	seq_printf(m, "%u %u\n", cfg.swappiness, cfg.threshold_mb);
+	return 0;
+}
+
+static int dyn_direct_swap_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, dyn_direct_swap_show, NULL);
+}
+
+static int parse_dyn_direct_swap(const char *str, unsigned int *swap_out,
+				 unsigned int *thresh_out)
+{
+	int swappiness, threshold_mb;
+	char trailing;
+
+	if (sscanf(str, "%d %d %c", &swappiness, &threshold_mb, &trailing) != 2)
+		return -EINVAL;
+	if (swappiness < 0 || swappiness > MAX_SWAPPINESS ||
+	    threshold_mb < 0 || threshold_mb > (INT_MAX >> (20 - PAGE_SHIFT)))
+		return -EINVAL;
+	*swap_out = (unsigned int)swappiness;
+	*thresh_out = (unsigned int)threshold_mb;
+	return 0;
+}
+
+static ssize_t dyn_direct_swap_write(struct file *file, const char __user *buf,
+				     size_t count, loff_t *ppos)
+{
+	char kbuf[64];
+	unsigned int swappiness, threshold_mb;
+
+	if (!ext_caller_allowed())
+		return -EPERM;
+	if (!count || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, buf, count))
+		return -EFAULT;
+	if (memchr(kbuf, '\0', count))
+		return -EINVAL;
+	kbuf[count] = '\0';
+
+	if (parse_dyn_direct_swap(strim(kbuf), &swappiness, &threshold_mb))
+		return -EINVAL;
+
+	write_seqlock(&dyn_direct_swap_lock);
+	dyn_direct_swap.swappiness = swappiness;
+	dyn_direct_swap.threshold_mb = threshold_mb;
+	write_sequnlock(&dyn_direct_swap_lock);
+	return count;
+}
+
+static const struct proc_ops dyn_direct_swap_ops = {
+	.proc_open = dyn_direct_swap_open,
+	.proc_read = seq_read,
+	.proc_write = dyn_direct_swap_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
 static struct proc_dir_entry *pr_entry;
 static struct proc_dir_entry *pr_enable_entry;
 static struct proc_dir_entry *pr_root_link;
 static struct proc_dir_entry *sigkill_entry;
 static struct proc_dir_entry *zram_stat_entry;
+static struct proc_dir_entry *dyn_direct_swap_entry;
 
 static int __init oplus_mm_reclaim_ext_init(void)
 {
@@ -1047,6 +1172,9 @@ static int __init oplus_mm_reclaim_ext_init(void)
 		zram_stat_entry = proc_create("zram_opt_stat", 0660,
 					      oplus_mem_proc_dir,
 					      &zram_opt_stat_ops);
+		dyn_direct_swap_entry = proc_create("dynamic_direct_swappiness",
+						    0660, oplus_mem_proc_dir,
+						    &dyn_direct_swap_ops);
 		if (pr_entry) {
 			proc_set_user(pr_entry, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 			pr_root_link = proc_symlink("process_reclaim", NULL,
@@ -1057,6 +1185,9 @@ static int __init oplus_mm_reclaim_ext_init(void)
 				      KGIDT_INIT(1000));
 		if (zram_stat_entry)
 			proc_set_user(zram_stat_entry, GLOBAL_ROOT_UID,
+				      KGIDT_INIT(1000));
+		if (dyn_direct_swap_entry)
+			proc_set_user(dyn_direct_swap_entry, GLOBAL_ROOT_UID,
 				      KGIDT_INIT(1000));
 	}
 
@@ -1094,6 +1225,8 @@ static void __exit oplus_mm_reclaim_ext_exit(void)
 {
 	proc_remove(pr_root_link);
 	pr_root_link = NULL;
+	proc_remove(dyn_direct_swap_entry);
+	dyn_direct_swap_entry = NULL;
 	proc_remove(zram_stat_entry);
 	zram_stat_entry = NULL;
 	proc_remove(sigkill_entry);

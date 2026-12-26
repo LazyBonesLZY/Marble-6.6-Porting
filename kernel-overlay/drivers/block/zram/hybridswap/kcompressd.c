@@ -12,6 +12,7 @@
 #include <linux/kfifo.h>
 #include <linux/kthread.h>
 #include <linux/marble_mm_osvelte.h>
+#include <linux/mempool.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -29,6 +30,7 @@
 
 #define KCOMP_DEFAULT_QUEUE_SIZE	2048U
 #define KCOMP_MAX_WORKERS		4U
+#define KCOMP_BIO_POOL_MIN_NR		1024
 
 struct kcomp_work {
 	void *mem;
@@ -64,6 +66,8 @@ static atomic64_t kcomp_queued = ATOMIC64_INIT(0);
 static atomic64_t kcomp_done = ATOMIC64_INIT(0);
 static atomic64_t kcomp_dropped = ATOMIC64_INIT(0);
 static struct proc_dir_entry *kcomp_stat_entry;
+static struct proc_dir_entry *kcomp_debug_entry;
+static int kcomp_saved_bio_pool_min_nr;
 static bool kcomp_pm_registered;
 static bool kcomp_pm_quiesced;
 
@@ -291,12 +295,14 @@ static int kcomp_stat_show(struct seq_file *m, void *v)
 		   "enabled: %d\n"
 		   "workers: %u\n"
 		   "queue_size: %u\n"
+		   "bio_pool_min_nr: %d\n"
 		   "queued: %lld\n"
 		   "done: %lld\n"
 		   "dropped: %lld\n",
 		   kcompressd_enabled(),
 		   READ_ONCE(kcomp_worker_cnt),
 		   READ_ONCE(queue_size_per_kcompressd),
+		   READ_ONCE(fs_bio_set.bio_pool.min_nr),
 		   atomic64_read(&kcomp_queued),
 		   atomic64_read(&kcomp_done),
 		   atomic64_read(&kcomp_dropped));
@@ -361,16 +367,35 @@ int kcompressd_init(void)
 	if (ret)
 		goto err_alloc;
 
+	{
+		int cur_min_nr = READ_ONCE(fs_bio_set.bio_pool.min_nr);
+
+		if (cur_min_nr > 0 && cur_min_nr < KCOMP_BIO_POOL_MIN_NR) {
+			int mret = mempool_resize(&fs_bio_set.bio_pool,
+						  KCOMP_BIO_POOL_MIN_NR);
+
+			if (mret)
+				pr_warn("mempool_resize(fs_bio_set.bio_pool, %d) failed: %d\n",
+					KCOMP_BIO_POOL_MIN_NR, mret);
+			else
+				kcomp_saved_bio_pool_min_nr = cur_min_nr;
+		}
+	}
+
 	WRITE_ONCE(kcomp_worker_cnt, cnt);
 	atomic_set(&kcomp_pending, 0);
 	atomic_set(&kcomp_inflight, 0);
 	atomic_set(&kcomp_pause_cnt, 0);
 	atomic_set(&kcomp_ready, 1);
 
-	if (oplus_mem_proc_dir)
+	if (oplus_mem_proc_dir) {
 		kcomp_stat_entry = proc_create_single("kcompressd_stat", 0444,
 						      oplus_mem_proc_dir,
 						      kcomp_stat_show);
+		kcomp_debug_entry = proc_create_single("kcompressd_debug", 0444,
+						       oplus_mem_proc_dir,
+						       kcomp_stat_show);
+	}
 	mutex_unlock(&kcomp_ctrl_lock);
 	if (!register_pm_notifier(&kcomp_pm_nb))
 		kcomp_pm_registered = true;
@@ -430,6 +455,8 @@ void kcompressd_exit(void)
 
 	kcompressd_quiesce();
 	mutex_lock(&kcomp_ctrl_lock);
+	proc_remove(kcomp_debug_entry);
+	kcomp_debug_entry = NULL;
 	proc_remove(kcomp_stat_entry);
 	kcomp_stat_entry = NULL;
 
@@ -449,6 +476,12 @@ void kcompressd_exit(void)
 		}
 		kfree(kcomp_workers);
 		kcomp_workers = NULL;
+	}
+	if (kcomp_saved_bio_pool_min_nr > 0) {
+		if (READ_ONCE(fs_bio_set.bio_pool.min_nr) == KCOMP_BIO_POOL_MIN_NR)
+			mempool_resize(&fs_bio_set.bio_pool,
+				       kcomp_saved_bio_pool_min_nr);
+		kcomp_saved_bio_pool_min_nr = 0;
 	}
 	atomic_set(&kcomp_pause_cnt, 1);
 	mutex_unlock(&kcomp_ctrl_lock);

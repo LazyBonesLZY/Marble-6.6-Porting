@@ -3,14 +3,22 @@
  * Copyright (C) 2020 Oplus. All rights reserved.
  * Marble 6.6 port of binder_sched.c complementary strategies.
  *
- * Uses only exported multi-probe DECLARE_HOOK tracepoints (zero rvh hooks)
- * and keeps all state in private bounded hash tables (never touching
- * binder_transaction/binder_proc/binder_work/task_struct android_oem_data1).
+ * Uses only exported multi-probe DECLARE_HOOK tracepoints (zero rvh hooks).
+ * Never touches binder_transaction::android_oem_data1 (owned by binder.c bit 0
+ * and sa_binder_async.c bits 1..15) or task_struct::android_oem_data1 (owned
+ * by marble_p1_task_ext). Uses free binder_proc::android_oem_data1 and
+ * binder_work::android_oem_data1 exclusively for fg_todo, with all other state
+ * in private bounded hash tables.
  *
  * Features backed by real 6.6 multi-probe hooks:
  *   - ux_flag / all_tasks_ux_sts: private per-task async UX enable table
  *     keyed by (pid, start_time), mirrored into walt_task_struct::sa_inherit_ux
- *     bits 56..57 so sa_binder_async.c tags and queues async UX transactions.
+ *     bits 56..57 (modes 0..3 incl. MULTI_LEVEL) so sa_binder_async.c tags,
+ *     head-inserts (mode 2), and relays (mode 3) async UX transactions.
+ *   - fg_list_enable / fg_list_async_first: foreground sync UX priority queue
+ *     (fg_todo) using all 8 native 6.6 binder hooks, GFP_KERNEL allocation only
+ *     in android_vh_binder_preset, tracked hash table with safe splice-back and
+ *     wakeup on disable/rmmod, and non-sleeping RCU bridge to oplus_hans.ko.
  *   - set_last_async_ux: tracks last binder thread per binder_node across
  *     proc_transaction_finish, set_priority, transaction_received, and
  *     buffer_release; boosts that thread when a pending async UX txn arrives.
@@ -22,15 +30,11 @@
  *     ignores). Uses expiring 2-slot limiter and immutable pt->priority plus
  *     a private UX sync txn table (never acquires pt->lock).
  *   - get_random_binder_task: when no binder thread is available, boosts up
- *     to desired running non-UX/non-RT binder threads via tracked inherit.
+ *     to desired running non-UX/non-RT binder threads (with bounded poll_idle
+ *     fallback for BINDER_LOOPER_STATE_POLL threads) via tracked inherit.
  *   - sched_debug: bitmask gating rate-limited debug logs.
  *
- * Honest config/telemetry-only toggles (required 6.6 hooks are unexported
- * under CONFIG_TRIM_UNUSED_KSYMS=y or owned by sa_binder_async.c):
- *   - fg_list_enable / fg_list_async_first: donor fg_todo requires
- *     binder_{has_special_work_ilocked,select_special_worklist,list_add_work,
- *     has_proc_work_ilocked,release_special_work,free_proc}; diverting work
- *     without those hooks would orphan transactions.
+ * Honest config/telemetry-only toggle:
  *   - unset_ux_match_t: donor servicemanager unset matching runs in
  *     binder_restore_priority, already owned by sa_binder_async.c.
  */
@@ -39,6 +43,7 @@
 
 #include <linux/hashtable.h>
 #include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/pid.h>
 #include <linux/rbtree.h>
 #include <linux/rcupdate.h>
@@ -48,6 +53,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/threads.h>
+#include <linux/wait.h>
 #include <trace/hooks/binder.h>
 #include <uapi/linux/android/binder.h>
 
@@ -72,6 +78,8 @@
 
 #define OBS_INH_BITS		6
 #define OBS_INH_MAX		128
+
+#define OBS_OBP_BITS		6
 
 #define OBS_INSERT_SLOTS	2
 
@@ -148,6 +156,15 @@ struct obs_insert_slot {
 	u64 ts_ns;
 };
 
+struct obs_binder_proc {
+	struct list_head fg_todo;
+	struct hlist_node hnode;
+	struct binder_proc *proc;
+	int fg_count;
+	int continuous_fg;
+	bool fg_inited;
+};
+
 static DEFINE_SPINLOCK(obs_ux_lock);
 static DEFINE_HASHTABLE(obs_ux_ht, OBS_UX_BITS);
 static struct obs_ux_entry *obs_ux_pool;
@@ -182,10 +199,20 @@ static struct obs_inh_entry *obs_inh_pool;
 static unsigned int obs_inh_count;
 static atomic_t obs_inh_active = ATOMIC_INIT(0);
 
+static DEFINE_SPINLOCK(obs_obp_lock);
+static DEFINE_HASHTABLE(obs_obp_ht, OBS_OBP_BITS);
+static struct hlist_head *obs_binder_procs;
+static struct mutex *obs_binder_procs_lock;
+static atomic64_t obs_work_seq = ATOMIC64_INIT(0);
+static bool obs_fg_ops_registered;
+
 static atomic64_t stat_last_async_ux_hit;
 static atomic64_t stat_async_after_pending_hit;
 static atomic64_t stat_sync_insert_hit;
 static atomic64_t stat_random_task_boost;
+static atomic64_t stat_poll_idle_fallback;
+static atomic64_t stat_fg_list_enqueued;
+static atomic64_t stat_fg_list_selected;
 static atomic64_t stat_inh_granted;
 static atomic64_t stat_inh_released;
 static atomic64_t stat_inh_table_full;
@@ -307,7 +334,7 @@ int obs_ux_flag_set(pid_t pid, int enable)
 		rcu_read_lock();
 		task = pid_task(find_pid_ns(gpid, &init_pid_ns), PIDTYPE_PID);
 		if (task && task->start_time == start_time)
-			marble_sa_set_binder_ux_flag(task, 0);
+			marble_sa_set_binder_ux_mode(task, 0);
 		rcu_read_unlock();
 		spin_unlock_irqrestore(&obs_ux_lock, flags);
 		return 0;
@@ -337,7 +364,7 @@ int obs_ux_flag_set(pid_t pid, int enable)
 				if (!st || st->start_time != s->start_time ||
 				    (READ_ONCE(st->flags) & PF_EXITING)) {
 					if (st && st->start_time == s->start_time)
-						marble_sa_set_binder_ux_flag(st, 0);
+						marble_sa_set_binder_ux_mode(st, 0);
 					obs_ux_remove_slot_locked(s);
 					if (!e) {
 						e = s;
@@ -370,11 +397,11 @@ int obs_ux_flag_set(pid_t pid, int enable)
 			pid_task(find_pid_ns(evict_pid, &init_pid_ns), PIDTYPE_PID);
 
 		if (evict_t && evict_t->start_time == evict_start)
-			marble_sa_set_binder_ux_flag(evict_t, 0);
+			marble_sa_set_binder_ux_mode(evict_t, 0);
 	}
 	task = pid_task(find_pid_ns(gpid, &init_pid_ns), PIDTYPE_PID);
 	if (task && task->start_time == start_time)
-		marble_sa_set_binder_ux_flag(task, (u8)enable);
+		marble_sa_set_binder_ux_mode(task, (u8)enable);
 	rcu_read_unlock();
 	spin_unlock_irqrestore(&obs_ux_lock, flags);
 
@@ -413,7 +440,7 @@ int obs_ux_flag_clear(pid_t pid)
 		rcu_read_lock();
 		task = pid_task(find_pid_ns(gpid, &init_pid_ns), PIDTYPE_PID);
 		if (task && task->start_time == start_time)
-			marble_sa_set_binder_ux_flag(task, 0);
+			marble_sa_set_binder_ux_mode(task, 0);
 		rcu_read_unlock();
 	}
 	spin_unlock_irqrestore(&obs_ux_lock, flags);
@@ -923,6 +950,255 @@ static bool obs_sync_item_is_ux_or_rt_locked(const struct binder_transaction *pt
 	return false;
 }
 
+/* ---- Foreground priority queue (fg_todo) using binder_proc/binder_work oem_data1 ---- */
+
+static inline void obs_set_work_seq(struct binder_work *w)
+{
+	u64 seq;
+
+	if (!w)
+		return;
+	seq = (u64)atomic64_inc_return(&obs_work_seq);
+	WRITE_ONCE(w->android_oem_data1, seq);
+}
+
+static inline u64 obs_get_work_seq(const struct binder_work *w)
+{
+	return w ? READ_ONCE(w->android_oem_data1) : 0ULL;
+}
+
+static inline bool obs_seq_before(u64 a, u64 b)
+{
+	return (s64)(a - b) < 0;
+}
+
+static inline struct obs_binder_proc *obs_get_obp_ilocked(struct binder_proc *proc)
+{
+	if (!proc)
+		return NULL;
+	return (struct obs_binder_proc *)(uintptr_t)smp_load_acquire(&proc->android_oem_data1);
+}
+
+static struct obs_binder_proc *obs_lookup_obp_tracked(struct binder_proc *proc)
+{
+	struct obs_binder_proc *e, *found = NULL;
+	unsigned long flags;
+	u64 raw;
+
+	if (!proc)
+		return NULL;
+	raw = smp_load_acquire(&proc->android_oem_data1);
+	if (!raw)
+		return NULL;
+
+	spin_lock_irqsave(&obs_obp_lock, flags);
+	hash_for_each_possible(obs_obp_ht, e, hnode, (unsigned long)proc) {
+		if (e->proc == proc && (u64)(uintptr_t)e == raw) {
+			found = e;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&obs_obp_lock, flags);
+	return found;
+}
+
+static struct obs_binder_proc *obs_detach_obp_tracked(struct binder_proc *proc)
+{
+	struct obs_binder_proc *e, *found = NULL;
+	struct hlist_node *tmp;
+	unsigned long flags;
+	u64 raw;
+
+	if (!proc)
+		return NULL;
+	raw = smp_load_acquire(&proc->android_oem_data1);
+	if (!raw)
+		return NULL;
+
+	spin_lock_irqsave(&obs_obp_lock, flags);
+	hash_for_each_possible_safe(obs_obp_ht, e, tmp, hnode, (unsigned long)proc) {
+		if (e->proc == proc && (u64)(uintptr_t)e == raw) {
+			hash_del(&e->hnode);
+			found = e;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&obs_obp_lock, flags);
+	return found;
+}
+
+/* Match drivers/android/binder.c binder_wakeup_proc_ilocked(). */
+static void obs_wakeup_proc_ilocked(struct binder_proc *proc)
+{
+	struct binder_thread *thread;
+	struct rb_node *n;
+	unsigned int count = 0;
+
+	lockdep_assert_held(&proc->inner_lock);
+
+	thread = list_first_entry_or_null(&proc->waiting_threads,
+					  struct binder_thread,
+					  waiting_thread_node);
+	if (thread) {
+		list_del_init(&thread->waiting_thread_node);
+		wake_up_interruptible(&thread->wait);
+		return;
+	}
+
+	for (n = rb_first(&proc->threads); n && count < OBS_CHECK_MAX_NODES;
+	     n = rb_next(n), count++) {
+		thread = rb_entry(n, struct binder_thread, rb_node);
+		if ((READ_ONCE(thread->looper) & OBS_BINDER_LOOPER_STATE_POLL) &&
+		    !thread->transaction_stack && list_empty(&thread->todo))
+			wake_up_interruptible(&thread->wait);
+	}
+}
+
+static void obs_fg_splice_live_procs(bool clear_oem_data)
+{
+	struct mutex *lock = smp_load_acquire(&obs_binder_procs_lock);
+	struct hlist_head *procs = READ_ONCE(obs_binder_procs);
+	struct binder_proc *proc;
+
+	if (!lock || !procs)
+		return;
+
+	mutex_lock(lock);
+	hlist_for_each_entry(proc, procs, proc_node) {
+		struct obs_binder_proc *obp;
+
+		spin_lock(&proc->inner_lock);
+		obp = obs_lookup_obp_tracked(proc);
+		if (obp) {
+			if (!list_empty(&obp->fg_todo)) {
+				list_splice_tail_init(&obp->fg_todo, &proc->todo);
+				obp->fg_count = 0;
+				obp->continuous_fg = 0;
+				obs_wakeup_proc_ilocked(proc);
+			}
+			if (clear_oem_data)
+				WRITE_ONCE(proc->android_oem_data1, 0);
+		}
+		spin_unlock(&proc->inner_lock);
+	}
+	mutex_unlock(lock);
+}
+
+void obs_fg_list_set_enable(unsigned int enable)
+{
+	unsigned int prev = xchg(&obs_fg_list_enable, enable ? 1U : 0U);
+
+	if (prev && !enable)
+		obs_fg_splice_live_procs(false);
+}
+
+static struct list_head *obs_fg_list_head(struct binder_proc *proc)
+{
+	struct obs_binder_proc *obp;
+
+	obp = obs_lookup_obp_tracked(proc);
+	if (!obp || !obp->fg_inited)
+		return NULL;
+	return &obp->fg_todo;
+}
+
+static const struct marble_binder_fg_ops obs_binder_fg_ops = {
+	.fg_list_head = obs_fg_list_head,
+};
+
+static bool obs_proc_txn_is_ux_or_rt(const struct binder_transaction *pt)
+{
+	unsigned long flags;
+	bool is_ux = false;
+
+	if (!(pt->flags & TF_ONE_WAY)) {
+		if (pt->priority.sched_policy == SCHED_FIFO ||
+		    pt->priority.sched_policy == SCHED_RR)
+			return true;
+		if (!obs_sync_pool || !atomic_read(&obs_sync_active))
+			return false;
+		spin_lock_irqsave(&obs_sync_lock, flags);
+		is_ux = obs_sync_item_is_ux_or_rt_locked(pt);
+		spin_unlock_irqrestore(&obs_sync_lock, flags);
+		return is_ux;
+	}
+
+	if (!obs_txn_pool || !atomic_read(&obs_txn_active))
+		return false;
+	spin_lock_irqsave(&obs_txn_lock, flags);
+	{
+		struct obs_txn_entry *e;
+
+		hash_for_each_possible(obs_txn_ht, e, node, (unsigned long)pt) {
+			if (e->used && e->txn == pt && e->debug_id == pt->debug_id) {
+				is_ux = true;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&obs_txn_lock, flags);
+	return is_ux;
+}
+
+static bool obs_fg_select_decision(bool proc_empty, u64 fg_seq, u64 proc_seq,
+				   bool proc_is_txn, bool proc_is_oneway,
+				   bool proc_is_ux_or_rt, bool async_first,
+				   int *continuous_fg)
+{
+	bool select_fg;
+
+	if (proc_empty)
+		return true;
+
+	if (proc_is_txn && obs_seq_before(proc_seq, fg_seq)) {
+		if (proc_is_ux_or_rt) {
+			select_fg = false;
+			goto out;
+		}
+		if (async_first && proc_is_oneway) {
+			select_fg = false;
+			goto out;
+		}
+	}
+
+	if (*continuous_fg < OBS_MAX_CONTINUOUS_FG)
+		select_fg = true;
+	else if (obs_seq_before(proc_seq, fg_seq))
+		select_fg = false;
+	else
+		select_fg = true;
+
+out:
+	if (select_fg)
+		(*continuous_fg)++;
+	else
+		*continuous_fg = 0;
+	return select_fg;
+}
+
+static bool obs_fg_enqueue_work_ilocked(struct binder_proc *proc,
+					struct binder_work *w)
+{
+	struct obs_binder_proc *obp = obs_get_obp_ilocked(proc);
+	struct list_head *pos;
+	int fg_cnt = 0;
+
+	if (!obp || !obp->fg_inited)
+		return false;
+
+	list_for_each(pos, &obp->fg_todo) {
+		if (++fg_cnt >= OBS_MAX_WORKS_IN_FGLIST) {
+			obp->fg_count = fg_cnt;
+			return false;
+		}
+	}
+
+	obs_set_work_seq(w);
+	list_add_tail(&w->entry, &obp->fg_todo);
+	obp->fg_count = fg_cnt + 1;
+	return true;
+}
+
 /* ---- get_random_binder_task ---- */
 
 static bool obs_is_binder_thread_comm(const struct binder_proc *proc,
@@ -960,6 +1236,7 @@ static void obs_try_boost_random_task(struct binder_proc *proc, bool sync,
 				      u8 prio, u8 depth)
 {
 	struct task_struct *selected[OBS_MAX_SELECTED_TASK] = { NULL };
+	bool from_poll[OBS_MAX_SELECTED_TASK] = { false };
 	struct rb_node *n;
 	int desired = READ_ONCE(obs_desired_select_num);
 	int found = 0;
@@ -1003,20 +1280,223 @@ static void obs_try_boost_random_task(struct binder_proc *proc, bool sync,
 			break;
 	}
 
+	/* Bounded poll_idle fallback for BINDER_LOOPER_STATE_POLL threads. */
+	if (found < desired && ux_rt_cnt <= OBS_MAX_UX_FOR_RANDOM) {
+		int poll_nodes = 0;
+
+		for (n = rb_first(&proc->threads);
+		     n && found < desired && poll_nodes < OBS_CHECK_MAX_NODES;
+		     n = rb_next(n), poll_nodes++) {
+			struct binder_thread *thr = rb_entry(n, struct binder_thread, rb_node);
+			struct task_struct *t = thr->task;
+			bool dup = false;
+
+			if (!t)
+				continue;
+			if (!(READ_ONCE(thr->looper) & OBS_BINDER_LOOPER_STATE_POLL))
+				continue;
+			if (thr->transaction_stack || !list_empty(&thr->todo))
+				continue;
+			if (marble_sa_task_ux(t) || obs_task_is_rt(t) ||
+			    marble_sa_is_inherited(t))
+				continue;
+			for (i = 0; i < found; i++) {
+				if (selected[i] == t) {
+					dup = true;
+					break;
+				}
+			}
+			if (dup)
+				continue;
+			from_poll[found] = true;
+			selected[found++] = t;
+		}
+	}
+
 	for (i = 0; i < found; i++) {
 		if (obs_inh_grant(selected[i], prio, depth)) {
 			atomic64_inc(&stat_random_task_boost);
+			if (from_poll[i])
+				atomic64_inc(&stat_poll_idle_fallback);
 			obs_sched_trace(OBS_LOG_SYSTRACE_LVL0,
-					sync ? "rnd_sync" : "rnd_async",
+					from_poll[i] ? "poll_idle" :
+					(sync ? "rnd_sync" : "rnd_async"),
 					proc->pid, selected[i]->pid);
 			if (READ_ONCE(obs_sched_debug) & OBS_LOG_GET_SELECT_TASK)
-				pr_info_ratelimited("random boost proc=%d task=%d sync=%d\n",
-						    proc->pid, selected[i]->pid, sync);
+				pr_info_ratelimited("random boost proc=%d task=%d sync=%d poll=%d\n",
+						    proc->pid, selected[i]->pid, sync,
+						    from_poll[i]);
 		}
 	}
 }
 
 /* ---- Vendor hook handlers (all multi-probe android_vh_*) ---- */
+
+static void obs_vh_binder_preset(void *unused, struct hlist_head *hhead,
+				 struct mutex *lock, struct binder_proc *proc)
+{
+	struct obs_binder_proc *obp;
+	unsigned long flags;
+	bool attached = false;
+
+	if (hhead)
+		WRITE_ONCE(obs_binder_procs, hhead);
+	if (lock)
+		smp_store_release(&obs_binder_procs_lock, lock);
+	if (!proc)
+		return;
+
+	/* GFP_KERNEL allocation strictly in binder_preset (outside inner_lock). */
+	obp = kzalloc(sizeof(*obp), GFP_KERNEL);
+	if (!obp)
+		return;
+	INIT_LIST_HEAD(&obp->fg_todo);
+	obp->proc = proc;
+	obp->fg_inited = true;
+
+	spin_lock(&proc->inner_lock);
+	if (!READ_ONCE(proc->android_oem_data1)) {
+		spin_lock_irqsave(&obs_obp_lock, flags);
+		hash_add(obs_obp_ht, &obp->hnode, (unsigned long)proc);
+		smp_store_release(&proc->android_oem_data1, (u64)(uintptr_t)obp);
+		spin_unlock_irqrestore(&obs_obp_lock, flags);
+		attached = true;
+	}
+	spin_unlock(&proc->inner_lock);
+
+	if (!attached)
+		kfree(obp);
+}
+
+static void obs_vh_binder_list_add_work(void *unused, struct binder_work *w,
+					struct list_head *target_list)
+{
+	if (!obs_hooks_active() || !READ_ONCE(obs_fg_list_enable) || !w)
+		return;
+	obs_set_work_seq(w);
+}
+
+static void obs_vh_binder_has_special_work_ilocked(void *unused,
+						   struct binder_thread *thread,
+						   bool do_proc_work,
+						   bool *has_work)
+{
+	struct obs_binder_proc *obp;
+
+	if (!do_proc_work || !has_work || *has_work || !thread || !thread->proc)
+		return;
+	obp = obs_get_obp_ilocked(thread->proc);
+	if (obp && obp->fg_inited && !list_empty(&obp->fg_todo))
+		*has_work = true;
+}
+
+static void obs_vh_binder_has_proc_work_ilocked(void *unused,
+						struct binder_thread *thread,
+						bool do_proc_work,
+						bool *has_work)
+{
+	struct obs_binder_proc *obp;
+
+	if (!do_proc_work || !has_work || *has_work || !thread || !thread->proc)
+		return;
+	obp = obs_get_obp_ilocked(thread->proc);
+	if (obp && obp->fg_inited && !list_empty(&obp->fg_todo))
+		*has_work = true;
+}
+
+static void obs_vh_binder_select_special_worklist(void *unused,
+						  struct list_head **list,
+						  struct binder_thread *thread,
+						  struct binder_proc *proc,
+						  int wait_for_proc_work,
+						  bool *nothing_to_do)
+{
+	struct obs_binder_proc *obp;
+	struct binder_work *fg_work;
+	struct binder_work *proc_work;
+	bool proc_is_txn = false;
+	bool proc_is_oneway = false;
+	bool proc_is_ux_or_rt = false;
+
+	if (!list || *list || !thread || !proc)
+		return;
+	/* thread->todo always has higher priority than proc->fg_todo. */
+	if (!list_empty(&thread->todo) || !wait_for_proc_work)
+		return;
+
+	obp = obs_get_obp_ilocked(proc);
+	if (!obp || !obp->fg_inited)
+		return;
+	fg_work = list_first_entry_or_null(&obp->fg_todo, struct binder_work, entry);
+	if (!fg_work) {
+		obp->fg_count = 0;
+		return;
+	}
+	/* Safe when proc->todo is empty (fixes SM8975 list_first_entry UB). */
+	proc_work = list_first_entry_or_null(&proc->todo, struct binder_work, entry);
+	if (proc_work && proc_work->type == BINDER_WORK_TRANSACTION) {
+		struct binder_transaction *pt =
+			container_of(proc_work, struct binder_transaction, work);
+
+		proc_is_txn = true;
+		proc_is_oneway = (pt->flags & TF_ONE_WAY) != 0;
+		proc_is_ux_or_rt = obs_proc_txn_is_ux_or_rt(pt);
+	}
+
+	if (obs_fg_select_decision(proc_work == NULL,
+				   obs_get_work_seq(fg_work),
+				   obs_get_work_seq(proc_work),
+				   proc_is_txn, proc_is_oneway, proc_is_ux_or_rt,
+				   READ_ONCE(obs_fg_list_async_first) != 0,
+				   &obp->continuous_fg)) {
+		if (obp->fg_count > 0)
+			obp->fg_count--;
+		*list = &obp->fg_todo;
+		atomic64_inc(&stat_fg_list_selected);
+	}
+}
+
+static void obs_vh_binder_release_special_work(void *unused,
+					       struct binder_proc *proc,
+					       struct list_head **special_list)
+{
+	struct obs_binder_proc *obp;
+	bool moved = false;
+
+	if (!proc || !special_list)
+		return;
+	obp = obs_lookup_obp_tracked(proc);
+	if (!obp || !obp->fg_inited)
+		return;
+	/*
+	 * Splice remaining fg_todo onto proc->todo and hand &proc->todo to
+	 * binder_release_work() so binder never dereferences obp after this
+	 * hook returns (eliminates rmmod vs binder_deferred_release UAF).
+	 */
+	spin_lock(&proc->inner_lock);
+	if (!list_empty(&obp->fg_todo)) {
+		list_splice_tail_init(&obp->fg_todo, &proc->todo);
+		obp->fg_count = 0;
+		obp->continuous_fg = 0;
+		moved = true;
+	}
+	spin_unlock(&proc->inner_lock);
+	if (moved)
+		*special_list = &proc->todo;
+}
+
+static void obs_vh_binder_free_proc(void *unused, struct binder_proc *proc)
+{
+	struct obs_binder_proc *obp;
+
+	if (!proc)
+		return;
+	obp = obs_detach_obp_tracked(proc);
+	if (!obp)
+		return;
+	WRITE_ONCE(proc->android_oem_data1, 0);
+	kfree(obp);
+}
 
 static void obs_vh_binder_special_task(void *unused, struct binder_transaction *t,
 				       struct binder_proc *proc,
@@ -1034,17 +1514,32 @@ static void obs_vh_binder_special_task(void *unused, struct binder_transaction *
 	bool sender_ux_rt;
 
 	/* sa_binder_async.c handles async (sync == false); only handle sync here. */
-	if (!sync || !obs_hooks_active() || !READ_ONCE(obs_sync_insert_queue))
+	if (!sync || !obs_hooks_active())
+		return;
+	if (!READ_ONCE(obs_fg_list_enable) && !READ_ONCE(obs_sync_insert_queue))
 		return;
 	if (!t || !proc || !w || !head || !enqueue_task || !*enqueue_task)
 		return;
 	if (head != &proc->todo || !list_empty(&w->entry))
 		return;
-	if (!obs_proc_is_system_server(proc))
-		return;
 
 	sender_ux_rt = marble_sa_task_ux(current) || obs_task_is_rt(current);
 	if (!sender_ux_rt)
+		return;
+
+	if (READ_ONCE(obs_fg_list_enable)) {
+		if (obs_fg_enqueue_work_ilocked(proc, w)) {
+			*enqueue_task = false;
+			atomic64_inc(&stat_fg_list_enqueued);
+			obs_sched_trace(OBS_LOG_SYSTRACE_LVL0, "fg_enq",
+					proc->pid, t->debug_id);
+			return;
+		}
+		/* Overflowed fg_todo: mark sync UX so proc->todo preserves ordering. */
+		obs_sync_mark(t);
+	}
+
+	if (!READ_ONCE(obs_sync_insert_queue) || !obs_proc_is_system_server(proc))
 		return;
 
 	obs_sync_mark(t);
@@ -1084,6 +1579,8 @@ static void obs_vh_binder_special_task(void *unused, struct binder_transaction *
 	}
 
 	if (target) {
+		if (READ_ONCE(obs_fg_list_enable))
+			obs_set_work_seq(w);
 		list_add_tail(&w->entry, &target->entry);
 		*enqueue_task = false;
 		if (t->debug_id) {
@@ -1212,7 +1709,7 @@ static void obs_vh_binder_txn_received(void *unused, struct binder_transaction *
 		return;
 
 	if (!(t->flags & TF_ONE_WAY)) {
-		if (obs_proc_is_system_server(proc))
+		if (atomic_read(&obs_sync_active))
 			obs_sync_unmark(t);
 		return;
 	}
@@ -1245,10 +1742,38 @@ static int obs_sched_register_hooks(void)
 {
 	int ret;
 
+	ret = register_trace_android_vh_binder_preset(
+		obs_vh_binder_preset, NULL);
+	if (ret)
+		return ret;
+	ret = register_trace_android_vh_binder_list_add_work(
+		obs_vh_binder_list_add_work, NULL);
+	if (ret)
+		goto err_preset;
+	ret = register_trace_android_vh_binder_has_special_work_ilocked(
+		obs_vh_binder_has_special_work_ilocked, NULL);
+	if (ret)
+		goto err_list_add;
+	ret = register_trace_android_vh_binder_has_proc_work_ilocked(
+		obs_vh_binder_has_proc_work_ilocked, NULL);
+	if (ret)
+		goto err_has_spec;
+	ret = register_trace_android_vh_binder_select_special_worklist(
+		obs_vh_binder_select_special_worklist, NULL);
+	if (ret)
+		goto err_has_proc;
+	ret = register_trace_android_vh_binder_release_special_work(
+		obs_vh_binder_release_special_work, NULL);
+	if (ret)
+		goto err_sel_spec;
+	ret = register_trace_android_vh_binder_free_proc(
+		obs_vh_binder_free_proc, NULL);
+	if (ret)
+		goto err_rel_spec;
 	ret = register_trace_android_vh_binder_special_task(
 		obs_vh_binder_special_task, NULL);
 	if (ret)
-		return ret;
+		goto err_free_proc;
 	ret = register_trace_android_vh_binder_proc_transaction_finish(
 		obs_vh_binder_proc_txn_finish, NULL);
 	if (ret)
@@ -1286,6 +1811,27 @@ err_fin:
 err_spec:
 	unregister_trace_android_vh_binder_special_task(
 		obs_vh_binder_special_task, NULL);
+err_free_proc:
+	unregister_trace_android_vh_binder_free_proc(
+		obs_vh_binder_free_proc, NULL);
+err_rel_spec:
+	unregister_trace_android_vh_binder_release_special_work(
+		obs_vh_binder_release_special_work, NULL);
+err_sel_spec:
+	unregister_trace_android_vh_binder_select_special_worklist(
+		obs_vh_binder_select_special_worklist, NULL);
+err_has_proc:
+	unregister_trace_android_vh_binder_has_proc_work_ilocked(
+		obs_vh_binder_has_proc_work_ilocked, NULL);
+err_has_spec:
+	unregister_trace_android_vh_binder_has_special_work_ilocked(
+		obs_vh_binder_has_special_work_ilocked, NULL);
+err_list_add:
+	unregister_trace_android_vh_binder_list_add_work(
+		obs_vh_binder_list_add_work, NULL);
+err_preset:
+	unregister_trace_android_vh_binder_preset(
+		obs_vh_binder_preset, NULL);
 	tracepoint_synchronize_unregister();
 	return ret;
 }
@@ -1300,6 +1846,10 @@ int oplus_binder_sched_init(void)
 	hash_init(obs_txn_ht);
 	hash_init(obs_sync_ht);
 	hash_init(obs_inh_ht);
+	hash_init(obs_obp_ht);
+	obs_binder_procs = NULL;
+	obs_binder_procs_lock = NULL;
+	obs_fg_ops_registered = false;
 	obs_ux_next = 0;
 	obs_node_next = 0;
 	obs_thrnode_next = 0;
@@ -1323,6 +1873,11 @@ int oplus_binder_sched_init(void)
 	    !obs_txn_pool || !obs_sync_pool || !obs_inh_pool)
 		goto err_free;
 
+	ret = marble_register_binder_fg_ops(&obs_binder_fg_ops);
+	if (ret)
+		goto err_free;
+	obs_fg_ops_registered = true;
+
 	ret = obs_sched_register_hooks();
 	if (ret)
 		goto err_free;
@@ -1335,6 +1890,7 @@ err_free:
 
 void oplus_binder_sched_unregister_hooks(void)
 {
+	WRITE_ONCE(obs_fg_list_enable, 0);
 	unregister_trace_android_vh_binder_buffer_release(
 		obs_vh_binder_buffer_release, NULL);
 	unregister_trace_android_vh_binder_transaction_received(
@@ -1347,11 +1903,54 @@ void oplus_binder_sched_unregister_hooks(void)
 		obs_vh_binder_proc_txn_finish, NULL);
 	unregister_trace_android_vh_binder_special_task(
 		obs_vh_binder_special_task, NULL);
+	unregister_trace_android_vh_binder_free_proc(
+		obs_vh_binder_free_proc, NULL);
+	unregister_trace_android_vh_binder_release_special_work(
+		obs_vh_binder_release_special_work, NULL);
+	unregister_trace_android_vh_binder_select_special_worklist(
+		obs_vh_binder_select_special_worklist, NULL);
+	unregister_trace_android_vh_binder_has_proc_work_ilocked(
+		obs_vh_binder_has_proc_work_ilocked, NULL);
+	unregister_trace_android_vh_binder_has_special_work_ilocked(
+		obs_vh_binder_has_special_work_ilocked, NULL);
+	unregister_trace_android_vh_binder_list_add_work(
+		obs_vh_binder_list_add_work, NULL);
+	unregister_trace_android_vh_binder_preset(
+		obs_vh_binder_preset, NULL);
 }
 
 void oplus_binder_sched_cleanup(void)
 {
+	unsigned long flags;
 	unsigned int i;
+
+	/*
+	 * All binder hooks are unregistered and tracepoint_synchronize_unregister()
+	 * has already completed. Splice any remaining fg_todo work back to
+	 * proc->todo (+ wakeup) and clear proc->android_oem_data1 = 0 under
+	 * binder_procs_lock + proc->inner_lock, then drop the RCU bridge
+	 * (synchronize_rcu()) before freeing tracked obs_binder_proc objects.
+	 */
+	obs_fg_splice_live_procs(true);
+	if (obs_fg_ops_registered) {
+		marble_unregister_binder_fg_ops(&obs_binder_fg_ops);
+		obs_fg_ops_registered = false;
+	}
+	for (;;) {
+		struct obs_binder_proc *obp = NULL;
+		struct hlist_node *tmp;
+		int bkt;
+
+		spin_lock_irqsave(&obs_obp_lock, flags);
+		hash_for_each_safe(obs_obp_ht, bkt, tmp, obp, hnode) {
+			hash_del(&obp->hnode);
+			break;
+		}
+		spin_unlock_irqrestore(&obs_obp_lock, flags);
+		if (!obp)
+			break;
+		kfree(obp);
+	}
 
 	if (obs_inh_pool) {
 		for (i = 0; i < OBS_INH_MAX; i++) {
@@ -1398,6 +1997,9 @@ void obs_sched_get_stats(struct obs_sched_stats *out)
 	out->async_after_pending_hit = atomic64_read(&stat_async_after_pending_hit);
 	out->sync_insert_hit = atomic64_read(&stat_sync_insert_hit);
 	out->random_task_boost = atomic64_read(&stat_random_task_boost);
+	out->poll_idle_fallback = atomic64_read(&stat_poll_idle_fallback);
+	out->fg_list_enqueued = atomic64_read(&stat_fg_list_enqueued);
+	out->fg_list_selected = atomic64_read(&stat_fg_list_selected);
 	out->inh_granted = atomic64_read(&stat_inh_granted);
 	out->inh_released = atomic64_read(&stat_inh_released);
 	out->inh_table_full = atomic64_read(&stat_inh_table_full);

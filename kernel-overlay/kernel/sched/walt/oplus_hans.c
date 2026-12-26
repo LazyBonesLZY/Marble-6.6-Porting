@@ -33,18 +33,22 @@
 #include <trace/hooks/signal.h>
 #include "../../../drivers/android/binder_internal.h"
 
-#define HANS_CMD_GENL		1
-#define HANS_ATTR_MSG_GENL	1
-#define NETLINK_PORT_HANS	0x15356
-#define CPUCTL_VERSION		2
-#define CHECK_KERN_SUPPORT_CGRPV2 (-8000)
-#define HANS_USE_CGRPV2		(-99)
-#define HANS_APP_UID		10000
-#define HANS_SYSTEM_UID		1000
-#define HANS_SYSTEM_MAX		2000
-#define HANS_RPC_SIZE		140
-#define HANS_MAX_WATCHES	1024
-#define HANS_STACK_TIMEOUT_MS	(30 * 60 * MSEC_PER_SEC)
+#define HANS_CMD_GENL			1
+#define HANS_ATTR_MSG_GENL		1
+#define NETLINK_PORT_HANS		0x15356
+#define CPUCTL_VERSION			2
+#define CHECK_KERN_SUPPORT_CGRPV2	(-8000)
+#define SKIP_TRANS_BINDER_REPLY		(-9000)
+#define UNSKIP_TRANS_BINDER_REPLY	(-9001)
+#define HANS_USE_CGRPV2			(-99)
+#define HANS_TRANS_BINDER_REPLY		(-100)
+#define HANS_TRANS_BINDER_TRANSACTION	(-200)
+#define HANS_APP_UID			10000
+#define HANS_SYSTEM_UID			1000
+#define HANS_SYSTEM_MAX			2000
+#define HANS_RPC_SIZE			140
+#define HANS_MAX_WATCHES		1024
+#define HANS_STACK_TIMEOUT_MS		(30 * 60 * MSEC_PER_SEC)
 
 enum hans_type {
 	ASYNC_BINDER, SYNC_BINDER, FROZEN_TRANS, SIGNAL, PKG,
@@ -72,10 +76,12 @@ static_assert(sizeof(struct hans_message) == 176);
 
 static struct genl_family hans_family;
 static void hans_disconnect(void);
+static int hans_cgroup_info(void);
 static DEFINE_MUTEX(hans_session_lock);
 static struct sock *hans_peer;
 static u32 hans_portid;
 static bool hans_stopping;
+static int hans_skip_trans_binder_reply;
 
 /* No socket operations under allocator, signal or Binder locks. */
 static DEFINE_KFIFO(hans_events, struct hans_message, 128);
@@ -360,6 +366,8 @@ static void hans_preset(void *unused, struct hlist_head *head, struct mutex *loc
 static bool hans_incoming(struct binder_transaction *t, struct binder_thread *stack,
 			  struct hans_message *msg, bool detail, int pid)
 {
+	bool need_reply;
+
 	if (t->flags & TF_ONE_WAY)
 		return false;
 	if (stack) {
@@ -371,6 +379,9 @@ static bool hans_incoming(struct binder_transaction *t, struct binder_thread *st
 		if (!incoming || ktime_ms_delta(ktime_get(), t->start_time) >= HANS_STACK_TIMEOUT_MS)
 			return false;
 	}
+	need_reply = t->need_reply != 0;
+	if (READ_ONCE(hans_skip_trans_binder_reply) && !need_reply)
+		return false;
 	if (detail) {
 		if (__kuid_val(t->sender_euid) == msg->target_uid)
 			return false;
@@ -378,6 +389,7 @@ static bool hans_incoming(struct binder_transaction *t, struct binder_thread *st
 		msg->caller_pid = t->from_pid;
 		msg->target_pid = pid;
 	}
+	msg->code = need_reply ? HANS_TRANS_BINDER_TRANSACTION : HANS_TRANS_BINDER_REPLY;
 	return true;
 }
 
@@ -396,6 +408,7 @@ static bool hans_todo(struct list_head *todo, struct hans_message *msg, bool det
 
 static const char *hans_pending(struct binder_proc *proc, struct hans_message *msg, bool detail)
 {
+	struct list_head *fg_todo;
 	struct rb_node *n;
 
 	lockdep_assert_held(&proc->inner_lock);
@@ -424,17 +437,35 @@ static const char *hans_pending(struct binder_proc *proc, struct hans_message *m
 	}
 	if (hans_todo(&proc->todo, msg, detail, proc->pid))
 		return detail ? "FROZEN_TRANS_PROC2" : "FROZEN_TRANS_PROC";
+	rcu_read_lock();
+	fg_todo = marble_binder_fg_list_head(proc);
+	if (fg_todo && hans_todo(fg_todo, msg, detail, proc->pid)) {
+		rcu_read_unlock();
+		return detail ? "FROZEN_TRANS_FG_PROC2" : "FROZEN_TRANS_FG_PROC";
+	}
+	rcu_read_unlock();
 	return NULL;
 }
 
 static int hans_check(const struct hans_message *req)
 {
-	struct mutex *lock = smp_load_acquire(&hans_procs_lock);
+	struct mutex *lock;
 	struct binder_proc *proc;
 	int ret = 0;
 
+	if (req->target_uid == CHECK_KERN_SUPPORT_CGRPV2)
+		return hans_cgroup_info();
+	if (req->target_uid == SKIP_TRANS_BINDER_REPLY) {
+		WRITE_ONCE(hans_skip_trans_binder_reply, 1);
+		return 0;
+	}
+	if (req->target_uid == UNSKIP_TRANS_BINDER_REPLY) {
+		WRITE_ONCE(hans_skip_trans_binder_reply, 0);
+		return 0;
+	}
 	if (req->target_uid < 0)
 		return -EINVAL;
+	lock = smp_load_acquire(&hans_procs_lock);
 	if (!lock)
 		return -EAGAIN;
 	mutex_lock(lock);
@@ -750,8 +781,7 @@ static int hans_receive(struct sk_buff *skb, struct genl_info *info)
 	else if (req.type == PKG)
 		ret = hans_package(&req);
 	else if (req.type == FROZEN_TRANS || req.type == CPUCTL_TRANS)
-		ret = req.target_uid == CHECK_KERN_SUPPORT_CGRPV2 ?
-			hans_cgroup_info() : hans_check(&req);
+		ret = hans_check(&req);
 	else
 		ret = -EOPNOTSUPP;
 	mutex_unlock(&hans_session_lock);
