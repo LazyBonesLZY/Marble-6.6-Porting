@@ -446,8 +446,25 @@ def check_static_invariants() -> None:
         assert f"register_trace_{hook}(" in bsched, f"Missing register for {hook}"
         assert f"unregister_trace_{hook}(" in bsched, f"Missing unregister for {hook}"
     assert "unsigned int obs_fg_list_enable;" in bsched
-    assert "kzalloc(sizeof(*obp), GFP_KERNEL)" in bsched
-    assert "GFP_ATOMIC" not in bsched
+    preset = extract_func(bsched, "static void obs_vh_binder_preset(")
+    assert "kzalloc(sizeof(*obp), GFP_NOWAIT)" in preset
+    assert "GFP_KERNEL" not in preset and "if (!obp)" in preset
+    assert preset.index("atomic_inc(&obs_obp_count)") < preset.index("smp_store_release(&proc->")
+    hooks = extract_func(bsched, "static int obs_sched_register_hooks(")
+    assert hooks.rindex("ret = register_trace_") == hooks.index("ret = register_trace_android_vh_binder_preset(")
+    stop = extract_func(bsched, "void oplus_binder_sched_unregister_hooks(")
+    drain = stop.index("obs_fg_splice_live_procs(true)")
+    barrier = stop.index("tracepoint_synchronize_unregister()")
+    wait = stop.index("wait_event(obs_obp_drained, !atomic_read(&obs_obp_count))")
+    for hook in ("preset", "special_task"):
+        assert stop.index("unregister_trace_android_vh_binder_" + hook + "(") < barrier < drain
+    for hook in ("release_special_work", "free_proc"):
+        assert drain < wait < stop.index("unregister_trace_android_vh_binder_" + hook + "(")
+    release = extract_func(bsched, "static void obs_vh_binder_release_special_work(")
+    assert release.index("list_splice_tail_init(") < release.index("*special_list = &proc->todo;") < release.index("obs_drop_obp(")
+    assert "obs_drop_obp(proc, obp)" in extract_func(bsched, "static void obs_fg_splice_live_procs(")
+    drop = extract_func(bsched, "static void obs_drop_obp(")
+    assert drop.index("hash_del(") < drop.index("atomic_dec_and_test(&obs_obp_count)") < drop.index("wake_up_all(")
     assert "list_first_entry_or_null(&proc->todo," in bsched
     assert "list_first_entry(&proc->todo," not in bsched
     assert "list_splice_tail_init(&obp->fg_todo, &proc->todo);" in bsched

@@ -16,7 +16,7 @@
  *     bits 56..57 (modes 0..3 incl. MULTI_LEVEL) so sa_binder_async.c tags,
  *     head-inserts (mode 2), and relays (mode 3) async UX transactions.
  *   - fg_list_enable / fg_list_async_first: foreground sync UX priority queue
- *     (fg_todo) using all 8 native 6.6 binder hooks, GFP_KERNEL allocation only
+ *     (fg_todo) using all 8 native 6.6 binder hooks, non-blocking allocation
  *     in android_vh_binder_preset, tracked hash table with safe splice-back and
  *     wakeup on disable/rmmod, and non-sleeping RCU bridge to oplus_hans.ko.
  *   - set_last_async_ux: tracks last binder thread per binder_node across
@@ -200,6 +200,8 @@ static unsigned int obs_inh_count;
 static atomic_t obs_inh_active = ATOMIC_INIT(0);
 
 static DEFINE_SPINLOCK(obs_obp_lock);
+static atomic_t obs_obp_count = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(obs_obp_drained);
 static DEFINE_HASHTABLE(obs_obp_ht, OBS_OBP_BITS);
 static struct hlist_head *obs_binder_procs;
 static struct mutex *obs_binder_procs_lock;
@@ -1002,29 +1004,19 @@ static struct obs_binder_proc *obs_lookup_obp_tracked(struct binder_proc *proc)
 	return found;
 }
 
-static struct obs_binder_proc *obs_detach_obp_tracked(struct binder_proc *proc)
+/* Called with inner_lock held or from binder_free_proc's final release. */
+static void obs_drop_obp(struct binder_proc *proc, struct obs_binder_proc *obp)
 {
-	struct obs_binder_proc *e, *found = NULL;
-	struct hlist_node *tmp;
 	unsigned long flags;
-	u64 raw;
 
-	if (!proc)
-		return NULL;
-	raw = smp_load_acquire(&proc->android_oem_data1);
-	if (!raw)
-		return NULL;
-
+	WARN_ON_ONCE(!list_empty(&obp->fg_todo));
+	WRITE_ONCE(proc->android_oem_data1, 0);
 	spin_lock_irqsave(&obs_obp_lock, flags);
-	hash_for_each_possible_safe(obs_obp_ht, e, tmp, hnode, (unsigned long)proc) {
-		if (e->proc == proc && (u64)(uintptr_t)e == raw) {
-			hash_del(&e->hnode);
-			found = e;
-			break;
-		}
-	}
+	hash_del(&obp->hnode);
 	spin_unlock_irqrestore(&obs_obp_lock, flags);
-	return found;
+	kfree(obp);
+	if (atomic_dec_and_test(&obs_obp_count))
+		wake_up_all(&obs_obp_drained);
 }
 
 /* Match drivers/android/binder.c binder_wakeup_proc_ilocked(). */
@@ -1077,7 +1069,7 @@ static void obs_fg_splice_live_procs(bool clear_oem_data)
 				obs_wakeup_proc_ilocked(proc);
 			}
 			if (clear_oem_data)
-				WRITE_ONCE(proc->android_oem_data1, 0);
+				obs_drop_obp(proc, obp);
 		}
 		spin_unlock(&proc->inner_lock);
 	}
@@ -1346,8 +1338,10 @@ static void obs_vh_binder_preset(void *unused, struct hlist_head *hhead,
 	if (!proc)
 		return;
 
-	/* GFP_KERNEL allocation strictly in binder_preset (outside inner_lock). */
-	obp = kzalloc(sizeof(*obp), GFP_KERNEL);
+	/* Tracepoint probes run with preemption disabled, even outside inner_lock.
+	 * This queue is optional: keep native Binder ordering on allocation failure.
+	 */
+	obp = kzalloc(sizeof(*obp), GFP_NOWAIT);
 	if (!obp)
 		return;
 	INIT_LIST_HEAD(&obp->fg_todo);
@@ -1358,6 +1352,7 @@ static void obs_vh_binder_preset(void *unused, struct hlist_head *hhead,
 	if (!READ_ONCE(proc->android_oem_data1)) {
 		spin_lock_irqsave(&obs_obp_lock, flags);
 		hash_add(obs_obp_ht, &obp->hnode, (unsigned long)proc);
+		atomic_inc(&obs_obp_count);
 		smp_store_release(&proc->android_oem_data1, (u64)(uintptr_t)obp);
 		spin_unlock_irqrestore(&obs_obp_lock, flags);
 		attached = true;
@@ -1461,41 +1456,31 @@ static void obs_vh_binder_release_special_work(void *unused,
 					       struct list_head **special_list)
 {
 	struct obs_binder_proc *obp;
-	bool moved = false;
 
 	if (!proc || !special_list)
 		return;
-	obp = obs_lookup_obp_tracked(proc);
-	if (!obp || !obp->fg_inited)
-		return;
-	/*
-	 * Splice remaining fg_todo onto proc->todo and hand &proc->todo to
-	 * binder_release_work() so binder never dereferences obp after this
-	 * hook returns (eliminates rmmod vs binder_deferred_release UAF).
+
+	/* binder_deferred_release has already unlinked this proc. Only return
+	 * a Binder-owned list: the private queue can be freed immediately.
 	 */
 	spin_lock(&proc->inner_lock);
-	if (!list_empty(&obp->fg_todo)) {
-		list_splice_tail_init(&obp->fg_todo, &proc->todo);
-		obp->fg_count = 0;
-		obp->continuous_fg = 0;
-		moved = true;
+	obp = obs_lookup_obp_tracked(proc);
+	if (obp) {
+		if (!list_empty(&obp->fg_todo)) {
+			list_splice_tail_init(&obp->fg_todo, &proc->todo);
+			*special_list = &proc->todo;
+		}
+		obs_drop_obp(proc, obp);
 	}
 	spin_unlock(&proc->inner_lock);
-	if (moved)
-		*special_list = &proc->todo;
 }
 
 static void obs_vh_binder_free_proc(void *unused, struct binder_proc *proc)
 {
-	struct obs_binder_proc *obp;
+	struct obs_binder_proc *obp = obs_lookup_obp_tracked(proc);
 
-	if (!proc)
-		return;
-	obp = obs_detach_obp_tracked(proc);
-	if (!obp)
-		return;
-	WRITE_ONCE(proc->android_oem_data1, 0);
-	kfree(obp);
+	if (obp)
+		obs_drop_obp(proc, obp);
 }
 
 static void obs_vh_binder_special_task(void *unused, struct binder_transaction *t,
@@ -1742,14 +1727,10 @@ static int obs_sched_register_hooks(void)
 {
 	int ret;
 
-	ret = register_trace_android_vh_binder_preset(
-		obs_vh_binder_preset, NULL);
-	if (ret)
-		return ret;
 	ret = register_trace_android_vh_binder_list_add_work(
 		obs_vh_binder_list_add_work, NULL);
 	if (ret)
-		goto err_preset;
+		return ret;
 	ret = register_trace_android_vh_binder_has_special_work_ilocked(
 		obs_vh_binder_has_special_work_ilocked, NULL);
 	if (ret)
@@ -1794,8 +1775,16 @@ static int obs_sched_register_hooks(void)
 		obs_vh_binder_buffer_release, NULL);
 	if (ret)
 		goto err_recv;
+	/* Publish queues only after all their consumer and release hooks exist. */
+	ret = register_trace_android_vh_binder_preset(
+		obs_vh_binder_preset, NULL);
+	if (ret)
+		goto err_buffer;
 	return 0;
 
+err_buffer:
+	unregister_trace_android_vh_binder_buffer_release(
+		obs_vh_binder_buffer_release, NULL);
 err_recv:
 	unregister_trace_android_vh_binder_transaction_received(
 		obs_vh_binder_txn_received, NULL);
@@ -1829,9 +1818,6 @@ err_has_spec:
 err_list_add:
 	unregister_trace_android_vh_binder_list_add_work(
 		obs_vh_binder_list_add_work, NULL);
-err_preset:
-	unregister_trace_android_vh_binder_preset(
-		obs_vh_binder_preset, NULL);
 	tracepoint_synchronize_unregister();
 	return ret;
 }
@@ -1891,6 +1877,19 @@ err_free:
 void oplus_binder_sched_unregister_hooks(void)
 {
 	WRITE_ONCE(obs_fg_list_enable, 0);
+	unregister_trace_android_vh_binder_preset(
+		obs_vh_binder_preset, NULL);
+	unregister_trace_android_vh_binder_special_task(
+		obs_vh_binder_special_task, NULL);
+	tracepoint_synchronize_unregister();
+
+	/* No new queues or foreground transactions. Drain live procs under
+	 * binder_procs_lock; already unlinked procs must still reach the
+	 * release hook before it can be unregistered. Never wait under a lock.
+	 */
+	obs_fg_splice_live_procs(true);
+	wait_event(obs_obp_drained, !atomic_read(&obs_obp_count));
+
 	unregister_trace_android_vh_binder_buffer_release(
 		obs_vh_binder_buffer_release, NULL);
 	unregister_trace_android_vh_binder_transaction_received(
@@ -1901,8 +1900,6 @@ void oplus_binder_sched_unregister_hooks(void)
 		obs_vh_binder_set_priority, NULL);
 	unregister_trace_android_vh_binder_proc_transaction_finish(
 		obs_vh_binder_proc_txn_finish, NULL);
-	unregister_trace_android_vh_binder_special_task(
-		obs_vh_binder_special_task, NULL);
 	unregister_trace_android_vh_binder_free_proc(
 		obs_vh_binder_free_proc, NULL);
 	unregister_trace_android_vh_binder_release_special_work(
@@ -1915,41 +1912,15 @@ void oplus_binder_sched_unregister_hooks(void)
 		obs_vh_binder_has_special_work_ilocked, NULL);
 	unregister_trace_android_vh_binder_list_add_work(
 		obs_vh_binder_list_add_work, NULL);
-	unregister_trace_android_vh_binder_preset(
-		obs_vh_binder_preset, NULL);
 }
 
 void oplus_binder_sched_cleanup(void)
 {
-	unsigned long flags;
 	unsigned int i;
 
-	/*
-	 * All binder hooks are unregistered and tracepoint_synchronize_unregister()
-	 * has already completed. Splice any remaining fg_todo work back to
-	 * proc->todo (+ wakeup) and clear proc->android_oem_data1 = 0 under
-	 * binder_procs_lock + proc->inner_lock, then drop the RCU bridge
-	 * (synchronize_rcu()) before freeing tracked obs_binder_proc objects.
-	 */
-	obs_fg_splice_live_procs(true);
 	if (obs_fg_ops_registered) {
 		marble_unregister_binder_fg_ops(&obs_binder_fg_ops);
 		obs_fg_ops_registered = false;
-	}
-	for (;;) {
-		struct obs_binder_proc *obp = NULL;
-		struct hlist_node *tmp;
-		int bkt;
-
-		spin_lock_irqsave(&obs_obp_lock, flags);
-		hash_for_each_safe(obs_obp_ht, bkt, tmp, obp, hnode) {
-			hash_del(&obp->hnode);
-			break;
-		}
-		spin_unlock_irqrestore(&obs_obp_lock, flags);
-		if (!obp)
-			break;
-		kfree(obp);
 	}
 
 	if (obs_inh_pool) {
