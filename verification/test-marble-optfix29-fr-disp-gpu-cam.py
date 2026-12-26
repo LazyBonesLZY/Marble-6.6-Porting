@@ -12,7 +12,7 @@ Validates:
 2. Static & lock-order invariants across all 19 patched files covering all 16
    approved #526 findings + all mandatory #527 skeptical fix-corrections.
 3. Executable host state-machine models for:
-   - Display msm_dma_resv_get_excl() refcount & IN_FENCE_FD preservation
+   - Display msm_atomic_collect_fences() refcount & IN_FENCE_FD preservation
    - GPU/KGSL kgsl_syncsource_cleanup() vs callback/fence_release concurrency
    - GPU/KGSL adreno_hwsched_lookup_key_value() bounds & multi-section parsing
    - Camera cam_sync ref_cnt / pending-signal / close-open race state machine
@@ -179,23 +179,18 @@ def apply_and_load_patched_files(optfix28_root: Path) -> dict[str, str]:
 
 def verify_static_invariants(files: dict[str, str]) -> None:
     # 1. Display msm_atomic.c (#526 #5 + #527)
-    fn = extract_function(
-        files["qcom/opensource/display-drivers/msm/msm_atomic.c"],
-        "struct dma_fence *msm_dma_resv_get_excl(",
-    )
-    need(
-        fn,
-        "struct dma_fence *new = NULL;",
-        "return new_plane_state ? dma_fence_get(new_plane_state->fence) : NULL;",
-        "return fence;",
-        "error:",
-        "dma_fence_put(new);",
-        label="msm_atomic.c:msm_dma_resv_get_excl",
-    )
-    forbid(fn, "dma_fence_put(fence);", label="msm_atomic.c:msm_dma_resv_get_excl")
-    assert fn.index("return fence;") < fn.index("error:"), (
-        "msm_dma_resv_get_excl must return fence before error:"
-    )
+    atomic = files["qcom/opensource/display-drivers/msm/msm_atomic.c"]
+    fn = extract_function(atomic, "static int msm_atomic_collect_fences(")
+    assert fn.index("usage = fence ? DMA_RESV_USAGE_KERNEL : DMA_RESV_USAGE_WRITE") < fn.index("for (i = 0;")
+    assert fn.count("usage =") == 1
+    need(fn, "dma_resv_get_singleton(to_msm_bo(obj)->resv, usage, &new)",
+         "dma_fence_put(new);", "dma_fence_chain_init(chain, fence, new, 1);",
+         "dma_fence_put(state->fence);", "state->fence = fence;", label="msm_atomic_collect_fences")
+    failure = fn[fn.index("error:"):]
+    need(failure, "dma_fence_put(fence);", "return ret;", label="fence rollback")
+    forbid(failure, "state->fence =", "dma_fence_put(state->fence)", label="fence rollback")
+    need(extract_function(atomic, "int msm_atomic_prepare_fb("), "ret = msm_atomic_collect_fences(new_state);")
+    need(extract_function(atomic, "int msm_atomic_commit("), "ret = msm_atomic_collect_fences(new_plane_state);")
 
     # 2. Display sde_kms.c (#526 #16)
     fn = extract_function(
@@ -288,6 +283,9 @@ def verify_static_invariants(files: dict[str, str]) -> None:
     cs = files["qcom/opensource/camera-kernel/drivers/cam_sync/cam_sync.c"]
     forbid(cs, "spin_lock(&sync_dev->row_spinlocks", label="cam_sync.c:no_bare_spin_lock")
     forbid(cs, "spin_unlock(&sync_dev->row_spinlocks", label="cam_sync.c:no_bare_spin_unlock")
+    fn_signal = extract_function(cs, "int cam_sync_signal(")
+    assert fn_signal.index("row_pending_status[sync_obj] = status;") < fn_signal.index("atomic_dec_and_test(")
+    assert fn_signal.index("event_cause = row_pending_cause[sync_obj];") < fn_signal.index("cam_sync_signal_parents(")
     fn_get = extract_function(cs, "int cam_sync_get_obj_ref(")
     need(fn_get, "spin_lock_bh(&sync_dev->row_spinlocks[sync_obj]);", label="cam_sync_get_obj_ref")
     fn_put = extract_function(cs, "int cam_sync_put_obj_ref(")
@@ -463,7 +461,7 @@ def verify_static_invariants(files: dict[str, str]) -> None:
 
 
 def model_msm_atomic_fence_refs() -> None:
-    """Exhaustively test msm_dma_resv_get_excl() refcount & IN_FENCE_FD retention."""
+    """Exhaustively test msm_atomic_collect_fences() refcount & IN_FENCE_FD retention."""
 
     class Fence:
         def __init__(self, name: str):
@@ -483,66 +481,51 @@ def model_msm_atomic_fence_refs() -> None:
                 for ch in self.children:
                     ch.put()
 
-    def run_case(has_obj: bool, has_explicit: bool, resv_has_new: bool, resv_err: bool, chain_oom: bool):
-        all_fences: list[Fence] = []
-        plane_fence = Fence("in_fence") if has_explicit else None
-        if plane_fence:
-            all_fences.append(plane_fence)
-
-        # Model msm_dma_resv_get_excl
-        def msm_dma_resv_get_excl() -> Fence | None:
-            new = None
-            if not has_obj:
-                return plane_fence.get() if plane_fence else None
-            fence = plane_fence.get() if plane_fence else None
-            if resv_err:
-                if new:
-                    new.put()
-                return fence
-            if resv_has_new:
-                new = Fence("resv_new")
-                all_fences.append(new)
-            if new and fence:
-                if chain_oom:
-                    new.put()
-                    return fence
-                chain = Fence("chain")
-                chain.children = [fence, new]
-                all_fences.append(chain)
-                fence = chain
-            elif new:
-                fence = new
-            return fence
-
-        # Caller in msm_atomic_prepare_fb / msm_atomic_commit
-        ret_fence = msm_dma_resv_get_excl()
-        if plane_fence:
-            plane_fence.put()
-        plane_fence = ret_fence
-
-        # Invariant 1: explicit IN_FENCE_FD is NEVER silently dropped!
-        if has_explicit:
-            assert plane_fence is not None, (
-                f"dropped explicit IN_FENCE_FD! case={(has_obj, has_explicit, resv_has_new, resv_err, chain_oom)}"
-            )
-            if has_obj and resv_has_new and not resv_err and not chain_oom:
-                assert plane_fence.name == "chain"
+    for explicit, first, second, failure in itertools.product(
+            (False, True), (None, "write", "kernel"), (None, "write", "kernel"),
+            (None, "object", "lookup", "chain")):
+        original = Fence("in_fence") if explicit else None
+        accumulator = original.get() if original else None
+        all_fences = [original] if original else []
+        failed = False
+        for i, kind in enumerate((first, second)):
+            if i == 1 and failure in ("object", "lookup"):
+                failed = True
+                break
+            if not kind or (explicit and kind == "write"):
+                continue
+            new = Fence(f"bo{i}")
+            all_fences.append(new)
+            if not accumulator:
+                accumulator = new
+            elif failure == "chain":
+                new.put()
+                failed = True
+                break
             else:
-                assert plane_fence.name == "in_fence"
-        elif has_obj and resv_has_new and not resv_err:
-            assert plane_fence is not None and plane_fence.name == "resv_new"
+                chain = Fence("chain")
+                chain.children = [accumulator, new]
+                all_fences.append(chain)
+                accumulator = chain
+        if failed:
+            if accumulator:
+                accumulator.put()
+            plane = original
         else:
-            assert plane_fence is None
-
-        # Cleanup plane_state
-        if plane_fence:
-            plane_fence.put()
-        for f in all_fences:
-            assert f.refs == 0, f"fence refcount leak on {f.name}: refs={f.refs}"
-
-    for combo in itertools.product([False, True], repeat=5):
-        run_case(*combo)
-    print("PASS: model_msm_atomic_fence_refs (32/32 combinations, 0 leaks, IN_FENCE_FD preserved)")
+            if original:
+                original.put()
+            plane = accumulator
+        live = {f.name for f in all_fences if f.refs and f.name != "chain"}
+        expected = {"in_fence"} if explicit else set()
+        if not failed:
+            for i, kind in enumerate((first, second)):
+                if kind == "kernel" or (kind == "write" and not explicit):
+                    expected.add(f"bo{i}")
+        assert live == expected, (explicit, first, second, failure, live)
+        if plane:
+            plane.put()
+        assert not any(f.refs for f in all_fences)
+    print("PASS: model_msm_atomic_fence_refs (two BOs, explicit override, rollback, no leaks)")
 
 
 def model_kgsl_syncsource_cleanup() -> None:
@@ -675,7 +658,7 @@ def model_adreno_hwsched_payload() -> None:
 
 def model_cam_sync_state_machine() -> None:
     """Verify cam_sync ref_cnt, pending-signal on put_obj_ref, and close/open race."""
-    ACTIVE, SIG_OK, SIG_ERR, INVALID = 1, 2, 3, 0
+    ACTIVE, SIG_OK, SIG_ERR, SIG_CANCEL, INVALID = 1, 2, 3, 4, 0
     INDV, GROUP = 0, 1
 
     class Row:
@@ -696,14 +679,14 @@ def model_cam_sync_state_machine() -> None:
             return -22
         if row.state != ACTIVE:
             return -114
+        if not row.pending_status or row.pending_status == SIG_OK:
+            row.pending_status = status
         if row.ref_cnt > 0:
             row.ref_cnt -= 1
             if row.ref_cnt != 0:
-                if not row.pending_status or row.pending_status == SIG_OK:
-                    row.pending_status = status
                 return 0
+        row.state = row.pending_status
         row.pending_status = 0
-        row.state = status
         return 0
 
     def put_ref(row: Row) -> int:
@@ -725,6 +708,15 @@ def model_cam_sync_state_machine() -> None:
     assert put_ref(r) == 0 and r.state == SIG_OK and r.ref_cnt == 0
     # Stale extra put_ref after signal -> no underflow!
     assert put_ref(r) == 0 and r.ref_cnt == 0
+
+    for failure in (SIG_ERR, SIG_CANCEL):
+        for sequence in itertools.permutations((SIG_OK, failure, None)):
+            shared = Row()
+            for _ in sequence:
+                assert get_ref(shared) == 0
+            for action in sequence:
+                assert (put_ref(shared) if action is None else signal(shared, action)) == 0
+            assert shared.state == failure and shared.ref_cnt == shared.pending_status == 0
 
     # Case 2: Single node gets ref then unwinds (no pending signal) -> stays ACTIVE at ref_cnt=0
     r2 = Row()
