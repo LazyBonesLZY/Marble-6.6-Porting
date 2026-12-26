@@ -80,6 +80,8 @@ void walt_fbg_kick_cpu(int cpu, unsigned int walt_flags)
 }
 EXPORT_SYMBOL_GPL(walt_fbg_kick_cpu);
 
+static atomic_t walt_cb_game_active = ATOMIC_INIT(0);
+
 int walt_register_cb_ops(const struct marble_cb_ops *ops)
 {
 	int ret = 0;
@@ -87,10 +89,13 @@ int walt_register_cb_ops(const struct marble_cb_ops *ops)
 	if (!ops)
 		return -EINVAL;
 	mutex_lock(&walt_ops_reg_lock);
-	if (rcu_dereference_protected(walt_cb_ops, lockdep_is_held(&walt_ops_reg_lock)))
+	if (rcu_dereference_protected(walt_cb_ops, lockdep_is_held(&walt_ops_reg_lock))) {
 		ret = -EBUSY;
-	else
+	} else {
 		rcu_assign_pointer(walt_cb_ops, ops);
+		if (ops->cb_game_bypass && atomic_read(&walt_cb_game_active))
+			ops->cb_game_bypass(true);
+	}
 	mutex_unlock(&walt_ops_reg_lock);
 	return ret;
 }
@@ -105,6 +110,19 @@ void walt_unregister_cb_ops(const struct marble_cb_ops *ops)
 	synchronize_rcu();
 }
 EXPORT_SYMBOL_GPL(walt_unregister_cb_ops);
+
+void walt_cb_set_game_bypass(bool active)
+{
+	const struct marble_cb_ops *ops;
+
+	atomic_set(&walt_cb_game_active, active ? 1 : 0);
+	rcu_read_lock();
+	ops = rcu_dereference(walt_cb_ops);
+	if (ops && ops->cb_game_bypass)
+		ops->cb_game_bypass(active);
+	rcu_read_unlock();
+}
+EXPORT_SYMBOL_GPL(walt_cb_set_game_bypass);
 
 int walt_register_overload_ops(const struct marble_overload_ops *ops)
 {

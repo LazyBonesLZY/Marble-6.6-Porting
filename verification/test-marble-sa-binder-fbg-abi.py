@@ -246,7 +246,9 @@ def check_static_invariants() -> None:
     assert "GAME_WLAN_DSCP_EF" in gf_c and "oplus_game_first_mark_wlan_dscp(" in gf_c
     assert "READ_ONCE(sk->android_oem_data1)" in gf_c
     cb_c = (REPO / "kernel-overlay/kernel/sched/walt/cpufreq_bouncing.c").read_text()
-    assert "c->req_min_limit_idx" in cb_c
+    assert "c->req_min_limit_idx" in cb_c and "cb_game_bypass" in cb_c
+    go_c = (REPO / "kernel-overlay/kernel/sched/walt/oplus_bsp_game_opt_main.c").read_text()
+    assert "walt_cb_set_game_bypass(owner != NULL);" in go_c
     assert "if (!READ_ONCE(stune_enable) || !p" not in stune_c
     fgio_p = (REPO / "patches/kernel/marble-oplus-fgio-01-bio-bfq.patch").read_text()
     assert 'if (!cpu && !strcmp(name, "foreground"))' in fgio_p
@@ -545,6 +547,7 @@ def run_host_c_tests() -> None:
     cb_bypass_fn = extract_func(cb_c, "static inline bool cb_should_bypass(")
     cb_upd_fn = extract_func(cb_c, "static void marble_cb_update(")
     cb_cap_fn = extract_func(cb_c, "static unsigned int marble_cb_cap(")
+    cb_game_fn = extract_func(cb_c, "static void marble_cb_game_bypass(")
     fgio_lines = [
         ln[1:] for ln in (REPO / "patches/kernel/marble-oplus-fgio-01-bio-bfq.patch").read_text().splitlines()
         if ln.startswith("+") and not ln.startswith("+++")
@@ -739,6 +742,7 @@ static int cgroup_name(struct cgroup *g, char *buf, size_t sz) {{
 typedef int raw_spinlock_t;
 typedef struct {{ int counter; }} atomic_t;
 static inline int atomic_read(const atomic_t *v) {{ return v->counter; }}
+static inline void atomic_set(atomic_t *v, int i) {{ v->counter = i; }}
 #define pr_info_ratelimited(...) do {{}} while (0)
 struct cpufreq_policy {{ unsigned int cpu; unsigned int cur; unsigned int min; }};
 {cb_struct}
@@ -746,6 +750,7 @@ static struct cb_cluster cb_clusters[CB_MAX_CLUSTERS];
 static bool cb_global_enable = true;
 static bool cb_debug = false;
 static atomic_t cb_free_ceiling = {{ 0 }};
+static atomic_t cb_game_bypass = {{ 0 }};
 static void cb_defer_debug_log(int cid, unsigned int idx, unsigned int freq)
 {{
     (void)cid;
@@ -757,6 +762,7 @@ static void cb_defer_debug_log(int cid, unsigned int idx, unsigned int freq)
 {cb_bypass_fn}
 {cb_upd_fn}
 {cb_cap_fn}
+{cb_game_fn}
 
 /* SM8975 Slice-1 production helpers (marble_sa.h, binder_sched.c, oplus_hans.c) */
 {msa_fair_fn}
@@ -1081,6 +1087,29 @@ int main(void) {{
         }}
         assert(c->limit_idx == 3);
         assert(marble_cb_cap(&pol, 2496000) == 2496000);
+
+        /* Active game bypass immediately lifts clamp and stays uncapped under sustained max load */
+        pol.cur = 2496000;
+        for (int s = 0; s < 12; s++) {{
+            t += 20ULL * NSEC_PER_MSEC;
+            marble_cb_update(&pol, t);
+        }}
+        assert(c->limit_idx == 1);
+        assert(marble_cb_cap(&pol, 2496000) == 1766400);
+        marble_cb_game_bypass(true);
+        assert(c->limit_idx == 3 && c->acc_ns == 0);
+        assert(marble_cb_cap(&pol, 2496000) == 2496000);
+        for (int s = 0; s < 20; s++) {{
+            t += 20ULL * NSEC_PER_MSEC;
+            marble_cb_update(&pol, t);
+        }}
+        assert(c->limit_idx == 3 && marble_cb_cap(&pol, 2496000) == 2496000);
+        marble_cb_game_bypass(false);
+        for (int s = 0; s < 12; s++) {{
+            t += 20ULL * NSEC_PER_MSEC;
+            marble_cb_update(&pol, t);
+        }}
+        assert(c->limit_idx == 1 && marble_cb_cap(&pol, 2496000) == 1766400);
     }}
     /* SM8975 Slice-1 Test 10: D3-A F2FS checkpoint kthread MSA_INH_IO refcount & marble_sa_normal */
     {{

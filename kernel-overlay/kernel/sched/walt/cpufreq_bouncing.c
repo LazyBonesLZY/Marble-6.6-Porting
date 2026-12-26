@@ -47,6 +47,7 @@ static struct cb_cluster cb_clusters[CB_MAX_CLUSTERS];
 static bool cb_global_enable = true;
 static bool cb_debug;
 static atomic_t cb_free_ceiling = ATOMIC_INIT(0);
+static atomic_t cb_game_bypass = ATOMIC_INIT(0);
 
 static int cb_cluster_id(unsigned int cpu)
 {
@@ -115,6 +116,7 @@ static inline bool cb_should_bypass(const struct cb_cluster *c,
 				    unsigned int min_khz)
 {
 	if (atomic_read(&cb_free_ceiling) > 0 ||
+	    atomic_read(&cb_game_bypass) > 0 ||
 	    (READ_ONCE(marble_sa.scene) & CB_BYPASS_SCENES))
 		return true;
 	if (c->min_limit_idx > 0 && c->min_limit_idx < c->nr_freqs &&
@@ -279,6 +281,7 @@ static unsigned int marble_cb_cap(struct cpufreq_policy *policy, unsigned int fr
 	int cid;
 
 	if (!READ_ONCE(cb_global_enable) || atomic_read(&cb_free_ceiling) > 0 ||
+	    atomic_read(&cb_game_bypass) > 0 ||
 	    (READ_ONCE(marble_sa.scene) & CB_BYPASS_SCENES) || !policy)
 		return freq;
 	cid = cb_cluster_id(policy->cpu);
@@ -309,11 +312,38 @@ static void marble_cb_ceiling_free(bool free)
 	atomic_set(&cb_free_ceiling, free ? 1 : 0);
 }
 
+static void marble_cb_game_bypass(bool active)
+{
+	unsigned long flags;
+	int cid;
+
+	atomic_set(&cb_game_bypass, active ? 1 : 0);
+	if (!active)
+		return;
+	/*
+	 * Lift any active hysteresis cap immediately so sustained games never
+	 * sawtooth at Gold 1766/1881 MHz or Prime 2131/2246 MHz even when URCC
+	 * re-enables /sys/module/cpufreq_bouncing/parameters/enable after a
+	 * transient boost handle expires.
+	 */
+	for (cid = 1; cid < CB_MAX_CLUSTERS; cid++) {
+		struct cb_cluster *c = &cb_clusters[cid];
+
+		raw_spin_lock_irqsave(&c->lock, flags);
+		c->acc_ns = 0;
+		c->limit_since = 0;
+		if (c->bound && c->nr_freqs)
+			c->limit_idx = c->nr_freqs - 1;
+		raw_spin_unlock_irqrestore(&c->lock, flags);
+	}
+}
+
 static const struct marble_cb_ops marble_cb_walt_ops = {
 	.cb_stuff_init = marble_cb_stuff_init,
 	.cb_update = marble_cb_update,
 	.cb_cap = marble_cb_cap,
 	.cb_ceiling_free = marble_cb_ceiling_free,
+	.cb_game_bypass = marble_cb_game_bypass,
 };
 
 static int param_enable_set(const char *val, const struct kernel_param *kp)

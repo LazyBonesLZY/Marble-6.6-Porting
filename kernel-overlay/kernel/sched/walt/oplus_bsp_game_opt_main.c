@@ -90,6 +90,7 @@ static int game_bind(int nr, bool thread)
 	game_cpu_load_on_bind(owner ? pid_vnr(owner) : 0);
 	game_yield_rwsem_on_bind(owner ? pid_vnr(owner) : 0);
 	game_frame_detect_on_bind(owner ? pid_vnr(owner) : 0, render ? pid_vnr(render) : 0);
+	walt_cb_set_game_bypass(owner != NULL);
 	return 0;
 }
 

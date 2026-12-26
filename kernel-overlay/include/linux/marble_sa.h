@@ -384,6 +384,7 @@ struct marble_cb_ops {
 	void (*cb_update)(struct cpufreq_policy *policy, u64 time);
 	unsigned int (*cb_cap)(struct cpufreq_policy *policy, unsigned int freq);
 	void (*cb_ceiling_free)(bool free);
+	void (*cb_game_bypass)(bool active);
 };
 
 struct marble_overload_ops {
@@ -495,6 +496,7 @@ void walt_fbg_kick_cpu(int cpu, unsigned int walt_flags);
 
 int walt_register_cb_ops(const struct marble_cb_ops *ops);
 void walt_unregister_cb_ops(const struct marble_cb_ops *ops);
+void walt_cb_set_game_bypass(bool active);
 
 int walt_register_overload_ops(const struct marble_overload_ops *ops);
 void walt_unregister_overload_ops(const struct marble_overload_ops *ops);
