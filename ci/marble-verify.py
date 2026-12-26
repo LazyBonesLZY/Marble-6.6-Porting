@@ -99,6 +99,18 @@ _PRUNED_HISTORICAL_MODULES = frozenset({
 if not _PRUNED_HISTORICAL_MODULES <= required:
     raise ValueError(f"Unexpected pruned historical modules: {sorted(_PRUNED_HISTORICAL_MODULES - required)}")
 required -= _PRUNED_HISTORICAL_MODULES
+# Rename historical WLAN module to align THIS_MODULE.name (/proc/modules "qca6490 "
+# and /sys/module/qca6490/parameters/con_mode) with ColorOS & QCOM WiFi HALs.
+_RENAMED_HISTORICAL_MODULES = {
+    "qca_cld3_qca6490.ko": "qca6490.ko",
+}
+for _old_name, _new_name in _RENAMED_HISTORICAL_MODULES.items():
+    if _old_name not in required:
+        raise ValueError(f"Unexpected renamed historical module missing: {_old_name}")
+    if _new_name in required:
+        raise ValueError(f"Unexpected duplicate renamed module: {_new_name}")
+    required.remove(_old_name)
+    required.add(_new_name)
 _DISABLED_NON_MARBLE_CONFIGS = (
     "CONFIG_PTP_1588_CLOCK_KVM",
     "CONFIG_TOUCHSCREEN_ST_FTS_V521_SPI",
@@ -325,7 +337,7 @@ early.extend(f"lib/modules/{name}" for name in net_ext_modules)
 early.extend(f"lib/modules/{name}" for name in net_modules)
 early.extend(f"lib/modules/{name}" for name in dfr_power_early)
 early.extend(f"lib/modules/{name}" for name in p5_early)
-wifi = by_name["qca_cld3_qca6490.ko"]
+wifi = by_name["qca6490.ko"]
 print("Signed Wi-Fi bytes:", wifi.stat().st_size)
 if not 10_000_000 < wifi.stat().st_size < 20_000_000:
     raise ValueError("Check Wi-Fi debug stripping")

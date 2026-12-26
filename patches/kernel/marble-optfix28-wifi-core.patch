@@ -1,0 +1,528 @@
+diff --git a/drivers/bus/mhi/host/main.c b/drivers/bus/mhi/host/main.c
+index 42d3ea8..4d89f54 100644
+--- a/drivers/bus/mhi/host/main.c
++++ b/drivers/bus/mhi/host/main.c
+@@ -537,7 +537,7 @@ irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *priv)
+ 	struct mhi_controller *mhi_cntrl = priv;
+ 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+ 	enum mhi_state state;
+-	enum mhi_pm_state pm_state = 0;
++	enum mhi_pm_state pm_state = 0, prev_state = 0;
+ 	enum mhi_ee_type ee;
+ 
+ 	write_lock_irq(&mhi_cntrl->pm_lock);
+@@ -555,6 +555,7 @@ irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *priv)
+ 
+ 	if (state == MHI_STATE_SYS_ERR) {
+ 		MHI_VERB(dev, "System error detected\n");
++		prev_state = mhi_cntrl->pm_state;
+ 		pm_state = mhi_tryset_pm_state(mhi_cntrl,
+ 					       MHI_PM_SYS_ERR_DETECT);
+ 	}
+@@ -566,7 +567,8 @@ irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *priv)
+ 	switch (ee) {
+ 	case MHI_EE_RDDM:
+ 		/* proceed if power down is not already in progress */
+-		if (mhi_cntrl->rddm_image && mhi_is_active(mhi_cntrl)) {
++		if (mhi_cntrl->rddm_image && mhi_is_active(mhi_cntrl) &&
++		    mhi_cntrl->ee != MHI_EE_RDDM) {
+ 			/* notify critical clients with early notifications */
+ 			mhi_report_error(mhi_cntrl);
+ 
+@@ -581,11 +583,13 @@ irqreturn_t mhi_intvec_threaded_handler(int irq_number, void *priv)
+ 		mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_FATAL_ERROR);
+ 		mhi_cntrl->ee = ee;
+ 		wake_up_all(&mhi_cntrl->state_event);
+-		mhi_pm_sys_err_handler(mhi_cntrl);
++		if (!mhi_cntrl->rddm_image)
++			mhi_pm_sys_err_handler(mhi_cntrl);
+ 		break;
+ 	default:
+ 		wake_up_all(&mhi_cntrl->state_event);
+-		mhi_pm_sys_err_handler(mhi_cntrl);
++		if (prev_state != MHI_PM_SYS_ERR_DETECT)
++			mhi_pm_sys_err_handler(mhi_cntrl);
+ 		break;
+ 	}
+ 
+@@ -956,14 +960,16 @@ int mhi_process_ctrl_ev_ring(struct mhi_controller *mhi_cntrl,
+ 				break;
+ 			case MHI_STATE_SYS_ERR:
+ 			{
+-				enum mhi_pm_state pm_state;
++				enum mhi_pm_state pm_state, prev_state;
+ 
+ 				MHI_VERB(dev, "System error detected\n");
+ 				write_lock_irq(&mhi_cntrl->pm_lock);
++				prev_state = mhi_cntrl->pm_state;
+ 				pm_state = mhi_tryset_pm_state(mhi_cntrl,
+ 							MHI_PM_SYS_ERR_DETECT);
+ 				write_unlock_irq(&mhi_cntrl->pm_lock);
+-				if (pm_state == MHI_PM_SYS_ERR_DETECT)
++				if (pm_state == MHI_PM_SYS_ERR_DETECT &&
++				    prev_state != MHI_PM_SYS_ERR_DETECT)
+ 					mhi_pm_sys_err_handler(mhi_cntrl);
+ 				break;
+ 			}
+@@ -1176,15 +1182,19 @@ void mhi_ctrl_ev_task(unsigned long data)
+ 	 * SYS_ERR state? Check the state to confirm.
+ 	 */
+ 	if (!ret) {
++		enum mhi_pm_state prev_state = 0;
++
+ 		write_lock_irq(&mhi_cntrl->pm_lock);
+ 		state = mhi_get_mhi_state(mhi_cntrl);
+ 		if (state == MHI_STATE_SYS_ERR) {
+ 			MHI_VERB(dev, "System error detected\n");
++			prev_state = mhi_cntrl->pm_state;
+ 			pm_state = mhi_tryset_pm_state(mhi_cntrl,
+ 						       MHI_PM_SYS_ERR_DETECT);
+ 		}
+ 		write_unlock_irq(&mhi_cntrl->pm_lock);
+-		if (pm_state == MHI_PM_SYS_ERR_DETECT)
++		if (pm_state == MHI_PM_SYS_ERR_DETECT &&
++		    prev_state != MHI_PM_SYS_ERR_DETECT)
+ 			mhi_pm_sys_err_handler(mhi_cntrl);
+ 	}
+ }
+diff --git a/drivers/bus/mhi/host/misc.c b/drivers/bus/mhi/host/misc.c
+index 8d029b2..36d05f8 100644
+--- a/drivers/bus/mhi/host/misc.c
++++ b/drivers/bus/mhi/host/misc.c
+@@ -240,28 +240,63 @@ void mhi_write_offload_wakedb(struct mhi_controller *mhi_cntrl, int db_val)
+ 			      lower_32_bits(db_val));
+ }
+ 
++static void mhi_reg_write_drain_locked(struct mhi_private *mhi_priv)
++{
++	struct reg_write_info *info =
++				&mhi_priv->reg_write_q[mhi_priv->read_idx];
++
++	while (info->valid) {
++		info->valid = false;
++		mhi_priv->read_idx =
++				(mhi_priv->read_idx + 1) &
++						(REG_WRITE_QUEUE_LEN - 1);
++		info = &mhi_priv->reg_write_q[mhi_priv->read_idx];
++	}
++}
++
+ void mhi_reg_write_work(struct work_struct *w)
+ {
+ 	struct mhi_private *mhi_priv = container_of(w,
+ 						struct mhi_private,
+ 						reg_write_work);
+ 	struct mhi_controller *mhi_cntrl = mhi_priv->mhi_cntrl;
++	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+ 	struct pci_dev *parent = to_pci_dev(mhi_cntrl->cntrl_dev);
+ 	struct reg_write_info *info =
+ 				&mhi_priv->reg_write_q[mhi_priv->read_idx];
++	unsigned long flags;
++	int ret;
+ 
+ 	if (!info->valid)
+ 		return;
+ 
+-	if (!mhi_is_active(mhi_cntrl))
++	if (!mhi_is_active(mhi_cntrl)) {
++		spin_lock_irqsave(&mhi_cntrl->wlock, flags);
++		mhi_reg_write_drain_locked(mhi_priv);
++		WRITE_ONCE(mhi_cntrl->wake_set, false);
++		spin_unlock_irqrestore(&mhi_cntrl->wlock, flags);
+ 		return;
++	}
+ 
+-	if (msm_pcie_prevent_l1(parent))
++	ret = msm_pcie_prevent_l1(parent);
++	if (ret) {
++		MHI_ERR(dev, "Failed to prevent L1 (%d), dropping pending offload reg writes\n",
++			ret);
++		spin_lock_irqsave(&mhi_cntrl->wlock, flags);
++		mhi_reg_write_drain_locked(mhi_priv);
++		WRITE_ONCE(mhi_cntrl->wake_set, false);
++		spin_unlock_irqrestore(&mhi_cntrl->wlock, flags);
+ 		return;
++	}
+ 
+ 	while (info->valid) {
+-		if (!mhi_is_active(mhi_cntrl))
++		if (!mhi_is_active(mhi_cntrl)) {
++			spin_lock_irqsave(&mhi_cntrl->wlock, flags);
++			mhi_reg_write_drain_locked(mhi_priv);
++			WRITE_ONCE(mhi_cntrl->wake_set, false);
++			spin_unlock_irqrestore(&mhi_cntrl->wlock, flags);
+ 			break;
++		}
+ 
+ 		/*
+ 		 * Prevent reordering to ensure updated val and reg_addr values
+diff --git a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
+index 340891a..07ff1ec 100644
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -779,9 +779,19 @@ void mhi_pm_sys_err_handler(struct mhi_controller *mhi_cntrl)
+ {
+ 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+ 
+-	/* skip if controller supports RDDM */
++	/*
++	 * Controllers supporting RDDM must skip MHI reset in
++	 * mhi_pm_sys_error_transition() so the device can transition to RDDM
++	 * with ramdump intact. Still notify the controller driver so it can
++	 * arm its RDDM timeout watchdog instead of wedging in
++	 * MHI_PM_SYS_ERR_DETECT if MHI_EE_RDDM never arrives.
++	 */
+ 	if (mhi_cntrl->rddm_image) {
+-		MHI_VERB(dev, "Controller supports RDDM, skip SYS_ERROR\n");
++		MHI_VERB(dev, "Controller supports RDDM, notify SYS_ERROR\n");
++		wake_up_all(&mhi_cntrl->state_event);
++		if (mhi_cntrl->ee != MHI_EE_RDDM &&
++		    mhi_cntrl->ee != MHI_EE_DISABLE_TRANSITION)
++			mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_SYS_ERROR);
+ 		return;
+ 	}
+ 
+@@ -1132,26 +1142,29 @@ static void mhi_assert_dev_wake(struct mhi_controller *mhi_cntrl, bool force)
+ 				mhi_write_db(mhi_cntrl, mhi_cntrl->wake_db, 1);
+ 			else
+ 				mhi_write_offload_wakedb(mhi_cntrl, 1);
+-			mhi_cntrl->wake_set = true;
++			WRITE_ONCE(mhi_cntrl->wake_set, true);
+ 		}
+ 		spin_unlock_irqrestore(&mhi_cntrl->wlock, flags);
+ 	} else {
+ 		/*
+-		 * If resources are already requested, then just increment
+-		 * the wake count value and return
++		 * If resources are already requested (and wake_db was not
++		 * cleared by a failed offload write while in M2), just
++		 * increment the wake count value and return.
+ 		 */
+-		if (likely(atomic_add_unless(&mhi_cntrl->dev_wake, 1, 0)))
++		if (likely((!MHI_WAKE_DB_SET_VALID(mhi_cntrl->pm_state) ||
++			    READ_ONCE(mhi_cntrl->wake_set)) &&
++			   atomic_add_unless(&mhi_cntrl->dev_wake, 1, 0)))
+ 			return;
+ 
+ 		spin_lock_irqsave(&mhi_cntrl->wlock, flags);
+-		if ((atomic_inc_return(&mhi_cntrl->dev_wake) == 1) &&
+-		    MHI_WAKE_DB_SET_VALID(mhi_cntrl->pm_state) &&
++		atomic_inc(&mhi_cntrl->dev_wake);
++		if (MHI_WAKE_DB_SET_VALID(mhi_cntrl->pm_state) &&
+ 		    !mhi_cntrl->wake_set) {
+ 			if (mhi_cntrl->db_access & MHI_PM_M2)
+ 				mhi_write_db(mhi_cntrl, mhi_cntrl->wake_db, 1);
+ 			else
+ 				mhi_write_offload_wakedb(mhi_cntrl, 1);
+-			mhi_cntrl->wake_set = true;
++			WRITE_ONCE(mhi_cntrl->wake_set, true);
+ 		}
+ 		spin_unlock_irqrestore(&mhi_cntrl->wlock, flags);
+ 	}
+@@ -1178,7 +1191,7 @@ static void mhi_deassert_dev_wake(struct mhi_controller *mhi_cntrl,
+ 			mhi_write_db(mhi_cntrl, mhi_cntrl->wake_db, 0);
+ 		else
+ 			mhi_write_offload_wakedb(mhi_cntrl, 0);
+-		mhi_cntrl->wake_set = false;
++		WRITE_ONCE(mhi_cntrl->wake_set, false);
+ 	}
+ 	spin_unlock_irqrestore(&mhi_cntrl->wlock, flags);
+ }
+diff --git a/drivers/pci/controller/pci-msm.c b/drivers/pci/controller/pci-msm.c
+index 70b0b95..f27b7ca 100644
+--- a/drivers/pci/controller/pci-msm.c
++++ b/drivers/pci/controller/pci-msm.c
+@@ -2461,10 +2461,11 @@ static void msm_pcie_sel_debug_testcase(struct msm_pcie_dev_t *dev,
+ 			"PCIe: RC%d: PERST: gpio%u value: %d\n",
+ 			dev->rc_idx, dev->gpio[MSM_PCIE_GPIO_PERST].num,
+ 			gpio_get_value(dev->gpio[MSM_PCIE_GPIO_PERST].num));
+-		PCIE_DBG_FS(dev,
+-			"PCIe: RC%d: WAKE: gpio%u value: %d\n",
+-			dev->rc_idx, dev->gpio[MSM_PCIE_GPIO_WAKE].num,
+-			gpio_get_value(dev->gpio[MSM_PCIE_GPIO_WAKE].num));
++		if (gpio_is_valid(dev->gpio[MSM_PCIE_GPIO_WAKE].num))
++			PCIE_DBG_FS(dev,
++				"PCIe: RC%d: WAKE: gpio%u value: %d\n",
++				dev->rc_idx, dev->gpio[MSM_PCIE_GPIO_WAKE].num,
++				gpio_get_value(dev->gpio[MSM_PCIE_GPIO_WAKE].num));
+ 		break;
+ 	case MSM_PCIE_ASSERT_PERST:
+ 		PCIE_DBG_FS(dev, "\n\nPCIe: RC%d: assert PERST\n\n",
+@@ -5672,7 +5673,7 @@ static int msm_pcie_get_gpio(struct msm_pcie_dev_t *pcie_dev)
+ 	}
+ 
+ 	pcie_dev->wake_n = 0;
+-	if (pcie_dev->gpio[MSM_PCIE_GPIO_WAKE].num)
++	if (gpio_is_valid(pcie_dev->gpio[MSM_PCIE_GPIO_WAKE].num))
+ 		pcie_dev->wake_n =
+ 			gpio_to_irq(pcie_dev->gpio[MSM_PCIE_GPIO_WAKE].num);
+ 
+@@ -6390,7 +6391,7 @@ static int msm_pcie_enable_link(struct msm_pcie_dev_t *dev)
+ 
+ 	usleep_range(dev->ep_latency * 1000, dev->ep_latency * 1000);
+ 
+-	if (dev->gpio[MSM_PCIE_GPIO_EP].num)
++	if (gpio_is_valid(dev->gpio[MSM_PCIE_GPIO_EP].num))
+ 		gpio_set_value(dev->gpio[MSM_PCIE_GPIO_EP].num,
+ 				dev->gpio[MSM_PCIE_GPIO_EP].on);
+ 
+@@ -6619,7 +6620,7 @@ link_fail:
+ 	if (msm_pcie_keep_resources_on & BIT(dev->rc_idx))
+ 		goto out;
+ 
+-	if (dev->gpio[MSM_PCIE_GPIO_EP].num)
++	if (gpio_is_valid(dev->gpio[MSM_PCIE_GPIO_EP].num))
+ 		gpio_set_value(dev->gpio[MSM_PCIE_GPIO_EP].num,
+ 				1 - dev->gpio[MSM_PCIE_GPIO_EP].on);
+ 
+@@ -6705,7 +6706,7 @@ static void msm_pcie_disable(struct msm_pcie_dev_t *dev)
+ 	msm_pcie_vreg_deinit(dev);
+ 	msm_pcie_pipe_clk_deinit(dev);
+ 
+-	if (dev->gpio[MSM_PCIE_GPIO_EP].num)
++	if (gpio_is_valid(dev->gpio[MSM_PCIE_GPIO_EP].num))
+ 		gpio_set_value(dev->gpio[MSM_PCIE_GPIO_EP].num,
+ 				1 - dev->gpio[MSM_PCIE_GPIO_EP].on);
+ 
+@@ -9933,8 +9934,10 @@ static int msm_pcie_ssr_notifier(struct notifier_block *nb,
+ 						     nb);
+ 
+ 	if (action == QCOM_SSR_BEFORE_SHUTDOWN) {
++		mutex_lock(&pcie_drv->rpmsg_lock);
+ 		pcie_drv->rc_drv_enabled = 0;
+ 		pcie_drv->rpdev = NULL;
++		mutex_unlock(&pcie_drv->rpmsg_lock);
+ 		msm_pcie_drv_notify_client(pcie_drv, MSM_PCIE_EVENT_WAKEUP);
+ 	}
+ 
+@@ -10544,31 +10547,35 @@ static int msm_pcie_drv_resume(struct msm_pcie_dev_t *pcie_dev)
+ 	struct msm_pcie_drv_info *drv_info = pcie_dev->drv_info;
+ 	struct msm_pcie_clk_info_t *clk_info;
+ 	u32 clkreq_override_en = 0;
+-	int ret = 0, i, rpmsg_ret = 0;
++	int ret = 0, i, rpmsg_ret = 0, vreg_ret, gdsc_ret = 0;
++	bool l1ss_disabled = false;
+ 
+ 	mutex_lock(&pcie_dev->recovery_lock);
+ 	mutex_lock(&pcie_dev->setup_lock);
+ 
+ 	/* if DRV hand-off was done and DRV subsystem is powered up */
+ 	if (PCIE_RC_DRV_ENABLED(pcie_dev->rc_idx) &&
+-	    !pcie_dev->l1ss_sleep_disable)
++	    !pcie_dev->l1ss_sleep_disable) {
+ 		rpmsg_ret = msm_pcie_drv_send_rpmsg(pcie_dev,
+ 					&drv_info->drv_disable_l1ss_sleep);
++		if (!rpmsg_ret)
++			l1ss_disabled = true;
++	}
+ 
+-	msm_pcie_vreg_init(pcie_dev);
++	vreg_ret = msm_pcie_vreg_init(pcie_dev);
+ 
+ 	PCIE_DBG(pcie_dev, "PCIe: RC%d:enable gdsc-core\n", pcie_dev->rc_idx);
+ 
+ 	if (!pcie_dev->gdsc_clk_drv_ss_nonvotable) {
+ 		if (pcie_dev->gdsc_pd_core)
+-			ret = pm_runtime_get_sync(pcie_dev->gdsc_pd_core);
++			gdsc_ret = pm_runtime_get_sync(pcie_dev->gdsc_pd_core);
+ 		else if (pcie_dev->gdsc_core)
+-			ret = regulator_enable(pcie_dev->gdsc_core);
++			gdsc_ret = regulator_enable(pcie_dev->gdsc_core);
+ 
+-		if (ret)
++		if (gdsc_ret < 0)
+ 			PCIE_ERR(pcie_dev,
+ 			"PCIe: RC%d: failed to enable GDSC: ret %d\n",
+-			pcie_dev->rc_idx, ret);
++			pcie_dev->rc_idx, gdsc_ret);
+ 	}
+ 
+ 	PCIE_DBG(pcie_dev, "PCIe: RC%d:set ICC path vote\n", pcie_dev->rc_idx);
+@@ -10576,7 +10583,7 @@ static int msm_pcie_drv_resume(struct msm_pcie_dev_t *pcie_dev)
+ 	ret = msm_pcie_icc_vote(pcie_dev, pcie_dev->current_link_speed,
+ 			pcie_dev->current_link_width, false);
+ 	if (ret)
+-		goto out;
++		goto err_icc;
+ 
+ 	PCIE_DBG(pcie_dev, "PCIe: RC%d:turn on unsuppressible clks\n",
+ 		pcie_dev->rc_idx);
+@@ -10715,7 +10722,19 @@ static int msm_pcie_drv_resume(struct msm_pcie_dev_t *pcie_dev)
+ 
+ 	return 0;
+ 
+-out:
++err_icc:
++	if (!pcie_dev->gdsc_clk_drv_ss_nonvotable) {
++		if (pcie_dev->gdsc_pd_core)
++			pm_runtime_put_sync(pcie_dev->gdsc_pd_core);
++		else if (pcie_dev->gdsc_core && !gdsc_ret)
++			regulator_disable(pcie_dev->gdsc_core);
++	}
++	if (!vreg_ret)
++		msm_pcie_vreg_deinit(pcie_dev);
++	if (l1ss_disabled && PCIE_RC_DRV_ENABLED(pcie_dev->rc_idx))
++		msm_pcie_drv_send_rpmsg(pcie_dev,
++					&drv_info->drv_enable_l1ss_sleep);
++
+ 	mutex_unlock(&pcie_dev->setup_lock);
+ 	mutex_unlock(&pcie_dev->recovery_lock);
+ 
+@@ -10729,6 +10748,7 @@ static int msm_pcie_drv_suspend(struct msm_pcie_dev_t *pcie_dev,
+ 	struct msm_pcie_clk_info_t *clk_info;
+ 	int ret, i;
+ 	unsigned long irqsave_flags;
++	bool l1ss_enabled = false;
+ 
+ 	/* If CESTA is available then drv is always supported */
+ 	if (!pcie_dev->pcie_sm && !drv_info->ep_connected) {
+@@ -10785,20 +10805,18 @@ static int msm_pcie_drv_suspend(struct msm_pcie_dev_t *pcie_dev,
+ 
+ 	/* enable L1ss sleep if client allows it */
+ 	if (!pcie_dev->l1ss_sleep_disable &&
+-		!(options & MSM_PCIE_CONFIG_NO_L1SS_TO))
+-		msm_pcie_drv_send_rpmsg(pcie_dev,
+-					&drv_info->drv_enable_l1ss_sleep);
++	    !(options & MSM_PCIE_CONFIG_NO_L1SS_TO) &&
++	    !msm_pcie_drv_send_rpmsg(pcie_dev,
++				     &drv_info->drv_enable_l1ss_sleep))
++		l1ss_enabled = true;
+ 
+ 	if (pcie_dev->pcie_sm)
+ 		ret = msm_pcie_icc_vote(pcie_dev, pcie_dev->current_link_speed,
+ 				pcie_dev->current_link_width, true);
+ 	else
+ 		ret = msm_pcie_icc_vote(pcie_dev, 0, 0, true);
+-	if (ret) {
+-		mutex_unlock(&pcie_dev->setup_lock);
+-		mutex_unlock(&pcie_dev->recovery_lock);
+-		return ret;
+-	}
++	if (ret)
++		goto err_icc;
+ 
+ 	if (!pcie_dev->gdsc_clk_drv_ss_nonvotable) {
+ 		if (pcie_dev->gdsc_pd_core)
+@@ -10813,6 +10831,99 @@ static int msm_pcie_drv_suspend(struct msm_pcie_dev_t *pcie_dev,
+ 	mutex_unlock(&pcie_dev->recovery_lock);
+ 
+ 	return 0;
++
++err_icc:
++	{
++		int rpmsg_ret = 0, clk_ret;
++		u32 clkreq_override_en;
++
++		if (l1ss_enabled && PCIE_RC_DRV_ENABLED(pcie_dev->rc_idx))
++			rpmsg_ret = msm_pcie_drv_send_rpmsg(pcie_dev,
++					&drv_info->drv_disable_l1ss_sleep);
++
++		msm_pcie_icc_vote(pcie_dev, pcie_dev->current_link_speed,
++				  pcie_dev->current_link_width, false);
++
++		clk_info = pcie_dev->clk;
++		for (i = 0; i < pcie_dev->num_clk; i++, clk_info++) {
++			if (clk_info->hdl && !clk_info->suppressible) {
++				clk_ret = clk_prepare_enable(clk_info->hdl);
++				if (clk_ret)
++					PCIE_ERR(pcie_dev,
++						 "PCIe: RC%d: clk_prepare_enable failed for %s (%d)\n",
++						 pcie_dev->rc_idx,
++						 clk_info->name, clk_ret);
++			}
++		}
++
++		msm_pcie_cesta_disable_drv(pcie_dev);
++
++		clkreq_override_en = readl_relaxed(pcie_dev->parf +
++					PCIE20_PARF_CLKREQ_OVERRIDE) &
++					PCIE20_PARF_CLKREQ_IN_ENABLE;
++		if (clkreq_override_en) {
++			if (pcie_dev->pipe_clk_mux) {
++				if (pcie_dev->ref_clk_src)
++					clk_set_parent(pcie_dev->pipe_clk_mux,
++						       pcie_dev->ref_clk_src);
++				if (pcie_dev->pipe_clk_ext_src)
++					clk_set_parent(pcie_dev->pipe_clk_mux,
++						       pcie_dev->pipe_clk_ext_src);
++			}
++
++			if (pcie_dev->phy_aux_clk_mux) {
++				if (pcie_dev->ref_clk_src)
++					clk_set_parent(pcie_dev->phy_aux_clk_mux,
++						       pcie_dev->ref_clk_src);
++				if (pcie_dev->phy_aux_clk_ext_src)
++					clk_set_parent(pcie_dev->phy_aux_clk_mux,
++						       pcie_dev->phy_aux_clk_ext_src);
++			}
++		}
++
++		clk_info = pcie_dev->pipe_clk;
++		for (i = 0; i < pcie_dev->num_pipe_clk; i++, clk_info++) {
++			if (clk_info->hdl && !clk_info->suppressible) {
++				clk_ret = clk_prepare_enable(clk_info->hdl);
++				if (clk_ret)
++					PCIE_ERR(pcie_dev,
++						 "PCIe: RC%d: clk_prepare_enable failed for %s (%d)\n",
++						 pcie_dev->rc_idx,
++						 clk_info->name, clk_ret);
++			}
++		}
++
++		if (clkreq_override_en) {
++			msm_pcie_write_reg_field(pcie_dev->parf,
++						 PCIE20_PARF_CLKREQ_OVERRIDE,
++						 PCIE20_PARF_CLKREQ_IN_ENABLE, 0);
++			msm_pcie_write_reg_field(pcie_dev->parf,
++						 PCIE20_PARF_CLKREQ_OVERRIDE,
++						 PCIE20_PARF_CLKREQ_IN_VALUE, 0);
++		}
++
++		if (PCIE_RC_DRV_ENABLED(pcie_dev->rc_idx) && !rpmsg_ret) {
++			msm_pcie_drv_send_rpmsg(pcie_dev,
++						&drv_info->drv_disable);
++			clear_bit(pcie_dev->rc_idx, &pcie_drv.rc_drv_enabled);
++		}
++
++		pcie_dev->user_suspend = false;
++		spin_lock_irqsave(&pcie_dev->irq_lock, irqsave_flags);
++		spin_lock(&pcie_dev->cfg_lock);
++		pcie_dev->cfg_access = true;
++		spin_unlock(&pcie_dev->cfg_lock);
++		spin_unlock_irqrestore(&pcie_dev->irq_lock, irqsave_flags);
++		mutex_lock(&pcie_dev->aspm_lock);
++		pcie_dev->link_status = MSM_PCIE_LINK_ENABLED;
++		mutex_unlock(&pcie_dev->aspm_lock);
++
++		if (!pcie_dev->lpi_enable)
++			msm_msi_config_access(dev_get_msi_domain(&pcie_dev->dev->dev),
++					      true);
++
++		mutex_unlock(&pcie_dev->setup_lock);
++	}
+ out:
+ 	if (!pcie_dev->pcie_sm)
+ 		enable_irq(pcie_dev->irq[MSM_PCIE_INT_GLOBAL_INT].num);
+diff --git a/net/wireless/core.c b/net/wireless/core.c
+index 686eb77..c9ff960 100644
+--- a/net/wireless/core.c
++++ b/net/wireless/core.c
+@@ -251,6 +251,8 @@ void cfg80211_stop_p2p_device(struct cfg80211_registered_device *rdev,
+ 			     !rdev->int_scan_req->notified)))
+ 			rdev->scan_req->info.aborted = true;
+ 		___cfg80211_scan_done(rdev, false);
++		if (rdev->scan_msg)
++			wiphy_work_queue(&rdev->wiphy, &rdev->scan_done_wk);
+ 	}
+ }
+ 
+@@ -1558,6 +1560,9 @@ static int cfg80211_netdev_notifier_call(struct notifier_block *nb,
+ 				     !rdev->int_scan_req->notified)))
+ 				rdev->scan_req->info.aborted = true;
+ 			___cfg80211_scan_done(rdev, false);
++			if (rdev->scan_msg)
++				wiphy_work_queue(&rdev->wiphy,
++						 &rdev->scan_done_wk);
+ 		}
+ 
+ 		list_for_each_entry_safe(pos, tmp,

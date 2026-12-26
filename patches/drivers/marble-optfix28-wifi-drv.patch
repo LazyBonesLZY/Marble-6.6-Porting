@@ -1,0 +1,823 @@
+diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/platform/cnss2/main.c
+index afd4370..f78b2a2 100644
+--- a/qcom/opensource/wlan/platform/cnss2/main.c
++++ b/qcom/opensource/wlan/platform/cnss2/main.c
+@@ -1540,6 +1540,28 @@ static int cnss_cal_file_download_to_mem(struct cnss_plat_data *plat_priv,
+ 				      cal_file_size, NULL, 0, 0);
+ }
+ 
++static void cnss_abort_failed_recovery(struct cnss_plat_data *plat_priv,
++				       int err, bool notify_driver)
++{
++	plat_priv->power_up_error = err;
++
++	/*
++	 * Notify host driver while CNSS_DRIVER_RECOVERY is still set so no
++	 * concurrent recovery event can race ahead of hdd_soc_recovery_abort()
++	 * releasing osif_psoc_sync and clearing recovery_in_progress.
++	 */
++	if (notify_driver &&
++	    !test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state) &&
++	    test_bit(CNSS_DRIVER_REGISTERED, &plat_priv->driver_state))
++		cnss_bus_update_status(plat_priv, CNSS_RECOVERY_ABORT);
++
++	clear_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN, &plat_priv->driver_state);
++	clear_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state);
++	clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
++	clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
++	__pm_relax(plat_priv->recovery_ws);
++}
++
+ static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
+ {
+ 	int ret = 0;
+@@ -1594,14 +1616,8 @@ static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
+ 			clear_bit(CNSS_FW_READY, &plat_priv->driver_state);
+ 			clear_bit(CNSS_FW_MEM_READY, &plat_priv->driver_state);
+ 		}
+-		if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
+-			plat_priv->power_up_error = ret;
+-			__pm_relax(plat_priv->recovery_ws);
+-			clear_bit(CNSS_FW_BOOT_RECOVERY,
+-				  &plat_priv->driver_state);
+-			clear_bit(CNSS_DRIVER_RECOVERY,
+-				  &plat_priv->driver_state);
+-		}
++		if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state))
++			cnss_abort_failed_recovery(plat_priv, ret, false);
+ 		goto out;
+ 	} else if (ret) {
+ 		goto shutdown;
+@@ -1616,12 +1632,8 @@ shutdown:
+ 
+ 	clear_bit(CNSS_FW_READY, &plat_priv->driver_state);
+ 	clear_bit(CNSS_FW_MEM_READY, &plat_priv->driver_state);
+-	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state)) {
+-		plat_priv->power_up_error = ret;
+-		__pm_relax(plat_priv->recovery_ws);
+-		clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
+-		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
+-	}
++	if (test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state))
++		cnss_abort_failed_recovery(plat_priv, ret, false);
+ 
+ out:
+ 	return ret;
+@@ -3680,12 +3692,8 @@ void cnss_recovery_handler(struct cnss_plat_data *plat_priv)
+ 				    attempt + 1, ret);
+ 		}
+ 	}
+-	if (ret) {
+-		plat_priv->power_up_error = ret;
+-		__pm_relax(plat_priv->recovery_ws);
+-		clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
+-		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
+-	}
++	if (ret)
++		cnss_abort_failed_recovery(plat_priv, ret, true);
+ 
+ 	return;
+ }
+@@ -3865,12 +3873,8 @@ self_recovery:
+ 	}
+ 
+ 	ret = cnss_bus_dev_powerup(plat_priv);
+-	if (ret) {
+-		plat_priv->power_up_error = ret;
+-		__pm_relax(plat_priv->recovery_ws);
+-		clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
+-		clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
+-	}
++	if (ret)
++		cnss_abort_failed_recovery(plat_priv, ret, true);
+ 
+ 	return 0;
+ }
+@@ -3911,12 +3915,7 @@ static int cnss_driver_recovery_hdlr(struct cnss_plat_data *plat_priv,
+ 			set_bit(CNSS_FW_BOOT_RECOVERY,
+ 				&plat_priv->driver_state);
+ 			cnss_bus_dev_shutdown(plat_priv);
+-			plat_priv->power_up_error = -ETIMEDOUT;
+-			__pm_relax(plat_priv->recovery_ws);
+-			clear_bit(CNSS_FW_BOOT_RECOVERY,
+-				  &plat_priv->driver_state);
+-			clear_bit(CNSS_DRIVER_RECOVERY,
+-				  &plat_priv->driver_state);
++			cnss_abort_failed_recovery(plat_priv, -ETIMEDOUT, true);
+ 			ret = -ETIMEDOUT;
+ 			goto out;
+ 		}
+@@ -3948,7 +3947,13 @@ static int cnss_driver_recovery_hdlr(struct cnss_plat_data *plat_priv,
+ 		}
+ 		break;
+ 	default:
+-		if (!test_bit(CNSS_FW_READY, &plat_priv->driver_state)) {
++		if (!test_bit(CNSS_FW_READY, &plat_priv->driver_state) &&
++		    (!test_bit(CNSS_DRIVER_PROBED, &plat_priv->driver_state) ||
++		     test_bit(CNSS_DRIVER_LOADING, &plat_priv->driver_state) ||
++		     test_bit(CNSS_DRIVER_IDLE_RESTART,
++			      &plat_priv->driver_state) ||
++		     test_bit(CNSS_IN_COLD_BOOT_CAL,
++			      &plat_priv->driver_state))) {
+ 			set_bit(CNSS_FW_BOOT_RECOVERY,
+ 				&plat_priv->driver_state);
+ 		}
+@@ -8363,6 +8368,7 @@ static int cnss_pci_reset_set(const char *val, const struct kernel_param *kp)
+ 	if (!cnss_is_device_powered_on(plat_priv) &&
+ 	    !test_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN, &plat_priv->driver_state) &&
+ 	    !test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state) &&
++	    !plat_priv->power_up_error &&
+ 	    !cnss_bus_is_pci_link_down(plat_priv)) {
+ 		cnss_pr_dbg("Skip pci_reset=%u: device is powered off (state=0x%lx)\n",
+ 			    mode, plat_priv->driver_state);
+diff --git a/qcom/opensource/wlan/platform/cnss2/pci.c b/qcom/opensource/wlan/platform/cnss2/pci.c
+index 0878711..64498d8 100644
+--- a/qcom/opensource/wlan/platform/cnss2/pci.c
++++ b/qcom/opensource/wlan/platform/cnss2/pci.c
+@@ -3734,13 +3734,13 @@ int cnss_pci_call_driver_probe(struct cnss_pci_data *pci_priv)
+ 		     &plat_priv->driver_state)) {
+ 		ret = pci_priv->driver_ops->reinit(pci_priv->pci_dev,
+ 						   pci_priv->pci_device_id);
+-		clear_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN,
+-			  &plat_priv->driver_state);
+ 		if (ret) {
+ 			cnss_pr_err("Failed to reinit host driver, err = %d\n",
+ 				    ret);
+ 			goto out;
+ 		}
++		clear_bit(CNSS_DRIVER_RECOVERY_SHUTDOWN,
++			  &plat_priv->driver_state);
+ 		complete(&plat_priv->recovery_complete);
+ 	} else if (test_bit(CNSS_DRIVER_LOADING, &plat_priv->driver_state)) {
+ 		ret = pci_priv->driver_ops->probe(pci_priv->pci_dev,
+@@ -8143,12 +8143,34 @@ static void cnss_dev_rddm_timeout_hdlr(struct timer_list *t)
+ 		return;
+ 	}
+ 
+-	if (cnss_pci_check_link_status(pci_priv)) {
+-		if (cnss_get_host_sol_value(pci_priv->plat_priv) == 1)
+-			cnss_driver_event_post(pci_priv->plat_priv,
+-					       CNSS_DRIVER_EVENT_RESUME_POST_SOL,
+-					       0, NULL);
+-		return;
++	{
++		bool was_link_down = pci_priv->pci_link_down_ind;
++
++		if (cnss_pci_check_link_status(pci_priv)) {
++			int host_sol = cnss_get_host_sol_value(pci_priv->plat_priv);
++
++			if (host_sol == 1) {
++				cnss_driver_event_post(
++					pci_priv->plat_priv,
++					CNSS_DRIVER_EVENT_RESUME_POST_SOL,
++					0, NULL);
++			} else if (host_sol < 0) {
++				if (!was_link_down && pci_priv->pci_link_down_ind) {
++					/*
++					 * Link-down recovery was just queued by
++					 * cnss_pci_check_link_status(); keep the
++					 * RDDM timer armed as a safety backstop.
++					 */
++					cnss_start_rddm_timer(pci_priv);
++				} else {
++					cnss_pr_err("RDDM timeout with PCIe link unavailable and no host SOL, triggering TIMEOUT recovery\n");
++					cnss_schedule_recovery(
++						&pci_priv->pci_dev->dev,
++						CNSS_REASON_TIMEOUT);
++				}
++			}
++			return;
++		}
+ 	}
+ 
+ 	mhi_ee = mhi_get_exec_env(pci_priv->mhi_ctrl);
+diff --git a/qcom/opensource/wlan/platform/inc/cnss2.h b/qcom/opensource/wlan/platform/inc/cnss2.h
+index 0077b45..935932b 100644
+--- a/qcom/opensource/wlan/platform/inc/cnss2.h
++++ b/qcom/opensource/wlan/platform/inc/cnss2.h
+@@ -93,6 +93,7 @@ enum cnss_driver_status {
+ 	CNSS_HANG_EVENT,
+ 	CNSS_BUS_EVENT,
+ 	CNSS_SYS_REBOOT,
++	CNSS_RECOVERY_ABORT,
+ };
+ 
+ enum cnss_bus_event_type {
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/hal/wifi3.0/hal_srng.c b/qcom/opensource/wlan/qca-wifi-host-cmn/hal/wifi3.0/hal_srng.c
+index 8850475..f94c0e0 100644
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/hal/wifi3.0/hal_srng.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/hal/wifi3.0/hal_srng.c
+@@ -754,6 +754,28 @@ static void hal_reg_write_work(void *arg)
+ 
+ 	if (hif_prevent_link_low_power_states(hal->hif_handle)) {
+ 		hal->stats.wstats.prevent_l1_fails++;
++		hal_err_rl("prevent_l1 failed; draining delayed reg write queue (q_depth=%d)",
++			   q_depth);
++		while (true) {
++			struct hal_srng *srng;
++
++			qdf_rmb();
++			if (!q_elem->valid)
++				break;
++
++			srng = q_elem->srng;
++			SRNG_LOCK(&srng->lock);
++			srng->reg_write_in_progress = false;
++			q_elem->valid = 0;
++			SRNG_UNLOCK(&srng->lock);
++
++			qdf_atomic_dec(&hal->stats.wstats.q_depth);
++			num_processed++;
++			hal->read_idx = (hal->read_idx + 1) &
++						(HAL_REG_WRITE_QUEUE_LEN - 1);
++			q_elem = &hal->reg_write_queue[(hal->read_idx)];
++		}
++		qdf_atomic_sub(num_processed, &hal->active_work_cnt);
+ 		return;
+ 	}
+ 
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/pcie/if_pci.c b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/pcie/if_pci.c
+index 85aa04b..2282937 100644
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/pcie/if_pci.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/hif/src/pcie/if_pci.c
+@@ -3793,6 +3793,7 @@ int hif_force_wake_request(struct hif_opaque_softc *hif_handle)
+ 	if (pld_force_wake_request_sync(scn->qdf_dev->dev, timeout)) {
+ 		hif_err("force wake request send failed");
+ 		HIF_STATS_INC(pci_scn, mhi_force_wake_failure, 1);
++		hif_pm_runtime_put(hif_handle, RTPM_ID_HIF_FORCE_WAKE);
+ 		return -EINVAL;
+ 	}
+ 
+@@ -3825,6 +3826,9 @@ int hif_force_wake_request(struct hif_opaque_softc *hif_handle)
+ 		hif_err("force wake handshake failed, reg value = 0x%x",
+ 			value);
+ 		HIF_STATS_INC(pci_scn, soc_force_wake_failure, 1);
++		hif_write32_mb(scn, scn->mem + PCIE_REG_WAKE_UMAC_OFFSET, 0);
++		pld_force_wake_release(scn->qdf_dev->dev);
++		hif_pm_runtime_put(hif_handle, RTPM_ID_HIF_FORCE_WAKE);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+@@ -3846,6 +3850,7 @@ int hif_force_wake_release(struct hif_opaque_softc *hif_handle)
+ 	if (ret) {
+ 		hif_err("pld force wake release failure");
+ 		HIF_STATS_INC(pci_scn, mhi_force_wake_release_failure, 1);
++		hif_pm_runtime_put(hif_handle, RTPM_ID_HIF_FORCE_WAKE);
+ 		return ret;
+ 	}
+ 	HIF_STATS_INC(pci_scn, mhi_force_wake_release_success, 1);
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/os_if/linux/scan/src/wlan_cfg80211_scan.c b/qcom/opensource/wlan/qca-wifi-host-cmn/os_if/linux/scan/src/wlan_cfg80211_scan.c
+index d040603..f9f0690 100644
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/os_if/linux/scan/src/wlan_cfg80211_scan.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/os_if/linux/scan/src/wlan_cfg80211_scan.c
+@@ -1106,11 +1106,17 @@ static void wlan_cfg80211_scan_done_callback(
+ 	if (QDF_IS_STATUS_ERROR(status)) {
+ 		osif_err("Failed to get vdev reference: scan Id: %d", scan_id);
+ 		/*
+-		 * Free scan request in case of VENDOR_SCAN as it is
+-		 * allocated in driver.
++		 * Scan request was already dequeued from scan_req_q. Still
++		 * complete NL_SCAN as aborted so rdev->scan_req is never
++		 * orphaned across NETDEV_DOWN, and free driver-allocated
++		 * VENDOR_SCAN requests.
+ 		 */
+-		if (source == VENDOR_SCAN)
++		if (source == NL_SCAN) {
++			if (req)
++				wlan_cfg80211_scan_done(netdev, req, true);
++		} else {
+ 			qdf_mem_free(req);
++		}
+ 		goto allow_suspend;
+ 	}
+ 
+@@ -1320,6 +1326,10 @@ void wlan_cfg80211_cleanup_scan_queue(struct wlan_objmgr_pdev *pdev,
+ 	}
+ 
+ 	osif_priv = wlan_pdev_get_ospriv(pdev);
++	if (!osif_priv || !osif_priv->osif_scan) {
++		osif_debug("osif_scan is Null");
++		return;
++	}
+ 
+ 	/*
+ 	 * To avoid any race conditions, create a local list to copy all the
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_ucfg_api.c b/qcom/opensource/wlan/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_ucfg_api.c
+index 3558879..5de373a 100644
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_ucfg_api.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/umac/scan/dispatcher/src/wlan_scan_ucfg_api.c
+@@ -221,9 +221,8 @@ QDF_STATUS ucfg_scan_pno_stop(struct wlan_objmgr_vdev *vdev)
+ 
+ 	status = tgt_scan_pno_stop(vdev, wlan_vdev_get_id(vdev));
+ 	if (QDF_IS_STATUS_ERROR(status))
+-		scm_err("pno stop failed");
+-	else
+-		scan_vdev_obj->pno_in_progress = false;
++		scm_err("pno stop failed: %d", status);
++	scan_vdev_obj->pno_in_progress = false;
+ 
+ 	return status;
+ }
+@@ -1267,6 +1266,7 @@ ucfg_scan_suspend_handler(struct wlan_objmgr_psoc *psoc, void *arg)
+ 		wlan_objmgr_pdev_release_ref(pdev, WLAN_SCAN_ID);
+ 		if (QDF_IS_STATUS_ERROR(status)) {
+ 			scm_err("failed to cancel scan for pdev_id %d", i);
++			wlan_scan_psoc_set_enable(psoc, REASON_SUSPEND);
+ 			return status;
+ 		}
+ 	}
+diff --git a/qcom/opensource/wlan/qcacld-3.0/components/mlme/dispatcher/inc/cfg_mlme_fe_wlm.h b/qcom/opensource/wlan/qcacld-3.0/components/mlme/dispatcher/inc/cfg_mlme_fe_wlm.h
+index fb47730..de45185 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/components/mlme/dispatcher/inc/cfg_mlme_fe_wlm.h
++++ b/qcom/opensource/wlan/qcacld-3.0/components/mlme/dispatcher/inc/cfg_mlme_fe_wlm.h
+@@ -80,7 +80,7 @@
+  * </ini>
+  */
+ #define CFG_LATENCY_RESET CFG_INI_BOOL("wlm_latency_reset_on_disconnect", \
+-				       0, \
++				       1, \
+ 				       "WLM latency reset on disconnect")
+ 
+ /*
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c
+index a2b1685..eb1cd0a 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c
+@@ -62,6 +62,9 @@ static uint8_t re_init_fail_cnt, probe_fail_cnt;
+ /* An atomic flag to check if SSR cleanup has been done or not */
+ static qdf_atomic_t is_recovery_cleanup_done;
+ 
++/* Tracks whether hdd_soc_recovery_shutdown() holds an active psoc trans */
++static unsigned long hdd_recovery_trans_held;
++
+ /* firmware/host hang event data */
+ static uint8_t g_fw_host_hang_event[QDF_HANG_EVENT_DATA_SIZE];
+ 
+@@ -759,6 +762,7 @@ assert_fail_count:
+ 
+ unlock:
+ 	cds_set_driver_in_bad_state(true);
++	cds_set_recovery_in_progress(false);
+ 	hdd_soc_load_unlock(dev);
+ 	hdd_start_complete(errno);
+ 
+@@ -802,6 +806,7 @@ static int hdd_soc_recovery_reinit(struct device *dev,
+ 	if (errno)
+ 		return errno;
+ 
++	qdf_atomic_clear_bit(0, &hdd_recovery_trans_held);
+ 	errno = __hdd_soc_recovery_reinit(dev, bdev, bid, bus_type);
+ 
+ 
+@@ -981,6 +986,9 @@ static void __hdd_soc_recovery_shutdown(void)
+ 	if (wlan_hdd_is_full_power_down_enable(hdd_ctx))
+ 		cds_set_driver_state(CDS_DRIVER_STATE_RECOVERING);
+ 
++	if (cds_is_driver_in_bad_state() && !cds_is_driver_recovering())
++		cds_set_recovery_in_progress(true);
++
+ 	/* recovery starts via firmware down indication; ensure we got one */
+ 	QDF_BUG(cds_is_driver_recovering());
+ 
+@@ -1038,6 +1046,7 @@ static void hdd_soc_recovery_shutdown(struct device *dev)
+ 	if (errno)
+ 		return;
+ 
++	qdf_atomic_set_bit(0, &hdd_recovery_trans_held);
+ 	hdd_wait_for_dp_tx();
+ 	osif_psoc_sync_wait_for_ops(psoc_sync);
+ 
+@@ -1046,6 +1055,27 @@ static void hdd_soc_recovery_shutdown(struct device *dev)
+ 	/* SSR transition is concluded at the end of soc re-init */
+ }
+ 
++static void hdd_soc_recovery_abort(struct device *dev)
++{
++	struct osif_psoc_sync *psoc_sync;
++	int errno;
++
++	if (qdf_is_driver_unloading())
++		return;
++
++	hdd_err("Platform aborted WLAN recovery; unwinding psoc sync and recovery state");
++
++	if (qdf_atomic_test_and_clear_bit(0, &hdd_recovery_trans_held)) {
++		errno = osif_psoc_sync_trans_resume(dev, &psoc_sync);
++		if (!errno)
++			osif_psoc_sync_trans_stop(psoc_sync);
++	}
++
++	cds_set_driver_in_bad_state(true);
++	cds_set_recovery_in_progress(false);
++	hdd_start_complete(-ETIMEDOUT);
++}
++
+ /**
+  * wlan_hdd_crash_shutdown() - wlan_hdd_crash_shutdown
+  *
+@@ -2163,6 +2193,9 @@ wlan_hdd_pld_uevent(struct device *dev, struct pld_uevent_data *event_data)
+ 		if (event_data->bus_data.etype == PLD_BUS_EVENT_PCIE_LINK_DOWN)
+ 			host_log_device_status(WLAN_STATUS_BUS_EXCEPTION);
+ 		break;
++	case PLD_FW_RECOVERY_ABORT:
++		hdd_soc_recovery_abort(dev);
++		break;
+ 	default:
+ 		/* other events intentionally not handled */
+ 		hdd_debug("Received uevent %d", event_data->uevent);
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+index 53b751a..8ac4450 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+@@ -1052,13 +1052,14 @@ static int __hdd_netdev_notifier_call(struct net_device *net_dev,
+ 		return NOTIFY_DONE;
+ 	}
+ 
+-	if (cds_is_driver_recovering()) {
+-		hdd_debug("Driver is recovering");
+-		return NOTIFY_DONE;
+-	}
+-
+-	if (cds_is_driver_in_bad_state()) {
+-		hdd_debug("Driver is in failed recovery state");
++	if (cds_is_driver_recovering() || cds_is_driver_in_bad_state()) {
++		hdd_debug("Driver is recovering or in bad state (state=%lu)",
++			  state);
++		if (state == NETDEV_GOING_DOWN) {
++			cds_flush_work(&adapter->scan_block_work);
++			wlan_hdd_cfg80211_scan_block(adapter);
++			hdd_cleanup_scan_queue_safe(hdd_ctx, net_dev);
++		}
+ 		return NOTIFY_DONE;
+ 	}
+ 
+@@ -1085,15 +1086,15 @@ static int __hdd_netdev_notifier_call(struct net_device *net_dev,
+ 
+ 	case NETDEV_GOING_DOWN:
+ 		vdev = hdd_objmgr_get_vdev_by_user(adapter, WLAN_OSIF_SCAN_ID);
+-		if (!vdev)
+-			break;
+-		if (ucfg_scan_get_vdev_status(vdev) !=
+-				SCAN_NOT_IN_PROGRESS) {
+-			wlan_abort_scan(hdd_ctx->pdev, INVAL_PDEV_ID,
+-					adapter->vdev_id, INVALID_SCAN_ID,
+-					true);
++		if (vdev) {
++			if (ucfg_scan_get_vdev_status(vdev) !=
++					SCAN_NOT_IN_PROGRESS) {
++				wlan_abort_scan(hdd_ctx->pdev, INVAL_PDEV_ID,
++						adapter->vdev_id,
++						INVALID_SCAN_ID, true);
++			}
++			hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_SCAN_ID);
+ 		}
+-		hdd_objmgr_put_vdev_by_user(vdev, WLAN_OSIF_SCAN_ID);
+ 		cds_flush_work(&adapter->scan_block_work);
+ 		/* Need to clean up blocked scan request */
+ 		wlan_hdd_cfg80211_scan_block(adapter);
+@@ -1104,7 +1105,7 @@ static int __hdd_netdev_notifier_call(struct net_device *net_dev,
+ 		 * flag after which driver does not send the cfg80211_scan_done.
+ 		 * Ensure to cleanup the scan queue in NETDEV_GOING_DOWN
+ 		 */
+-		wlan_cfg80211_cleanup_scan_queue(hdd_ctx->pdev, net_dev);
++		hdd_cleanup_scan_queue_safe(hdd_ctx, net_dev);
+ 		break;
+ 	case NETDEV_FEAT_CHANGE:
+ 		hdd_debug("vdev %d netdev Feature 0x%llx\n",
+@@ -1117,6 +1118,30 @@ static int __hdd_netdev_notifier_call(struct net_device *net_dev,
+ 	return NOTIFY_DONE;
+ }
+ 
++static void hdd_netdev_going_down_scan_cleanup(struct net_device *net_dev)
++{
++	struct hdd_context *hdd_ctx;
++	struct hdd_adapter *adapter;
++
++	if (!net_dev || !net_dev->ieee80211_ptr)
++		return;
++
++	hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
++	if (!hdd_ctx || !hdd_ctx->wiphy ||
++	    net_dev->ieee80211_ptr->wiphy != hdd_ctx->wiphy)
++		return;
++
++	adapter = hdd_get_adapter_by_iface_name(hdd_ctx, net_dev->name);
++	if (adapter && adapter == WLAN_HDD_GET_PRIV_PTR(net_dev) &&
++	    adapter->magic == WLAN_HDD_ADAPTER_MAGIC &&
++	    !adapter->delete_in_progress) {
++		cds_flush_work(&adapter->scan_block_work);
++		wlan_hdd_cfg80211_scan_block(adapter);
++	}
++
++	hdd_cleanup_scan_queue_safe(hdd_ctx, net_dev);
++}
++
+ /**
+  * hdd_netdev_notifier_call() - netdev notifier callback function
+  * @nb: pointer to notifier block
+@@ -1134,8 +1159,11 @@ static int hdd_netdev_notifier_call(struct notifier_block *nb,
+ 	int errno;
+ 
+ 	errno = osif_vdev_sync_op_start(net_dev, &vdev_sync);
+-	if (errno)
++	if (errno) {
++		if (state == NETDEV_GOING_DOWN)
++			hdd_netdev_going_down_scan_cleanup(net_dev);
+ 		return NOTIFY_DONE;
++	}
+ 
+ 	errno = __hdd_netdev_notifier_call(net_dev, state);
+ 
+@@ -7700,8 +7728,15 @@ static void wlan_hdd_cfg80211_scan_block_cb(struct work_struct *work)
+ 		container_of(work, struct hdd_adapter, scan_block_work);
+ 	struct osif_vdev_sync *vdev_sync;
+ 
+-	if (osif_vdev_sync_op_start(adapter->dev, &vdev_sync))
++	if (osif_vdev_sync_op_start(adapter->dev, &vdev_sync)) {
++		/*
++		 * Do not silently drop queued blocked scan requests during
++		 * an active vdev/psoc transition; complete/abort them so
++		 * rdev->scan_req cannot orphan before NETDEV_DOWN.
++		 */
++		wlan_hdd_cfg80211_scan_block(adapter);
+ 		return;
++	}
+ 
+ 	wlan_hdd_cfg80211_scan_block(adapter);
+ 
+@@ -17735,7 +17770,6 @@ static void hdd_set_adapter_wlm_def_level(struct hdd_context *hdd_ctx)
+ 	int ret;
+ 	QDF_STATUS qdf_status;
+ 	uint8_t latency_level;
+-	bool reset;
+ 
+ 	if (QDF_GLOBAL_FTM_MODE == hdd_get_conparam())
+ 		return;
+@@ -17749,17 +17783,11 @@ static void hdd_set_adapter_wlm_def_level(struct hdd_context *hdd_ctx)
+ 		qdf_status = ucfg_mlme_cfg_get_wlm_level(hdd_ctx->psoc,
+ 							 &latency_level);
+ 		if (QDF_IS_STATUS_ERROR(qdf_status))
+-			adapter->latency_level =
+-			       QCA_WLAN_VENDOR_ATTR_CONFIG_LATENCY_LEVEL_NORMAL;
++			adapter->latency_level = 0;
+ 		else
+ 			adapter->latency_level = latency_level;
+-		qdf_status = ucfg_mlme_cfg_get_wlm_reset(hdd_ctx->psoc, &reset);
+-		if (QDF_IS_STATUS_ERROR(qdf_status)) {
+-			hdd_err("could not get the wlm reset flag");
+-			reset = false;
+-		}
+ 
+-		if (hdd_get_multi_client_ll_support(adapter) && !reset)
++		if (hdd_get_multi_client_ll_support(adapter))
+ 			wlan_hdd_deinit_multi_client_info_table(adapter);
+ 
+ 		adapter->upgrade_udp_qos_threshold = QCA_WLAN_AC_BK;
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_object_manager.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_object_manager.c
+index c6571ab..88ed15e 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_object_manager.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_object_manager.c
+@@ -21,11 +21,15 @@
+  *  PDEV, VDEV and PEER objects.
+  */
+ 
++#include <linux/mutex.h>
+ #include <wlan_hdd_object_manager.h>
+ #include <wlan_osif_priv.h>
+ #include <wlan_reg_ucfg_api.h>
+ #include <target_if.h>
+ #include <os_if_spectral_netlink.h>
++#include <wlan_cfg80211_scan.h>
++
++static DEFINE_MUTEX(hdd_pdev_scan_lock);
+ 
+ #define LOW_2GHZ_FREQ 2312
+ #define HIGH_2GHZ_FREQ 2732
+@@ -180,9 +184,11 @@ int hdd_objmgr_create_and_store_pdev(struct hdd_context *hdd_ctx)
+ 		goto pdev_destroy;
+ 	}
+ 
++	mutex_lock(&hdd_pdev_scan_lock);
+ 	hdd_ctx->pdev = pdev;
+ 	sme_store_pdev(hdd_ctx->mac_handle, hdd_ctx->pdev);
+ 	hdd_init_pdev_os_priv(hdd_ctx, priv);
++	mutex_unlock(&hdd_pdev_scan_lock);
+ 	return 0;
+ 
+ pdev_destroy:
+@@ -196,10 +202,13 @@ free_priv:
+ int hdd_objmgr_release_and_destroy_pdev(struct hdd_context *hdd_ctx)
+ {
+ 	QDF_STATUS status;
+-	struct wlan_objmgr_pdev *pdev = hdd_ctx->pdev;
++	struct wlan_objmgr_pdev *pdev;
+ 	struct pdev_osif_priv *osif_priv;
+ 
++	mutex_lock(&hdd_pdev_scan_lock);
++	pdev = hdd_ctx->pdev;
+ 	hdd_ctx->pdev = NULL;
++	mutex_unlock(&hdd_pdev_scan_lock);
+ 
+ 	QDF_BUG(pdev);
+ 	if (!pdev)
+@@ -218,6 +227,18 @@ int hdd_objmgr_release_and_destroy_pdev(struct hdd_context *hdd_ctx)
+ 	return qdf_status_to_os_return(status);
+ }
+ 
++void hdd_cleanup_scan_queue_safe(struct hdd_context *hdd_ctx,
++				 struct net_device *net_dev)
++{
++	if (!hdd_ctx)
++		return;
++
++	mutex_lock(&hdd_pdev_scan_lock);
++	if (hdd_ctx->pdev)
++		wlan_cfg80211_cleanup_scan_queue(hdd_ctx->pdev, net_dev);
++	mutex_unlock(&hdd_pdev_scan_lock);
++}
++
+ int hdd_objmgr_set_peer_mlme_auth_state(struct wlan_objmgr_vdev *vdev,
+ 					bool is_authenticated)
+ {
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_object_manager.h b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_object_manager.h
+index a398416..6a5389d 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_object_manager.h
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_object_manager.h
+@@ -109,6 +109,20 @@ int hdd_objmgr_create_and_store_pdev(struct hdd_context *hdd_ctx);
+  */
+ int hdd_objmgr_release_and_destroy_pdev(struct hdd_context *hdd_ctx);
+ 
++/**
++ * hdd_cleanup_scan_queue_safe() - Safely clean up pending cfg80211 scans
++ * @hdd_ctx: Hdd context
++ * @net_dev: Net device to clean up (or NULL for all)
++ *
++ * Serializes access to hdd_ctx->pdev against pdev teardown so callers such as
++ * NETDEV_GOING_DOWN can safely flush cfg80211 scan requests during recovery.
++ *
++ * Return: None
++ */
++struct net_device;
++void hdd_cleanup_scan_queue_safe(struct hdd_context *hdd_ctx,
++				 struct net_device *net_dev);
++
+ /**
+  * hdd_objmgr_set_peer_mlme_auth_state() - set the peer mlme auth state
+  * @vdev: vdev pointer
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c
+index 2b1ab6e..301bcdf 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_p2p.c
+@@ -968,14 +968,27 @@ int wlan_hdd_del_virtual_intf(struct wiphy *wiphy, struct wireless_dev *wdev)
+ 
+ 	adapter->delete_in_progress = true;
+ 	errno = osif_vdev_sync_trans_start_wait(wdev->netdev, &vdev_sync);
+-	if (errno)
++	if (errno) {
++		adapter->delete_in_progress = false;
+ 		return errno;
++	}
+ 
+ 	osif_vdev_sync_unregister(wdev->netdev);
+ 	osif_vdev_sync_wait_for_ops(vdev_sync);
+ 
+ 	adapter->is_virtual_iface = true;
+ 	errno = __wlan_hdd_del_virtual_intf(wiphy, wdev);
++	if (errno) {
++		/*
++		 * Virtual netdev remained registered on early error; restore
++		 * vdev_sync registration instead of destroying it so future
++		 * NETDEV_GOING_DOWN / scan cleanups and retries still work.
++		 */
++		adapter->delete_in_progress = false;
++		osif_vdev_sync_register(wdev->netdev, vdev_sync);
++		osif_vdev_sync_trans_stop(vdev_sync);
++		return errno;
++	}
+ 
+ 	osif_vdev_sync_trans_stop(vdev_sync);
+ 	osif_vdev_sync_destroy(vdev_sync);
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
+index 8bf9b83..62184a0 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
+@@ -1845,11 +1845,11 @@ QDF_STATUS hdd_wlan_shutdown(void)
+ 	if (hdd_ctx->is_scheduler_suspended) {
+ 		scheduler_resume();
+ 		hdd_ctx->is_scheduler_suspended = false;
+-		hdd_ctx->is_wiphy_suspended = false;
+-		hdd_ctx->hdd_wlan_suspended = false;
+ 		ucfg_pmo_resume_all_components(hdd_ctx->psoc,
+ 					       QDF_SYSTEM_SUSPEND);
+ 	}
++	hdd_ctx->is_wiphy_suspended = false;
++	hdd_ctx->hdd_wlan_suspended = false;
+ 
+ 	wlan_hdd_rx_thread_resume(hdd_ctx);
+ 
+@@ -2308,12 +2308,14 @@ static int __wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
+ 	QDF_STATUS status = QDF_STATUS_SUCCESS;
+ 	struct hdd_adapter *adapter;
+ 	struct wlan_objmgr_vdev *vdev;
++	int ret;
+ 	int exit_code;
+ 
+ 	hdd_enter();
+ 
+ 	if (cds_is_driver_recovering()) {
+ 		hdd_debug("Driver is recovering; Skipping resume");
++		hdd_ctx->is_wiphy_suspended = false;
+ 		exit_code = 0;
+ 		goto exit_with_code;
+ 	}
+@@ -2333,20 +2335,26 @@ static int __wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
+ 
+ 	if (wlan_hdd_is_full_power_down_enable(hdd_ctx)) {
+ 		hdd_debug("Driver has been re-initialized; Skipping resume");
++		hdd_ctx->is_wiphy_suspended = false;
+ 		exit_code = 0;
+ 		goto exit_with_code;
+ 	}
+ 
+ 	if (hdd_ctx->driver_status != DRIVER_MODULES_ENABLED) {
+ 		hdd_debug("Driver is not enabled; Skipping resume");
++		hdd_ctx->is_wiphy_suspended = false;
+ 		exit_code = 0;
+ 		goto exit_with_code;
+ 	}
+ 
+-	status = hdd_resume_wlan();
+-	if (status != QDF_STATUS_SUCCESS) {
+-		exit_code = 0;
+-		goto exit_with_code;
++	ret = hdd_resume_wlan();
++	if (ret) {
++		hdd_err("hdd_resume_wlan failed: %d", ret);
++		if (cds_is_driver_recovering() || cds_is_driver_in_bad_state()) {
++			hdd_ctx->is_wiphy_suspended = false;
++			exit_code = 0;
++			goto exit_with_code;
++		}
+ 	}
+ 	/* Resume control path scheduler */
+ 	if (hdd_ctx->is_scheduler_suspended) {
+@@ -2357,8 +2365,8 @@ static int __wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
+ 	status = ucfg_pmo_resume_all_components(hdd_ctx->psoc,
+ 						QDF_SYSTEM_SUSPEND);
+ 	if (status != QDF_STATUS_SUCCESS) {
+-		exit_code = 0;
+-		goto exit_with_code;
++		hdd_err("ucfg_pmo_resume_all_components failed: %d", status);
++		ucfg_scan_psoc_set_enable(hdd_ctx->psoc, REASON_SUSPEND);
+ 	}
+ 	/* Resume tlshim Rx thread */
+ 	if (hdd_ctx->enable_rxthread)
+@@ -2391,7 +2399,12 @@ static int __wlan_hdd_cfg80211_resume_wlan(struct wiphy *wiphy)
+ 
+ 	hdd_ctx->is_wiphy_suspended = false;
+ 
+-	hdd_ctx->suspend_resume_stats.resumes++;
++	if (ret) {
++		hdd_err("Triggering SSR after resume failure (%d)", ret);
++		cds_trigger_recovery(QDF_RESUME_TIMEOUT);
++	} else {
++		hdd_ctx->suspend_resume_stats.resumes++;
++	}
+ 	exit_code = 0;
+ 
+ exit_with_code:
+@@ -2608,7 +2621,7 @@ static int __wlan_hdd_cfg80211_suspend_wlan(struct wiphy *wiphy,
+ 
+ 	if (hdd_is_connection_in_progress(NULL, NULL)) {
+ 		hdd_err_rl("Connection is in progress, rejecting suspend");
+-		return -EINVAL;
++		return -EBUSY;
+ 	}
+ 
+ 	/* flush any pending powersave timers */
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/pld/inc/pld_common.h b/qcom/opensource/wlan/qcacld-3.0/core/pld/inc/pld_common.h
+index d12759c..f1b5e29 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/pld/inc/pld_common.h
++++ b/qcom/opensource/wlan/qcacld-3.0/core/pld/inc/pld_common.h
+@@ -200,6 +200,7 @@ enum pld_uevent {
+ 	PLD_FW_HANG_EVENT,
+ 	PLD_BUS_EVENT,
+ 	PLD_SMMU_FAULT,
++	PLD_FW_RECOVERY_ABORT,
+ };
+ 
+ #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0))
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c b/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c
+index 9b9d7bf..6d424a3 100644
+--- a/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/pld/src/pld_pcie.c
+@@ -267,6 +267,9 @@ static void pld_pcie_uevent(struct pci_dev *pdev,
+ 	case CNSS_FW_DOWN:
+ 		data.uevent = PLD_FW_DOWN;
+ 		break;
++	case CNSS_RECOVERY_ABORT:
++		data.uevent = PLD_FW_RECOVERY_ABORT;
++		break;
+ 	default:
+ 		goto out;
+ 	}

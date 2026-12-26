@@ -401,7 +401,7 @@
         "KERNEL_SRC=<KERNEL_SRC>",
         "KBUILD_EXTRA_SYMBOLS=<MODULES_SRC>/qcom/opensource/mmrm-driver/Module.symvers <MODULES_SRC>/qcom/opensource/securemsm-kernel/Module.symvers <MODULES_SRC>/qcom/opensource/synx-kernel-v1/Module.symvers <MODULES_SRC>/qcom/opensource/mm-drivers/sync_fence/Module.symvers <MODULES_SRC>/qcom/opensource/mm-drivers/msm_ext_display/Module.symvers <MODULES_SRC>/qcom/opensource/display-drivers/Module.symvers <MODULES_SRC>/qcom/opensource/graphics-kernel/Module.symvers <MODULES_SRC>/qcom/opensource/dsp-kernel/Module.symvers <MODULES_SRC>/qcom/opensource/audio-kernel/Module.symvers <MODULES_SRC>/qcom/opensource/bt-kernel/Module.symvers <MODULES_SRC>/qcom/opensource/camera-kernel/Module.symvers <MODULES_SRC>/qcom/opensource/video-driver/Module.symvers <MODULES_SRC>/qcom/opensource/eva-kernel-v1/Module.symvers <MODULES_SRC>/qcom/opensource/spu-kernel/Module.symvers <MODULES_SRC>/qcom/opensource/wlan/platform/Module.symvers",
         "WLAN_ROOT=<MODULES_SRC>/qcom/opensource/wlan/qcacld-3.0",
-        "MODNAME=qca_cld3_qca6490",
+        "MODNAME=qca6490",
         "CONFIG_QCA_CLD_WLAN=m",
         "CONFIG_QCA_CLD_WLAN_PROFILE=waipio_gki_qca6490",
         "WLAN_COMMON_ROOT=cmn",
@@ -410,7 +410,7 @@
         "modules"
       ],
       "modules": [
-        "qca_cld3_qca6490.ko"
+        "qca6490.ko"
       ],
       "path": "qcom/opensource/wlan/qcacld-3.0"
     },
