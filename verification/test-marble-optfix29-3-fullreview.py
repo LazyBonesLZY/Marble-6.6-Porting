@@ -398,7 +398,8 @@ def verify_live_parity_and_full_stack(marble_root: Path) -> None:
                 subprocess.run([*cmd, "-R", "--check", str(p)], check=True)
         return touched
 
-    with tempfile.TemporaryDirectory(prefix="optfix29_3_wt_") as tmp:
+    # Both complete checkouts belong on the source volume, not a small tmpfs.
+    with tempfile.TemporaryDirectory(dir=marble_root, prefix="optfix29_3_wt_") as tmp:
         wt_src = Path(tmp) / "src_wt"
         wt_mod = Path(tmp) / "mod_wt"
         try:
@@ -1238,10 +1239,13 @@ def verify_live_ucsi(src_dir: Path) -> None:
 def run_host_c(source: str) -> None:
     cc = os.environ.get("HOSTCC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     assert cc, "no host C compiler found"
-    with tempfile.TemporaryDirectory(prefix="optfix29_3_hostc_") as tmp:
+    scratch = Path(os.getenv("RUNNER_TEMP") or Path.home() / ".cache" / "marble-host-tmp")
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="optfix29_3_hostc_") as tmp:
         exe = Path(tmp) / "optfix29_3_models"
         subprocess.run(
             [cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+            env={**os.environ, "TMPDIR": tmp},
             input=source,
             text=True,
             check=True,
