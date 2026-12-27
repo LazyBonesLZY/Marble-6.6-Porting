@@ -101,7 +101,6 @@ struct atomic_rtt_params {
 	atomic64_t rtt_fair_count;
 	atomic64_t rtt_poor_count;
 	atomic64_t rtt_bad_count;
-	atomic64_t rtt_total_count;
 };
 
 struct rtt_params_thred {
@@ -225,6 +224,7 @@ static DEFINE_RWLOCK(s_power_lock);
 static DEFINE_MUTEX(s_power_ctl_lock);
 
 static int s_apps_num;
+static u64 s_apps_generation;
 static bool s_unloading;
 static struct monitor_app_params s_apps_table[MONITOR_APPS_NUM_MAX];
 static struct atomic_rtt_params s_dev_table[IFACE_NUM_MAX];
@@ -255,11 +255,10 @@ static struct ctl_table_header *s_power_sysctl_hdr;
 
 static struct genl_family s_apps_genl_family;
 
-static int apps_nl_send(int msg_type, const void *payload, int len)
+static int apps_nl_send_to(u32 pid, int msg_type, const void *payload, int len)
 {
 	struct sk_buff *skb;
 	void *head;
-	u32 pid = READ_ONCE(s_apps_nl_pid);
 	int ret;
 
 	if (!pid || !payload || len <= 0)
@@ -280,29 +279,29 @@ static int apps_nl_send(int msg_type, const void *payload, int len)
 	return ret < 0 ? ret : 0;
 }
 
+static int apps_nl_send(int msg_type, const void *payload, int len)
+{
+	return apps_nl_send_to(READ_ONCE(s_apps_nl_pid), msg_type, payload, len);
+}
+
 static void reset_apps_table_locked(void)
 {
 	int i;
 
+	s_apps_generation++;
 	memset(s_apps_table, 0, sizeof(s_apps_table));
 	for (i = 0; i < MONITOR_APPS_NUM_MAX; i++)
 		s_apps_table[i].app_uid = -1;
 }
 
-static void clear_apps_rtt_locked(int if_idx)
+static void merge_rtt_bucket(struct rtt_params *dst, const struct rtt_params *src)
 {
-	int i, j;
-
-	for (i = 0; i < s_apps_num; i++) {
-		if (if_idx == ALL_IF_INDEX) {
-			for (j = 0; j < IFACE_NUM_MAX; j++)
-				memset(&s_apps_table[i].app_rtt[j], 0,
-				       sizeof(struct rtt_params));
-		} else if (if_idx >= 0 && if_idx < IFACE_NUM_MAX) {
-			memset(&s_apps_table[i].app_rtt[if_idx], 0,
-			       sizeof(struct rtt_params));
-		}
-	}
+	dst->rtt_exce_count += src->rtt_exce_count;
+	dst->rtt_good_count += src->rtt_good_count;
+	dst->rtt_fair_count += src->rtt_fair_count;
+	dst->rtt_poor_count += src->rtt_poor_count;
+	dst->rtt_bad_count += src->rtt_bad_count;
+	dst->rtt_total_count += src->rtt_total_count;
 }
 
 static void update_rtt_bucket(struct rtt_params *p, int rtt)
@@ -332,7 +331,6 @@ static void update_dev_rtt_bucket(struct atomic_rtt_params *p, int rtt)
 		atomic64_inc(&p->rtt_poor_count);
 	else
 		atomic64_inc(&p->rtt_bad_count);
-	atomic64_inc(&p->rtt_total_count);
 }
 
 static void record_rtt(int if_idx, int rtt, struct sock *sk)
@@ -362,65 +360,98 @@ static void record_rtt(int if_idx, int rtt, struct sock *sk)
 	write_unlock_bh(&s_apps_lock);
 }
 
+static void restore_apps_rtt_locked(const u8 *buf, int first, int nr_ifaces)
+{
+	int i, j;
+
+	for (i = 0; i < s_apps_num; i++) {
+		struct rtt_params *rtt = s_apps_table[i].app_rtt;
+
+		/* The wire UID prefix can leave the u64 counters unaligned. */
+		buf += sizeof(int);
+		for (j = 0; j < nr_ifaces; j++) {
+			struct rtt_params snap;
+
+			memcpy(&snap, buf, sizeof(snap));
+			merge_rtt_bucket(&rtt[first + j], &snap);
+			buf += sizeof(snap);
+		}
+	}
+}
+
 static int report_apps_rtt(int if_idx)
 {
-	int count, entry_sz, msg_type, total, i, ret;
+	int count, entry_sz, msg_type, total, i, j, ret;
+	int first, nr_ifaces;
+	u64 generation;
+	u32 pid;
 	u8 *buf;
 
-	if (if_idx == WLAN_INDEX) {
-		entry_sz = sizeof(int) + sizeof(struct rtt_params);
+	if (if_idx == WLAN_INDEX)
 		msg_type = APPS_MONITOR_REPORT_APPS_WLAN_RTT;
-	} else if (if_idx == CELL_INDEX) {
-		entry_sz = sizeof(int) + sizeof(struct rtt_params);
+	else if (if_idx == CELL_INDEX)
 		msg_type = APPS_MONITOR_REPORT_APPS_CELL_RTT;
-	} else if (if_idx == ALL_IF_INDEX) {
-		entry_sz = sizeof(int) + sizeof(struct rtt_params) * IFACE_NUM_MAX;
+	else if (if_idx == ALL_IF_INDEX)
 		msg_type = APPS_MONITOR_REPORT_APPS_ALL_RTT;
-	} else {
+	else
 		return -EINVAL;
-	}
 
-	read_lock_bh(&s_apps_lock);
+	first = if_idx == ALL_IF_INDEX ? 0 : if_idx;
+	nr_ifaces = if_idx == ALL_IF_INDEX ? IFACE_NUM_MAX : 1;
+	entry_sz = sizeof(int) + sizeof(struct rtt_params) * nr_ifaces;
+
+	write_lock_bh(&s_apps_lock);
 	count = s_apps_num;
 	if (count <= 0) {
-		read_unlock_bh(&s_apps_lock);
+		write_unlock_bh(&s_apps_lock);
 		return 0;
 	}
 	total = entry_sz * count;
-	buf = kzalloc(total, GFP_ATOMIC);
+	buf = kmalloc(total, GFP_ATOMIC);
 	if (!buf) {
-		read_unlock_bh(&s_apps_lock);
+		write_unlock_bh(&s_apps_lock);
 		return -ENOMEM;
 	}
+	/* Detach only the requested interfaces before another GET or timer. */
+	generation = s_apps_generation;
+	pid = READ_ONCE(s_apps_nl_pid);
 	for (i = 0; i < count; i++) {
+		struct monitor_app_params *app = &s_apps_table[i];
 		u8 *dst = buf + i * entry_sz;
 
-		memcpy(dst, &s_apps_table[i].app_uid, sizeof(int));
-		if (if_idx == ALL_IF_INDEX)
-			memcpy(dst + sizeof(int), s_apps_table[i].app_rtt,
-			       sizeof(struct rtt_params) * IFACE_NUM_MAX);
-		else
-			memcpy(dst + sizeof(int),
-			       &s_apps_table[i].app_rtt[if_idx],
-			       sizeof(struct rtt_params));
-	}
-	read_unlock_bh(&s_apps_lock);
+		memcpy(dst, &app->app_uid, sizeof(int));
+		dst += sizeof(int);
+		for (j = 0; j < nr_ifaces; j++) {
+			struct rtt_params *rtt = &app->app_rtt[first + j];
 
-	ret = apps_nl_send(msg_type, buf, total);
-	kfree(buf);
-	if (!ret) {
+			memcpy(dst, rtt, sizeof(*rtt));
+			memset(rtt, 0, sizeof(*rtt));
+			dst += sizeof(*rtt);
+		}
+	}
+	write_unlock_bh(&s_apps_lock);
+
+	ret = apps_nl_send_to(pid, msg_type, buf, total);
+	if (ret) {
 		write_lock_bh(&s_apps_lock);
-		clear_apps_rtt_locked(if_idx);
+		/* SET_APPS_UID resets even an identical UID list. */
+		if (generation == s_apps_generation)
+			restore_apps_rtt_locked(buf, first, nr_ifaces);
 		write_unlock_bh(&s_apps_lock);
 	}
+	kfree(buf);
 	return ret;
 }
 
 static int report_dev_rtt(void)
 {
 	struct rtt_params snap[IFACE_NUM_MAX];
+	u32 pid;
 	int i, ret;
 
+	/* Serialize report drains and rollback, not per-packet increments. */
+	write_lock_bh(&s_apps_lock);
+	pid = READ_ONCE(s_apps_nl_pid);
 	for (i = 0; i < IFACE_NUM_MAX; i++) {
 		snap[i].rtt_exce_count =
 			(u64)atomic64_xchg(&s_dev_table[i].rtt_exce_count, 0);
@@ -432,12 +463,17 @@ static int report_dev_rtt(void)
 			(u64)atomic64_xchg(&s_dev_table[i].rtt_poor_count, 0);
 		snap[i].rtt_bad_count =
 			(u64)atomic64_xchg(&s_dev_table[i].rtt_bad_count, 0);
-		snap[i].rtt_total_count =
-			(u64)atomic64_xchg(&s_dev_table[i].rtt_total_count, 0);
+		/* Derive the total from this batch, not a later exchange. */
+		snap[i].rtt_total_count = snap[i].rtt_exce_count +
+			snap[i].rtt_good_count + snap[i].rtt_fair_count +
+			snap[i].rtt_poor_count + snap[i].rtt_bad_count;
 	}
+	write_unlock_bh(&s_apps_lock);
 
-	ret = apps_nl_send(APPS_MONITOR_REPORT_DEV_RTT, snap, sizeof(snap));
+	ret = apps_nl_send_to(pid, APPS_MONITOR_REPORT_DEV_RTT, snap,
+			      sizeof(snap));
 	if (ret) {
+		write_lock_bh(&s_apps_lock);
 		for (i = 0; i < IFACE_NUM_MAX; i++) {
 			atomic64_add((s64)snap[i].rtt_exce_count,
 				     &s_dev_table[i].rtt_exce_count);
@@ -449,9 +485,8 @@ static int report_dev_rtt(void)
 				     &s_dev_table[i].rtt_poor_count);
 			atomic64_add((s64)snap[i].rtt_bad_count,
 				     &s_dev_table[i].rtt_bad_count);
-			atomic64_add((s64)snap[i].rtt_total_count,
-				     &s_dev_table[i].rtt_total_count);
 		}
+		write_unlock_bh(&s_apps_lock);
 	}
 	return ret;
 }

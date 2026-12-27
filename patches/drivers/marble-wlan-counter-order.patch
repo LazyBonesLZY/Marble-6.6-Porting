@@ -1,0 +1,36 @@
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+@@ -11493,7 +11493,7 @@
+ 	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
+ 					   dbgid) {
+ 		unsigned long curr_tx_packets, curr_rx_packets, curr_tx_bytes;
+-		uint64_t fwd_tx_packets = 0, fwd_rx_packets = 0;
++		uint64_t fwd_tx_packets, fwd_rx_packets;
+ 		bool have_fwd = false;
+ 
+ 		/*
+@@ -11526,18 +11526,20 @@
+ 		   hdd_cm_is_vdev_associated(adapter))
+ 			hdd_send_mscs_action_frame(hdd_ctx, adapter);
+ 
++		/* Serialize sampling with connect/reset of the same baselines. */
++		qdf_spin_lock_bh(&hdd_ctx->bus_bw_lock);
+ 		if (adapter->device_mode == QDF_SAP_MODE ||
+ 		    adapter->device_mode == QDF_P2P_GO_MODE ||
+ 		    adapter->device_mode == QDF_NDI_MODE) {
+-
++			/* A missing CDP op returns A_OK without writing outputs. */
++			fwd_tx_packets = adapter->prev_fwd_tx_packets;
++			fwd_rx_packets = adapter->prev_fwd_rx_packets;
+ 			have_fwd = cdp_get_intra_bss_fwd_pkts_count(
+ 				cds_get_context(QDF_MODULE_ID_SOC),
+ 				adapter->vdev_id,
+ 				&fwd_tx_packets, &fwd_rx_packets) == A_OK;
+ 		}
+ 
+-		/* Use the same sample for each delta and its next baseline. */
+-		qdf_spin_lock_bh(&hdd_ctx->bus_bw_lock);
+ 		curr_tx_packets = READ_ONCE(adapter->stats.tx_packets);
+ 		curr_rx_packets = READ_ONCE(adapter->stats.rx_packets);
+ 		curr_tx_bytes = READ_ONCE(adapter->stats.tx_bytes);
