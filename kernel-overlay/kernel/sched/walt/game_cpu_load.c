@@ -33,6 +33,7 @@ struct gcl_cpu_state {
 	u64 last_ts;
 	u64 busy_ns;
 	u64 util_ns;
+	u64 freq_gen;
 	u32 cur_freq;
 	u32 max_freq;
 	bool idle;
@@ -45,6 +46,7 @@ static bool gcl_sched_hook_on;
 static bool gcl_exiting;
 static int gcl_sync_hooks(void);
 static struct gcl_cpu_state gcl_cpus[NR_CPUS];
+static u64 gcl_bind_gen;
 static u64 gcl_snap_ts;
 static u32 gcl_busy_pct[NR_CPUS];
 static u32 gcl_util_pct[NR_CPUS];
@@ -122,7 +124,8 @@ static void gcl_fast_switch(void *unused, struct cpufreq_policy *policy,
 			continue;
 		gcl_account_cpu_locked(cpu, now);
 		gcl_cpus[cpu].cur_freq = *target_freq;
-		gcl_cpus[cpu].max_freq = policy->cpuinfo.max_freq;
+		gcl_cpus[cpu].max_freq = READ_ONCE(policy->cpuinfo.max_freq);
+		gcl_cpus[cpu].freq_gen = gcl_bind_gen;
 	}
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
 }
@@ -361,14 +364,23 @@ void game_cpu_load_on_bind(pid_t game_tgid)
 	 * the initial state, or a CPU waking during registration stays idle in
 	 * the load history until its next idle cycle.
 	 */
+	raw_spin_lock_irqsave(&gcl_lock, flags);
+	gcl_bind_gen++;
 	WRITE_ONCE(gcl_game_tgid, game_tgid);
+	raw_spin_unlock_irqrestore(&gcl_lock, flags);
 	gcl_sync_hooks();
 
 	/* Do not nest cpufreq_driver_lock under gcl_lock. */
 	if (game_tgid) {
 		for_each_possible_cpu(cpu) {
-			cur_f[cpu] = cpufreq_quick_get(cpu);
-			max_f[cpu] = cpufreq_quick_get_max(cpu);
+			struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+
+			if (!policy)
+				continue;
+			cur_f[cpu] = READ_ONCE(policy->cur);
+			/* Match fast switch, not the current policy QoS cap. */
+			max_f[cpu] = READ_ONCE(policy->cpuinfo.max_freq);
+			cpufreq_cpu_put(policy);
 		}
 	}
 
@@ -384,8 +396,11 @@ void game_cpu_load_on_bind(pid_t game_tgid)
 		gcl_cpus[cpu].idle = !cpu_online(cpu) || available_idle_cpu(cpu);
 		gcl_busy_pct[cpu] = 0;
 		gcl_util_pct[cpu] = 0;
-		gcl_cpus[cpu].cur_freq = cur_f[cpu];
-		gcl_cpus[cpu].max_freq = max_f[cpu];
+		/* A fast switch during this bind supersedes the unlocked seed. */
+		if (!game_tgid || gcl_cpus[cpu].freq_gen != gcl_bind_gen) {
+			gcl_cpus[cpu].cur_freq = cur_f[cpu];
+			gcl_cpus[cpu].max_freq = max_f[cpu];
+		}
 	}
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
 }
