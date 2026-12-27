@@ -189,9 +189,15 @@ static int og_apply_online_locked(bool is_max, cpumask_t *touched,
 		pol = cpufreq_cpu_get(cpu);
 		if (!pol)
 			continue;
+		/* related_cpus is fixed before the policy is published. Do not
+		 * wait on another cluster's limits update while holding og_lock.
+		 */
+		if (!cpumask_intersects(touched, pol->related_cpus)) {
+			cpufreq_cpu_put(pol);
+			continue;
+		}
 		down_read(&pol->rwsem);
-		if (policy_is_inactive(pol) ||
-		    !cpumask_intersects(touched, pol->related_cpus))
+		if (policy_is_inactive(pol))
 			goto put;
 
 		for_each_cpu_and(c, touched, pol->related_cpus) {

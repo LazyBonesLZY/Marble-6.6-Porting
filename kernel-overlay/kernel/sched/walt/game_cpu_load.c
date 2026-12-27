@@ -357,16 +357,22 @@ void game_cpu_load_on_bind(pid_t game_tgid)
 	unsigned long flags;
 	int cpu;
 
-	/* Query cpufreq outside raw_spinlock to avoid lock-nesting with cpufreq_driver_lock. */
-	for_each_possible_cpu(cpu) {
-		if (cpu < NR_CPUS) {
+	/* game_lock serializes binds and frames. Arm idle exit before sampling
+	 * the initial state, or a CPU waking during registration stays idle in
+	 * the load history until its next idle cycle.
+	 */
+	WRITE_ONCE(gcl_game_tgid, game_tgid);
+	gcl_sync_hooks();
+
+	/* Do not nest cpufreq_driver_lock under gcl_lock. */
+	if (game_tgid) {
+		for_each_possible_cpu(cpu) {
 			cur_f[cpu] = cpufreq_quick_get(cpu);
 			max_f[cpu] = cpufreq_quick_get_max(cpu);
 		}
 	}
 
 	raw_spin_lock_irqsave(&gcl_lock, flags);
-	WRITE_ONCE(gcl_game_tgid, game_tgid);
 	gcl_snap_ts = ktime_get_mono_fast_ns();
 	gcl_interval_us = 0;
 	for_each_possible_cpu(cpu) {
@@ -382,7 +388,6 @@ void game_cpu_load_on_bind(pid_t game_tgid)
 		gcl_cpus[cpu].max_freq = max_f[cpu];
 	}
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
-	gcl_sync_hooks();
 }
 
 void game_cpu_load_on_frame(u64 period_ns)
