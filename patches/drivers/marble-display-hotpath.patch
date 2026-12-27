@@ -1,0 +1,24 @@
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_panel_mi.c
+@@ -462,12 +462,15 @@
+ 	    *bl_lvl <= mi->dbv_skip[1])
+ 		*bl_lvl = mi->dbv_skip[0] - 1;
+ 
+-	if (mi->bl_sync_threshold &&
+-	    (*bl_lvl > mi->bl_sync_threshold) != mi->bl_sync) {
+-		mi->bl_sync = !mi->bl_sync;
+-		dsi_panel_tx_cmd_set(panel, mi->bl_sync ?
++	if (mi->bl_sync_threshold) {
++		bool sync = *bl_lvl > mi->bl_sync_threshold;
++
++		/* Keep a failed transition pending for the next backlight update. */
++		if (sync != mi->bl_sync &&
++		    !dsi_panel_tx_cmd_set(panel, sync ?
+ 				DSI_CMD_SET_MI_BL_SYNC_ON :
+-				DSI_CMD_SET_MI_BL_SYNC_OFF);
++				DSI_CMD_SET_MI_BL_SYNC_OFF))
++			mi->bl_sync = sync;
+ 	}
+ 
+ 	if (!mi->hbm_reg53)
