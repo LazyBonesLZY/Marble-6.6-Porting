@@ -1,0 +1,131 @@
+diff --git a/drivers/thermal/thermal_core.c b/drivers/thermal/thermal_core.c
+index c23261d17..16b3c14b8 100644
+--- a/drivers/thermal/thermal_core.c
++++ b/drivers/thermal/thermal_core.c
+@@ -1495,6 +1495,24 @@ void thermal_zone_device_unregister(struct thermal_zone_device *tz)
+ }
+ EXPORT_SYMBOL_GPL(thermal_zone_device_unregister);
+ 
++static struct thermal_zone_device *thermal_zone_find_locked(const char *name)
++{
++	struct thermal_zone_device *tz, *match = NULL;
++
++	lockdep_assert_held(&thermal_list_lock);
++	if (!name)
++		return ERR_PTR(-EINVAL);
++
++	list_for_each_entry(tz, &thermal_tz_list, node) {
++		if (strncasecmp(name, tz->type, THERMAL_NAME_LENGTH))
++			continue;
++		if (match)
++			return ERR_PTR(-EEXIST);
++		match = tz;
++	}
++	return match ?: ERR_PTR(-ENODEV);
++}
++
+ /**
+  * thermal_zone_get_zone_by_name() - search for a zone and returns its ref
+  * @name: thermal zone name to fetch the temperature
+@@ -1507,32 +1525,47 @@ EXPORT_SYMBOL_GPL(thermal_zone_device_unregister);
+  */
+ struct thermal_zone_device *thermal_zone_get_zone_by_name(const char *name)
+ {
+-	struct thermal_zone_device *pos = NULL, *ref = ERR_PTR(-EINVAL);
+-	unsigned int found = 0;
+-
+-	if (!name)
+-		goto exit;
++	struct thermal_zone_device *ref;
+ 
+ 	mutex_lock(&thermal_list_lock);
+-	list_for_each_entry(pos, &thermal_tz_list, node)
+-		if (!strncasecmp(name, pos->type, THERMAL_NAME_LENGTH)) {
+-			found++;
+-			ref = pos;
+-		}
++	ref = thermal_zone_find_locked(name);
+ 	mutex_unlock(&thermal_list_lock);
+-
+-	/* nothing has been found, thus an error code for it */
+-	if (found == 0)
+-		ref = ERR_PTR(-ENODEV);
+-	else if (found > 1)
+-	/* Success only when an unique zone is found */
+-		ref = ERR_PTR(-EEXIST);
+-
+-exit:
+ 	return ref;
+ }
+ EXPORT_SYMBOL_GPL(thermal_zone_get_zone_by_name);
+ 
++/**
++ * thermal_zone_get_temp_by_name() - read a removable zone without caching it
++ * @name: unique thermal zone name
++ * @temp: destination in millidegrees Celsius
++ *
++ * Return: zero on success or a negative lookup or sensor error.
++ */
++int thermal_zone_get_temp_by_name(const char *name, int *temp)
++{
++	struct thermal_zone_device *tz;
++	int ret;
++
++	if (!temp)
++		return -EINVAL;
++
++	/* Unregister takes these locks in this order before unlinking the
++	 * zone. Drop the list lock before doing any sensor I/O.
++	 */
++	mutex_lock(&thermal_list_lock);
++	tz = thermal_zone_find_locked(name);
++	if (!IS_ERR(tz))
++		mutex_lock(&tz->lock);
++	mutex_unlock(&thermal_list_lock);
++	if (IS_ERR(tz))
++		return PTR_ERR(tz);
++
++	ret = tz->ops->get_temp ? __thermal_zone_get_temp(tz, temp) : -EINVAL;
++	mutex_unlock(&tz->lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(thermal_zone_get_temp_by_name);
++
+ static int thermal_pm_notify(struct notifier_block *nb,
+ 			     unsigned long mode, void *_unused)
+ {
+diff --git a/drivers/thermal/thermal_helpers.c b/drivers/thermal/thermal_helpers.c
+index 6fdfa7090..68693f1c7 100644
+--- a/drivers/thermal/thermal_helpers.c
++++ b/drivers/thermal/thermal_helpers.c
+@@ -92,7 +92,8 @@ int __thermal_zone_get_temp(struct thermal_zone_device *tz, int *temp)
+ 
+ 	ret = tz->ops->get_temp(tz, temp);
+ 
+-	if (IS_ENABLED(CONFIG_THERMAL_EMULATION) && tz->emul_temperature) {
++	/* A successful trip lookup must not mask a failed sensor read. */
++	if (!ret && IS_ENABLED(CONFIG_THERMAL_EMULATION) && tz->emul_temperature) {
+ 		for (count = 0; count < tz->num_trips; count++) {
+ 			ret = __thermal_zone_get_trip(tz, count, &trip);
+ 			if (!ret && trip.type == THERMAL_TRIP_CRITICAL) {
+diff --git a/include/linux/thermal.h b/include/linux/thermal.h
+index 2b25979ec..ebc4dbdac 100644
+--- a/include/linux/thermal.h
++++ b/include/linux/thermal.h
+@@ -363,6 +363,7 @@ devm_thermal_of_cooling_device_register(struct device *dev,
+ void thermal_cooling_device_update(struct thermal_cooling_device *);
+ void thermal_cooling_device_unregister(struct thermal_cooling_device *);
+ struct thermal_zone_device *thermal_zone_get_zone_by_name(const char *name);
++int thermal_zone_get_temp_by_name(const char *name, int *temp);
+ int thermal_zone_get_temp(struct thermal_zone_device *tz, int *temp);
+ int thermal_zone_get_slope(struct thermal_zone_device *tz);
+ int thermal_zone_get_offset(struct thermal_zone_device *tz);
+@@ -414,6 +415,8 @@ static inline void thermal_cooling_device_unregister(
+ static inline struct thermal_zone_device *thermal_zone_get_zone_by_name(
+ 		const char *name)
+ { return ERR_PTR(-ENODEV); }
++static inline int thermal_zone_get_temp_by_name(const char *name, int *temp)
++{ return -ENODEV; }
+ static inline int thermal_zone_get_temp(
+ 		struct thermal_zone_device *tz, int *temp)
+ { return -ENODEV; }

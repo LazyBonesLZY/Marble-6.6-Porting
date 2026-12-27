@@ -209,16 +209,9 @@ static bool horae_read_seed_temp(int *out_temp, const char **out_name)
 
 	for (i = 0; i < ARRAY_SIZE(marble_seed_candidates); i++) {
 		const char *name = marble_seed_candidates[i];
-		struct thermal_zone_device *tz;
 		int temp = 0;
-		int ret;
 
-		tz = thermal_zone_get_zone_by_name(name);
-		if (IS_ERR(tz))
-			continue;
-
-		ret = thermal_zone_get_temp(tz, &temp);
-		if (ret)
+		if (thermal_zone_get_temp_by_name(name, &temp))
 			continue;
 
 		if (temp < SHELL_TEMP_MIN_MC || temp > SHELL_TEMP_MAX_MC)

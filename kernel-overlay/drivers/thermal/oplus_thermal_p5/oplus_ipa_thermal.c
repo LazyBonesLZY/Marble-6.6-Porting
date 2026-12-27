@@ -42,7 +42,7 @@
 #include "oplus_ipa_thermal.h"
 
 #define FRAC_BITS		10
-#define int_to_frac(x)		((s64)(x) << FRAC_BITS)
+#define int_to_frac(x)		((s64)(x) * (1LL << FRAC_BITS))
 #define frac_to_int(x)		((s64)(x) >> FRAC_BITS)
 
 static inline s64 mul_frac(s64 x, s64 y)
@@ -108,14 +108,9 @@ static int oplus_ipa_read_temp(const char **out_source)
 	size_t i;
 
 	for (i = 0; i < ARRAY_SIZE(shell_zone_candidates); i++) {
-		struct thermal_zone_device *tz;
 		int temp = 0;
 
-		tz = thermal_zone_get_zone_by_name(shell_zone_candidates[i]);
-		if (IS_ERR(tz))
-			continue;
-
-		if (thermal_zone_get_temp(tz, &temp))
+		if (thermal_zone_get_temp_by_name(shell_zone_candidates[i], &temp))
 			continue;
 
 		if (temp < IPA_TEMP_MIN_MC || temp > IPA_TEMP_MAX_MC)
@@ -132,14 +127,9 @@ static int oplus_ipa_read_temp(const char **out_source)
 	}
 
 	for (i = 0; i < ARRAY_SIZE(fallback_zone_candidates); i++) {
-		struct thermal_zone_device *tz;
 		int temp = 0;
 
-		tz = thermal_zone_get_zone_by_name(fallback_zone_candidates[i]);
-		if (IS_ERR(tz))
-			continue;
-
-		if (thermal_zone_get_temp(tz, &temp))
+		if (thermal_zone_get_temp_by_name(fallback_zone_candidates[i], &temp))
 			continue;
 
 		if (temp < IPA_TEMP_MIN_MC || temp > IPA_TEMP_MAX_MC)
@@ -875,12 +865,13 @@ static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
 		oplus_ipa_compute_locked(data);
 		start_ipa_polling_locked(data, delay);
 	} else {
+		/* The worker takes data->lock before computing or rearming.
+		 * Don't cancel a concurrent re-enable after dropping that lock.
+		 */
+		cancel_delayed_work(&data->ipa_work);
 		reset_ipa_params_locked(data);
 	}
 	mutex_unlock(&data->lock);
-
-	if (!val)
-		cancel_delayed_work_sync(&data->ipa_work);
 
 	return count;
 }
@@ -1028,6 +1019,8 @@ static int oplus_thermal_probe(struct platform_device *pdev)
 
 	ret = sysfs_create_group(&pdev->dev.kobj, &oplus_thermal_attr_group);
 	if (ret) {
+		/* Partial publication may have allowed a write to enable. */
+		cancel_delayed_work_sync(&data->ipa_work);
 		dev_err(&pdev->dev, "failed to create sysfs group: %d\n", ret);
 		return ret;
 	}
