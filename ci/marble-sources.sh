@@ -284,6 +284,7 @@ git -C src apply "$repo/patches/kernel/marble-fsa4480-lifetime.patch"
 git -C src apply "$repo/patches/kernel/marble-ucsi-glink-recovery.patch"
 git -C src apply "$repo/patches/kernel/marble-pmic-glink-lifetime.patch"
 git -C src apply "$repo/patches/kernel/marble-ufs-qos-lifetime.patch"
+git -C src apply "$repo/patches/kernel/marble-qcom-lpm-runtime.patch"
 git -C src apply "$repo/patches/kernel/marble-bootconfig-verified-boot-sanitize.patch"
 cp "$repo/config/kernels/abi_symbollist.raw" src/
 cat "$repo/config/kernels/marble-devinfo-providers.symbols" >> src/abi_symbollist.raw
