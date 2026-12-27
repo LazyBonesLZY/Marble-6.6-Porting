@@ -1,0 +1,256 @@
+diff --git a/qcom/opensource/graphics-kernel/adreno_dispatch.c b/qcom/opensource/graphics-kernel/adreno_dispatch.c
+--- a/qcom/opensource/graphics-kernel/adreno_dispatch.c
++++ b/qcom/opensource/graphics-kernel/adreno_dispatch.c
+@@ -109,8 +109,6 @@
+ 	struct kgsl_context *context = drawobj->context;
+ 	struct adreno_context *drawctxt = ADRENO_CONTEXT(context);
+ 	struct kgsl_device *device = context->device;
+-	struct adreno_ringbuffer *rb = drawctxt->rb;
+-	struct retire_info info = {0};
+ 
+ 	/*
+ 	 * Write the start and end timestamp to the memstore to keep the
+@@ -128,11 +126,6 @@
+ 
+ 	/* Retire pending GPU events for the object */
+ 	kgsl_process_event_group(device, &context->events);
+-
+-	info.inflight = -1;
+-	info.rb_id = rb->id;
+-	info.wptr = rb->wptr;
+-	info.timestamp = drawobj->timestamp;
+ 
+ 	msm_perf_events_update(MSM_PERF_GFX, MSM_PERF_RETIRED,
+ 				pid_nr(context->proc_priv->pid),
+@@ -144,10 +137,19 @@
+ 		atomic_inc(&context->proc_priv->period->frames);
+ 	}
+ 
+-	info.rptr = adreno_get_rptr(rb);
+-
+-	trace_adreno_cmdbatch_retired(context, &info,
+-		drawobj->flags, rb->dispatch_q.inflight, 0);
++	if (trace_adreno_cmdbatch_retired_enabled()) {
++		struct adreno_ringbuffer *rb = drawctxt->rb;
++		struct retire_info info = {
++			.inflight = -1,
++			.rb_id = rb->id,
++			.rptr = adreno_get_rptr(rb),
++			.wptr = rb->wptr,
++			.timestamp = drawobj->timestamp,
++		};
++
++		trace_adreno_cmdbatch_retired(context, &info,
++			drawobj->flags, rb->dispatch_q.inflight, 0);
++	}
+ 
+ 	log_kgsl_cmdbatch_retired_event(context->id, drawobj->timestamp,
+ 		context->priority, drawobj->flags, 0, 0);
+@@ -459,10 +461,7 @@
+ 	struct kgsl_context *context = drawobj->context;
+ 	struct adreno_dispatcher_drawqueue *dispatch_q = &drawctxt->rb->dispatch_q;
+ 	struct adreno_submit_time time;
+-	uint64_t secs = 0;
+-	unsigned long nsecs = 0;
+ 	int ret;
+-	struct submission_info info = {0};
+ 	int is_current_rt = rt_task(current);
+ 	int nice = task_nice(current);
+ 
+@@ -546,9 +545,6 @@
+ 		goto err;
+ 	}
+ 
+-	secs = time.ktime;
+-	nsecs = do_div(secs, 1000000000);
+-
+ 	/*
+ 	 * For the first submission in any given command queue update the
+ 	 * expected expire time - this won't actually be used / updated until
+@@ -560,20 +556,25 @@
+ 		dispatch_q->expires = jiffies +
+ 			msecs_to_jiffies(adreno_drawobj_timeout);
+ 
+-	info.inflight = (int) dispatcher->inflight;
+-	info.rb_id = drawctxt->rb->id;
+-	info.rptr = adreno_get_rptr(drawctxt->rb);
+-	info.wptr = drawctxt->rb->wptr;
+-	info.gmu_dispatch_queue = -1;
+-
+ 	msm_perf_events_update(MSM_PERF_GFX, MSM_PERF_SUBMIT,
+ 			       pid_nr(context->proc_priv->pid),
+ 			       context->id, drawobj->timestamp,
+ 			       !!(drawobj->flags & KGSL_DRAWOBJ_END_OF_FRAME));
+ 
+-	trace_adreno_cmdbatch_submitted(drawobj, &info,
+-			time.ticks, (unsigned long) secs, nsecs / 1000,
+-			dispatch_q->inflight);
++	if (trace_adreno_cmdbatch_submitted_enabled()) {
++		struct submission_info info = {
++			.inflight = dispatcher->inflight,
++			.rb_id = drawctxt->rb->id,
++			.rptr = adreno_get_rptr(drawctxt->rb),
++			.wptr = drawctxt->rb->wptr,
++			.gmu_dispatch_queue = -1,
++		};
++		u64 secs = time.ktime;
++		unsigned long nsecs = do_div(secs, NSEC_PER_SEC);
++
++		trace_adreno_cmdbatch_submitted(drawobj, &info, time.ticks,
++			(unsigned long)secs, nsecs / NSEC_PER_USEC, dispatch_q->inflight);
++	}
+ 
+ 	log_kgsl_cmdbatch_submitted_event(context->id, drawobj->timestamp,
+ 		context->priority, drawobj->flags);
+@@ -2155,13 +2156,10 @@
+ static void retire_cmdobj(struct adreno_device *adreno_dev,
+ 		struct kgsl_drawobj_cmd *cmdobj)
+ {
+-	struct adreno_dispatcher *dispatcher = &adreno_dev->dispatcher;
+ 	struct kgsl_drawobj *drawobj = DRAWOBJ(cmdobj);
+ 	struct adreno_context *drawctxt = ADRENO_CONTEXT(drawobj->context);
+-	struct adreno_ringbuffer *rb = drawctxt->rb;
+ 	struct kgsl_context *context = drawobj->context;
+ 	uint64_t start = 0, end = 0, active = 0;
+-	struct retire_info info = {0};
+ 
+ 	if (cmdobj->fault_recovery != 0) {
+ 		set_bit(ADRENO_CONTEXT_FAULT, &drawobj->context->priv);
+@@ -2170,14 +2168,6 @@
+ 
+ 	if (test_bit(CMDOBJ_PROFILE, &cmdobj->priv))
+ 		cmdobj_profile_ticks(adreno_dev, cmdobj, &start, &end, &active);
+-
+-	info.inflight = (int)dispatcher->inflight;
+-	info.rb_id = rb->id;
+-	info.wptr = rb->wptr;
+-	info.timestamp = drawobj->timestamp;
+-	info.sop = start;
+-	info.eop = end;
+-	info.active = active;
+ 
+ 	/* protected GPU work must not be reported */
+ 	if  (!(context->flags & KGSL_CONTEXT_SECURE))
+@@ -2194,10 +2184,22 @@
+ 		atomic_inc(&context->proc_priv->period->frames);
+ 	}
+ 
+-	info.rptr = adreno_get_rptr(rb);
+-	trace_adreno_cmdbatch_retired(drawobj->context, &info,
+-		drawobj->flags, rb->dispatch_q.inflight,
+-		cmdobj->fault_recovery);
++	if (trace_adreno_cmdbatch_retired_enabled()) {
++		struct adreno_ringbuffer *rb = drawctxt->rb;
++		struct retire_info info = {
++			.inflight = adreno_dev->dispatcher.inflight,
++			.rb_id = rb->id,
++			.rptr = adreno_get_rptr(rb),
++			.wptr = rb->wptr,
++			.timestamp = drawobj->timestamp,
++			.sop = start,
++			.eop = end,
++			.active = active,
++		};
++
++		trace_adreno_cmdbatch_retired(context, &info, drawobj->flags,
++			rb->dispatch_q.inflight, cmdobj->fault_recovery);
++	}
+ 
+ 	log_kgsl_cmdbatch_retired_event(context->id, drawobj->timestamp,
+ 		context->priority, drawobj->flags, start, end);
+diff --git a/qcom/opensource/graphics-kernel/adreno_gen7_gmu.c b/qcom/opensource/graphics-kernel/adreno_gen7_gmu.c
+--- a/qcom/opensource/graphics-kernel/adreno_gen7_gmu.c
++++ b/qcom/opensource/graphics-kernel/adreno_gen7_gmu.c
+@@ -1561,8 +1561,8 @@
+ 	 * Switch gx gdsc control from GMU to CPU force non-zero reference
+ 	 * count in clk driver so next disable call will turn off the GDSC
+ 	 */
+-	kgsl_pwrctrl_enable_gx_gdsc(device);
+-	kgsl_pwrctrl_disable_gx_gdsc(device);
++	if (!kgsl_pwrctrl_enable_gx_gdsc(device))
++		kgsl_pwrctrl_disable_gx_gdsc(device);
+ 
+ 	if (gen7_gmu_gx_is_on(adreno_dev))
+ 		dev_err(GMU_PDEV_DEV(device), "gx is stuck on\n");
+@@ -2089,6 +2089,9 @@
+ 
+ err:
+ 	gen7_gmu_irq_disable(adreno_dev);
++
++	/* The temporary boot vote predates the AXI vote managed by HFI. */
++	icc_set_bw(pwr->icc_path, 0, 0);
+ 
+ 	if (device->gmu_fault) {
+ 		gen7_gmu_suspend(adreno_dev);
+@@ -2286,6 +2289,12 @@
+ 	struct kgsl_pwrctrl *pwr = &device->pwrctrl;
+ 	int ret = 0;
+ 
++	if ((ab == pwr->cur_ab) || ((ab == 0) && (adreno_dev->gmu_ab)))
++		ab = INVALID_AB_VALUE;
++
++	if (ab == INVALID_AB_VALUE && buslevel == pwr->cur_buslevel)
++		return 0;
++
+ 	/* Target gen7_9_x votes for perfmode through ACV. Skip icc path for same */
+ 	if (!adreno_is_gen7_9_x(adreno_dev))
+ 		kgsl_icc_set_tag(pwr, buslevel);
+@@ -2293,12 +2302,6 @@
+ 	if (buslevel == pwr->cur_buslevel)
+ 		buslevel = INVALID_DCVS_IDX;
+ 
+-	if ((ab == pwr->cur_ab) || ((ab == 0) && (adreno_dev->gmu_ab)))
+-		ab = INVALID_AB_VALUE;
+-
+-	if ((ab == INVALID_AB_VALUE) && (buslevel == INVALID_DCVS_IDX))
+-		return 0;
+-
+ 	ret = gen7_gmu_dcvs_set(adreno_dev, INVALID_DCVS_IDX,
+ 			buslevel, ab);
+ 	if (ret)
+@@ -2309,8 +2312,9 @@
+ 
+ 	if (ab != INVALID_AB_VALUE) {
+ 		if (!adreno_dev->gmu_ab)
+-			icc_set_bw(pwr->icc_path, MBps_to_icc(ab), 0);
+-		pwr->cur_ab = ab;
++			ret = icc_set_bw(pwr->icc_path, MBps_to_icc(ab), 0);
++		if (!ret)
++			pwr->cur_ab = ab;
+ 	}
+ 
+ 	trace_kgsl_buslevel(device, pwr->active_pwrlevel, pwr->cur_buslevel, pwr->cur_ab);
+diff --git a/qcom/opensource/graphics-kernel/adreno_ringbuffer.c b/qcom/opensource/graphics-kernel/adreno_ringbuffer.c
+--- a/qcom/opensource/graphics-kernel/adreno_ringbuffer.c
++++ b/qcom/opensource/graphics-kernel/adreno_ringbuffer.c
+@@ -59,8 +59,9 @@
+ 	/* Get the kernel clock for time since boot */
+ 	time->ktime = local_clock();
+ 
+-	/* Get the timeofday for the wall time (for the user) */
+-	ktime_get_real_ts64(&time->utime);
++	/* Only wall-clock profiling consumes utime. */
++	if (time->drawobj && !(time->drawobj->flags & KGSL_DRAWOBJ_PROFILING_KTIME))
++		ktime_get_real_ts64(&time->utime);
+ 
+ 	local_irq_restore(flags);
+ }
+diff --git a/qcom/opensource/graphics-kernel/kgsl.c b/qcom/opensource/graphics-kernel/kgsl.c
+--- a/qcom/opensource/graphics-kernel/kgsl.c
++++ b/qcom/opensource/graphics-kernel/kgsl.c
+@@ -1483,14 +1483,13 @@
+ 		return -ENODEV;
+ 	}
+ 
+-	result = pm_runtime_get_sync(&device->pdev->dev);
++	result = pm_runtime_resume_and_get(&device->pdev->dev);
+ 	if (result < 0) {
+ 		dev_err(device->dev,
+ 			     "Runtime PM: Unable to wake up the device, rc = %d\n",
+ 			     result);
+ 		return result;
+ 	}
+-	result = 0;
+ 
+ 	dev_priv = device->ftbl->device_private_create();
+ 	if (dev_priv == NULL) {
