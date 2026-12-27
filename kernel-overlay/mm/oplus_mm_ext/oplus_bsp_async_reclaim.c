@@ -380,13 +380,10 @@ static void putback_lruvecd_queue(void)
 static void drain_lruvecd_queue(void)
 {
 	LIST_HEAD(local);
-	struct folio *folio, *next;
 	unsigned long flags;
 	unsigned long reclaimed;
 
 	for (;;) {
-		unsigned long batch_pages = 0;
-
 		if (unlikely(ar_suspend_or_freezing())) {
 			putback_lruvecd_queue();
 			break;
@@ -398,17 +395,10 @@ static void drain_lruvecd_queue(void)
 			spin_unlock_irqrestore(&lru_inactive_lock, flags);
 			break;
 		}
-		list_for_each_entry_safe(folio, next, &lru_inactive_list, lru) {
-			unsigned long nr = folio_nr_pages(folio);
-
-			list_move_tail(&folio->lru, &local);
-			if (lruvecd_queued_pages >= nr)
-				lruvecd_queued_pages -= nr;
-			else
-				lruvecd_queued_pages = 0;
-			batch_pages += nr;
-		}
-		lruvecd_handled_pages += batch_pages;
+		/* Both enqueue paths count base pages under this lock. */
+		list_splice_tail_init(&lru_inactive_list, &local);
+		lruvecd_handled_pages += lruvecd_queued_pages;
+		lruvecd_queued_pages = 0;
 		spin_unlock_irqrestore(&lru_inactive_lock, flags);
 
 		if (unlikely(ar_suspend_or_freezing())) {
@@ -484,11 +474,11 @@ static void vh_shrink_slab_bypass(void *unused, gfp_t gfp_mask, int nid,
 
 	if (*bypass || !atomic_read(&slabd_ready) || !READ_ONCE(enable_slabd))
 		return;
-	if (is_slabd_task(current) || file_cache_is_low())
-		return;
 	/* Never defer urgent/OOM-adjacent passes, NOFS callers, suspend, or NULL memcg. */
 	if (!memcg || priority <= 2 || !(gfp_mask & __GFP_FS) ||
-	    !gfpflags_allow_blocking(gfp_mask) || ar_suspend_or_freezing())
+	    !gfpflags_allow_blocking(gfp_mask))
+		return;
+	if (is_slabd_task(current) || file_cache_is_low() || ar_suspend_or_freezing())
 		return;
 	/* If slabd is busy or contended, fall back to synchronous slab reclaim. */
 	if (!mutex_trylock(&slabd_mutex))

@@ -178,8 +178,9 @@ static unsigned int effective_bg_ra_pages(void)
 
 	if (pages)
 		return pages;
-	if (oplus_background_task(current, 900))
-		return READ_ONCE(oplus_background_ra_pages);
+	pages = READ_ONCE(oplus_background_ra_pages);
+	if (pages && oplus_background_task(current, 900))
+		return pages;
 	return 0;
 }
 
