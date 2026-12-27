@@ -1,0 +1,209 @@
+diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c b/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c
+--- a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c
++++ b/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c
+@@ -21,6 +21,7 @@
+ #include <linux/if_ether.h>
+ #include <linux/interrupt.h>
+ #include <linux/version.h>
++#include <linux/workqueue.h>
+ #include "rmnet_ll.h"
+ #include "rmnet_ll_core.h"
+ 
+@@ -30,6 +31,9 @@
+ #define MAX_Q_LEN 1000
+ 
+ #if !defined(__arch_um__)
++/* LL registration survives a pipe stop and does not imply a live endpoint. */
++static bool rmnet_ll_ipa_registered;
++static bool rmnet_ll_ipa_exiting;
+ static struct rmnet_ll_endpoint *rmnet_ll_ipa_ep;
+ static struct sk_buff_head tx_pending_list;
+ extern spinlock_t rmnet_ll_tx_lock;
+@@ -44,9 +48,8 @@
+ 
+ 	spin_lock_bh(&rmnet_ll_tx_lock);
+ 
+-	if (!rmnet_ll_ipa_ep) {
+-		while ((skb = __skb_dequeue(&tx_pending_list)))
+-			kfree_skb(skb);
++	if (!rmnet_ll_ipa_ep || rmnet_ll_ipa_exiting) {
++		__skb_queue_purge(&tx_pending_list);
+ 		spin_unlock_bh(&rmnet_ll_tx_lock);
+ 		return;
+ 	}
+@@ -69,11 +72,14 @@
+ 
+ static void rmnet_ll_ipa_rx(void *arg, void *rx_data)
+ {
+-	struct rmnet_ll_endpoint *ll_ep = rmnet_ll_ipa_ep;
++	/* IPA drains RX and flow callbacks before stop or unregister. */
++	struct rmnet_ll_endpoint *ll_ep = smp_load_acquire(&rmnet_ll_ipa_ep);
+ 	struct rmnet_ll_stats *stats = rmnet_ll_get_stats();
+ 	struct sk_buff *skb, *tmp;
+ 
+ 	if (arg == (void *)(uintptr_t)(IPA_RMNET_LL_FLOW_EVT)) {
++		if (!ll_ep)
++			return;
+ 		stats->tx_enabled++;
+ 		tasklet_schedule(&tx_pending_task);
+ 		return;
+@@ -126,56 +132,60 @@
+ 	}
+ 
+ 	spin_lock_bh(&rmnet_ll_tx_lock);
+-	*((struct rmnet_ll_endpoint **)arg) = ll_ep;
++	if (rmnet_ll_ipa_ep || rmnet_ll_ipa_exiting) {
++		spin_unlock_bh(&rmnet_ll_tx_lock);
++		dev_put(ll_ep->phys_dev);
++		kfree(ll_ep);
++		return;
++	}
++	smp_store_release(&rmnet_ll_ipa_ep, ll_ep);
++	WRITE_ONCE(*rmnet_ll_get_ipa_ready_status(), RMNET_LL_PIPE_SUCCESS);
+ 	spin_unlock_bh(&rmnet_ll_tx_lock);
+ }
+ 
+ static void rmnet_ll_ipa_remove(void *arg)
+ {
+-	struct rmnet_ll_endpoint **ll_ep = arg;
+-	struct rmnet_ll_endpoint *ep = NULL;
+-	struct sk_buff *skb;
+-
+-	spin_lock_bh(&rmnet_ll_tx_lock);
+-	if (ll_ep) {
+-		ep = *ll_ep;
+-		*ll_ep = NULL;
+-	}
+-	while ((skb = __skb_dequeue(&tx_pending_list)))
+-		kfree_skb(skb);
++	struct rmnet_ll_endpoint *ep;
++
++	spin_lock_bh(&rmnet_ll_tx_lock);
++	WRITE_ONCE(*rmnet_ll_get_ipa_ready_status(), RMNET_LL_PIPE_FAILED);
++	ep = rmnet_ll_ipa_ep;
++	WRITE_ONCE(rmnet_ll_ipa_ep, NULL);
++	__skb_queue_purge(&tx_pending_list);
+ 	spin_unlock_bh(&rmnet_ll_tx_lock);
+ 
+ 	tasklet_kill(&tx_pending_task);
+-
+ 	if (ep) {
+-		if (ep->phys_dev)
+-			dev_put(ep->phys_dev);
++		dev_put(ep->phys_dev);
+ 		kfree(ep);
+ 	}
+ }
+ 
+-static void rmnet_ll_ipa_ready(void * __unused)
+-{
+-	int rc;
+-	int *status = rmnet_ll_get_ipa_ready_status();
+-
+-	rc = ipa_register_rmnet_ll_cb(rmnet_ll_ipa_probe,
+-				      (void *)&rmnet_ll_ipa_ep,
+-				      rmnet_ll_ipa_remove,
+-				      (void *)&rmnet_ll_ipa_ep,
+-				      rmnet_ll_ipa_rx,
+-				      (void *)&rmnet_ll_ipa_ep);
++static void rmnet_ll_ipa_register(struct work_struct *work)
++{
++	int rc;
++
++	rc = ipa_register_rmnet_ll_cb(rmnet_ll_ipa_probe, NULL,
++				      rmnet_ll_ipa_remove, NULL,
++				      rmnet_ll_ipa_rx, NULL);
+ 	if (rc) {
+ 		pr_err("%s(): Registering IPA LL callback failed with rc %d\n",
+ 		       __func__, rc);
+-		if  (rc != -ENXIO)
+-			*status = RMNET_LL_PIPE_FAILED;
+-		else
+-			*status = RMNET_LL_PIPE_FAILED_ENXIO;
+-		return;
+-	}
+-
+-	*status = RMNET_LL_PIPE_SUCCESS;
++		if (rc == -ENXIO)
++			WRITE_ONCE(*rmnet_ll_get_ipa_ready_status(),
++				   RMNET_LL_PIPE_FAILED_ENXIO);
++		return;
++	}
++
++	rmnet_ll_ipa_registered = true;
++}
++
++static DECLARE_WORK(rmnet_ll_ipa_ready_work, rmnet_ll_ipa_register);
++
++static void rmnet_ll_ipa_ready(void *arg)
++{
++	/* IPA requires clients to run their setup outside the ready callback. */
++	schedule_work(&rmnet_ll_ipa_ready_work);
+ }
+ 
+ static int rmnet_ll_ipa_tx(struct sk_buff *skb)
+@@ -183,7 +193,7 @@
+ 	struct rmnet_ll_stats *stats = rmnet_ll_get_stats();
+ 	int rc;
+ 
+-	if (!rmnet_ll_ipa_ep) {
++	if (!rmnet_ll_ipa_ep || rmnet_ll_ipa_exiting) {
+ 		kfree_skb(skb);
+ 		return -ENODEV;
+ 	}
+@@ -224,7 +234,7 @@
+ 	rc = ipa_register_ipa_ready_cb(rmnet_ll_ipa_ready, NULL);
+ 	if (rc == -EEXIST) {
+ 		/* IPA is already up. Call it ourselves, since they don't */
+-		rmnet_ll_ipa_ready(NULL);
++		rmnet_ll_ipa_register(NULL);
+ 		rc = 0;
+ 	}
+ 
+@@ -233,11 +243,28 @@
+ 
+ static int rmnet_ll_ipa_exit(void)
+ {
+-	if (rmnet_ll_ipa_ep) {
+-		ipa_unregister_rmnet_ll_cb();
+-		/* Teardown? */
+-		rmnet_ll_ipa_ep = NULL;
+-	}
++	int rc;
++
++	ipa_unregister_ipa_ready_cb(rmnet_ll_ipa_ready, NULL);
++	cancel_work_sync(&rmnet_ll_ipa_ready_work);
++	if (!rmnet_ll_ipa_registered)
++		return 0;
++
++	/* Finish any in-flight xmit before IPA tears down its PM client. */
++	spin_lock_bh(&rmnet_ll_tx_lock);
++	rmnet_ll_ipa_exiting = true;
++	WRITE_ONCE(*rmnet_ll_get_ipa_ready_status(), RMNET_LL_PIPE_FAILED);
++	spin_unlock_bh(&rmnet_ll_tx_lock);
++
++	rc = ipa_unregister_rmnet_ll_cb();
++	if (rc) {
++		pr_err("%s(): Unregistering IPA LL callback failed: %d\n",
++		       __func__, rc);
++		return rc;
++	}
++	rmnet_ll_ipa_registered = false;
++	/* Unregister drains callbacks but does not invoke the stop callback. */
++	rmnet_ll_ipa_remove(NULL);
+ 
+ 	return 0;
+ }
+diff --git a/qcom/opensource/datarmnet/core/rmnet_vnd.c b/qcom/opensource/datarmnet/core/rmnet_vnd.c
+--- a/qcom/opensource/datarmnet/core/rmnet_vnd.c
++++ b/qcom/opensource/datarmnet/core/rmnet_vnd.c
+@@ -112,7 +112,8 @@
+ 			return NETDEV_TX_OK;
+ 		}
+ 
+-		if (*(rmnet_ll_get_ipa_ready_status()) == RMNET_LL_PIPE_SUCCESS) {
++		if (READ_ONCE(*rmnet_ll_get_ipa_ready_status()) ==
++		    RMNET_LL_PIPE_SUCCESS) {
+ 			if (RMNET_APS_LLC(skb->priority))
+ 				low_latency = true;
+ 		} else {

@@ -152,6 +152,9 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/marble-ipa-queue-recovery.patch"
     git -C modules apply "$repo/patches/drivers/marble-wcd938x-mbhc-lifetime.patch"
     git -C modules apply "$repo/patches/drivers/marble-goodix-reservation.patch"
+    git -C modules apply "$repo/patches/drivers/marble-ipa-ready-lifetime.patch"
+    git -C modules apply "$repo/patches/drivers/marble-ipa-pipe-state.patch"
+    git -C modules apply "$repo/patches/drivers/marble-rmnet-ll-client.patch"
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"

@@ -1,0 +1,118 @@
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/include/linux/ipa.h b/qcom/opensource/dataipa/drivers/platform/msm/include/linux/ipa.h
+--- a/qcom/opensource/dataipa/drivers/platform/msm/include/linux/ipa.h
++++ b/qcom/opensource/dataipa/drivers/platform/msm/include/linux/ipa.h
+@@ -1856,6 +1856,11 @@
+ int ipa_register_ipa_ready_cb(void (*ipa_ready_cb)(void *user_data),
+ 			      void *user_data);
+ 
++/* Cancel a pending registration and wait for dispatch. Process context
++ * only, outside the IPA ready callback chain.
++ */
++void ipa_unregister_ipa_ready_cb(void (*cb)(void *), void *data);
++
+ /**
+  * ipa_register_rmnet_ctl_cb() - register callbacks to be invoked
+  * to rmnet_ctl for qmap flow control pipes setup/teardown/rx_notify.
+@@ -2215,6 +2220,10 @@
+ 	return -EPERM;
+ }
+ 
++static inline void ipa_unregister_ipa_ready_cb(void (*cb)(void *), void *data)
++{
++}
++
+ static inline int ipa_is_vlan_mode(enum ipa_vlan_ifaces iface, bool *res)
+ {
+ 	return -EPERM;
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa.c
+@@ -19,6 +19,7 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/rbtree.h>
++#include <linux/srcu.h>
+ #include <linux/uaccess.h>
+ #include <linux/interrupt.h>
+ #include <linux/interconnect.h>
+@@ -7846,21 +7847,51 @@
+ 		napi_disable(&ipa3_ctx->napi_lan_rx);
+ }
+ 
++/* Ready callbacks may sleep and re-enter IPA. Pop the registration under
++ * the list lock, but never hold that lock across the client callback.
++ */
++DEFINE_STATIC_SRCU(ipa_ready_srcu);
++
+ static inline void ipa_trigger_ipa_ready_cbs(void)
+ {
+ 	struct ipa_ready_cb_info *info;
+-	struct ipa_ready_cb_info *next;
+-
+-	/* Call all the CBs */
+-	list_for_each_entry_safe(info, next,
+-		&ipa3_ctx->ipa_ready_cb_list, link) {
++	int idx;
++
++	for (;;) {
++		mutex_lock(&ipa3_ctx->lock);
++		info = list_first_entry_or_null(&ipa3_ctx->ipa_ready_cb_list,
++						struct ipa_ready_cb_info, link);
++		if (!info) {
++			mutex_unlock(&ipa3_ctx->lock);
++			break;
++		}
++		idx = srcu_read_lock(&ipa_ready_srcu);
++		list_del(&info->link);
++		mutex_unlock(&ipa3_ctx->lock);
+ 		if (info->ready_cb)
+ 			info->ready_cb(info->user_data);
+-
+-		list_del(&info->link);
++		srcu_read_unlock(&ipa_ready_srcu, idx);
+ 		kfree(info);
+ 	}
+ }
++
++void ipa_unregister_ipa_ready_cb(void (*cb)(void *), void *data)
++{
++	struct ipa_ready_cb_info *info, *next;
++
++	if (!ipa3_ctx)
++		return;
++	mutex_lock(&ipa3_ctx->lock);
++	list_for_each_entry_safe(info, next, &ipa3_ctx->ipa_ready_cb_list, link) {
++		if (info->ready_cb == cb && info->user_data == data) {
++			list_del(&info->link);
++			kfree(info);
++		}
++	}
++	mutex_unlock(&ipa3_ctx->lock);
++	synchronize_srcu(&ipa_ready_srcu);
++}
++EXPORT_SYMBOL(ipa_unregister_ipa_ready_cb);
+ 
+ int ipa_register_ipa_ready_cb(void(*ipa_ready_cb)(void *user_data),
+ 	void *user_data)
+diff --git a/qcom/opensource/datarmnet/core/rmnet_ctl_ipa.c b/qcom/opensource/datarmnet/core/rmnet_ctl_ipa.c
+--- a/qcom/opensource/datarmnet/core/rmnet_ctl_ipa.c
++++ b/qcom/opensource/datarmnet/core/rmnet_ctl_ipa.c
+@@ -63,6 +63,7 @@
+ static void rmnet_ctl_remove(void *user_data)
+ {
+ 	rmnet_ctl_endpoint_setdev(NULL);
++	synchronize_rcu();
+ 
+ 	pr_info("rmnet_ctl driver removed\n");
+ }
+@@ -100,8 +101,10 @@
+ 
+ static void __exit rmnet_ctl_exit(void)
+ {
++	ipa_unregister_ipa_ready_cb(rmnet_ctl_ipa_ready, NULL);
+ 	if (rmnet_ctl_ipa_registered) {
+ 		ipa_unregister_rmnet_ctl_cb();
++		rmnet_ctl_remove(NULL);
+ 		rmnet_ctl_ipa_registered = false;
+ 	}
+ }
