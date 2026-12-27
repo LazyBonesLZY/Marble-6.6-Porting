@@ -165,7 +165,6 @@ struct obs_binder_proc {
 	struct list_head fg_todo;
 	struct hlist_node hnode;
 	struct binder_proc *proc;
-	int fg_count;
 	int continuous_fg;
 	bool fg_inited;
 };
@@ -576,10 +575,11 @@ static struct obs_inh_entry *obs_inh_find_locked(pid_t tid, u64 start_time)
 
 static int obs_inh_sweep_locked(u64 now_ns, struct pid **to_put, int max_put)
 {
+	unsigned int remaining = obs_inh_count;
 	int n_put = 0;
 	unsigned int i;
 
-	if (!obs_inh_pool || !obs_inh_count)
+	if (!obs_inh_pool || !remaining)
 		return 0;
 
 	rcu_read_lock();
@@ -607,6 +607,9 @@ static int obs_inh_sweep_locked(u64 now_ns, struct pid **to_put, int max_put)
 			to_put[n_put++] = s->pid_ref;
 			s->pid_ref = NULL;
 		}
+		/* Count every occupied slot, including those just reclaimed. */
+		if (!--remaining)
+			break;
 	}
 	rcu_read_unlock();
 	return n_put;
@@ -938,20 +941,14 @@ static bool obs_txn_take(const struct binder_transaction *t, u8 *prio, u8 *depth
 
 /* ---- sync_insert_queue tracking table and 2-slot limiter ---- */
 
-static void obs_sync_mark(const struct binder_transaction *t)
+static void obs_sync_mark_locked(const struct binder_transaction *t)
 {
 	struct obs_sync_entry *e;
-	unsigned long flags;
 
-	if (!t || !obs_sync_pool)
-		return;
-
-	spin_lock_irqsave(&obs_sync_lock, flags);
+	lockdep_assert_held(&obs_sync_lock);
 	hash_for_each_possible(obs_sync_ht, e, node, (unsigned long)t) {
-		if (e->used && e->txn == t && e->debug_id == t->debug_id) {
-			spin_unlock_irqrestore(&obs_sync_lock, flags);
+		if (e->used && e->txn == t && e->debug_id == t->debug_id)
 			return;
-		}
 	}
 	e = &obs_sync_pool[obs_sync_next];
 	obs_sync_next = (obs_sync_next + 1) % OBS_SYNC_MAX;
@@ -963,7 +960,6 @@ static void obs_sync_mark(const struct binder_transaction *t)
 	e->txn = t;
 	e->debug_id = t->debug_id;
 	hash_add(obs_sync_ht, &e->node, (unsigned long)t);
-	spin_unlock_irqrestore(&obs_sync_lock, flags);
 }
 
 static void obs_sync_unmark(const struct binder_transaction *t)
@@ -1127,7 +1123,6 @@ static void obs_fg_splice_live_procs(bool clear_oem_data)
 		if (obp) {
 			if (!list_empty(&obp->fg_todo)) {
 				list_splice_tail_init(&obp->fg_todo, &proc->todo);
-				obp->fg_count = 0;
 				obp->continuous_fg = 0;
 				obs_wakeup_proc_ilocked(proc);
 			}
@@ -1242,15 +1237,12 @@ static bool obs_fg_enqueue_work_ilocked(struct binder_proc *proc,
 		return false;
 
 	list_for_each(pos, &obp->fg_todo) {
-		if (++fg_cnt >= OBS_MAX_WORKS_IN_FGLIST) {
-			obp->fg_count = fg_cnt;
+		if (++fg_cnt >= OBS_MAX_WORKS_IN_FGLIST)
 			return false;
-		}
 	}
 
 	obs_set_work_seq(w);
 	list_add_tail(&w->entry, &obp->fg_todo);
-	obp->fg_count = fg_cnt + 1;
 	return true;
 }
 
@@ -1300,7 +1292,8 @@ static void obs_try_boost_random_task(struct binder_proc *proc, bool sync,
 	int nodes = 0;
 	int i;
 
-	if (!READ_ONCE(obs_get_random_binder_task))
+	/* obs_inh_grant() rejects every candidate at the depth limit. */
+	if (depth >= MSA_INH_DEPTH_MAX || !READ_ONCE(obs_get_random_binder_task))
 		return;
 	if (!proc || !proc->tsk || proc->max_threads <= 0 ||
 	    proc->requested_threads_started <= 0)
@@ -1476,6 +1469,8 @@ static void obs_vh_binder_select_special_worklist(void *unused,
 	struct obs_binder_proc *obp;
 	struct binder_work *fg_work;
 	struct binder_work *proc_work;
+	u64 fg_seq, proc_seq;
+	bool async_first;
 	bool proc_is_txn = false;
 	bool proc_is_oneway = false;
 	bool proc_is_ux_or_rt = false;
@@ -1490,29 +1485,31 @@ static void obs_vh_binder_select_special_worklist(void *unused,
 	if (!obp || !obp->fg_inited)
 		return;
 	fg_work = list_first_entry_or_null(&obp->fg_todo, struct binder_work, entry);
-	if (!fg_work) {
-		obp->fg_count = 0;
+	if (!fg_work)
 		return;
-	}
 	/* Safe when proc->todo is empty (fixes SM8975 list_first_entry UB). */
 	proc_work = list_first_entry_or_null(&proc->todo, struct binder_work, entry);
-	if (proc_work && proc_work->type == BINDER_WORK_TRANSACTION) {
+	fg_seq = obs_get_work_seq(fg_work);
+	proc_seq = obs_get_work_seq(proc_work);
+	async_first = READ_ONCE(obs_fg_list_async_first);
+	/* Only older work can preempt foreground selection. At the quota
+	 * it wins regardless of UX, so no nested table locks are needed.
+	 */
+	if (proc_work && proc_work->type == BINDER_WORK_TRANSACTION &&
+	    obs_seq_before(proc_seq, fg_seq) &&
+	    obp->continuous_fg < OBS_MAX_CONTINUOUS_FG) {
 		struct binder_transaction *pt =
 			container_of(proc_work, struct binder_transaction, work);
 
 		proc_is_txn = true;
 		proc_is_oneway = (pt->flags & TF_ONE_WAY) != 0;
-		proc_is_ux_or_rt = obs_proc_txn_is_ux_or_rt(pt);
+		if (!proc_is_oneway || !async_first)
+			proc_is_ux_or_rt = obs_proc_txn_is_ux_or_rt(pt);
 	}
 
-	if (obs_fg_select_decision(proc_work == NULL,
-				   obs_get_work_seq(fg_work),
-				   obs_get_work_seq(proc_work),
-				   proc_is_txn, proc_is_oneway, proc_is_ux_or_rt,
-				   READ_ONCE(obs_fg_list_async_first) != 0,
+	if (obs_fg_select_decision(!proc_work, fg_seq, proc_seq, proc_is_txn,
+				   proc_is_oneway, proc_is_ux_or_rt, async_first,
 				   &obp->continuous_fg)) {
-		if (obp->fg_count > 0)
-			obp->fg_count--;
 		*list = &obp->fg_todo;
 		atomic64_inc(&stat_fg_list_selected);
 	}
@@ -1563,41 +1560,43 @@ static void obs_vh_binder_special_task(void *unused, struct binder_transaction *
 	u64 now;
 	int i = 0;
 	int slot = -1;
-	bool sender_ux_rt;
+	bool fg, insert;
 
 	/* sa_binder_async.c handles async (sync == false); only handle sync here. */
 	if (!sync || !obs_hooks_active())
 		return;
-	if (!READ_ONCE(obs_fg_list_enable) && !READ_ONCE(obs_sync_insert_queue))
+	fg = READ_ONCE(obs_fg_list_enable);
+	insert = READ_ONCE(obs_sync_insert_queue);
+	if (!fg && !insert)
 		return;
 	if (!t || !proc || !w || !head || !enqueue_task || !*enqueue_task)
 		return;
 	if (head != &proc->todo || !list_empty(&w->entry))
 		return;
 
-	sender_ux_rt = marble_sa_task_ux(current) || obs_task_is_rt(current);
-	if (!sender_ux_rt)
+	if (!marble_sa_task_ux(current) && !obs_task_is_rt(current))
 		return;
 
-	if (READ_ONCE(obs_fg_list_enable)) {
-		if (obs_fg_enqueue_work_ilocked(proc, w)) {
-			*enqueue_task = false;
-			atomic64_inc(&stat_fg_list_enqueued);
-			obs_sched_trace(OBS_LOG_SYSTRACE_LVL0, "fg_enq",
-					proc->pid, t->debug_id);
-			return;
-		}
-		/* Overflowed fg_todo: mark sync UX so proc->todo preserves ordering. */
-		obs_sync_mark(t);
+	if (fg && obs_fg_enqueue_work_ilocked(proc, w)) {
+		*enqueue_task = false;
+		atomic64_inc(&stat_fg_list_enqueued);
+		obs_sched_trace(OBS_LOG_SYSTRACE_LVL0, "fg_enq",
+				proc->pid, t->debug_id);
+		return;
 	}
 
-	if (!READ_ONCE(obs_sync_insert_queue) || !obs_proc_is_system_server(proc))
+	/* Mark foreground overflow even when sync insertion is disabled. */
+	insert = insert && obs_proc_is_system_server(proc);
+	if ((!fg && !insert) || !obs_sync_pool)
 		return;
 
-	obs_sync_mark(t);
-	now = sched_clock();
-
+	now = insert ? sched_clock() : 0;
 	spin_lock_irqsave(&obs_sync_lock, flags);
+	obs_sync_mark_locked(t);
+	if (!insert) {
+		spin_unlock_irqrestore(&obs_sync_lock, flags);
+		return;
+	}
 	for (i = 0; i < OBS_INSERT_SLOTS; i++) {
 		if (obs_insert_limit[i].debug_id &&
 		    now - obs_insert_limit[i].ts_ns > OBS_INSERT_LIMIT_TTL_NS) {
@@ -1631,7 +1630,7 @@ static void obs_vh_binder_special_task(void *unused, struct binder_transaction *
 	}
 
 	if (target) {
-		if (READ_ONCE(obs_fg_list_enable))
+		if (fg)
 			obs_set_work_seq(w);
 		list_add_tail(&w->entry, &target->entry);
 		*enqueue_task = false;
@@ -1673,13 +1672,12 @@ static void obs_vh_binder_proc_txn_finish(void *unused, struct binder_proc *proc
 		return;
 
 	if (sync) {
+		int p;
+
 		if (!READ_ONCE(obs_get_random_binder_task))
 			return;
-		if (marble_sa_task_ux(current)) {
-			int p = marble_sa_ux_prio(current);
-
-			if (p < 0)
-				return;
+		p = marble_sa_ux_prio(current);
+		if (p >= 0) {
 			prio = (u8)min_t(unsigned int, p, MSA_PRIO_MAX);
 			depth = marble_sa_inherit_depth(current);
 			obs_try_boost_random_task(proc, true, false, prio, depth);

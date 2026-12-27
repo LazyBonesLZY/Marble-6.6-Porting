@@ -451,8 +451,13 @@ static void obs_vh_binder_alloc_new_buf(void *unused, size_t size,
 		return;
 
 	alloc = container_of(free_async_space, struct binder_alloc, free_async_space);
+	if (alloc->pid != READ_ONCE(obs_target.pid))
+		return;
+	/* Skip obs_state_lock under alloc->lock when sync monitoring is off. */
+	if (!is_async && !READ_ONCE(obs_control_enable))
+		return;
 	proc = container_of(alloc, struct binder_proc, alloc);
-	if (alloc->pid != READ_ONCE(obs_target.pid) || !obs_proc_matches_target(proc))
+	if (!obs_proc_matches_target(proc))
 		return;
 
 	buf_size = READ_ONCE(alloc->buffer_size);
@@ -469,9 +474,6 @@ static void obs_vh_binder_alloc_new_buf(void *unused, size_t size,
 		}
 		return;
 	}
-
-	if (!READ_ONCE(obs_control_enable))
-		return;
 
 	now = ktime_get_mono_fast_ns();
 	last = (u64)atomic64_read(&obs_last_mem_scan_ns);
