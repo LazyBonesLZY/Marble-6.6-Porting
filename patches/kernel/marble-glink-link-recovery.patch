@@ -1,0 +1,740 @@
+diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
+--- a/drivers/soc/qcom/fsa4480-i2c.c
++++ b/drivers/soc/qcom/fsa4480-i2c.c
+@@ -50,6 +50,7 @@
+ 	struct device *dev;
+ 	struct notifier_block nb;
+ 	atomic_t usbc_mode;
++	bool switch_failed;
+ 	struct work_struct usbc_analog_work;
+ 	struct blocking_notifier_head fsa4480_notifier;
+ 	struct mutex notification_lock;
+@@ -104,11 +105,11 @@
+ }
+ #endif
+ 
+-static int fsa4480_update_locked(struct fsa4480_priv *fsa_priv,
++static int fsa4480_update_once(struct fsa4480_priv *fsa_priv,
+ 		u32 switch_control, u32 switch_enable)
+ {
+ 	u32 prev_control, prev_enable;
+-	int rc, enable_rc;
++	int rc;
+ 
+ 	if (!fsa_priv->regmap) {
+ 		dev_err(fsa_priv->dev, "%s: regmap invalid\n", __func__);
+@@ -128,8 +129,23 @@
+ 	rc = regmap_write(fsa_priv->regmap, FSA4480_SWITCH_CONTROL, switch_control);
+ 	/* FSA4480 chip hardware requirement */
+ 	usleep_range(50, 55);
+-	enable_rc = regmap_write(fsa_priv->regmap, FSA4480_SWITCH_SETTINGS, switch_enable);
+-	return rc ?: enable_rc;
++	if (rc)
++		return rc;
++	return regmap_write(fsa_priv->regmap, FSA4480_SWITCH_SETTINGS, switch_enable);
++}
++
++/* Retry only the absolute register settings, never a MIC/GND toggle or
++ * the surrounding GPIO and notifier sequence.
++ */
++static int fsa4480_update_locked(struct fsa4480_priv *priv, u32 control, u32 enable)
++{
++	int rc;
++
++	lockdep_assert_held(&priv->io_lock);
++	rc = fsa4480_update_once(priv, control, enable);
++	if (rc)
++		rc = fsa4480_update_once(priv, control, enable);
++	return rc;
+ }
+ 
+ /* Serialize the complete disable/control/enable sequence, not individual
+@@ -166,7 +182,8 @@
+ 	switch (data->pd_msg.accessory_mode) {
+ 	case TYPEC_ACCESSORY_AUDIO:
+ 	case TYPEC_ACCESSORY_NONE:
+-		if (atomic_read(&(fsa_priv->usbc_mode)) == data->pd_msg.accessory_mode)
++		if (atomic_read(&fsa_priv->usbc_mode) == data->pd_msg.accessory_mode &&
++		    !READ_ONCE(fsa_priv->switch_failed))
+ 			break; /* filter notifications received before */
+ 		atomic_set(&(fsa_priv->usbc_mode), data->pd_msg.accessory_mode);
+ 
+@@ -219,7 +236,8 @@
+ 	switch (mode.intval) {
+ 	case TYPEC_ACCESSORY_AUDIO:
+ 	case TYPEC_ACCESSORY_NONE:
+-		if (atomic_read(&(fsa_priv->usbc_mode)) == mode.intval)
++		if (atomic_read(&fsa_priv->usbc_mode) == mode.intval &&
++		    !READ_ONCE(fsa_priv->switch_failed))
+ 			break; /* filter notifications received before */
+ 		atomic_set(&(fsa_priv->usbc_mode), mode.intval);
+ 
+@@ -255,7 +273,8 @@
+ 	switch (acc) {
+ 	case TYPEC_ACCESSORY_AUDIO:
+ 	case TYPEC_ACCESSORY_NONE:
+-		if (atomic_read(&(fsa_priv->usbc_mode)) == acc)
++		if (atomic_read(&fsa_priv->usbc_mode) == acc &&
++		    !READ_ONCE(fsa_priv->switch_failed))
+ 			break; /* filter notifications received before */
+ 		atomic_set(&(fsa_priv->usbc_mode), acc);
+ 
+@@ -323,7 +342,8 @@
+ 	switch (acc) {
+ 	case TYPEC_ACCESSORY_AUDIO:
+ 	case TYPEC_ACCESSORY_NONE:
+-		if (atomic_read(&(fsa_priv->usbc_mode)) == acc)
++		if (atomic_read(&fsa_priv->usbc_mode) == acc &&
++		    !READ_ONCE(fsa_priv->switch_failed))
+ 			break; /* filter notifications received before */
+ 		atomic_set(&(fsa_priv->usbc_mode), acc);
+ 
+@@ -368,7 +388,9 @@
+ 			gpiod_set_value_cansleep(fsa_priv->typec_gpio, 1);
+ 
+ 		/* activate switches */
+-		fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
++		rc = fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
++		if (rc)
++			break;
+ 
+ 		/* notify call chain on event */
+ 		blocking_notifier_call_chain(&fsa_priv->fsa4480_notifier,
+@@ -383,13 +405,14 @@
+ 				TYPEC_ACCESSORY_NONE, NULL);
+ 
+ 		/* deactivate switches */
+-		fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
++		rc = fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
+ 		break;
+ 	default:
+ 		/* ignore other usb connection modes */
+ 		break;
+ 	}
+ 
++	WRITE_ONCE(fsa_priv->switch_failed, rc != 0);
+ 	mutex_unlock(&fsa_priv->notification_lock);
+ 	return rc;
+ }
+@@ -421,7 +444,9 @@
+ 			gpiod_set_value_cansleep(fsa_priv->typec_gpio, 1);
+ 
+ 		/* activate switches */
+-		fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
++		rc = fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
++		if (rc)
++			break;
+ 
+ 		/* notify call chain on event */
+ 		blocking_notifier_call_chain(&fsa_priv->fsa4480_notifier,
+@@ -436,13 +461,14 @@
+ 				TYPEC_ACCESSORY_NONE, NULL);
+ 
+ 		/* deactivate switches */
+-		fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
++		rc = fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
+ 		break;
+ 	default:
+ 		/* ignore other usb connection modes */
+ 		break;
+ 	}
+ 
++	WRITE_ONCE(fsa_priv->switch_failed, rc != 0);
+ 	mutex_unlock(&fsa_priv->notification_lock);
+ 	return rc;
+ }
+@@ -471,7 +497,9 @@
+ 	/* add all modes FSA should notify for in here */
+ 	case TYPEC_ACCESSORY_AUDIO:
+ 		/* activate switches */
+-		fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
++		rc = fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
++		if (rc)
++			break;
+ 
+ 		/* notify call chain on event */
+ 		blocking_notifier_call_chain(&fsa_priv->fsa4480_notifier,
+@@ -483,13 +511,14 @@
+ 				TYPEC_ACCESSORY_NONE, NULL);
+ 
+ 		/* deactivate switches */
+-		fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
++		rc = fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
+ 		break;
+ 	default:
+ 		/* ignore other usb connection modes */
+ 		break;
+ 	}
+ 
++	WRITE_ONCE(fsa_priv->switch_failed, rc != 0);
+ 	mutex_unlock(&fsa_priv->notification_lock);
+ 	return rc;
+ }
+@@ -529,7 +558,9 @@
+ 	/* add all modes FSA should notify for in here */
+ 	case TYPEC_ACCESSORY_AUDIO:
+ 		/* activate switches */
+-		fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
++		rc = fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
++		if (rc)
++			break;
+ 
+ 		/* notify call chain on event */
+ 		blocking_notifier_call_chain(&fsa_priv->fsa4480_notifier,
+@@ -541,13 +572,14 @@
+ 				TYPEC_ACCESSORY_NONE, NULL);
+ 
+ 		/* deactivate switches */
+-		fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
++		rc = fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
+ 		break;
+ 	default:
+ 		/* ignore other usb connection modes */
+ 		break;
+ 	}
+ 
++	WRITE_ONCE(fsa_priv->switch_failed, rc != 0);
+ 	mutex_unlock(&fsa_priv->notification_lock);
+ 	return rc;
+ }
+@@ -614,10 +646,12 @@
+ 	 */
+ #if IS_ENABLED(CONFIG_XM_POWER_SUPPLY)
+ 	rc = fsa4480_usbc_analog_setup_switches(fsa_priv);
+-	mutex_lock(&fsa_priv->io_lock);
+-	regmap_update_bits(fsa_priv->regmap, FSA4480_SWITCH_CONTROL, 0x07,
+-					   fsa_priv->switch_control);
+-	mutex_unlock(&fsa_priv->io_lock);
++	if (!rc) {
++		mutex_lock(&fsa_priv->io_lock);
++		rc = regmap_update_bits(fsa_priv->regmap, FSA4480_SWITCH_CONTROL,
++					0x07, fsa_priv->switch_control);
++		mutex_unlock(&fsa_priv->io_lock);
++	}
+ #else
+ 	if (atomic_read(&(fsa_priv->usbc_mode)) == TYPEC_ACCESSORY_AUDIO) {
+ 		dev_dbg(fsa_priv->dev, "%s: analog adapter already inserted\n",
+@@ -655,7 +689,8 @@
+ 	mutex_lock(&fsa_priv->notification_lock);
+ #endif
+ 
+-	fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
++	if (fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98))
++		dev_warn(fsa_priv->dev, "Failed to restore USB switch settings\n");
+ 	rc = blocking_notifier_chain_unregister
+ 					(&fsa_priv->fsa4480_notifier, nb);
+ 
+@@ -670,9 +705,12 @@
+ 
+ static int fsa4480_validate_display_port_settings(struct fsa4480_priv *fsa_priv)
+ {
+-	u32 switch_status = 0;
+-
+-	regmap_read(fsa_priv->regmap, FSA4480_SWITCH_STATUS1, &switch_status);
++	u32 switch_status;
++	int rc;
++
++	rc = regmap_read(fsa_priv->regmap, FSA4480_SWITCH_STATUS1, &switch_status);
++	if (rc)
++		return rc;
+ 
+ 	if ((switch_status != 0x23) && (switch_status != 0x1C)) {
+ 		pr_err("AUX SBU1/2 switch status is invalid = %u\n",
+@@ -693,35 +731,26 @@
+ int fsa4480_switch_event(struct device_node *node,
+ 			 enum fsa_function event)
+ {
+-
+-#if IS_ENABLED(CONFIG_XM_POWER_SUPPLY)
+-	int *switch_control;
+-#else
+-	int switch_control_real = 0;
+-	int *switch_control = &switch_control_real;
+-#endif
++	u32 switch_control;
+ 	struct fsa4480_priv *fsa_priv = fsa4480_get(node);
+ 	int rc = 0;
+ 
+ 	if (!fsa_priv)
+ 		return -EINVAL;
+-
+-#if IS_ENABLED(CONFIG_XM_POWER_SUPPLY)
+-	switch_control = &fsa_priv->switch_control;
+-#endif
+ 
+ 	mutex_lock(&fsa_priv->io_lock);
+ 	switch (event) {
+ 	case FSA_MIC_GND_SWAP:
+ 		rc = regmap_read(fsa_priv->regmap, FSA4480_SWITCH_CONTROL,
+-				 switch_control);
++				 &switch_control);
+ 		if (rc)
+ 			break;
+-		if ((*switch_control & 0x07) == 0x07)
+-			*switch_control = 0x0;
+-		else
+-			*switch_control = 0x7;
+-		rc = fsa4480_update_locked(fsa_priv, *switch_control, 0x9F);
++		switch_control = (switch_control & 0x07) == 0x07 ? 0x0 : 0x7;
++		rc = fsa4480_update_locked(fsa_priv, switch_control, 0x9F);
++#if IS_ENABLED(CONFIG_XM_POWER_SUPPLY)
++		if (!rc)
++			fsa_priv->switch_control = switch_control;
++#endif
+ 		break;
+ 	case FSA_USBC_ORIENTATION_CC1:
+ 	case FSA_USBC_ORIENTATION_CC2:
+@@ -747,12 +776,15 @@
+ {
+ 	struct fsa4480_priv *fsa_priv =
+ 		container_of(work, struct fsa4480_priv, usbc_analog_work);
++	int rc;
+ 
+ 	if (!fsa_priv) {
+ 		pr_err("%s: fsa container invalid\n", __func__);
+ 		return;
+ 	}
+-	fsa4480_usbc_analog_setup_switches(fsa_priv);
++	rc = fsa4480_usbc_analog_setup_switches(fsa_priv);
++	if (rc)
++		dev_err_ratelimited(fsa_priv->dev, "Analog switch failed: %d\n", rc);
+ 	pm_relax(fsa_priv->dev);
+ }
+ 
+@@ -932,7 +964,8 @@
+ 	mutex_unlock(&fsa4480_access);
+ 	fsa4480_put(fsa_priv);
+ 	wait_for_completion(&fsa_priv->drained);
+-	fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98);
++	if (fsa4480_usbc_update_settings(fsa_priv, 0x18, 0x98))
++		dev_warn(fsa_priv->dev, "Failed to restore USB switch settings\n");
+ 	pm_relax(fsa_priv->dev);
+ 	mutex_destroy(&fsa_priv->notification_lock);
+ }
+diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink.c
+--- a/drivers/soc/qcom/qti_pmic_glink.c
++++ b/drivers/soc/qcom/qti_pmic_glink.c
+@@ -32,6 +32,13 @@
+ 		pr_debug(fmt, ##__VA_ARGS__); \
+ 	} while (0)
+ 
++/* A replacement endpoint must not take traffic until the old one drains. */
++enum pmic_glink_transport_state {
++	PMIC_LINK_DOWN,
++	PMIC_LINK_PENDING,
++	PMIC_LINK_UP,
++};
++
+ /**
+  * struct pmic_glink_dev - Top level data structure for pmic_glink device
+  * @rpdev:		rpmsg device from rpmsg framework
+@@ -49,8 +56,8 @@
+  * @rx_wq:		workqueue for rx messages
+  * @rx_list:		list for rx messages
+  * @dev_list:		list for pmic_glink_dev_list
+- * @state:		indicates when remote subsystem is up/down
+- * @prev_state:		previous state of remote subsystem
++ * @state:		transport state, including pending endpoint activation
++ * @clients_up:		last state delivered under client_lock
+  * @child_probed:	indicates when the children are probed
+  * @log_filter:		message owner filter for logging
+  * @log_enable:		enables message logging
+@@ -63,7 +70,6 @@
+  * @pdr_handle:		handle to PDR notifier
+  * @pdr_service_name:	protection domain service name
+  * @pdr_path_name:	protection domain path name
+- * @pdr_state:		protection domain service state
+  */
+ struct pmic_glink_dev {
+ 	struct rpmsg_device	*rpdev;
+@@ -81,7 +87,7 @@
+ 	struct list_head	rx_list;
+ 	struct list_head	dev_list;
+ 	atomic_t		state;
+-	atomic_t		prev_state;
++	bool			clients_up;
+ 	bool			child_probed;
+ 	u32			log_filter;
+ 	bool			log_enable;
+@@ -92,7 +98,6 @@
+ 	void			*pdr_handle;
+ 	const char		*pdr_service_name;
+ 	const char		*pdr_path_name;
+-	atomic_t		pdr_state;
+ };
+ 
+ /**
+@@ -134,16 +139,26 @@
+ {
+ 	struct pmic_glink_client *pos;
+ 
++	lockdep_assert_held(&pgdev->client_lock);
++	if (pgdev->clients_up == (state == PMIC_GLINK_STATE_UP))
++		return;
++	pgdev->clients_up = state == PMIC_GLINK_STATE_UP;
++
+ 	pm_stay_awake(pgdev->dev);
+-
+-	mutex_lock(&pgdev->client_lock);
+ 	list_for_each_entry(pos, &pgdev->client_dev_list, node)
+ 		pos->state_cb(pos->priv, state);
++	pm_relax(pgdev->dev);
++
++	pmic_glink_dbg(pgdev, "state_cb done %d\n", state);
++}
++
++static void pmic_glink_restart(struct pmic_glink_dev *pgdev)
++{
++	mutex_lock(&pgdev->client_lock);
++	/* Invalidate even a probe whose init_work has not run yet. */
++	atomic_set(&pgdev->state, PMIC_LINK_DOWN);
++	pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
+ 	mutex_unlock(&pgdev->client_lock);
+-
+-	pm_relax(pgdev->dev);
+-
+-	pmic_glink_dbg(pgdev, "state_cb done %d\n", state);
+ }
+ 
+ static int pmic_glink_ssr_notifier_cb(struct notifier_block *nb,
+@@ -156,8 +171,7 @@
+ 
+ 	switch (code) {
+ 	case QCOM_SSR_BEFORE_SHUTDOWN:
+-		atomic_set(&pgdev->prev_state, code);
+-		pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
++		pmic_glink_restart(pgdev);
+ 		break;
+ 	case QCOM_SSR_AFTER_POWERUP:
+ 		/*
+@@ -184,8 +198,7 @@
+ 	case SERVREG_SERVICE_STATE_DOWN:
+ 		pmic_glink_dbg(pgdev, "PD state down for %s\n",
+ 				pgdev->pdr_service_name);
+-		pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
+-		atomic_set(&pgdev->pdr_state, state);
++		pmic_glink_restart(pgdev);
+ 		break;
+ 	case SERVREG_SERVICE_STATE_UP:
+ 		/*
+@@ -236,7 +249,8 @@
+ 
+ 	down_read(&client->pgdev->rpdev_sem);
+ 
+-	if (!client->pgdev->rpdev || !atomic_read(&client->pgdev->state)) {
++	if (!client->pgdev->rpdev ||
++	    atomic_read(&client->pgdev->state) != PMIC_LINK_UP) {
+ 		pr_err("Error in sending data for client %s\n", client->name);
+ 		up_read(&client->pgdev->rpdev_sem);
+ 		return -ENOTCONN;
+@@ -297,14 +311,6 @@
+ 		return ERR_PTR(-ENODEV);
+ 	}
+ 
+-	down_read(&pgdev->rpdev_sem);
+-	if (!atomic_read(&pgdev->state)) {
+-		up_read(&pgdev->rpdev_sem);
+-		pr_err("pmic_glink is not up\n");
+-		return ERR_PTR(-EPROBE_DEFER);
+-	}
+-	up_read(&pgdev->rpdev_sem);
+-
+ 	client = kzalloc(sizeof(*client), GFP_KERNEL);
+ 	if (!client)
+ 		return ERR_PTR(-ENOMEM);
+@@ -323,11 +329,13 @@
+ 	client->state_cb = client_data->state_cb;
+ 
+ 	mutex_lock(&pgdev->client_lock);
+-	rc = idr_alloc(&pgdev->client_idr, client, client->id, client->id + 1,
+-			GFP_KERNEL);
++	/* Check readiness together with insertion so DOWN cannot be missed. */
++	if (atomic_read(&pgdev->state) != PMIC_LINK_UP)
++		rc = -EPROBE_DEFER;
++	else
++		rc = idr_alloc(&pgdev->client_idr, client, client->id,
++			       client->id + 1, GFP_KERNEL);
+ 	if (rc < 0) {
+-		pr_err("Error in allocating idr for client %s, rc=%d\n",
+-			client->name, rc);
+ 		mutex_unlock(&pgdev->client_lock);
+ 		kfree(client->name);
+ 		kfree(client);
+@@ -452,7 +460,8 @@
+ 	 */
+ 	rcu_read_lock();
+ 	list_for_each_entry_rcu(pgdev, &pmic_glink_dev_list, dev_list) {
+-		if (READ_ONCE(pgdev->rpdev) != rpdev)
++		if (atomic_read(&pgdev->state) != PMIC_LINK_UP ||
++		    READ_ONCE(pgdev->rpdev) != rpdev)
+ 			continue;
+ 		spin_lock_irqsave(&pgdev->rx_lock, flags);
+ 		list_add_tail(&pbuf->node, &pgdev->rx_list);
+@@ -469,7 +478,7 @@
+ static void pmic_glink_detach(struct pmic_glink_dev *pgdev)
+ {
+ 	down_write(&pgdev->rpdev_sem);
+-	atomic_set(&pgdev->state, 0);
++	atomic_set(&pgdev->state, PMIC_LINK_DOWN);
+ 	WRITE_ONCE(pgdev->rpdev, NULL);
+ 	up_write(&pgdev->rpdev_sem);
+ }
+@@ -482,6 +491,7 @@
+ 	list_for_each_entry(pgdev, &pmic_glink_dev_list, dev_list) {
+ 		if (pgdev->rpdev == rpdev) {
+ 			pmic_glink_detach(pgdev);
++			schedule_work(&pgdev->init_work);
+ 			break;
+ 		}
+ 	}
+@@ -503,7 +513,7 @@
+ 		}
+ 		down_write(&pgdev->rpdev_sem);
+ 		WRITE_ONCE(pgdev->rpdev, rpdev);
+-		atomic_set(&pgdev->state, 1);
++		atomic_set(&pgdev->state, PMIC_LINK_PENDING);
+ 		up_write(&pgdev->rpdev_sem);
+ 		schedule_work(&pgdev->init_work);
+ 		pmic_glink_dbg(pgdev, "%s probed\n", rpdev->id.name);
+@@ -558,12 +568,33 @@
+ 	struct device *dev = pgdev->dev;
+ 	int rc;
+ 
+-	if (atomic_read(&pgdev->pdr_state) == SERVREG_SERVICE_STATE_DOWN ||
+-	    atomic_read(&pgdev->prev_state) == QCOM_SSR_BEFORE_SHUTDOWN) {
+-		pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_UP);
+-		atomic_set(&pgdev->pdr_state, SERVREG_SERVICE_STATE_UP);
+-		atomic_set(&pgdev->prev_state, QCOM_SSR_AFTER_POWERUP);
+-	}
++	/* Remove and reprobe can coalesce. Deliver the missing DOWN first,
++	 * never calling clients under pmic_glink_dev_lock or rpdev_sem.
++	 */
++	mutex_lock(&pgdev->client_lock);
++	if (atomic_read(&pgdev->state) == PMIC_LINK_UP) {
++		mutex_unlock(&pgdev->client_lock);
++		return;
++	}
++	pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
++	mutex_unlock(&pgdev->client_lock);
++	if (atomic_read(&pgdev->state) != PMIC_LINK_PENDING)
++		return;
++
++	/* Finish old endpoint enqueue and dispatch before allowing new TX. */
++	if (pgdev->child_probed) {
++		synchronize_rcu();
++		flush_work(&pgdev->rx_work);
++	}
++
++	mutex_lock(&pgdev->client_lock);
++	if (atomic_cmpxchg(&pgdev->state, PMIC_LINK_PENDING,
++			   PMIC_LINK_UP) != PMIC_LINK_PENDING) {
++		mutex_unlock(&pgdev->client_lock);
++		return;
++	}
++	pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_UP);
++	mutex_unlock(&pgdev->client_lock);
+ 
+ 	if (pgdev->child_probed)
+ 		return;
+@@ -662,8 +693,7 @@
+ 	spin_lock_init(&pgdev->rx_lock);
+ 	mutex_init(&pgdev->client_lock);
+ 	idr_init(&pgdev->client_idr);
+-	atomic_set(&pgdev->prev_state, QCOM_SSR_BEFORE_POWERUP);
+-	atomic_set(&pgdev->pdr_state, SERVREG_SERVICE_STATE_UNINIT);
++	atomic_set(&pgdev->state, PMIC_LINK_DOWN);
+ 
+ 	pgdev->ipc_log = ipc_log_context_create(NUM_LOG_PAGES,
+ 						pgdev->channel_name, 0);
+diff --git a/drivers/usb/typec/ucsi/ucsi_qti_glink.c b/drivers/usb/typec/ucsi/ucsi_qti_glink.c
+--- a/drivers/usb/typec/ucsi/ucsi_qti_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_qti_glink.c
+@@ -36,6 +36,7 @@
+ #define UCSI_LOG_BUF_SIZE		256
+ #define NUM_LOG_PAGES			10
+ #define UCSI_WAIT_TIME_MS		5000
++#define UCSI_SETUP_MAX_RETRIES		3
+ 
+ #define ucsi_dbg(fmt, ...) \
+ 	do { \
+@@ -95,7 +96,9 @@
+ 	unsigned long			cmd_requested_flags;
+ 	struct list_head		constat_info_list;
+ 	struct work_struct		notify_work;
+-	struct work_struct		state_work;
++	struct delayed_work		state_work;
++	unsigned int			generation;
++	unsigned int			retries;
+ 	bool				link_up;
+ 	bool				probing;
+ 	bool				stopping;
+@@ -544,9 +547,8 @@
+ 	.async_write = ucsi_qti_async_write
+ };
+ 
+-/* Probe hands ownership to state_work only after its first setup. Neither
+- * registration (VERSION read) nor teardown may block the GLINK RX worker
+- * on state_lock: it also delivers the replies we wait for.
++/* Only state_work registers the interface. Neither registration (VERSION
++ * read) nor teardown may hold state_lock while waiting for GLINK RX.
+  */
+ static int ucsi_setup(struct ucsi_dev *udev)
+ {
+@@ -588,30 +590,6 @@
+ 	clear_bit(CONN_STAT_REQD, &udev->cmd_requested_flags);
+ }
+ 
+-static void ucsi_qti_state_work(struct work_struct *work)
+-{
+-	struct ucsi_dev *udev = container_of(work, struct ucsi_dev, state_work);
+-	bool setup;
+-	int rc;
+-
+-	/* DOWN stays latched until all old commands and connectors are gone,
+-	 * even if UP arrived before this worker got to run.
+-	 */
+-	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN)
+-		ucsi_qti_teardown(udev);
+-
+-	mutex_lock(&udev->state_lock);
+-	setup = !udev->stopping && udev->link_up && !udev->ucsi;
+-	if (setup)
+-		atomic_set(&udev->state, PMIC_GLINK_STATE_UP);
+-	mutex_unlock(&udev->state_lock);
+-	if (setup) {
+-		rc = ucsi_setup(udev);
+-		if (rc)
+-			dev_err(udev->dev, "UCSI recovery failed: %d\n", rc);
+-	}
+-}
+-
+ static void ucsi_qti_disconnect(struct ucsi_dev *udev)
+ {
+ 	atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
+@@ -621,18 +599,67 @@
+ 	complete_all(&udev->sync_write_ack);
+ }
+ 
++static void ucsi_qti_state_work(struct work_struct *work)
++{
++	struct ucsi_dev *udev = container_of(to_delayed_work(work),
++					     struct ucsi_dev, state_work);
++	unsigned int generation;
++	int rc;
++
++	/* Only this worker can lift DOWN, after draining the old interface.
++	 * An edge during teardown or registration queues another pass.
++	 */
++	mutex_lock(&udev->state_lock);
++	generation = udev->generation;
++	mutex_unlock(&udev->state_lock);
++	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN)
++		ucsi_qti_teardown(udev);
++
++	mutex_lock(&udev->state_lock);
++	if (udev->stopping || !udev->link_up || generation != udev->generation ||
++	    udev->ucsi)
++		goto out;
++	atomic_set(&udev->state, PMIC_GLINK_STATE_UP);
++	mutex_unlock(&udev->state_lock);
++
++	rc = ucsi_setup(udev);
++	mutex_lock(&udev->state_lock);
++	if (udev->stopping || !udev->link_up || generation != udev->generation) {
++		mutex_unlock(&udev->state_lock);
++		if (!rc)
++			ucsi_qti_teardown(udev);
++		return;
++	}
++	if (rc) {
++		ucsi_qti_disconnect(udev);
++		if (udev->retries < UCSI_SETUP_MAX_RETRIES) {
++			udev->retries++;
++			mod_delayed_work(system_wq, &udev->state_work,
++					 UCSI_ROLE_SWITCH_INTERVAL);
++		} else {
++			dev_err(udev->dev, "UCSI setup failed after %u retries: %d\n",
++				udev->retries, rc);
++		}
++	}
++out:
++	mutex_unlock(&udev->state_lock);
++}
++
+ static void ucsi_qti_state_cb(void *priv, enum pmic_glink_state state)
+ {
+ 	struct ucsi_dev *udev = priv;
++	bool up = state == PMIC_GLINK_STATE_UP;
+ 
+ 	/* GLINK holds client_lock here. Do not wait for workers or RX. */
+ 	mutex_lock(&udev->state_lock);
+-	if (!udev->stopping) {
+-		udev->link_up = state == PMIC_GLINK_STATE_UP;
++	if (!udev->stopping && udev->link_up != up) {
++		udev->link_up = up;
++		udev->generation++;
++		udev->retries = 0;
+ 		if (!udev->link_up)
+ 			ucsi_qti_disconnect(udev);
+ 		if (!udev->probing)
+-			schedule_work(&udev->state_work);
++			mod_delayed_work(system_wq, &udev->state_work, 0);
+ 	}
+ 	mutex_unlock(&udev->state_lock);
+ }
+@@ -643,9 +670,10 @@
+ 
+ 	mutex_lock(&udev->state_lock);
+ 	udev->stopping = true;
++	udev->generation++;
+ 	ucsi_qti_disconnect(udev);
+ 	mutex_unlock(&udev->state_lock);
+-	cancel_work_sync(&udev->state_work);
++	cancel_delayed_work_sync(&udev->state_work);
+ 	/* pmic_glink_unregister_client() frees the client, so first drain
+ 	 * the UCSI operations that can still be inside pmic_glink_write().
+ 	 */
+@@ -670,7 +698,7 @@
+ 
+ 	INIT_LIST_HEAD(&udev->constat_info_list);
+ 	INIT_WORK(&udev->notify_work, ucsi_qti_notify_work);
+-	INIT_WORK(&udev->state_work, ucsi_qti_state_work);
++	INIT_DELAYED_WORK(&udev->state_work, ucsi_qti_state_work);
+ 	udev->link_up = true;
+ 	udev->probing = true;
+ 	mutex_init(&udev->read_lock);
+@@ -680,7 +708,7 @@
+ 	init_completion(&udev->read_ack);
+ 	init_completion(&udev->write_ack);
+ 	init_completion(&udev->sync_write_ack);
+-	atomic_set(&udev->state, PMIC_GLINK_STATE_UP);
++	atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
+ 
+ 	udev->dev = dev;
+ 	platform_set_drvdata(pdev, udev);
+@@ -715,19 +743,12 @@
+ 				&udev->remoteproc_timestamp_en);
+ 	}
+ 
+-	rc = ucsi_setup(udev);
+-	mutex_lock(&udev->state_lock);
+-	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
+-		/* A restart interrupted the version read. Keep the client for UP. */
+-		schedule_work(&udev->state_work);
+-		rc = 0;
+-	}
+-	if (!rc)
+-		udev->probing = false;
+-	mutex_unlock(&udev->state_lock);
+-	if (rc)
+-		ucsi_qti_stop(udev);
+-	return rc;
++	mutex_lock(&udev->state_lock);
++	udev->probing = false;
++	if (udev->link_up)
++		mod_delayed_work(system_wq, &udev->state_work, 0);
++	mutex_unlock(&udev->state_lock);
++	return 0;
+ }
+ 
+ static int ucsi_remove(struct platform_device *pdev)
