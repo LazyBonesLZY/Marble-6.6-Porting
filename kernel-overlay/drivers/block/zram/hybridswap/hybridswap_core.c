@@ -85,7 +85,8 @@ static LIST_HEAD(hybs_score_list);
 static struct kmem_cache *hybs_cache;
 static struct hybridswapd_node hybs_nodes[MAX_NUMNODES];
 static DEFINE_MUTEX(hybs_zram_lock);
-static struct zram __rcu *g_hybs_zram;
+/* Published pools stay alive until hybridswap_meta_free() drains readers. */
+static LIST_HEAD(hybs_devices);
 
 static atomic_t hybs_ready = ATOMIC_INIT(0);
 static bool hybs_initialized;
@@ -108,7 +109,6 @@ static atomic64_t hybs_quota_used = ATOMIC64_INIT(0);
 static atomic64_t hybs_reclaim_in = ATOMIC64_INIT(0);
 static atomic64_t hybs_reclaim_out = ATOMIC64_INIT(0);
 static atomic64_t hybs_fault_in = ATOMIC64_INIT(0);
-static atomic64_t hybs_tracked_slots = ATOMIC64_INIT(0);
 
 #define HYB_ERR_RING_SIZE	8
 
@@ -361,52 +361,42 @@ bool free_zram_is_ok(void)
 	if (!limit_mb)
 		return true;
 	rcu_read_lock();
-	zram = rcu_dereference(g_hybs_zram);
-	if (zram)
-		used_pages = hybs_zram_used_pages(zram);
+	list_for_each_entry_rcu(zram, &hybs_devices, hybs_node)
+		used_pages += hybs_zram_used_pages(zram);
 	rcu_read_unlock();
-	if (!zram)
-		return true;
 	return (used_pages >> (20 - PAGE_SHIFT)) < limit_mb;
 }
 EXPORT_SYMBOL_GPL(free_zram_is_ok);
 
 int hybridswap_meta_alloc(struct zram *zram, size_t num_pages)
 {
-	u16 *ids, *old;
+	u16 *ids;
 
+	lockdep_assert_held_write(&zram->init_lock);
 	ids = vzalloc(array_size(num_pages, sizeof(*ids)));
-	if (!ids) {
+	if (!ids)
 		hybs_record_err(1, 0, -ENOMEM);
-		return -ENOMEM;
-	}
+	/* The slot map is optional. Account the pool even under memory pressure. */
+	atomic64_set(&zram->hybs_tracked_slots, 0);
+	rcu_assign_pointer(zram->slot_memcg, ids);
 	mutex_lock(&hybs_zram_lock);
-	old = rcu_replace_pointer(zram->slot_memcg, ids,
-				  lockdep_is_held(&hybs_zram_lock));
-	rcu_assign_pointer(g_hybs_zram, zram);
+	list_add_tail_rcu(&zram->hybs_node, &hybs_devices);
 	mutex_unlock(&hybs_zram_lock);
-	if (old) {
-		synchronize_rcu();
-		vfree(old);
-	}
-	return 0;
+	return ids ? 0 : -ENOMEM;
 }
 
 void hybridswap_meta_free(struct zram *zram)
 {
-	bool detached = false;
 	u16 *old;
 
+	lockdep_assert_held_write(&zram->init_lock);
+	/* zram_meta_free() has untracked this disk's slots individually. */
 	mutex_lock(&hybs_zram_lock);
-	old = rcu_replace_pointer(zram->slot_memcg, NULL,
-				  lockdep_is_held(&hybs_zram_lock));
-	if (rcu_dereference_protected(g_hybs_zram, lockdep_is_held(&hybs_zram_lock)) == zram) {
-		RCU_INIT_POINTER(g_hybs_zram, NULL);
-		detached = true;
-	}
+	list_del_rcu(&zram->hybs_node);
 	mutex_unlock(&hybs_zram_lock);
-	if (detached || old)
-		synchronize_rcu();
+	old = rcu_replace_pointer(zram->slot_memcg, NULL,
+				  lockdep_is_held(&zram->init_lock));
+	synchronize_rcu();
 	vfree(old);
 }
 
@@ -448,7 +438,7 @@ void hybridswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg)
 			hybs_put(old_h);
 		}
 	} else {
-		atomic64_inc(&hybs_tracked_slots);
+		atomic64_inc(&zram->hybs_tracked_slots);
 	}
 	atomic64_inc(&h->zram_stored_pages);
 	hybs_put(h);
@@ -481,25 +471,7 @@ void hybridswap_untrack(struct zram *zram, u32 index)
 		atomic64_dec_if_positive(&h->zram_stored_pages);
 		hybs_put(h);
 	}
-	atomic64_dec_if_positive(&hybs_tracked_slots);
-}
-
-void hybridswap_unbind(struct zram *zram)
-{
-	struct zram *bound = rcu_access_pointer(g_hybs_zram);
-	unsigned long idx;
-	struct memcg_hybs *h;
-
-	if (zram && bound && bound != zram)
-		return;
-
-	rcu_read_lock();
-	xa_for_each(&hybs_xa, idx, h) {
-		atomic64_set(&h->zram_stored_pages, 0);
-		atomic64_set(&h->disk_stored_pages, 0);
-	}
-	rcu_read_unlock();
-	atomic64_set(&hybs_tracked_slots, 0);
+	atomic64_dec_if_positive(&zram->hybs_tracked_slots);
 }
 
 static void hybs_wake_swapd(int nid)
@@ -899,23 +871,22 @@ ssize_t hybridswap_psi_stat_show(struct device *dev, struct device_attribute *at
 
 ssize_t hybridswap_stat_snap_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct zram *zram;
+	struct zram *zram = dev_to_disk(dev)->private_data;
+	s64 tracked;
 	u64 bd_cnt = 0, bd_rd = 0, bd_wr = 0;
 	long long rin = atomic64_read(&hybs_reclaim_in);
 	long long rout = atomic64_read(&hybs_reclaim_out);
 	long long fin = atomic64_read(&hybs_fault_in);
 	long long q_used = atomic64_read(&hybs_quota_used);
 
-	mutex_lock(&hybs_zram_lock);
-	zram = rcu_dereference_protected(g_hybs_zram, lockdep_is_held(&hybs_zram_lock));
+	down_read(&zram->init_lock);
+	tracked = atomic64_read(&zram->hybs_tracked_slots);
 #ifdef CONFIG_ZRAM_WRITEBACK
-	if (zram) {
-		bd_cnt = atomic64_read(&zram->stats.bd_count);
-		bd_rd = atomic64_read(&zram->stats.bd_reads);
-		bd_wr = atomic64_read(&zram->stats.bd_writes);
-	}
+	bd_cnt = atomic64_read(&zram->stats.bd_count);
+	bd_rd = atomic64_read(&zram->stats.bd_reads);
+	bd_wr = atomic64_read(&zram->stats.bd_writes);
 #endif
-	mutex_unlock(&hybs_zram_lock);
+	up_read(&zram->init_lock);
 	return sysfs_emit(buf,
 			  "%-32s %12lld\n"
 			  "%-32s %12lld KB\n"
@@ -936,8 +907,7 @@ ssize_t hybridswap_stat_snap_show(struct device *dev, struct device_attribute *a
 			  "batchout_pages:", rout,
 			  rin, rout, fin,
 			  bd_cnt, bd_rd, bd_wr,
-			  atomic64_read(&hybs_tracked_slots),
-			  q_used);
+			  tracked, q_used);
 }
 
 ssize_t hybridswap_report_stat_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -974,14 +944,15 @@ ssize_t hybridswap_report_show(struct device *dev, struct device_attribute *attr
 
 ssize_t hybridswap_meminfo_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-	struct zram *zram;
+	struct zram *zram = dev_to_disk(dev)->private_data;
+	s64 tracked;
 	unsigned long used, stored = 0, zram_total_kb = 0, zram_compr_kb = 0;
 	unsigned long eswap_total_kb = 0, eswap_used_kb = 0;
 
-	mutex_lock(&hybs_zram_lock);
-	zram = rcu_dereference_protected(g_hybs_zram, lockdep_is_held(&hybs_zram_lock));
+	down_read(&zram->init_lock);
+	tracked = atomic64_read(&zram->hybs_tracked_slots);
 	used = hybs_zram_used_pages(zram);
-	if (zram) {
+	if (zram->disksize) {
 		stored = (unsigned long)atomic64_read(&zram->stats.pages_stored);
 		zram_total_kb = (unsigned long)(zram->disksize >> 10);
 		zram_compr_kb = (unsigned long)(atomic64_read(&zram->stats.compr_data_size) >> 10);
@@ -993,7 +964,7 @@ ssize_t hybridswap_meminfo_show(struct device *dev, struct device_attribute *att
 		}
 #endif
 	}
-	mutex_unlock(&hybs_zram_lock);
+	up_read(&zram->init_lock);
 	return sysfs_emit(buf,
 			  "%-32s %12lu KB\n"
 			  "%-32s %12lu KB\n"
@@ -1008,7 +979,7 @@ ssize_t hybridswap_meminfo_show(struct device *dev, struct device_attribute *att
 			  "ZST:", zram_total_kb,
 			  "ZSU_C:", zram_compr_kb,
 			  "ZSU_O:", stored << (PAGE_SHIFT - 10),
-			  used, stored, atomic64_read(&hybs_tracked_slots));
+			  used, stored, tracked);
 }
 
 ssize_t hybridswap_vmstat_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1076,17 +1047,19 @@ static const struct proc_ops ns_rw_ops = {
 static int ns_stat_show(struct seq_file *m, void *v)
 {
 	struct zram *zram;
-	unsigned long used;
+	unsigned long used = 0;
+	s64 tracked = 0;
 	u64 bd_cnt = 0;
 
-	mutex_lock(&hybs_zram_lock);
-	zram = rcu_dereference_protected(g_hybs_zram, lockdep_is_held(&hybs_zram_lock));
-	used = hybs_zram_used_pages(zram);
+	rcu_read_lock();
+	list_for_each_entry_rcu(zram, &hybs_devices, hybs_node) {
+		used += hybs_zram_used_pages(zram);
+		tracked += atomic64_read(&zram->hybs_tracked_slots);
 #ifdef CONFIG_ZRAM_WRITEBACK
-	if (zram)
-		bd_cnt = atomic64_read(&zram->stats.bd_count);
+		bd_cnt += atomic64_read(&zram->stats.bd_count);
 #endif
-	mutex_unlock(&hybs_zram_lock);
+	}
+	rcu_read_unlock();
 	seq_printf(m,
 		   "enable: %d\ncore_enable: %d\nfn_enable: %d\n"
 		   "zram_used_pages: %lu\nbd_stored_pages: %llu\n"
@@ -1097,7 +1070,7 @@ static int ns_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&hybs_fn_enable),
 		   used,
 		   bd_cnt,
-		   atomic64_read(&hybs_tracked_slots),
+		   tracked,
 		   atomic64_read(&hybs_quota_day),
 		   atomic64_read(&hybs_quota_used),
 		   atomic_read(&hybs_dev_life),

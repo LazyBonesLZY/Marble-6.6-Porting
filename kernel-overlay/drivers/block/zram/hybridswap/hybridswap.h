@@ -16,7 +16,6 @@ int hybridswap_meta_alloc(struct zram *zram, size_t num_pages);
 void hybridswap_meta_free(struct zram *zram);
 void hybridswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg);
 void hybridswap_untrack(struct zram *zram, u32 index);
-void hybridswap_unbind(struct zram *zram);
 bool hybridswap_core_enabled(void);
 bool free_zram_is_ok(void);
 
@@ -53,7 +52,6 @@ static inline int hybridswap_meta_alloc(struct zram *zram, size_t num_pages) { r
 static inline void hybridswap_meta_free(struct zram *zram) {}
 static inline void hybridswap_track(struct zram *zram, u32 index, struct mem_cgroup *memcg) {}
 static inline void hybridswap_untrack(struct zram *zram, u32 index) {}
-static inline void hybridswap_unbind(struct zram *zram) {}
 static inline bool hybridswap_core_enabled(void) { return false; }
 static inline bool free_zram_is_ok(void) { return true; }
 #endif

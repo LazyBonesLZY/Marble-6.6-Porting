@@ -1,0 +1,25 @@
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index ca167cea3..b14afdb06 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -2081,7 +2081,6 @@ static void zram_reset_device(struct zram *zram)
+ 	zram->disksize = 0;
+ 	zram_destroy_comps(zram);
+ 	memset(&zram->stats, 0, sizeof(zram->stats));
+-	hybridswap_unbind(zram);
+ 	reset_bdev(zram);
+ 	up_write(&zram->init_lock);
+ 	kcompressd_resume();
+diff --git a/drivers/block/zram/zram_drv.h b/drivers/block/zram/zram_drv.h
+index 69f19e21d..da975713a 100644
+--- a/drivers/block/zram/zram_drv.h
++++ b/drivers/block/zram/zram_drv.h
+@@ -140,6 +140,8 @@ struct zram {
+ 	struct dentry *debugfs_dir;
+ #endif
+ #ifdef CONFIG_OPLUS_HYBRIDSWAP
++	struct list_head hybs_node;
++	atomic64_t hybs_tracked_slots;
+ 	u16 __rcu *slot_memcg;
+ #endif
+ };

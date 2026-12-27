@@ -264,7 +264,10 @@ def check_static_invariants() -> None:
     assert "alloc_pages > done_pages" in aiz_s
     assert aiz_s.count("dmabuf_cache_destroy(dbuf_cache);") >= 3
     hybs_c = (REPO / "kernel-overlay/drivers/block/zram/hybridswap/hybridswap_core.c").read_text()
-    assert hybs_c.count("hybs_drain_xa();") == 2 and hybs_c.count("xa_for_each(&hybs_xa") == 1
+    assert hybs_c.count("hybs_drain_xa();") == 2
+    assert "xa_for_each(&hybs_xa" not in hybs_c  # A disk reset must not clear other devices.
+    assert "list_del_rcu(&zram->hybs_node);" in hybs_c and "g_hybs_zram" not in hybs_c
+    assert "atomic64_dec_if_positive(&zram->hybs_tracked_slots);" in hybs_c
     rb_c = (REPO / "kernel-overlay/net/oplus_net/oplus_routerboost_game_monitor.c").read_text()
     assert "if (!READ_ONCE(rb_dscp_enable) || !is_fast_udp)" in rb_c
     assert "pskb_may_pull(skb, nh_off + sizeof(struct iphdr))" in rb_c
