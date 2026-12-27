@@ -1,0 +1,156 @@
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
+--- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
+@@ -262,10 +262,6 @@
+ 			goto end;
+ 
+ 		s_ctrl->streamon_count = s_ctrl->streamon_count + 1;
+-		marble_cam_report_state(s_ctrl->soc_info.index,
+-					s_ctrl->sensor_state,
+-					s_ctrl->streamon_count,
+-					s_ctrl->streamoff_count);
+ 		i2c_reg_settings = &i2c_data->streamon_settings;
+ 		i2c_reg_settings->request_id = 0;
+ 		i2c_reg_settings->is_settings_valid = 1;
+@@ -276,10 +272,6 @@
+ 			goto end;
+ 
+ 		s_ctrl->streamoff_count = s_ctrl->streamoff_count + 1;
+-		marble_cam_report_state(s_ctrl->soc_info.index,
+-					s_ctrl->sensor_state,
+-					s_ctrl->streamon_count,
+-					s_ctrl->streamoff_count);
+ 		i2c_reg_settings = &i2c_data->streamoff_settings;
+ 		i2c_reg_settings->request_id = 0;
+ 		i2c_reg_settings->is_settings_valid = 1;
+@@ -824,6 +816,12 @@
+ 	return sensor_id;
+ }
+ 
++static void cam_sensor_publish_state(struct cam_sensor_ctrl_t *s_ctrl)
++{
++	marble_cam_report_state(s_ctrl->soc_info.index, s_ctrl->sensor_state,
++				s_ctrl->streamon_count, s_ctrl->streamoff_count);
++}
++
+ void cam_sensor_shutdown(struct cam_sensor_ctrl_t *s_ctrl)
+ {
+ 	struct cam_sensor_power_ctrl_t *power_info =
+@@ -861,6 +859,7 @@
+ 	s_ctrl->is_probe_succeed = 0;
+ 	s_ctrl->last_flush_req = 0;
+ 	s_ctrl->sensor_state = CAM_SENSOR_INIT;
++	cam_sensor_publish_state(s_ctrl);
+ }
+ 
+ int cam_sensor_match_id(struct cam_sensor_ctrl_t *s_ctrl)
+@@ -901,6 +900,8 @@
+ int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
+ 	void *arg)
+ {
++	enum cam_sensor_state_t prev_state;
++	u32 prev_on, prev_off;
+ 	int rc = 0, pkt_opcode = 0;
+ 	struct cam_control *cmd = (struct cam_control *)arg;
+ 	struct cam_sensor_power_ctrl_t *power_info = NULL;
+@@ -923,6 +924,9 @@
+ 	}
+ 
+ 	mutex_lock(&(s_ctrl->cam_sensor_mutex));
++	prev_state = s_ctrl->sensor_state;
++	prev_on = s_ctrl->streamon_count;
++	prev_off = s_ctrl->streamoff_count;
+ 	switch (cmd->op_code) {
+ 	case CAM_SENSOR_PROBE_CMD: {
+ 		if (s_ctrl->is_probe_succeed == 1) {
+@@ -1171,7 +1175,7 @@
+ 			sizeof(struct cam_sensor_acquire_dev))) {
+ 			CAM_ERR(CAM_SENSOR, "Failed Copy to User");
+ 			rc = -EFAULT;
+-			goto release_mutex;
++			goto release_acquire_handle;
+ 		}
+ 
+ 		rc = cam_sensor_power_up(s_ctrl);
+@@ -1182,7 +1186,7 @@
+ 				s_ctrl->sensordata->slave_info.sensor_id,
+ 				s_ctrl->sensordata->slave_info.sensor_slave_addr
+ 				);
+-			goto release_mutex;
++			goto release_acquire_handle;
+ 		}
+ 
+ #if IS_ENABLED(CONFIG_ISPV3)
+@@ -1193,7 +1197,8 @@
+ 			rc = cam_sensor_power_up_extra(s_ctrl);
+ 			if (rc < 0) {
+ 				CAM_ERR(CAM_SENSOR, "Sensor Power up Extra failed");
+-				goto release_mutex;
++				cam_sensor_power_down(s_ctrl);
++				goto release_acquire_handle;
+ 			}
+ 		}
+ #endif
+@@ -1318,7 +1323,7 @@
+ 				CAM_ERR(CAM_SENSOR,
+ 					"%s Enable CRM SOF freeze timer failed rc: %d",
+ 					s_ctrl->sensor_name, rc);
+-				return rc;
++				goto release_mutex;
+ 			}
+ 		}
+ 
+@@ -1468,8 +1473,21 @@
+ 	}
+ 
+ release_mutex:
++	/* Stream packets configure lists, not the actual START/STOP state.
++	 * Publish the final state under the same lock as the command.
++	 */
++	if (prev_state != s_ctrl->sensor_state || prev_on != s_ctrl->streamon_count ||
++	    prev_off != s_ctrl->streamoff_count)
++		cam_sensor_publish_state(s_ctrl);
+ 	mutex_unlock(&(s_ctrl->cam_sensor_mutex));
+ 	return rc;
++
++release_acquire_handle:
++	/* Still in INIT: CAM_RELEASE_DEV would reject this handle. */
++	cam_destroy_device_hdl(s_ctrl->bridge_intf.device_hdl);
++	s_ctrl->bridge_intf.device_hdl = -1;
++	s_ctrl->bridge_intf.session_hdl = -1;
++	goto release_mutex;
+ 
+ free_power_settings:
+ 	kfree(power_info->power_setting);
+@@ -1555,6 +1573,7 @@
+ 	if (!on && s_ctrl->sensor_state == CAM_SENSOR_START) {
+ 		cam_sensor_power_down(s_ctrl);
+ 		s_ctrl->sensor_state = CAM_SENSOR_ACQUIRE;
++		cam_sensor_publish_state(s_ctrl);
+ 	}
+ 	mutex_unlock(&(s_ctrl->cam_sensor_mutex));
+ 
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.c b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.c
+--- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.c
+@@ -274,6 +274,7 @@
+ 	cam_sensor_shutdown(s_ctrl);
+ 	mutex_unlock(&(s_ctrl->cam_sensor_mutex));
+ 	cam_unregister_subdev(&(s_ctrl->v4l2_dev_str));
++	marble_cam_unregister_slot(s_ctrl->soc_info.index);
+ 	soc_info = &s_ctrl->soc_info;
+ 
+ 	kfree(s_ctrl->i2c_data.per_frame);
+@@ -464,11 +465,11 @@
+ 	}
+ 
+ 	CAM_DBG(CAM_SENSOR, "Component unbind called for: %s", pdev->name);
+-	marble_cam_unregister_slot(s_ctrl->soc_info.index);
+ 	mutex_lock(&(s_ctrl->cam_sensor_mutex));
+ 	cam_sensor_shutdown(s_ctrl);
+ 	mutex_unlock(&(s_ctrl->cam_sensor_mutex));
+ 	cam_unregister_subdev(&(s_ctrl->v4l2_dev_str));
++	marble_cam_unregister_slot(s_ctrl->soc_info.index);
+ 	soc_info = &s_ctrl->soc_info;
+ 	for (i = 0; i < soc_info->num_clk; i++)
+ 		devm_clk_put(soc_info->dev, soc_info->clk[i]);

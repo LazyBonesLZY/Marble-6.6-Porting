@@ -207,17 +207,14 @@ void marble_cam_report_probe(u32 slot, const char *sensor_name,
 	entry->sensor_id = sensor_id;
 	entry->slave_addr = slave_addr;
 	entry->sensor_id_reg = sensor_id_reg;
-	if (ok) {
-		entry->is_probe_succeed = 1;
+	/* A new candidate must not inherit success from a previous probe. */
+	entry->is_probe_succeed = ok;
+	if (ok)
 		entry->probe_ok_count++;
-	} else {
+	else
 		entry->probe_fail_count++;
-	}
-	if (sensor_name && *sensor_name)
-		strscpy(entry->sensor_name, sensor_name,
-			sizeof(entry->sensor_name));
-	if (dev_name && *dev_name)
-		strscpy(entry->dev_name, dev_name, sizeof(entry->dev_name));
+	strscpy(entry->sensor_name, sensor_name ?: "", sizeof(entry->sensor_name));
+	strscpy(entry->dev_name, dev_name ?: "", sizeof(entry->dev_name));
 	entry->last_update_ns = ktime_get_boottime_ns();
 	snap = *entry;
 	mutex_unlock(&marble_cam_lock);
@@ -237,8 +234,10 @@ void marble_cam_report_state(u32 slot, u32 sensor_state,
 
 	mutex_lock(&marble_cam_lock);
 	entry = &marble_cam_slots[slot];
-	entry->present = 1;
-	entry->slot = slot;
+	if (!entry->present) {
+		mutex_unlock(&marble_cam_lock);
+		return;
+	}
 	entry->sensor_state = sensor_state;
 	entry->streamon_count = streamon_count;
 	entry->streamoff_count = streamoff_count;
@@ -260,6 +259,7 @@ void marble_cam_unregister_slot(u32 slot)
 	mutex_lock(&marble_cam_lock);
 	memset(&marble_cam_slots[slot], 0, sizeof(marble_cam_slots[slot]));
 	marble_cam_slots[slot].slot = slot;
+	marble_cam_slots[slot].last_update_ns = ktime_get_boottime_ns();
 	snap = marble_cam_slots[slot];
 	mutex_unlock(&marble_cam_lock);
 

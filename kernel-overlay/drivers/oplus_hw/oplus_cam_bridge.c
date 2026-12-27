@@ -53,6 +53,7 @@ struct cam_mon_event {
 
 static DEFINE_MUTEX(cam_bridge_lock);
 static DEFINE_MUTEX(cam_devinfo_op_lock);
+static u64 cam_last_update[MARBLE_CAM_MAX_SLOTS];
 static struct cam_devinfo_record cam_di[CAM_DI_MAX];
 static struct cam_mon_event *cam_events;
 static unsigned int cam_event_head;
@@ -144,7 +145,15 @@ static void cam_sync_devinfo(u32 hw_slot,
 	struct proc_dir_entry *old_entry = NULL;
 	bool need_reg = false;
 
+	if (hw_slot >= ARRAY_SIZE(cam_last_update))
+		return;
 	mutex_lock(&cam_devinfo_op_lock);
+	/* The initial snapshot can arrive after a newer probe or unbind. */
+	if (info->last_update_ns < cam_last_update[hw_slot]) {
+		mutex_unlock(&cam_devinfo_op_lock);
+		return;
+	}
+	cam_last_update[hw_slot] = info->last_update_ns;
 	if (!info->present || !info->is_probe_succeed || !info->sensor_name[0]) {
 		mutex_lock(&cam_bridge_lock);
 		for (i = 0; i < CAM_DI_MAX; i++) {
