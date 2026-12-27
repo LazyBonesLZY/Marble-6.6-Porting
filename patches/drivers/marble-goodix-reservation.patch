@@ -1,0 +1,536 @@
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c
+@@ -252,7 +252,6 @@
+  * @kobj: pointer to the sysfs kobject
+  */
+ struct fw_update_ctrl {
+-	struct mutex mutex;
+ 	struct work_struct work;
+ 	bool busy;
+ 	int initialized;
+@@ -270,13 +269,38 @@
+ 	struct kobject *kobj;
+ };
+ static struct fw_update_ctrl goodix_fw_update_ctrl;
++/* Serialize admission, not the flash or its blocking notifiers. While busy,
++ * the accepted run exclusively owns mode, config and firmware buffers.
++ */
++static DEFINE_MUTEX(goodix_fw_lock);
++
++/* Direct device writes must not race a queued or running update. */
++bool goodix_fw_trylock(struct goodix_ts_core *cd)
++{
++	if (!mutex_trylock(&goodix_fw_lock))
++		return false;
++	if (goodix_fw_update_ctrl.busy || !completion_done(&cd->init_done) ||
++	    READ_ONCE(cd->init_stage) != CORE_INIT_STAGE2) {
++		mutex_unlock(&goodix_fw_lock);
++		return false;
++	}
++	return true;
++}
++
++void goodix_fw_unlock(void)
++{
++	mutex_unlock(&goodix_fw_lock);
++}
+ 
+ static int goodix_fw_update_reset(int delay)
+ {
+-	struct goodix_ts_hw_ops *hw_ops;
+-
+-	hw_ops = goodix_fw_update_ctrl.core_data->hw_ops;
+-	return hw_ops->reset(goodix_fw_update_ctrl.core_data, delay);
++	struct goodix_ts_core *cd = goodix_fw_update_ctrl.core_data;
++	int ret;
++
++	ret = cd->hw_ops->reset(cd, delay);
++	if (ret)
++		ts_err("firmware reset (%d ms) failed: %d", delay, ret);
++	return ret;
+ }
+ 
+ static int get_fw_version_info(struct goodix_fw_version *fw_version)
+@@ -585,8 +609,9 @@
+ 	}
+ 	ts_info("Success write [8]0x55 to 0x%x", HW_REG_CPU_RUN_FROM);
+ 
+-	if (goodix_fw_update_reset(100))
+-		ts_err("reset abnormal");
++	r = goodix_fw_update_reset(100);
++	if (r)
++		return r;
+ 	/*check isp state */
+ 	if (get_fw_version_info(&isp_fw_version)) {
+ 		ts_err("failed read isp version");
+@@ -620,8 +645,9 @@
+ 
+ 	/*reset IC*/
+ 	ts_info("firmware update, reset");
+-	if (goodix_fw_update_reset(5))
+-		ts_err("reset abnormal");
++	r = goodix_fw_update_reset(5);
++	if (r)
++		return r;
+ 
+ 	retry = 100;
+ 	/* Hold cpu*/
+@@ -929,14 +955,15 @@
+  */
+ static int goodix_update_finish(struct fw_update_ctrl *fwu_ctrl, bool *recovered)
+ {
+-	int reset_ret, ret;
+-
+-	reset_ret = goodix_fw_update_reset(100);
+-	if (reset_ret)
+-		ts_err("reset abnormal");
++	int ret;
++
++	ret = goodix_fw_update_reset(100);
++	if (ret)
++		return ret;
++
+ 	ret = goodix_fw_version_compare(fwu_ctrl);
+ 	if (ret == COMPARE_EQUAL || ret == COMPARE_CFG_NOTEQUAL) {
+-		*recovered = !reset_ret;
++		*recovered = true;
+ 		return 0;
+ 	}
+ 
+@@ -982,7 +1009,7 @@
+ 	}
+ 
+ start_update:
+-	fwu_ctrl->status = UPSTA_PREPARING;
++	WRITE_ONCE(fwu_ctrl->status, UPSTA_PREPARING);
+ 	do {
+ 		ret = goodix_update_prepare(fwu_ctrl);
+ 		if (ret) {
+@@ -996,7 +1023,7 @@
+ 	}
+ 
+ 	/* progress: 20%~100% */
+-	fwu_ctrl->status = UPSTA_UPDATING;
++	WRITE_ONCE(fwu_ctrl->status, UPSTA_UPDATING);
+ 	ret = goodix_flash_firmware(fwu_ctrl);
+ 	if (ret < 0 && --retry1 > 0) {
+ 		ts_err("Bus error, retry firmware update:%d",
+@@ -1046,7 +1073,8 @@
+ 		ts_err("fw module uninit");
+ 		return -EINVAL;
+ 	}
+-	if (READ_ONCE(fw_ctrl->core_data->init_stage) != CORE_INIT_STAGE2)
++	if (!completion_done(&fw_ctrl->core_data->init_done) ||
++	    READ_ONCE(fw_ctrl->core_data->init_stage) != CORE_INIT_STAGE2)
+ 		return -EBUSY;
+ 
+ 	ts_info("set update mode:0x%x", buf[0]);
+@@ -1090,33 +1118,28 @@
+ 	    count > GOODIX_FW_MAX_SIEZE - pos)
+ 		return -EINVAL;
+ 
+-	mutex_lock(&goodix_fw_update_ctrl.mutex);
+-	if (!goodix_fw_update_ctrl.initialized) {
+-		mutex_unlock(&goodix_fw_update_ctrl.mutex);
++	if (!smp_load_acquire(&goodix_fw_update_ctrl.initialized))
+ 		return -ENODEV;
+-	}
+-	if (goodix_fw_update_ctrl.busy) {
+-		mutex_unlock(&goodix_fw_update_ctrl.mutex);
++	if (!goodix_fw_trylock(goodix_fw_update_ctrl.core_data))
+ 		return -EBUSY;
+-	}
+ 	if (*fw == NULL) {
+ 		*fw = kzalloc(sizeof(**fw), GFP_KERNEL);
+ 		if (*fw == NULL) {
+-			mutex_unlock(&goodix_fw_update_ctrl.mutex);
++			goodix_fw_unlock();
+ 			return -ENOMEM;
+ 		}
+ 		(*fw)->data = vmalloc(GOODIX_FW_MAX_SIEZE);
+ 		if ((*fw)->data == NULL) {
+ 			kfree(*fw);
+ 			*fw = NULL;
+-			mutex_unlock(&goodix_fw_update_ctrl.mutex);
++			goodix_fw_unlock();
+ 			return -ENOMEM;
+ 		}
+ 	}
+ 
+ 	memcpy((u8 *)&(*fw)->data[pos], buf, count);
+ 	(*fw)->size = pos + count;
+-	mutex_unlock(&goodix_fw_update_ctrl.mutex);
++	goodix_fw_unlock();
+ 
+ 	return count;
+ }
+@@ -1133,7 +1156,7 @@
+ 	if (!fw_ctrl)
+ 		return r;
+ 
+-	switch (fw_ctrl->status) {
++	switch (READ_ONCE(fw_ctrl->status)) {
+ 	case UPSTA_PREPARING:
+ 		scnprintf(str, ARRAY_SIZE(str), "preparing");
+ 		break;
+@@ -1153,7 +1176,7 @@
+ 	}
+ 
+ 	r = snprintf(buf, PAGE_SIZE, "result:%s  spend_time:%dms\n",
+-			str, fw_ctrl->spend_time);
++			str, READ_ONCE(fw_ctrl->spend_time));
+ 
+ 	return r;
+ }
+@@ -1268,6 +1291,14 @@
+ 	}
+ }
+ 
++static void goodix_fw_unreserve(struct fw_update_ctrl *ctrl)
++{
++	lockdep_assert_held(&goodix_fw_lock);
++	ctrl->mode = UPDATE_MODE_DEFAULT;
++	ctrl->ic_config = NULL;
++	ctrl->busy = false;
++}
++
+ static int goodix_fw_update_run(struct fw_update_ctrl *fwu_ctrl)
+ {
+ 	bool recovered = false;
+@@ -1275,9 +1306,8 @@
+ 	int r = -EINVAL;
+ 
+ 	start = ktime_get();
+-	fwu_ctrl->spend_time = 0;
+-	fwu_ctrl->status = UPSTA_NOTWORK;
+-	mutex_lock(&fwu_ctrl->mutex);
++	WRITE_ONCE(fwu_ctrl->spend_time, 0);
++	WRITE_ONCE(fwu_ctrl->status, UPSTA_NOTWORK);
+ 
+ 	ts_debug("notify update start");
+ 	goodix_ts_blocking_notify(NOTIFY_FWUPDATE_START, NULL);
+@@ -1322,12 +1352,9 @@
+ 		goodix_release_firmware(&fwu_ctrl->fw_data);
+ 	}
+ out:
+-	fwu_ctrl->mode = UPDATE_MODE_DEFAULT;
+-	mutex_unlock(&fwu_ctrl->mutex);
+-
+ 	if (r) {
+ 		ts_err("fw update failed, %d", r);
+-		fwu_ctrl->status = UPSTA_FAILED;
++		WRITE_ONCE(fwu_ctrl->status, UPSTA_FAILED);
+ 		/* A failed same-version reflash may still reset a working IC.
+ 		 * Identify it for settings replay without reporting a successful write.
+ 		 */
+@@ -1335,15 +1362,15 @@
+ 					  recovered ? fwu_ctrl->core_data : NULL);
+ 	} else {
+ 		ts_info("fw update success");
+-		fwu_ctrl->status = UPSTA_SUCCESS;
++		WRITE_ONCE(fwu_ctrl->status, UPSTA_SUCCESS);
+ 		goodix_ts_blocking_notify(NOTIFY_FWUPDATE_SUCCESS, NULL);
+ 	}
+ 
+ 	end = ktime_get();
+-	fwu_ctrl->spend_time = ktime_to_ms(ktime_sub(end, start));
+-	mutex_lock(&fwu_ctrl->mutex);
+-	fwu_ctrl->busy = false;
+-	mutex_unlock(&fwu_ctrl->mutex);
++	WRITE_ONCE(fwu_ctrl->spend_time, ktime_to_ms(ktime_sub(end, start)));
++	mutex_lock(&goodix_fw_lock);
++	goodix_fw_unreserve(fwu_ctrl);
++	mutex_unlock(&goodix_fw_lock);
+ 
+ 	return r;
+ }
+@@ -1356,26 +1383,35 @@
+ int goodix_do_fw_update(struct goodix_ic_config *ic_config, int mode)
+ {
+ 	struct fw_update_ctrl *fwu_ctrl = &goodix_fw_update_ctrl;
+-
+-	/* Reserve mode and config before dispatch, not when the worker starts. */
+-	mutex_lock(&fwu_ctrl->mutex);
++	bool block = mode & UPDATE_MODE_BLOCK;
++	int ret = 0;
++
++	if (block)
++		mutex_lock(&goodix_fw_lock);
++	else if (!mutex_trylock(&goodix_fw_lock))
++		return -EBUSY;
++
+ 	if (!fwu_ctrl->initialized) {
+-		mutex_unlock(&fwu_ctrl->mutex);
+-		return -EINVAL;
++		ret = -ENODEV;
++		goto unlock;
+ 	}
+ 	if (fwu_ctrl->busy) {
+-		mutex_unlock(&fwu_ctrl->mutex);
+-		return -EBUSY;
++		ret = -EBUSY;
++		goto unlock;
+ 	}
+ 
+ 	fwu_ctrl->busy = true;
+ 	fwu_ctrl->mode = mode;
+ 	fwu_ctrl->ic_config = ic_config;
+-	mutex_unlock(&fwu_ctrl->mutex);
+-	if (mode & UPDATE_MODE_BLOCK)
++	if (!block && !queue_work(system_long_wq, &fwu_ctrl->work)) {
++		goodix_fw_unreserve(fwu_ctrl);
++		ret = -EBUSY;
++	}
++unlock:
++	mutex_unlock(&goodix_fw_lock);
++	if (!ret && block)
+ 		return goodix_fw_update_run(fwu_ctrl);
+-	queue_work(system_long_wq, &fwu_ctrl->work);
+-	return 0;
++	return ret;
+ }
+ 
+ int goodix_fw_update_init(struct goodix_ts_core *core_data)
+@@ -1387,16 +1423,25 @@
+ 		return -ENODEV;
+ 	}
+ 
+-	mutex_init(&goodix_fw_update_ctrl.mutex);
++	mutex_lock(&goodix_fw_lock);
++	if (goodix_fw_update_ctrl.core_data) {
++		mutex_unlock(&goodix_fw_lock);
++		return -EBUSY;
++	}
++	goodix_fw_update_ctrl.core_data = core_data;
++	mutex_unlock(&goodix_fw_lock);
+ 	INIT_WORK(&goodix_fw_update_ctrl.work, goodix_fw_update_work);
+-	goodix_fw_update_ctrl.core_data = core_data;
+-	goodix_fw_update_ctrl.mode = 0;
++	goodix_fw_update_ctrl.status = UPSTA_NOTWORK;
++	goodix_fw_update_ctrl.spend_time = 0;
+ 
+ 	strscpy(goodix_fw_update_ctrl.fw_name, core_data->board_data.fw_name,
+ 		sizeof(goodix_fw_update_ctrl.fw_name));
+ 
+ 	ret = goodix_fw_sysfs_init(core_data, &goodix_fw_update_ctrl);
+ 	if (ret) {
++		mutex_lock(&goodix_fw_lock);
++		goodix_fw_update_ctrl.core_data = NULL;
++		mutex_unlock(&goodix_fw_lock);
+ 		ts_err("failed create fwupate sysfs node");
+ 		return ret;
+ 	}
+@@ -1411,18 +1456,23 @@
+ 	return 0;
+ }
+ 
+-void goodix_fw_update_uninit(void)
+-{
+-	if (!goodix_fw_update_ctrl.initialized)
++void goodix_fw_update_uninit(struct goodix_ts_core *cd)
++{
++	mutex_lock(&goodix_fw_lock);
++	if (goodix_fw_update_ctrl.core_data != cd ||
++	    !goodix_fw_update_ctrl.initialized) {
++		mutex_unlock(&goodix_fw_lock);
+ 		return;
+-
++	}
++	WRITE_ONCE(goodix_fw_update_ctrl.initialized, 0);
++	mutex_unlock(&goodix_fw_lock);
++
++	/* Init runs inline before init_done. Drain blocking sysfs writers,
++	 * then queued work through its final notifier, without the lock.
++	 */
+ 	goodix_fw_sysfs_remove();
+-	/* Drain the accepted update, including its final notifier, before
+-	 * tearing down the device or its configuration buffers.
+-	 */
+ 	flush_work(&goodix_fw_update_ctrl.work);
+-	mutex_lock(&goodix_fw_update_ctrl.mutex);
+-	goodix_fw_update_ctrl.initialized = 0;
++	mutex_lock(&goodix_fw_lock);
+ 	goodix_fw_update_ctrl.ic_config = NULL;
+ 	goodix_fw_update_ctrl.core_data = NULL;
+ 	if (goodix_fw_update_ctrl.fw_data.fw_sysfs) {
+@@ -1430,6 +1480,5 @@
+ 		kfree(goodix_fw_update_ctrl.fw_data.fw_sysfs);
+ 		goodix_fw_update_ctrl.fw_data.fw_sysfs = NULL;
+ 	}
+-	mutex_unlock(&goodix_fw_update_ctrl.mutex);
+-	mutex_destroy(&goodix_fw_update_ctrl.mutex);
+-}
++	mutex_unlock(&goodix_fw_lock);
++}
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
+@@ -261,9 +261,13 @@
+ 			avdd_enabled = true;
+ 		}
+ 
+-		gpio_direction_output(cd->board_data.reset_gpio, 0);
++		ret = gpio_direction_output(reset_gpio, 0);
++		if (ret)
++			goto power_off;
+ 		usleep_range(15000, 15100);
+-		gpio_direction_output(cd->board_data.reset_gpio, 1);
++		ret = gpio_direction_output(reset_gpio, 1);
++		if (ret)
++			goto power_off;
+ 		msleep(GOODIX_NORMAL_RESET_DELAY_MS);
+ 
+ 		ret = brl_dev_confirm(cd);
+@@ -411,11 +415,17 @@
+ 
+ static int brl_reset(struct goodix_ts_core *cd, int delay)
+ {
++	int ret;
++
+ 	ts_info("chip_reset");
+ 
+-	gpio_direction_output(cd->board_data.reset_gpio, 0);
++	ret = gpio_direction_output(cd->board_data.reset_gpio, 0);
++	if (ret)
++		return ret;
+ 	usleep_range(2000, 2100);
+-	gpio_direction_output(cd->board_data.reset_gpio, 1);
++	ret = gpio_direction_output(cd->board_data.reset_gpio, 1);
++	if (ret)
++		return ret;
+ 	if (delay < 20)
+ 		usleep_range(delay * 1000, delay * 1000 + 100);
+ 	else
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -1479,10 +1479,18 @@
+ 	if (!buf || count <= 0)
+ 		return -EINVAL;
+ 	if (buf[0] != '0') {
++		int ret;
++
++		if (!goodix_fw_trylock(core_data))
++			return -EBUSY;
+ 		mutex_lock(&core_data->game.lock);
+-		if (!hw_ops->reset(core_data, GOODIX_NORMAL_RESET_DELAY_MS))
++		ret = hw_ops->reset(core_data, GOODIX_NORMAL_RESET_DELAY_MS);
++		if (!ret)
+ 			goodix_game_restore(core_data);
+ 		mutex_unlock(&core_data->game.lock);
++		goodix_fw_unlock();
++		if (ret)
++			return ret;
+ 	}
+ 	return count;
+ }
+@@ -1593,6 +1601,8 @@
+ 
+ 	if (buf[0] != '1')
+ 		return -EINVAL;
++	if (!goodix_fw_trylock(core_data))
++		return -EBUSY;
+ 
+ 	hw_ops->irq_enable(core_data, false);
+ 
+@@ -1622,6 +1632,7 @@
+ 
+ exit:
+ 	hw_ops->irq_enable(core_data, true);
++	goodix_fw_unlock();
+ 	kfree(config);
+ 	if (cfg_img)
+ 		release_firmware(cfg_img);
+@@ -1764,7 +1775,12 @@
+ 			ts_info("get data[%d]=0x%x", i, store_buf[i]);
+ 		}
+ 	}
++	if (!goodix_fw_trylock(core_data)) {
++		mutex_unlock(&goodix_reg_rw_lock);
++		return -EBUSY;
++	}
+ 	ret = hw_ops->write(core_data, rw_addr, store_buf, rw_len);
++	goodix_fw_unlock();
+ 	if (ret < 0) {
+ 		ts_err("failed write addr(%x) data %*ph", rw_addr,
+ 			rw_len, store_buf);
+@@ -1837,10 +1853,10 @@
+ 	if (!buf || count <= 0)
+ 		return -EINVAL;
+ 
+-	if (buf[0] != '0')
+-		hw_ops->irq_enable(core_data, true);
+-	else
+-		hw_ops->irq_enable(core_data, false);
++	if (!goodix_fw_trylock(core_data))
++		return -EBUSY;
++	hw_ops->irq_enable(core_data, buf[0] != '0');
++	goodix_fw_unlock();
+ 	return count;
+ }
+ 
+@@ -1870,6 +1886,8 @@
+ 	if (!buf || count <= 0)
+ 		return -EINVAL;
+ 
++	if (!goodix_fw_trylock(core_data))
++		return -EBUSY;
+ 	mutex_lock(&core_data->pm_mutex);
+ 	if (buf[0] != '0') {
+ 		if (!core_data->esd_initialized)
+@@ -1880,6 +1898,7 @@
+ 		goodix_ts_blocking_notify(NOTIFY_ESD_OFF, NULL);
+ 	}
+ 	mutex_unlock(&core_data->pm_mutex);
++	goodix_fw_unlock();
+ 
+ 	return ret ? ret : (ssize_t)count;
+ }
+@@ -3695,7 +3714,7 @@
+ 	return 0;
+ 
+ uninit_fw:
+-	goodix_fw_update_uninit();
++	goodix_fw_update_uninit(cd);
+ err_out:
+ 	ts_err("stage2 init failed");
+ 	cd->init_stage = CORE_INIT_FAIL;
+@@ -4141,7 +4160,7 @@
+ 	wait_for_completion(&core_data->init_done);
+ 	core_data->ready = false;
+ 	if (core_data->init_stage >= CORE_INIT_STAGE2)
+-		goodix_fw_update_uninit();
++		goodix_fw_update_uninit(core_data);
+ 	marble_devinfo_unregister(core_data->tp_entry);
+ 	goodix_game_exit(core_data);
+ 	xiaomi_touch_deinit(core_data);
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
+@@ -823,7 +823,9 @@
+ void goodix_rotate_abcd2cbad(int tx, int rx, s16 *data);
+ 
+ int goodix_fw_update_init(struct goodix_ts_core *core_data);
+-void goodix_fw_update_uninit(void);
++void goodix_fw_update_uninit(struct goodix_ts_core *cd);
++bool goodix_fw_trylock(struct goodix_ts_core *cd);
++void goodix_fw_unlock(void);
+ int goodix_do_fw_update(struct goodix_ic_config *ic_config, int mode);
+ 
+ int goodix_get_ic_type(struct device_node *node, const struct of_device_id *goodix_dt_ids);
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
+@@ -301,7 +301,10 @@
+ 			goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
+ 		break;
+ 	case GTP_DEV_RESET:
+-		hw_ops->reset(ts_core, GOODIX_NORMAL_RESET_DELAY_MS);
++		if (!goodix_fw_trylock(ts_core))
++			return -EBUSY;
++		ret = hw_ops->reset(ts_core, GOODIX_NORMAL_RESET_DELAY_MS);
++		goodix_fw_unlock();
+ 		break;
+ 	case GTP_SEND_COMMAND:
+ 		/* deprecated command */
