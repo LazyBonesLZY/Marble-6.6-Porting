@@ -1,0 +1,235 @@
+diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-haptics.c
+--- a/drivers/input/misc/qcom-hv-haptics.c
++++ b/drivers/input/misc/qcom-hv-haptics.c
+@@ -716,6 +716,7 @@
+  *			been written to the FIFO memory.
+  * @is_busy:		The flag to indicate if it's in the middle of FIFO
+  *			playing.
++ * @rollback_pending:	A failed upload still needs hardware cleanup (play.lock).
+  * @cancelled:		The flag to indicate if FIFO playing is cancelled due
+  *			to a stopping command arrived in the middle of playing.
+  */
+@@ -724,6 +725,7 @@
+ 	atomic_t		written_done;
+ 	atomic_t		is_busy;
+ 	atomic_t		cancelled;
++	bool			rollback_pending;
+ };
+ 
+ struct haptics_play_info {
+@@ -1915,6 +1917,8 @@
+ 			return rc;
+ 		}
+ 
++		/* The enable vote is gone even if clearing the voltage fails. */
++		chip->hpwr_vreg_enabled = false;
+ 		rc = regulator_set_voltage(chip->hpwr_vreg, 0, INT_MAX);
+ 		if (rc < 0) {
+ 			dev_err(chip->dev, "Set hpwr voltage failed, rc=%d\n",
+@@ -2991,7 +2995,7 @@
+ #define PRIMITIVE_EFFECT_ID_BIT		BIT(15)
+ #define PRIMITIVE_EFFECT_ID_MASK	GENMASK(14, 0)
+ static int haptics_load_periodic_effect(struct haptics_chip *chip,
+-			s16 __user *data, u32 length, s16 magnitude)
++			s16 __user *data, u32 length, s16 magnitude, bool *fifo_armed)
+ {
+ 	struct haptics_play_info *play = &chip->play;
+ 	s16 custom_data[CUSTOM_DATA_LEN] = { 0 };
+@@ -3049,6 +3053,7 @@
+ 				effects[i].id, rc);
+ 		goto unlock;
+ 	}
++	*fifo_armed = play->pattern_src == FIFO;
+ 	mutex_unlock(&chip->play.lock);
+ 
+ 	play->length_us = get_play_length_us(play);
+@@ -3086,30 +3091,37 @@
+ 	return (u8)amplitude;
+ }
+ 
+-static int haptics_stop_fifo_play(struct haptics_chip *chip)
+-{
+-	int rc;
+-	u8 val;
+-
+-	if (atomic_read(&chip->play.fifo_status.is_busy) == 0) {
+-		dev_dbg(chip->dev, "FIFO playing is not in progress\n");
+-		return 0;
+-	}
+-
+-	rc = haptics_enable_play(chip, false);
+-	if (rc < 0)
+-		return rc;
+-
+-	/* restore FIFO play rate back to T_LRA */
+-	rc = haptics_set_fifo_playrate(chip, T_LRA);
+-	if (rc < 0)
+-		return rc;
+-
++static void haptics_release_fifo_upload(struct haptics_chip *chip)
++{
+ 	haptics_fifo_empty_irq_config(chip, false);
+ 	kvfree(chip->custom_effect->fifo->samples);
+ 	chip->custom_effect->fifo->samples = NULL;
+-
++	chip->custom_effect->fifo->num_s = 0;
+ 	atomic_set(&chip->play.fifo_status.is_busy, 0);
++}
++
++static int haptics_stop_fifo_play(struct haptics_chip *chip)
++{
++	int rc;
++	u8 val;
++
++	if (!atomic_read(&chip->play.fifo_status.is_busy) &&
++	    !chip->play.fifo_status.rollback_pending) {
++		dev_dbg(chip->dev, "FIFO playing is not in progress\n");
++		return 0;
++	}
++
++	rc = haptics_enable_play(chip, false);
++	if (rc < 0)
++		return rc;
++
++	/* restore FIFO play rate back to T_LRA */
++	rc = haptics_set_fifo_playrate(chip, T_LRA);
++	if (rc < 0)
++		return rc;
++
++	if (atomic_read(&chip->play.fifo_status.is_busy))
++		haptics_release_fifo_upload(chip);
+ 
+ 	/*
+ 	 * All other playing modes would use AUTO mode RC
+@@ -3122,8 +3134,30 @@
+ 	if (rc < 0)
+ 		return rc;
+ 
++	WRITE_ONCE(chip->play.fifo_status.rollback_pending, false);
+ 	dev_dbg(chip->dev, "stopped FIFO playing successfully\n");
+ 	return 0;
++}
++
++static void haptics_rollback_fifo_upload(struct haptics_chip *chip)
++{
++	struct fifo_play_status *status = &chip->play.fifo_status;
++	int rc;
++
++	mutex_lock(&chip->play.lock);
++	if (atomic_read(&status->is_busy)) {
++		rc = haptics_stop_fifo_play(chip);
++		if (rc < 0) {
++			/* Upload precedes playback. Drop the software queue even
++			 * on a bus error, but require a hardware retry before reuse.
++			 */
++			WRITE_ONCE(status->rollback_pending, true);
++			if (atomic_read(&status->is_busy))
++				haptics_release_fifo_upload(chip);
++			dev_err(chip->dev, "FIFO rollback failed: %d\n", rc);
++		}
++	}
++	mutex_unlock(&chip->play.lock);
+ }
+ 
+ static void haptics_stop_constant_effect_play(struct work_struct *work)
+@@ -3203,6 +3237,8 @@
+ 		struct ff_effect *effect, struct ff_effect *old)
+ {
+ 	struct haptics_chip *chip = input_get_drvdata(dev);
++	struct fifo_play_status *status = &chip->play.fifo_status;
++	bool fifo_armed = false;
+ 	u32 length_ms = 0, tmp;
+ 	s16 level;
+ 	u8 amplitude;
+@@ -3211,6 +3247,14 @@
+ 	rc = haptics_runtime_resume_get(chip);
+ 	if (rc < 0)
+ 		return rc;
++
++	/* Retry a failed hardware rollback before replacing play.effect. */
++	mutex_lock(&chip->play.lock);
++	if (status->rollback_pending)
++		rc = haptics_stop_fifo_play(chip);
++	mutex_unlock(&chip->play.lock);
++	if (rc < 0)
++		goto auto_suspend;
+ 
+ 	/*
+ 	 * When switching between SWR and SPMI play, the haptics module doesn't
+@@ -3263,15 +3307,18 @@
+ 						rc);
+ 				goto restore;
+ 			}
++			fifo_armed = true;
+ 		} else if (effect->u.periodic.custom_len ==
+ 				sizeof(s16) * CUSTOM_DATA_LEN) {
+ 			rc = haptics_load_periodic_effect(chip,
+ 					effect->u.periodic.custom_data,
+ 					effect->u.periodic.custom_len,
+-					effect->u.periodic.magnitude);
++					effect->u.periodic.magnitude, &fifo_armed);
+ 			if (rc < 0) {
+ 				dev_err(chip->dev, "Upload periodic effect failed rc=%d\n",
+ 						rc);
++				if (fifo_armed)
++					haptics_rollback_fifo_upload(chip);
+ 				goto restore;
+ 			}
+ 		}
+@@ -3287,25 +3334,12 @@
+ 	rc = haptics_enable_hpwr_vreg(chip, true);
+ 	if (rc < 0) {
+ 		dev_err(chip->dev, "enable hpwr_vreg failed, rc=%d\n", rc);
+-		goto restore;
++		goto disable_hpwr;
+ 	}
+ 
+ 	rc = haptics_wait_hboost_ready(chip);
+-	if (rc < 0) {
+-		if (chip->play.pattern_src == FIFO) {
+-			/*
+-			 * Call haptics_stop_fifo_play(chip) explicitly if hBoost is
+-			 * not ready for the FIFO play. This drops current FIFO play
+-			 * but it restores the SW back to initial status so that the
+-			 * following FIFO play requests can still be served.
+-			 */
+-			dev_dbg(chip->dev, "stop FIFO play explicitly to restore SW status\n");
+-			mutex_lock(&chip->play.lock);
+-			haptics_stop_fifo_play(chip);
+-			mutex_unlock(&chip->play.lock);
+-		}
++	if (rc < 0)
+ 		goto disable_hpwr;
+-	}
+ 
+ 	if (effect->type == FF_CONSTANT)
+ 		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(length_ms));
+@@ -3313,6 +3347,8 @@
+ 	return 0;
+ 
+ disable_hpwr:
++	if (fifo_armed)
++		haptics_rollback_fifo_upload(chip);
+ 	haptics_enable_hpwr_vreg(chip, false);
+ restore:
+ 	if (effect->type == FF_CONSTANT)
+@@ -3330,6 +3366,8 @@
+ 
+ 	dev_dbg(chip->dev, "playback val = %d\n", val);
+ 	if (!!val) {
++		if (READ_ONCE(chip->play.fifo_status.rollback_pending))
++			return -EBUSY;
+ 		if (chip->config.measure_lra_impedance && chip->visense_enabled)
+ 			chip->pattern_start_time = ktime_get_boottime();
+ 
+@@ -6010,8 +6048,8 @@
+ 	 * Ignore calibration if it's in FIFO playing to avoid
+ 	 * messing up the FIFO playing status
+ 	 */
+-	if ((chip->play.pattern_src == FIFO) &&
+-			atomic_read(&chip->play.fifo_status.is_busy)) {
++	if (chip->play.fifo_status.rollback_pending ||
++	    (chip->play.pattern_src == FIFO && atomic_read(&chip->play.fifo_status.is_busy))) {
+ 		dev_err(chip->dev, "In FIFO playing, ignore calibration\n");
+ 		rc = -EBUSY;
+ 		goto unlock;
