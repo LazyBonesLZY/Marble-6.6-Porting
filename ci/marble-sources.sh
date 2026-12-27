@@ -139,6 +139,7 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/marble-dsi-legacy-widebus-rgb888.patch"
     git -C modules apply "$repo/patches/drivers/marble-als-wake-backlight.patch"
     git -C modules apply "$repo/patches/drivers/marble-optfix29-3-drivers.patch"
+    git -C modules apply "$repo/patches/drivers/marble-audio-accessory-restart.patch"
     git -C modules apply "$repo/patches/drivers/marble-goodix-lifecycle.patch"
     git -C modules apply "$repo/patches/drivers/marble-camera-sensor-state.patch"
     git -C modules apply "$repo/patches/drivers/marble-display-hotpath.patch"

@@ -1,0 +1,228 @@
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c b/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
+--- a/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
+@@ -1603,14 +1603,6 @@
+ 	pr_debug("%s: enter\n", __func__);
+ 	WCD_MBHC_RSC_LOCK(mbhc);
+ 
+-	mbhc_debugfs_dir = debugfs_create_dir(DEBUGFS_DIR_NAME, NULL);
+-	if (!IS_ERR(mbhc_debugfs_dir)) {
+-		pr_debug("%s,mbhc_debug enter\n", __func__);
+-		debugfs_create_file(DEBUGFS_HEADSET_STATUS_FILE_NAME, 0600,
+-				    mbhc_debugfs_dir, NULL,
+-				    &mbhc_headset_status_fops);
+-	}
+-
+ 	/* enable HS detection */
+ 	if (mbhc->mbhc_cb->hph_pull_up_control_v2)
+ 		mbhc->mbhc_cb->hph_pull_up_control_v2(component,
+@@ -1967,6 +1959,22 @@
+ }
+ #endif
+ 
++/* Stop and component removal can both run during an audio subsystem restart.
++ * Match the actual registration rather than a mutable card configuration.
++ */
++static void wcd_mbhc_detach_accessory(struct wcd_mbhc *mbhc)
++{
++	if (mbhc->fsa_nb.notifier_call == wcd_mbhc_non_usb_c_event_changed)
++		unregister_ucsi_glink_notifier(&mbhc->fsa_nb);
++#if IS_ENABLED(CONFIG_QCOM_FSA4480_I2C)
++	else if (mbhc->fsa_nb.notifier_call == wcd_mbhc_usbc_ana_event_handler)
++		fsa4480_unreg_notifier(&mbhc->fsa_nb, mbhc->fsa_np);
++#endif
++	mbhc->fsa_nb.notifier_call = NULL;
++	of_node_put(mbhc->fsa_np);
++	mbhc->fsa_np = NULL;
++}
++
+ int wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *mbhc_cfg)
+ {
+ 	int rc = 0;
+@@ -1976,6 +1984,8 @@
+ 
+ 	if (!mbhc || !mbhc_cfg)
+ 		return -EINVAL;
++	if (mbhc->fsa_nb.notifier_call)
++		return -EALREADY;
+ 
+ 	component = mbhc->component;
+ 	card = component->card;
+@@ -2028,8 +2038,9 @@
+ 		mbhc->fsa_nb.priority = 0;
+ 		rc = register_ucsi_glink_notifier(&mbhc->fsa_nb);
+ 		if (rc) {
++			mbhc->fsa_nb.notifier_call = NULL;
+ 			dev_err(card->dev,
+-				"%s: power supply registration failed\n",
++				"%s: UCSI registration failed\n",
+ 				__func__);
+ 			goto err;
+ 		}
+@@ -2061,11 +2072,17 @@
+ 		mbhc->fsa_nb.notifier_call = wcd_mbhc_usbc_ana_event_handler;
+ 		mbhc->fsa_nb.priority = 0;
+ 		rc = fsa4480_reg_notifier(&mbhc->fsa_nb, mbhc->fsa_np);
++		if (rc) {
++			mbhc->fsa_nb.notifier_call = NULL;
++			cancel_delayed_work_sync(&mbhc->mbhc_firmware_dwork);
++			goto err;
++		}
+ 	}
+ #endif
+ 
+ 	return rc;
+ err:
++	wcd_mbhc_detach_accessory(mbhc);
+ 	dev_dbg(mbhc->component->dev, "%s: leave %d\n", __func__, rc);
+ 	return rc;
+ }
+@@ -2075,6 +2092,9 @@
+ {
+ 	pr_debug("%s: enter\n", __func__);
+ 
++	wcd_mbhc_detach_accessory(mbhc);
++	/* The firmware pointers are still NULL while the read is pending. */
++	cancel_delayed_work_sync(&mbhc->mbhc_firmware_dwork);
+ 	if (mbhc->current_plug != MBHC_PLUG_TYPE_NONE) {
+ 		if (mbhc->mbhc_cb && mbhc->mbhc_cb->skip_imped_detect)
+ 			mbhc->mbhc_cb->skip_imped_detect(mbhc->component);
+@@ -2090,17 +2110,11 @@
+ 				false);
+ 	}
+ 	if (mbhc->mbhc_fw || mbhc->mbhc_cal) {
+-		cancel_delayed_work_sync(&mbhc->mbhc_firmware_dwork);
+ 		if (!mbhc->mbhc_cal)
+ 			release_firmware(mbhc->mbhc_fw);
+ 		mbhc->mbhc_fw = NULL;
+ 		mbhc->mbhc_cal = NULL;
+ 	}
+-
+-#if IS_ENABLED(CONFIG_QCOM_FSA4480_I2C)
+-	if (mbhc->mbhc_cfg->enable_usbc_analog)
+-		fsa4480_unreg_notifier(&mbhc->fsa_nb, mbhc->fsa_np);
+-#endif
+ 
+ 	pr_debug("%s: leave\n", __func__);
+ }
+@@ -2415,6 +2429,8 @@
+ {
+ 	struct snd_soc_component *component = mbhc->component;
+ 
++	wcd_mbhc_detach_accessory(mbhc);
++	cancel_delayed_work_sync(&mbhc->mbhc_firmware_dwork);
+ 	mbhc->mbhc_cb->free_irq(component, mbhc->intr_ids->mbhc_sw_intr, mbhc);
+ 	mbhc->mbhc_cb->free_irq(component, mbhc->intr_ids->mbhc_btn_press_intr,
+ 				mbhc);
+@@ -2427,6 +2443,7 @@
+ 				mbhc);
+ 	mbhc->mbhc_cb->free_irq(component, mbhc->intr_ids->hph_left_ocp, mbhc);
+ 	mbhc->mbhc_cb->free_irq(component, mbhc->intr_ids->hph_right_ocp, mbhc);
++	wcd_cancel_btn_work(mbhc);
+ 	if (mbhc->mbhc_cb && mbhc->mbhc_cb->register_notifier)
+ 		mbhc->mbhc_cb->register_notifier(mbhc, &mbhc->nblock, false);
+ 	if (mbhc->mbhc_fn->wcd_cancel_hs_detect_plug) {
+@@ -2443,11 +2460,17 @@
+ {
+ 	mutex_init(&hphl_pa_lock);
+ 	mutex_init(&hphr_pa_lock);
++	mbhc_debugfs_dir = debugfs_create_dir(DEBUGFS_DIR_NAME, NULL);
++	if (!IS_ERR_OR_NULL(mbhc_debugfs_dir))
++		debugfs_create_file(DEBUGFS_HEADSET_STATUS_FILE_NAME, 0600,
++				    mbhc_debugfs_dir, NULL,
++				    &mbhc_headset_status_fops);
+ 	return 0;
+ }
+ 
+ static void __exit mbhc_exit(void)
+ {
++	debugfs_remove_recursive(mbhc_debugfs_dir);
+ 	mutex_destroy(&hphl_pa_lock);
+ 	mutex_destroy(&hphr_pa_lock);
+ }
+diff --git a/qcom/opensource/audio-kernel/asoc/waipio.c b/qcom/opensource/audio-kernel/asoc/waipio.c
+--- a/qcom/opensource/audio-kernel/asoc/waipio.c
++++ b/qcom/opensource/audio-kernel/asoc/waipio.c
+@@ -113,7 +113,7 @@
+ static int dmic_4_5_gpio_cnt;
+ static int dmic_6_7_gpio_cnt;
+ 
+-static void *def_wcd_mbhc_cal(void);
++static void *def_wcd_mbhc_cal(struct device *dev);
+ 
+ static int msm_tx_codec_init(struct snd_soc_pcm_runtime *);
+ static int msm_rx_tx_codec_init(struct snd_soc_pcm_runtime*);
+@@ -171,11 +171,12 @@
+ 	struct msm_asoc_mach_data *pdata =
+ 				snd_soc_card_get_drvdata(card);
+ 
+-	if (!pdata->fsa_handle)
++	if (!pdata->fsa_handle ||
++	    fsa4480_switch_event(pdata->fsa_handle, FSA_MIC_GND_SWAP))
+ 		return false;
+ 
+ 	wcd_mbhc_cfg.flip_switch = true;
+-	return fsa4480_switch_event(pdata->fsa_handle, FSA_MIC_GND_SWAP);
++	return true;
+ }
+ #else
+ static bool msm_usbc_swap_gnd_mic(struct snd_soc_component *component, bool active)
+@@ -492,13 +493,13 @@
+ 	return entry;
+ }
+ 
+-static void *def_wcd_mbhc_cal(void)
++static void *def_wcd_mbhc_cal(struct device *dev)
+ {
+ 	void *wcd_mbhc_cal;
+ 	struct wcd_mbhc_btn_detect_cfg *btn_cfg;
+ 	u16 *btn_high;
+ 
+-	wcd_mbhc_cal = kzalloc(WCD_MBHC_CAL_SIZE(WCD_MBHC_DEF_BUTTONS,
++	wcd_mbhc_cal = devm_kzalloc(dev, WCD_MBHC_CAL_SIZE(WCD_MBHC_DEF_BUTTONS,
+ 				WCD9XXX_MBHC_DEF_RLOADS), GFP_KERNEL);
+ 	if (!wcd_mbhc_cal)
+ 		return NULL;
+@@ -1543,7 +1544,7 @@
+ 		}
+ 	}
+ 
+-	mbhc_calibration = def_wcd_mbhc_cal();
++	mbhc_calibration = def_wcd_mbhc_cal(card->dev);
+ 	if (!mbhc_calibration)
+ 		return -ENOMEM;
+ 	wcd_mbhc_cfg.calibration = mbhc_calibration;
+@@ -1561,7 +1562,8 @@
+ 	return 0;
+ 
+ err_hs_detect:
+-	kfree(mbhc_calibration);
++	wcd_mbhc_cfg.calibration = NULL;
++	devm_kfree(card->dev, mbhc_calibration);
+ 	return ret;
+ }
+ 
+@@ -2444,7 +2446,8 @@
+ 	/* parse upd configuration */
+ 	msm_parse_upd_configuration(pdev, pdata);
+ 
+-	ret = devm_snd_soc_register_card(&pdev->dev, card);
++	/* remove explicitly unregisters the card before devres teardown. */
++	ret = snd_soc_register_card(card);
+ 	if (ret == -EPROBE_DEFER) {
+ 		if (codec_reg_done)
+ 			ret = -EINVAL;
+@@ -2555,6 +2558,13 @@
+ 	msm_common_snd_deinit(common_pdata);
+ 	snd_event_master_deregister(&pdev->dev);
+ 	snd_soc_unregister_card(card);
++	if (pdata) {
++		of_node_put(pdata->fsa_handle);
++		of_node_put(pdata->dmic01_gpio_p);
++		of_node_put(pdata->dmic23_gpio_p);
++		of_node_put(pdata->dmic45_gpio_p);
++		of_node_put(pdata->dmic67_gpio_p);
++	}
+ 
+ 	return 0;
+ }
