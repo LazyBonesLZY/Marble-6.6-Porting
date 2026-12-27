@@ -104,8 +104,9 @@ static void wzry_nf_record(struct sk_buff *skb, int dir)
 	    DPI_ID_TMGP_SGAME_STREAM_GAME_DATA)
 		return;
 
-	now_ns = ktime_get_boottime_ns();
 	spin_lock_bh(&s_wzry_lock);
+	/* Sample in update order so concurrent packets cannot rewind last_*_ns. */
+	now_ns = ktime_get_boottime_ns();
 	if (dir) {
 		if (s_wzry_cur.last_tx_ns && now_ns > s_wzry_cur.last_tx_ns) {
 			gap = now_ns - s_wzry_cur.last_tx_ns;

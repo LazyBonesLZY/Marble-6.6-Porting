@@ -50,9 +50,7 @@ enum dpi_level_type_e {
 struct stats_dir {
 	u64 bytes;
 	u64 last_bytes;
-	u64 packets;
 	u64 speed;
-	u64 byte_uptime;
 	u64 speed_uptime;
 };
 
@@ -86,7 +84,6 @@ struct dpi_socket_node {
 	struct hlist_node list_node;
 	struct dpi_result_node *result;
 	struct dpi_match_data data;
-	struct dpi_if_stats stats;
 };
 
 struct dpi_notify_node {
@@ -268,9 +265,6 @@ static void update_speed_dir(struct stats_dir *d, u32 len, u64 now)
 	u64 dt;
 
 	d->bytes += len;
-	d->packets++;
-	if (now > d->byte_uptime)
-		d->byte_uptime = now;
 	if (!d->speed_uptime) {
 		d->speed_uptime = now;
 		d->last_bytes = d->bytes;
@@ -312,11 +306,11 @@ static void update_hash_stats(u32 skb_len, int dir, int if_idx,
 	update_speed_dir(dir ? &pos->tx : &pos->rx, skb_len, now);
 }
 
-static struct dpi_socket_node *find_socket_node(const struct dpi_tuple *t)
+static struct dpi_socket_node *find_socket_node(const struct dpi_tuple *t, u32 key)
 {
 	struct dpi_socket_node *pos;
 
-	hash_for_each_possible(s_socket_map, pos, list_node, tuple_hash(t)) {
+	hash_for_each_possible(s_socket_map, pos, list_node, key) {
 		if (!memcmp(&pos->data.tuple, t, sizeof(*t)))
 			return pos;
 	}
@@ -522,6 +516,7 @@ u64 oplus_dpi_get_skb_id(struct sk_buff *skb, int dir, int in_dev)
 	struct dpi_tuple tuple;
 	struct dpi_socket_node *sn;
 	struct sock *sk;
+	u32 key;
 	u32 uid = 0;
 	u64 result = 0;
 	int nh_off;
@@ -544,8 +539,9 @@ u64 oplus_dpi_get_skb_id(struct sk_buff *skb, int dir, int in_dev)
 	if (parse_skb_tuple(skb, dir, nh_off, &tuple))
 		return 0;
 
+	key = tuple_hash(&tuple);
 	spin_lock_bh(&s_dpi_lock);
-	sn = find_socket_node(&tuple);
+	sn = find_socket_node(&tuple, key);
 	if (sn && sn->data.state == DPI_MATCH_STATE_COMPLETE)
 		result = sn->data.dpi_result;
 	spin_unlock_bh(&s_dpi_lock);
@@ -562,7 +558,6 @@ static void update_socket_stats(struct sk_buff *skb, int dir,
 		return;
 	if_idx = skb->dev->ifindex;
 	sn->data.update_time = now;
-	update_speed_dir(dir ? &sn->stats.tx : &sn->stats.rx, skb->len, now);
 	for (rn = sn->result; rn; rn = rn->parent) {
 		rn->update_time = now;
 		update_hash_stats(skb->len, dir, if_idx, &rn->stats, now);
@@ -575,6 +570,7 @@ static void dpi_handle_match(struct sk_buff *skb, int dir)
 	struct dpi_socket_node *sn;
 	struct sock *sk;
 	dpi_match_fn match_fn;
+	u32 key;
 	u32 uid = 0;
 	u64 now;
 
@@ -594,9 +590,10 @@ static void dpi_handle_match(struct sk_buff *skb, int dir)
 	if (!sk || !sk_fullsock(sk))
 		return;
 
+	key = tuple_hash(&tuple);
 	spin_lock_bh(&s_dpi_lock);
 	now = ktime_get_raw_ns();
-	sn = find_socket_node(&tuple);
+	sn = find_socket_node(&tuple, key);
 	if (sn) {
 		if (sn->data.state == DPI_MATCH_STATE_COMPLETE) {
 			update_socket_stats(skb, dir, sn, now);
@@ -620,7 +617,7 @@ static void dpi_handle_match(struct sk_buff *skb, int dir)
 		sn->data.uid = uid;
 		sn->data.update_time = now;
 		sn->data.state = DPI_MATCH_STATE_MATCHING;
-		hash_add(s_socket_map, &sn->list_node, tuple_hash(&tuple));
+		hash_add(s_socket_map, &sn->list_node, key);
 		s_socket_count++;
 		if (s_socket_count == 1 && !READ_ONCE(s_dpi_unloading)) {
 			u32 delay_ms = max_t(u32, READ_ONCE(s_dpi_timeout_ms),

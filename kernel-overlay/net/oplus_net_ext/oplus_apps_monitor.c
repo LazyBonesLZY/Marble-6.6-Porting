@@ -14,6 +14,7 @@
 #include <linux/list.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
@@ -220,6 +221,8 @@ struct sys_stat_info {
 
 static DEFINE_RWLOCK(s_apps_lock);
 static DEFINE_RWLOCK(s_power_lock);
+/* Serialize sysctl and netlink starts with the synchronous timer drain. */
+static DEFINE_MUTEX(s_power_ctl_lock);
 
 static int s_apps_num;
 static bool s_unloading;
@@ -453,18 +456,23 @@ static int report_dev_rtt(void)
 	return ret;
 }
 
-static void rtt_timer_cb(struct timer_list *t)
+static void arm_rtt_timer(void)
 {
 	int sec = clamp_t(int, READ_ONCE(s_rtt_report_sec), 1, 60);
 
+	if (!READ_ONCE(s_unloading) && READ_ONCE(s_rtt_report_enable) &&
+	    READ_ONCE(s_apps_nl_pid))
+		mod_timer(&s_rtt_timer, jiffies + sec * HZ);
+}
+
+static void rtt_timer_cb(struct timer_list *t)
+{
 	if (READ_ONCE(s_unloading) || !READ_ONCE(s_rtt_report_enable) ||
 	    !READ_ONCE(s_apps_nl_pid))
 		return;
 	report_apps_rtt(ALL_IF_INDEX);
 	report_dev_rtt();
-	if (!READ_ONCE(s_unloading) && READ_ONCE(s_rtt_report_enable) &&
-	    READ_ONCE(s_apps_nl_pid))
-		mod_timer(&s_rtt_timer, jiffies + sec * HZ);
+	arm_rtt_timer();
 }
 
 /* Power monitor helpers */
@@ -564,26 +572,28 @@ static void power_timer_cb(struct timer_list *t)
 
 static void power_monitor_start(void)
 {
+	mutex_lock(&s_power_ctl_lock);
 	write_lock_bh(&s_power_lock);
-	if (s_unloading || s_app_monitor_enable) {
-		write_unlock_bh(&s_power_lock);
-		return;
+	if (!s_unloading && !s_app_monitor_enable) {
+		free_power_nodes_locked();
+		memset(&s_sys_stat, 0, sizeof(s_sys_stat));
+		WRITE_ONCE(s_app_monitor_enable, 1);
+		mod_timer(&s_power_timer, jiffies + REPORT_PERIOD_SEC * HZ);
 	}
-	free_power_nodes_locked();
-	memset(&s_sys_stat, 0, sizeof(s_sys_stat));
-	s_app_monitor_enable = 1;
-	mod_timer(&s_power_timer, jiffies + REPORT_PERIOD_SEC * HZ);
 	write_unlock_bh(&s_power_lock);
+	mutex_unlock(&s_power_ctl_lock);
 }
 
 static void power_monitor_stop(void)
 {
+	mutex_lock(&s_power_ctl_lock);
 	write_lock_bh(&s_power_lock);
-	s_app_monitor_enable = 0;
+	WRITE_ONCE(s_app_monitor_enable, 0);
 	free_power_nodes_locked();
 	memset(&s_sys_stat, 0, sizeof(s_sys_stat));
 	write_unlock_bh(&s_power_lock);
 	timer_delete_sync(&s_power_timer);
+	mutex_unlock(&s_power_ctl_lock);
 }
 
 static void send_beat_alarm(u32 uid, u32 period)
@@ -905,12 +915,7 @@ static int apps_nl_handle(struct sk_buff *skb, struct genl_info *info)
 	switch (nla_type(nla)) {
 	case APPS_MONITOR_SET_ANDROID_PID:
 		WRITE_ONCE(s_apps_nl_pid, info->snd_portid);
-		if (!READ_ONCE(s_unloading) && READ_ONCE(s_rtt_report_enable)) {
-			int sec = clamp_t(int, READ_ONCE(s_rtt_report_sec),
-					  1, 60);
-
-			mod_timer(&s_rtt_timer, jiffies + sec * HZ);
-		}
+		arm_rtt_timer();
 		return 0;
 	case APPS_MONITOR_SET_APPS_UID: {
 		const u32 *d;
@@ -1044,6 +1049,17 @@ static int proc_push_alarm(struct ctl_table *ctl, int write,
 	return ret;
 }
 
+static int proc_rtt_enable(struct ctl_table *ctl, int write,
+			   void *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_dointvec(ctl, write, buffer, lenp, ppos);
+
+	/* A disabled timer stops rearming; the listener can still be live. */
+	if (write && !ret && !timer_pending(&s_rtt_timer))
+		arm_rtt_timer();
+	return ret;
+}
+
 static struct ctl_table s_apps_sysctl_table[] = {
 	{
 		.procname = "apps_monitor_debug",
@@ -1057,7 +1073,7 @@ static struct ctl_table s_apps_sysctl_table[] = {
 		.data = &s_rtt_report_enable,
 		.maxlen = sizeof(s_rtt_report_enable),
 		.mode = 0644,
-		.proc_handler = proc_dointvec,
+		.proc_handler = proc_rtt_enable,
 	},
 	{}
 };
@@ -1136,6 +1152,8 @@ err_nf:
 err_power_ctl:
 	unregister_net_sysctl_table(s_power_sysctl_hdr);
 	s_power_sysctl_hdr = NULL;
+	/* The sysctl can start monitoring before NF/genl registration. */
+	power_monitor_stop();
 err_apps_ctl:
 	unregister_net_sysctl_table(s_apps_sysctl_hdr);
 	s_apps_sysctl_hdr = NULL;
@@ -1159,13 +1177,11 @@ void oplus_apps_monitor_fini(void)
 	WRITE_ONCE(s_rtt_report_enable, 0);
 	write_lock_bh(&s_power_lock);
 	WRITE_ONCE(s_unloading, true);
-	s_app_monitor_enable = 0;
+	WRITE_ONCE(s_app_monitor_enable, 0);
+	free_power_nodes_locked();
 	write_unlock_bh(&s_power_lock);
 
-	timer_delete_sync(&s_rtt_timer);
-	timer_delete_sync(&s_power_timer);
+	timer_shutdown_sync(&s_rtt_timer);
+	timer_shutdown_sync(&s_power_timer);
 	genl_unregister_family(&s_apps_genl_family);
-	timer_delete_sync(&s_rtt_timer);
-	timer_delete_sync(&s_power_timer);
-	power_monitor_stop();
 }
