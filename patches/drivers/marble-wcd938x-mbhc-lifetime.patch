@@ -1,0 +1,171 @@
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c b/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
+--- a/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/wcd-mbhc-v2.c
+@@ -2301,6 +2301,7 @@
+ 	    !mbhc->mbhc_fn->wcd_mbhc_detect_plug_type ||
+ 	    !mbhc->mbhc_fn->wcd_cancel_hs_detect_plug) {
+ 		pr_err("%s: mbhc function pointer is NULL\n", __func__);
++		ret = -EINVAL;
+ 		goto err_mbhc_sw_irq;
+ 	}
+ 	ret = mbhc->mbhc_cb->request_irq(component,
+@@ -2383,8 +2384,8 @@
+ 			devm_extcon_dev_allocate(component->dev,
+ 				mbhc_ext_dev_supported_table);
+ 		if (IS_ERR(mbhc->extdev)) {
++			ret = PTR_ERR(mbhc->extdev);
+ 			goto err_ext_dev;
+-			ret = PTR_ERR(mbhc->extdev);
+ 		}
+ 		ret = devm_extcon_dev_register(component->dev, mbhc->extdev);
+ 		if (ret) {
+@@ -2397,6 +2398,7 @@
+ 	return ret;
+ 
+ err_ext_dev:
++	mbhc->extdev = NULL;
+ 	mbhc->mbhc_cb->free_irq(component, mbhc->intr_ids->hph_right_ocp, mbhc);
+ err_hphr_ocp_irq:
+ 	mbhc->mbhc_cb->free_irq(component, mbhc->intr_ids->hph_left_ocp, mbhc);
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c b/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c
+--- a/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c
+@@ -1003,6 +1003,12 @@
+ 		return;
+ 	}
+ 
++	/* The sound event master may already have stopped MBHC before
++	 * ASoC removes the component. Successful init clears this flag.
++	 */
++	if (wcd_mbhc->deinit_in_progress)
++		return;
++	wcd_mbhc->deinit_in_progress = true;
+ 	wcd938x_mbhc_hs_detect_exit(component);
+ 	wcd_mbhc_deinit(wcd_mbhc);
+ }
+@@ -1142,7 +1148,14 @@
+ 
+ 	wcd938x_mbhc = wcd938x->mbhc;
+ 	if (wcd938x_mbhc) {
+-		wcd_mbhc_deinit(&wcd938x_mbhc->wcd_mbhc);
++		wcd938x_mbhc_ssr_down(wcd938x_mbhc, component);
++		/* Across SSR the extcon stays live. A new card bind instead
++		 * allocates a fresh MBHC instance on this same codec device.
++		 */
++		if (wcd938x_mbhc->wcd_mbhc.extdev)
++			devm_extcon_dev_unregister(component->dev,
++						   wcd938x_mbhc->wcd_mbhc.extdev);
++		wcd938x->mbhc = NULL;
+ 		devm_kfree(component->dev, wcd938x_mbhc);
+ 	}
+ }
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x.c b/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x.c
+--- a/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x.c
+@@ -2186,7 +2186,7 @@
+ static bool get_usbc_hs_status(struct snd_soc_component *component,
+ 			struct wcd_mbhc_config *mbhc_cfg)
+ {
+-	if (mbhc_cfg->enable_usbc_analog) {
++	if (mbhc_cfg && mbhc_cfg->enable_usbc_analog) {
+ 		if (!(snd_soc_component_read(component, WCD938X_ANA_MBHC_MECH)
+ 			& 0x20))
+ 			return true;
+@@ -2266,7 +2266,6 @@
+ 			blocking_notifier_call_chain(&wcd938x->notifier,
+ 						     WCD938X_EVT_SSR_DOWN,
+ 						     NULL);
+-		wcd938x->mbhc->wcd_mbhc.deinit_in_progress = true;
+ 		mbhc = &wcd938x->mbhc->wcd_mbhc;
+ 		wcd938x->usbc_hs_status = get_usbc_hs_status(component,
+ 						mbhc->mbhc_cfg);
+@@ -2286,14 +2285,13 @@
+ 		regcache_sync(wcd938x->regmap);
+ 		/* Initialize MBHC module */
+ 		mbhc = &wcd938x->mbhc->wcd_mbhc;
+-		ret = wcd938x_mbhc_post_ssr_init(wcd938x->mbhc, component);
+-		if (ret) {
+-			dev_err(component->dev, "%s: mbhc initialization failed\n",
+-				__func__);
+-		} else {
+-			wcd938x_mbhc_hs_detect(component, mbhc->mbhc_cfg);
+-		}
+-		wcd938x->mbhc->wcd_mbhc.deinit_in_progress = false;
++		if (mbhc->deinit_in_progress) {
++			ret = wcd938x_mbhc_post_ssr_init(wcd938x->mbhc, component);
++			if (!ret && mbhc->mbhc_cfg)
++				ret = wcd938x_mbhc_hs_detect(component, mbhc->mbhc_cfg);
++			if (ret)
++				dev_err(component->dev, "MBHC restart failed: %d\n", ret);
++		}
+ 		wcd938x->dev_up = true;
+ 		if(wcd938x->notify_swr_dmic)
+ 			blocking_notifier_call_chain(&wcd938x->notifier,
+@@ -4083,7 +4081,7 @@
+ 			dev_err(component->dev,
+ 				"%s: Failed to add snd ctrls for variant: %d\n",
+ 				__func__, wcd938x->variant);
+-			goto err_hwdep;
++			goto err_mbhc;
+ 		}
+ 	}
+ 	if (wcd938x->variant == WCD9385) {
+@@ -4093,7 +4091,7 @@
+ 			dev_err(component->dev,
+ 				"%s: Failed to add snd ctrls for variant: %d\n",
+ 				__func__, wcd938x->variant);
+-			goto err_hwdep;
++			goto err_mbhc;
+ 		}
+ 	}
+ 	wcd938x->version = WCD938X_VERSION_1_0;
+@@ -4107,7 +4105,7 @@
+ 			dev_err(component->dev,
+ 				"%s: Failed to register notifier %d\n",
+ 				__func__, ret);
+-			return ret;
++			goto err_mbhc;
+ 		}
+ 	}
+ /* register codec hardware */
+@@ -4117,6 +4115,8 @@
+ #endif
+ 	return ret;
+ 
++err_mbhc:
++	wcd938x_mbhc_deinit(component);
+ err_hwdep:
+ 	wcd938x->fw_data = NULL;
+ 
+@@ -4137,6 +4137,7 @@
+ 		wcd938x->register_notifier(wcd938x->handle,
+ 						&wcd938x->nblock,
+ 						false);
++	wcd938x_mbhc_deinit(component);
+ }
+ 
+ static int wcd938x_soc_codec_suspend(struct snd_soc_component *component)
+@@ -4426,7 +4427,8 @@
+ 
+ 	wcd938x->regmap = devm_regmap_init_swr(wcd938x->tx_swr_dev,
+ 					       &wcd938x_regmap_config);
+-	if (!wcd938x->regmap) {
++	if (IS_ERR_OR_NULL(wcd938x->regmap)) {
++		ret = wcd938x->regmap ? PTR_ERR(wcd938x->regmap) : -ENOMEM;
+ 		dev_err(dev, "%s: Regmap init failed\n",
+ 				__func__);
+ 		goto err;
+@@ -4490,11 +4492,12 @@
+ {
+ 	struct wcd938x_priv *wcd938x = dev_get_drvdata(dev);
+ 
++	/* Component removal frees MBHC child IRQs through this IRQ chip. */
++	snd_soc_unregister_component(dev);
+ 	wcd_free_irq(&wcd938x->irq_info, WCD938X_IRQ_HPHR_PDM_WD_INT, NULL);
+ 	wcd_free_irq(&wcd938x->irq_info, WCD938X_IRQ_HPHL_PDM_WD_INT, NULL);
+ 	wcd_free_irq(&wcd938x->irq_info, WCD938X_IRQ_AUX_PDM_WD_INT, NULL);
+ 	wcd_irq_exit(&wcd938x->irq_info, wcd938x->virq);
+-	snd_soc_unregister_component(dev);
+ 	component_unbind_all(dev, wcd938x);
+ }
+ 
