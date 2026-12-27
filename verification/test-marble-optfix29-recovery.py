@@ -464,6 +464,97 @@ int main(void)
 """
 
 
+PMIC_GLINK = r"""
+#include <stddef.h>
+enum pmic_glink_state { PMIC_GLINK_STATE_DOWN, PMIC_GLINK_STATE_UP };
+enum { NOTIFY_DONE, QCOM_SSR_BEFORE_SHUTDOWN, QCOM_SSR_AFTER_POWERUP,
+       SERVREG_SERVICE_STATE_DOWN, SERVREG_SERVICE_STATE_UP, EPROBE_DEFER };
+struct notifier_block { int unused; };
+struct rpmsg_device { struct { const char *name; } id; } ep = {{"test"}}, next = {{"test"}};
+struct work_struct { bool pending; };
+struct pmic_glink_client { void *priv; void (*state_cb)(void *, enum pmic_glink_state); };
+struct pmic_glink_dev {
+    struct device *dev;
+    struct notifier_block ssr_nb;
+    struct rpmsg_device *rpdev;
+    const char *channel_name;
+    int state, client_lock, rpdev_sem;
+    bool clients_up, child_probed;
+    struct work_struct init_work, rx_work;
+    struct pmic_glink_client *client_dev_list;
+} pg = { .channel_name = "test" }, *pmic_glink_dev_list = &pg;
+static int pmic_glink_dev_lock, events, drains, populated;
+#define container_of(p,t,f) ((t *)((char *)(p) - offsetof(t,f)))
+#define list_for_each_entry(p,list,link) for (p = *(list); p; p = NULL)
+#define pmic_glink_dbg(...)
+#define pm_stay_awake(...)
+#define pm_relax(...)
+#define WRITE_ONCE(x,v) ((x) = (v))
+#define atomic_set(x,v) (*(x) = (v))
+#define atomic_cmpxchg(x,old,new) __sync_val_compare_and_swap(x,old,new)
+#undef mutex_lock
+#undef mutex_unlock
+#define mutex_lock(x) assert(!(*(x))++)
+#define mutex_unlock(x) assert((*(x))-- == 1)
+#define lockdep_assert_held(x) assert(*(x))
+#define down_read mutex_lock
+#define up_read mutex_unlock
+#define down_write mutex_lock
+#define up_write mutex_unlock
+#define schedule_work(w) ((w)->pending = true)
+#define synchronize_rcu() assert(!pg.client_lock && !pg.rpdev_sem)
+#define flush_work(w) do { assert(!pg.clients_up); drains++; } while (0)
+#define of_platform_populate(...) (populated++, 0)
+@functions@
+static void notify(void *priv, enum pmic_glink_state state)
+{
+    assert(pg.client_lock && !pmic_glink_dev_lock && !pg.rpdev_sem);
+    assert(state == (events % 2));
+    if (state == PMIC_GLINK_STATE_UP) assert(pg.rpdev && drains == events / 2 + 1);
+    events++;
+}
+static void run(void)
+{
+    assert(pg.init_work.pending);
+    pg.init_work.pending = false;
+    pmic_glink_init_work(&pg.init_work);
+}
+#define pd(s) pmic_glink_pdr_notifier_cb(SERVREG_SERVICE_STATE_##s, NULL, &pg)
+int main(void)
+{
+    struct pmic_glink_client client = { .state_cb = notify };
+    pd(UP);
+    assert(!pg.init_work.pending && !pmic_glink_rpmsg_probe(&ep));
+    run();
+    assert(pg.clients_up && populated == 1);
+    pg.client_dev_list = &client;
+    /* Reprobe may coalesce with detach before the DOWN worker ran. */
+    pmic_glink_rpmsg_remove(&ep);
+    assert(!pmic_glink_rpmsg_probe(&next));
+    run();
+    assert(events == 2 && pg.rpdev == &next);
+    pd(DOWN); pd(DOWN); pd(UP); pd(UP);
+    assert(events == 3 && !pg.clients_up);
+    run();
+    assert(events == 4 && pg.rpdev == &next);
+    /* SSR invalidates both a queued restart and subsequent PDR events. */
+    pd(DOWN); pd(UP);
+    pmic_glink_ssr_notifier_cb(&pg.ssr_nb, QCOM_SSR_BEFORE_SHUTDOWN, NULL);
+    pd(DOWN); pd(UP);
+    run();
+    assert(events == 5 && pg.state == PMIC_LINK_DOWN);
+    pmic_glink_rpmsg_remove(&next);
+    assert(!pmic_glink_rpmsg_probe(&ep));
+    run();
+    assert(events == 6);
+    pd(DOWN);
+    pmic_glink_detach(&pg);
+    pd(UP);
+    assert(events == 7 && !pg.init_work.pending && populated == 1);
+}
+"""
+
+
 GOODIX = r"""
 #include <stddef.h>
 #undef mutex_lock
@@ -591,6 +682,12 @@ def main():
               "obs_fg_splice_live_procs", "obs_vh_binder_release_special_work", "obs_vh_binder_free_proc"], BINDER)
         check(folder, "mhi", (args.root / "src/drivers/bus/mhi/host/pm.c").read_text(),
               ["mhi_pm_suspend"], MHI)
+        glink = (args.root / "src/drivers/soc/qcom/qti_pmic_glink.c").read_text()
+        start = glink.index("enum pmic_glink_transport_state {")
+        check(folder, "pmic-glink", glink, ["pmic_glink_notify_clients", "pmic_glink_restart",
+              "pmic_glink_ssr_notifier_cb", "pmic_glink_pdr_notifier_cb", "pmic_glink_detach",
+              "pmic_glink_rpmsg_remove", "pmic_glink_rpmsg_probe", "pmic_glink_init_work"],
+              PMIC_GLINK, glink[start:glink.index("};", start) + 2])
         check(folder, "swr", (vendor / "audio-kernel/soc/swr-mstr-ctrl.c").read_text(),
               ["swrm_rearm_wake_irq", "swrm_runtime_resume", "swrm_pm_runtime_get_sync", "swrm_wakeup_interrupt"], SWR)
         ipa = (vendor / "dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c").read_text()
