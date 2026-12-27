@@ -1,0 +1,64 @@
+diff --git a/qcom/opensource/bt-kernel/pwr/btpower.c b/qcom/opensource/bt-kernel/pwr/btpower.c
+--- a/qcom/opensource/bt-kernel/pwr/btpower.c
++++ b/qcom/opensource/bt-kernel/pwr/btpower.c
+@@ -3229,33 +3229,29 @@
+ 
+ static int __init btpower_init(void)
+ {
+-	int ret = 0;
++	struct device *dev;
++	int ret;
+ 
+ 	probe_finished = false;
+ 	ret = platform_driver_register(&bt_power_driver);
+-	if (ret) {
+-		pr_err("%s: platform_driver_register error: %d\n",
+-			__func__, ret);
+-		goto driver_err;
+-	}
++	if (ret)
++		return ret;
+ 
+ 	bt_major = register_chrdev(0, "bt", &bt_dev_fops);
+ 	if (bt_major < 0) {
+-		pr_err("%s: failed to allocate char dev\n", __func__);
+-		ret = -1;
++		ret = bt_major;
+ 		goto chrdev_err;
+ 	}
+ 
+ 	bt_class = class_create("bt-dev");
+ 	if (IS_ERR(bt_class)) {
+-		pr_err("%s: coudn't create class\n", __func__);
+-		ret = -1;
++		ret = PTR_ERR(bt_class);
+ 		goto class_err;
+ 	}
+ 
+-	if (device_create(bt_class, NULL, MKDEV(bt_major, 0),
+-		NULL, "btpower") == NULL) {
+-		pr_err("%s: failed to allocate char dev\n", __func__);
++	dev = device_create(bt_class, NULL, MKDEV(bt_major, 0), NULL, "btpower");
++	if (IS_ERR(dev)) {
++		ret = PTR_ERR(dev);
+ 		goto device_err;
+ 	}
+ 	return 0;
+@@ -3266,7 +3262,6 @@
+ 	unregister_chrdev(bt_major, "bt");
+ chrdev_err:
+ 	platform_driver_unregister(&bt_power_driver);
+-driver_err:
+ 	return ret;
+ }
+ 
+@@ -3389,6 +3384,9 @@
+ 
+ static void __exit btpower_exit(void)
+ {
++	device_destroy(bt_class, MKDEV(bt_major, 0));
++	class_destroy(bt_class);
++	unregister_chrdev(bt_major, "bt");
+ 	platform_driver_unregister(&bt_power_driver);
+ }
+ 
