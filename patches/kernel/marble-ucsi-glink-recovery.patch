@@ -1,0 +1,488 @@
+diff --git a/drivers/usb/typec/ucsi/ucsi_qti_glink.c b/drivers/usb/typec/ucsi/ucsi_qti_glink.c
+index 678bd74fb..d3b86fc73 100644
+--- a/drivers/usb/typec/ucsi/ucsi_qti_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_qti_glink.c
+@@ -90,12 +90,15 @@ struct ucsi_dev {
+ 	struct mutex			state_lock;
+ 	struct ucsi_read_buf_resp_msg	rx_buf;
+ 	unsigned long			flags;
+-	atomic_t			rx_valid;
++	int				read_status;
++	int				write_status;
+ 	unsigned long			cmd_requested_flags;
+ 	struct list_head		constat_info_list;
+ 	struct work_struct		notify_work;
+-	struct work_struct		setup_work;
+-	struct work_struct		unregister_work;
++	struct work_struct		state_work;
++	bool				link_up;
++	bool				probing;
++	bool				stopping;
+ 	atomic_t			state;
+ 	bool				remoteproc_timestamp_en;
+ };
+@@ -108,17 +111,17 @@ struct remoteproc_ts {
+ };
+ 
+ static void *ucsi_ipc_log;
+-static RAW_NOTIFIER_HEAD(ucsi_glink_notifier);
++static BLOCKING_NOTIFIER_HEAD(ucsi_glink_notifier);
+ 
+ int register_ucsi_glink_notifier(struct notifier_block *nb)
+ {
+-	return raw_notifier_chain_register(&ucsi_glink_notifier, nb);
++	return blocking_notifier_chain_register(&ucsi_glink_notifier, nb);
+ }
+ EXPORT_SYMBOL(register_ucsi_glink_notifier);
+ 
+ int unregister_ucsi_glink_notifier(struct notifier_block *nb)
+ {
+-	return raw_notifier_chain_unregister(&ucsi_glink_notifier, nb);
++	return blocking_notifier_chain_unregister(&ucsi_glink_notifier, nb);
+ }
+ EXPORT_SYMBOL(unregister_ucsi_glink_notifier);
+ 
+@@ -184,54 +187,39 @@ static void ucsi_log(struct ucsi_dev *udev, const char *prefix,
+ 	}
+ }
+ 
+-static int handle_ucsi_read_ack(struct ucsi_dev *udev, void *data, size_t len)
++static void handle_ucsi_read_ack(struct ucsi_dev *udev, void *data, size_t len)
+ {
+-	if (len != sizeof(udev->rx_buf)) {
+-		pr_err("Incorrect received length %zu expected %zu\n", len,
+-			sizeof(udev->rx_buf));
+-		atomic_set(&udev->rx_valid, 0);
+-		return -EINVAL;
+-	}
++	struct ucsi_read_buf_resp_msg *msg = data;
++	int rc = 0;
+ 
+-	memcpy(&udev->rx_buf, data, sizeof(udev->rx_buf));
+-	if (udev->rx_buf.ret_code) {
+-		pr_err("ret_code: %u\n", udev->rx_buf.ret_code);
+-		return -EINVAL;
+-	}
++	if (len != sizeof(*msg))
++		rc = -EPROTO;
++	else if (msg->ret_code)
++		rc = -EIO;
++	else
++		memcpy(&udev->rx_buf, msg, sizeof(*msg));
+ 
+-	pr_debug("read ack\n");
+-	atomic_set(&udev->rx_valid, 1);
++	WRITE_ONCE(udev->read_status, rc);
+ 	complete(&udev->read_ack);
+-
+-	return 0;
+ }
+ 
+-static int handle_ucsi_write_ack(struct ucsi_dev *udev, void *data, size_t len)
++static void handle_ucsi_write_ack(struct ucsi_dev *udev, void *data, size_t len)
+ {
+-	struct ucsi_write_buf_resp_msg *msg_ptr;
+-
+-	if (len != sizeof(*msg_ptr)) {
+-		pr_err("Incorrect received length %zu expected %zu\n", len,
+-			sizeof(*msg_ptr));
+-		return -EINVAL;
+-	}
++	struct ucsi_write_buf_resp_msg *msg = data;
++	int rc = 0;
+ 
+-	msg_ptr = data;
+-	if (msg_ptr->ret_code) {
+-		pr_err("ret_code: %u\n", msg_ptr->ret_code);
+-		return -EINVAL;
+-	}
++	if (len != sizeof(*msg))
++		rc = -EPROTO;
++	else if (msg->ret_code)
++		rc = -EIO;
+ 
+-	pr_debug("write ack\n");
++	WRITE_ONCE(udev->write_status, rc);
+ 	complete(&udev->write_ack);
+-
+-	return 0;
+ }
+ 
+ static int handle_ucsi_notify(struct ucsi_dev *udev, void *data, size_t len)
+ {
+ 	struct ucsi_notify_ind_msg *msg_ptr;
+-	struct ucsi_connector *con;
+ 	u32 cci;
+ 	u8 con_num;
+ 
+@@ -265,15 +253,9 @@ static int handle_ucsi_notify(struct ucsi_dev *udev, void *data, size_t len)
+ 	}
+ 
+ 	con_num = UCSI_CCI_CONNECTOR(cci);
+-	pr_debug("con_num: %u num_connectors: %u\n", con_num,
+-		udev->ucsi->cap.num_connectors);
+-
+-	if (con_num && con_num <= udev->ucsi->cap.num_connectors &&
+-		udev->ucsi->connector) {
+-		con = &udev->ucsi->connector[con_num - 1];
+-		if (con && con->ucsi)
+-			ucsi_connector_change(udev->ucsi, con_num);
+-	}
++	/* The core rejects early events and checks the connector number. */
++	if (con_num)
++		ucsi_connector_change(udev->ucsi, con_num);
+ 	mutex_unlock(&udev->state_lock);
+ 
+ 	return 0;
+@@ -343,6 +325,7 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+ 
+ 	mutex_lock(&udev->write_lock);
+ 	pr_debug("%s write\n", sync ? "sync" : "async");
++	WRITE_ONCE(udev->write_status, -ENODATA);
+ 	reinit_completion(&udev->write_ack);
+ 
+ 	if (sync) {
+@@ -372,9 +355,10 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+ 	} else if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
+ 		rc = -ENOTCONN;
+ 		goto out;
+-	} else {
+-		rc = 0;
+ 	}
++	rc = READ_ONCE(udev->write_status);
++	if (rc)
++		goto out;
+ 
+ 	if (sync) {
+ 		rc = wait_for_completion_timeout(&udev->sync_write_ack,
+@@ -391,11 +375,9 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+ 		}
+ 	}
+ 
+-	if (((u8 *)val)[0] == UCSI_GET_CONNECTOR_STATUS) {
+-		mutex_lock(&udev->notify_lock);
+-		set_bit(CONN_STAT_REQD, &udev->cmd_requested_flags);
+-		mutex_unlock(&udev->notify_lock);
+-	}
++	if (offset == UCSI_CONTROL && val_len)
++		assign_bit(CONN_STAT_REQD, &udev->cmd_requested_flags,
++			   *(const u8 *)val == UCSI_GET_CONNECTOR_STATUS);
+ 
+ out:
+ 	if (sync)
+@@ -447,7 +429,7 @@ static void ucsi_qti_notify_work(struct work_struct *work)
+ 					struct constat_info_entry, node);
+ 		list_del(&entry->node);
+ 		mutex_unlock(&udev->notify_lock);
+-		raw_notifier_call_chain(&ucsi_glink_notifier,
++		blocking_notifier_call_chain(&ucsi_glink_notifier,
+ 					0, &entry->constat_info);
+ 		kfree(entry);
+ 		mutex_lock(&udev->notify_lock);
+@@ -518,6 +500,7 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
+ 	mutex_lock(&udev->read_lock);
+ 
+ 	pr_debug("read offset %s len %zu\n", offset_to_name(offset), val_len);
++	WRITE_ONCE(udev->read_status, -ENODATA);
+ 	reinit_completion(&udev->read_ack);
+ 	smp_mb();
+ 	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
+@@ -540,17 +523,12 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
+ 	} else if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
+ 		rc = -ENOTCONN;
+ 		goto out;
+-	} else {
+-		rc = 0;
+ 	}
+-
+-	if (!atomic_read(&udev->rx_valid)) {
+-		rc = -ENODATA;
++	rc = READ_ONCE(udev->read_status);
++	if (rc)
+ 		goto out;
+-	}
+ 
+ 	memcpy((u8 *)val, &udev->rx_buf.buf[offset], val_len);
+-	atomic_set(&udev->rx_valid, 0);
+ 	ucsi_log(udev, "read:", offset, (u8 *)val, val_len);
+ 	ucsi_qti_notify(udev, offset, val, val_len);
+ 
+@@ -566,97 +544,117 @@ static const struct ucsi_operations ucsi_qti_ops = {
+ 	.async_write = ucsi_qti_async_write
+ };
+ 
++/* Probe hands ownership to state_work only after its first setup. Neither
++ * registration (VERSION read) nor teardown may block the GLINK RX worker
++ * on state_lock: it also delivers the replies we wait for.
++ */
+ static int ucsi_setup(struct ucsi_dev *udev)
+ {
+ 	struct ucsi *ucsi;
+ 	int rc;
+ 
+-	mutex_lock(&udev->state_lock);
+-	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
+-		mutex_unlock(&udev->state_lock);
+-		return -ENOTCONN;
+-	}
+-	if (udev->ucsi) {
+-		dev_err(udev->dev, "ucsi is not NULL\n");
+-		mutex_unlock(&udev->state_lock);
+-		return -EINVAL;
+-	}
+-
+ 	ucsi = ucsi_create(udev->dev, &ucsi_qti_ops);
+-	if (IS_ERR(ucsi)) {
+-		rc = PTR_ERR(ucsi);
+-		dev_err(udev->dev, "ucsi_create failed rc=%d\n", rc);
+-		mutex_unlock(&udev->state_lock);
+-		return rc;
+-	}
+-
++	if (IS_ERR(ucsi))
++		return PTR_ERR(ucsi);
+ 	ucsi_set_drvdata(ucsi, udev);
+ 
++	mutex_lock(&udev->state_lock);
++	udev->ucsi = ucsi;
++	mutex_unlock(&udev->state_lock);
+ 	rc = ucsi_register(ucsi);
+ 	if (rc) {
+-		dev_err(udev->dev, "ucsi_register failed rc=%d\n", rc);
+-		ucsi_destroy(ucsi);
++		mutex_lock(&udev->state_lock);
++		udev->ucsi = NULL;
+ 		mutex_unlock(&udev->state_lock);
+-		return rc;
++		ucsi_destroy(ucsi);
+ 	}
+-
+-	udev->ucsi = ucsi;
+-	mutex_unlock(&udev->state_lock);
+-	return 0;
++	return rc;
+ }
+ 
+-static void ucsi_qti_setup_work(struct work_struct *work)
++static void ucsi_qti_teardown(struct ucsi_dev *udev)
+ {
+-	struct ucsi_dev *udev = container_of(work, struct ucsi_dev,
+-			setup_work);
++	struct ucsi *ucsi;
+ 
+-	ucsi_setup(udev);
++	mutex_lock(&udev->state_lock);
++	ucsi = udev->ucsi;
++	udev->ucsi = NULL;
++	mutex_unlock(&udev->state_lock);
++	if (ucsi) {
++		ucsi_unregister(ucsi);
++		ucsi_destroy(ucsi);
++	}
++	cancel_work_sync(&udev->notify_work);
++	ucsi_qti_clean_notification(udev);
++	clear_bit(CONN_STAT_REQD, &udev->cmd_requested_flags);
+ }
+ 
+-static void ucsi_qti_unregister_work(struct work_struct *work)
++static void ucsi_qti_state_work(struct work_struct *work)
+ {
+-	struct ucsi_dev *udev = container_of(work, struct ucsi_dev,
+-			unregister_work);
++	struct ucsi_dev *udev = container_of(work, struct ucsi_dev, state_work);
++	bool setup;
++	int rc;
++
++	/* DOWN stays latched until all old commands and connectors are gone,
++	 * even if UP arrived before this worker got to run.
++	 */
++	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN)
++		ucsi_qti_teardown(udev);
+ 
+ 	mutex_lock(&udev->state_lock);
+-	if (!udev->ucsi) {
+-		dev_dbg(udev->dev, "ucsi is NULL\n");
+-		mutex_unlock(&udev->state_lock);
+-		return;
++	setup = !udev->stopping && udev->link_up && !udev->ucsi;
++	if (setup)
++		atomic_set(&udev->state, PMIC_GLINK_STATE_UP);
++	mutex_unlock(&udev->state_lock);
++	if (setup) {
++		rc = ucsi_setup(udev);
++		if (rc)
++			dev_err(udev->dev, "UCSI recovery failed: %d\n", rc);
+ 	}
++}
+ 
+-	ucsi_qti_clean_notification(udev);
+-	ucsi_unregister(udev->ucsi);
+-	ucsi_destroy(udev->ucsi);
+-	udev->ucsi = NULL;
+-	mutex_unlock(&udev->state_lock);
++static void ucsi_qti_disconnect(struct ucsi_dev *udev)
++{
++	atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
++	smp_mb();
++	complete_all(&udev->read_ack);
++	complete_all(&udev->write_ack);
++	complete_all(&udev->sync_write_ack);
+ }
+ 
+ static void ucsi_qti_state_cb(void *priv, enum pmic_glink_state state)
+ {
+ 	struct ucsi_dev *udev = priv;
+ 
+-	dev_dbg(udev->dev, "state: %d\n", state);
+-
+-	switch (state) {
+-	case PMIC_GLINK_STATE_DOWN:
+-		atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
+-		smp_mb();
+-		complete_all(&udev->read_ack);
+-		complete_all(&udev->write_ack);
+-		complete_all(&udev->sync_write_ack);
+-		cancel_work_sync(&udev->setup_work);
+-		schedule_work(&udev->unregister_work);
+-		break;
+-	case PMIC_GLINK_STATE_UP:
+-		cancel_work_sync(&udev->unregister_work);
+-		atomic_set(&udev->state, PMIC_GLINK_STATE_UP);
+-		smp_mb();
+-		schedule_work(&udev->setup_work);
+-		break;
+-	default:
+-		break;
++	/* GLINK holds client_lock here. Do not wait for workers or RX. */
++	mutex_lock(&udev->state_lock);
++	if (!udev->stopping) {
++		udev->link_up = state == PMIC_GLINK_STATE_UP;
++		if (!udev->link_up)
++			ucsi_qti_disconnect(udev);
++		if (!udev->probing)
++			schedule_work(&udev->state_work);
+ 	}
++	mutex_unlock(&udev->state_lock);
++}
++
++static int ucsi_qti_stop(struct ucsi_dev *udev)
++{
++	int rc;
++
++	mutex_lock(&udev->state_lock);
++	udev->stopping = true;
++	ucsi_qti_disconnect(udev);
++	mutex_unlock(&udev->state_lock);
++	cancel_work_sync(&udev->state_work);
++	/* pmic_glink_unregister_client() frees the client, so first drain
++	 * the UCSI operations that can still be inside pmic_glink_write().
++	 */
++	ucsi_qti_teardown(udev);
++	rc = pmic_glink_unregister_client(udev->client);
++	debugfs_remove_recursive(udev->debugfs_dir);
++	ipc_log_context_destroy(ucsi_ipc_log);
++	ucsi_ipc_log = NULL;
++	return rc;
+ }
+ 
+ static int ucsi_probe(struct platform_device *pdev)
+@@ -672,8 +670,9 @@ static int ucsi_probe(struct platform_device *pdev)
+ 
+ 	INIT_LIST_HEAD(&udev->constat_info_list);
+ 	INIT_WORK(&udev->notify_work, ucsi_qti_notify_work);
+-	INIT_WORK(&udev->setup_work, ucsi_qti_setup_work);
+-	INIT_WORK(&udev->unregister_work, ucsi_qti_unregister_work);
++	INIT_WORK(&udev->state_work, ucsi_qti_state_work);
++	udev->link_up = true;
++	udev->probing = true;
+ 	mutex_init(&udev->read_lock);
+ 	mutex_init(&udev->write_lock);
+ 	mutex_init(&udev->notify_lock);
+@@ -681,7 +680,6 @@ static int ucsi_probe(struct platform_device *pdev)
+ 	init_completion(&udev->read_ack);
+ 	init_completion(&udev->write_ack);
+ 	init_completion(&udev->sync_write_ack);
+-	atomic_set(&udev->rx_valid, 0);
+ 	atomic_set(&udev->state, PMIC_GLINK_STATE_UP);
+ 
+ 	udev->dev = dev;
+@@ -718,68 +716,23 @@ static int ucsi_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	rc = ucsi_setup(udev);
+-	if (rc) {
+-		atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
+-		smp_mb();
+-		complete_all(&udev->read_ack);
+-		complete_all(&udev->write_ack);
+-		complete_all(&udev->sync_write_ack);
+-		pmic_glink_unregister_client(udev->client);
+-		cancel_work_sync(&udev->setup_work);
+-		cancel_work_sync(&udev->unregister_work);
+-		cancel_work_sync(&udev->notify_work);
+-		mutex_lock(&udev->state_lock);
+-		if (udev->ucsi) {
+-			ucsi_unregister(udev->ucsi);
+-			ucsi_destroy(udev->ucsi);
+-			udev->ucsi = NULL;
+-		}
+-		mutex_unlock(&udev->state_lock);
+-		ucsi_qti_clean_notification(udev);
+-		debugfs_remove_recursive(udev->debugfs_dir);
+-		ipc_log_context_destroy(ucsi_ipc_log);
+-		ucsi_ipc_log = NULL;
++	mutex_lock(&udev->state_lock);
++	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN) {
++		/* A restart interrupted the version read. Keep the client for UP. */
++		schedule_work(&udev->state_work);
++		rc = 0;
+ 	}
+-
++	if (!rc)
++		udev->probing = false;
++	mutex_unlock(&udev->state_lock);
++	if (rc)
++		ucsi_qti_stop(udev);
+ 	return rc;
+ }
+ 
+ static int ucsi_remove(struct platform_device *pdev)
+ {
+-	struct device *dev = &pdev->dev;
+-	struct ucsi_dev *udev = dev_get_drvdata(dev);
+-	int rc;
+-
+-	atomic_set(&udev->state, PMIC_GLINK_STATE_DOWN);
+-	smp_mb();
+-	complete_all(&udev->read_ack);
+-	complete_all(&udev->write_ack);
+-	complete_all(&udev->sync_write_ack);
+-
+-	rc = pmic_glink_unregister_client(udev->client);
+-	if (rc < 0)
+-		dev_err(dev, "pmic_glink_unregister_client failed rc=%d\n",
+-			rc);
+-
+-	cancel_work_sync(&udev->setup_work);
+-	cancel_work_sync(&udev->unregister_work);
+-	cancel_work_sync(&udev->notify_work);
+-
+-	mutex_lock(&udev->state_lock);
+-	if (udev->ucsi) {
+-		ucsi_unregister(udev->ucsi);
+-		ucsi_destroy(udev->ucsi);
+-		udev->ucsi = NULL;
+-	}
+-	mutex_unlock(&udev->state_lock);
+-	cancel_work_sync(&udev->notify_work);
+-	ucsi_qti_clean_notification(udev);
+-
+-	debugfs_remove_recursive(udev->debugfs_dir);
+-	ipc_log_context_destroy(ucsi_ipc_log);
+-	ucsi_ipc_log = NULL;
+-
+-	return rc;
++	return ucsi_qti_stop(platform_get_drvdata(pdev));
+ }
+ 
+ static const struct of_device_id ucsi_match_table[] = {
