@@ -214,6 +214,8 @@ static ssize_t shd_proc_write(struct file *filp, const char __user *ubuf,
 	if (val >= SHUTDOWN_DELAY_ENABLE && val < SHUTDOWN_RUS_MIN) {
 		unsigned int delay_s = (unsigned int)((val % SHUTDOWN_DELAY_ENABLE) * 5);
 
+		/* An expiring delay must not relax the new wakeup request. */
+		timer_delete_sync(&shd_timer);
 		if (shd_ws)
 			__pm_stay_awake(shd_ws);
 		mod_timer(&shd_timer, jiffies + delay_s * HZ);
@@ -293,14 +295,17 @@ int dfr_shutdown_detect_init(void)
 {
 	int ret;
 
-	shd_proc = proc_create("shutdown_detect", 0660, NULL, &shd_proc_fops);
-	if (!shd_proc)
-		return -ENOMEM;
-	proc_set_user(shd_proc, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
-
+	/* A write can arm the timer as soon as proc_create() publishes it. */
 	shd_ws = wakeup_source_register(NULL, "shutdown_wakelock");
-	/* Non-deferrable: this timer releases an active wakelock (__pm_stay_awake). */
 	timer_setup(&shd_timer, shd_timer_cb, 0);
+
+	shd_proc = proc_create("shutdown_detect", 0660, NULL, &shd_proc_fops);
+	if (!shd_proc) {
+		wakeup_source_unregister(shd_ws);
+		shd_ws = NULL;
+		return -ENOMEM;
+	}
+	proc_set_user(shd_proc, GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 
 	ret = register_reboot_notifier(&shd_reboot_nb);
 	if (!ret)

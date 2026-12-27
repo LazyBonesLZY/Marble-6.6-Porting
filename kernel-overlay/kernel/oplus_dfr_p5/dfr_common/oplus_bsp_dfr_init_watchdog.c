@@ -235,6 +235,17 @@ static const struct proc_ops debug_fops = {
 	.proc_release	= single_release,
 };
 
+static void wdg_cleanup(void)
+{
+	proc_remove(wdg_dir);
+	wdg_dir = NULL;
+	mutex_lock(&wdg_lock);
+	WRITE_ONCE(wdg_unloading, true);
+	mutex_unlock(&wdg_lock);
+	timer_shutdown_sync(&wdg_timer);
+	cancel_work_sync(&wdg_work);
+}
+
 static int __init oplus_init_watchdog_init(void)
 {
 	struct proc_dir_entry *e;
@@ -259,20 +270,14 @@ static int __init oplus_init_watchdog_init(void)
 	return 0;
 
 err:
-	proc_remove(wdg_dir);
-	wdg_dir = NULL;
+	/* The kick node may have armed the timer before debug failed. */
+	wdg_cleanup();
 	return -ENOMEM;
 }
 
 static void __exit oplus_init_watchdog_exit(void)
 {
-	proc_remove(wdg_dir);
-	wdg_dir = NULL;
-	mutex_lock(&wdg_lock);
-	WRITE_ONCE(wdg_unloading, true);
-	mutex_unlock(&wdg_lock);
-	timer_delete_sync(&wdg_timer);
-	cancel_work_sync(&wdg_work);
+	wdg_cleanup();
 }
 
 module_init(oplus_init_watchdog_init);
