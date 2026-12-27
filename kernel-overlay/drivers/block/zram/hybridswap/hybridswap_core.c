@@ -98,14 +98,20 @@ static bool hybs_pm_registered;
 static unsigned long hybs_backoff_until;
 static atomic_t hybs_fn_enable = ATOMIC_INIT(0);
 static atomic_t hybs_ui_ctrl = ATOMIC_INIT(0);
-static atomic_t hybs_life_protect = ATOMIC_INIT(1);
 static atomic_t hybs_loglevel = ATOMIC_INIT(0);
 static atomic_t hybs_dev_life = ATOMIC_INIT(100);
 static atomic_t hybs_wm_ratio = ATOMIC_INIT(HYB_DEFAULT_WM_RATIO);
 static atomic_t hybs_zram_limit_mb = ATOMIC_INIT(0);
 static atomic_t hybs_zram_increase_mb = ATOMIC_INIT(0);
+
+/*
+ * This port has no HybridSwap backing writer. Keep quota_day writable, but
+ * report zero usage and no quota support. Memcg reclaim need not write any
+ * data, and native zram writeback has its own writeback_limit.
+ */
+static atomic_t hybs_life_protect = ATOMIC_INIT(1);
 static atomic64_t hybs_quota_day = ATOMIC64_INIT(HYB_DEFAULT_QUOTA_DAY_BYTES);
-static atomic64_t hybs_quota_used = ATOMIC64_INIT(0);
+
 static atomic64_t hybs_reclaim_in = ATOMIC64_INIT(0);
 static atomic64_t hybs_reclaim_out = ATOMIC64_INIT(0);
 static atomic64_t hybs_fault_in = ATOMIC64_INIT(0);
@@ -545,8 +551,8 @@ static unsigned long hybs_reclaim_once(void)
 		return 0;
 	if (!free_zram_is_ok() || !hybs_memory_pressure_high())
 		return 0;
-	if (atomic_read(&hybs_life_protect) &&
-	    atomic64_read(&hybs_quota_used) >= atomic64_read(&hybs_quota_day))
+	/* Preserve the legacy zero-quota switch for proactive reclaim. */
+	if (atomic_read(&hybs_life_protect) && atomic64_read(&hybs_quota_day) == 0)
 		return 0;
 
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
@@ -877,7 +883,6 @@ ssize_t hybridswap_stat_snap_show(struct device *dev, struct device_attribute *a
 	long long rin = atomic64_read(&hybs_reclaim_in);
 	long long rout = atomic64_read(&hybs_reclaim_out);
 	long long fin = atomic64_read(&hybs_fault_in);
-	long long q_used = atomic64_read(&hybs_quota_used);
 
 	down_read(&zram->init_lock);
 	tracked = atomic64_read(&zram->hybs_tracked_slots);
@@ -897,17 +902,18 @@ ssize_t hybridswap_stat_snap_show(struct device *dev, struct device_attribute *a
 			  "%-32s %12lld\n"
 			  "reclaim_in %lld\nreclaim_out %lld\nfault_in %lld\n"
 			  "bd_count %llu\nbd_reads %llu\nbd_writes %llu\n"
-			  "tracked_slots %lld\nquota_used %lld\n",
+			  "tracked_slots %lld\nquota_used 0\n"
+			  "quota_supported 0\n",
 			  "reclaimin_cnt:", rin,
 			  "reclaimin_bytes:", rin << (PAGE_SHIFT - 10),
-			  "reclaimin_bytes_daily:", q_used >> 10,
+			  "reclaimin_bytes_daily:", 0LL,
 			  "reclaimin_pages:", rin,
 			  "batchout_cnt:", rout,
 			  "batchout_bytes:", rout << (PAGE_SHIFT - 10),
 			  "batchout_pages:", rout,
 			  rin, rout, fin,
 			  bd_cnt, bd_rd, bd_wr,
-			  tracked, q_used);
+			  tracked);
 }
 
 ssize_t hybridswap_report_stat_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1063,8 +1069,9 @@ static int ns_stat_show(struct seq_file *m, void *v)
 	seq_printf(m,
 		   "enable: %d\ncore_enable: %d\nfn_enable: %d\n"
 		   "zram_used_pages: %lu\nbd_stored_pages: %llu\n"
-		   "tracked_slots: %lld\nquota_day: %lld\nquota_used: %lld\n"
-		   "dev_life: %d\nswapd_wakes: %lld\nswapd_reclaimed: %lld\n",
+		   "tracked_slots: %lld\nquota_day: %lld\nquota_used: 0\n"
+		   "dev_life: %d\nswapd_wakes: %lld\nswapd_reclaimed: %lld\n"
+		   "quota_supported: 0\n",
 		   atomic_read(&hybs_enable),
 		   atomic_read(&hybs_core_enable),
 		   atomic_read(&hybs_fn_enable),
@@ -1072,7 +1079,6 @@ static int ns_stat_show(struct seq_file *m, void *v)
 		   bd_cnt,
 		   tracked,
 		   atomic64_read(&hybs_quota_day),
-		   atomic64_read(&hybs_quota_used),
 		   atomic_read(&hybs_dev_life),
 		   atomic64_read(&hybs_nodes[0].wakes),
 		   atomic64_read(&hybs_nodes[0].reclaimed));
