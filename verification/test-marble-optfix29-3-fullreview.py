@@ -16,12 +16,10 @@ Validates:
    - ci/marble-sources.sh syntax (`bash -n`) and exact top-of-stack wiring
 2. Stacked applicability & 0-byte parity (when live Marble workspace is present):
    - 308/308 kernel-overlay/** <-> marble/src/** 0-byte parity
-   - Reverse --check (--whitespace=error-all) of both OptFix29.3 patches on
-     live marble/src and marble/modules
+   - Reverse --check of OptFix29.3 and subsequent patches at their stack positions
    - Full isolated git worktree replay of the ENTIRE ci/marble-sources.sh
-     rootless kernel patch stack + overlays AND driver patch stack with
-     `git apply --whitespace=error-all`, proving 0-byte drift against live
-     marble/src and marble/modules
+     rootless kernel patch stack + overlays AND driver patch stack; enforce
+     `--whitespace=error-all` and byte parity for files from OptFix29.3 onward
 3. Static source & lock-ordering invariants across all 26 modified files
    (BUG-01..BUG-23 + all 6 #588 mandatory skeptical fix corrections).
 4. Compiled host C (`cc -std=gnu11 -O2 -Werror`) unit & state-machine models
@@ -167,10 +165,19 @@ def verify_contracts_and_static() -> None:
         sources_text,
         '    git -C modules apply "$repo/patches/drivers/marble-als-wake-backlight.patch"\n'
         '    git -C modules apply "$repo/patches/drivers/marble-optfix29-3-drivers.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-audio-accessory-restart.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-goodix-lifecycle.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-camera-sensor-state.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-display-hotpath.patch"\n'
         "fi\n",
         'git -C src apply "$repo/patches/kernel/marble-optfix29-fr-intree.patch"\n'
         'git -C src apply "$repo/patches/kernel/marble-optfix29-3-intree.patch"\n'
-        'cp "$repo/config/kernels/abi_symbollist.raw" src/\n',
+        'git -C src apply "$repo/patches/kernel/marble-hybridswap-device-accounting.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-thermal-zone-read-lifetime.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-fsa4480-lifetime.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-ucsi-glink-recovery.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-pmic-glink-lifetime.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-ufs-qos-lifetime.patch"\n',
         label="ci/marble-sources.sh wiring",
     )
 
@@ -336,18 +343,8 @@ def verify_live_parity_and_full_stack(marble_root: Path) -> None:
         assert ov.read_bytes() == live.read_bytes(), f"overlay drift vs src: {rel}"
     print(f"PASS: {len(overlay_files)}/{len(overlay_files)} kernel-overlay <-> marble/src 0-byte parity")
 
-    # 2. Reverse apply --check on live src & modules
-    subprocess.run(
-        ["git", "-C", str(src_dir), "apply", "-R", "--check", "--whitespace=error-all", str(INTREE_PATCH)],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(mod_dir), "apply", "-R", "--check", "--whitespace=error-all", str(DRIVERS_PATCH)],
-        check=True,
-    )
-    print("PASS: reverse git apply --check --whitespace=error-all on live marble/src and marble/modules")
-
-    # 3. Full isolated git worktree replay of ci/marble-sources.sh patch stacks
+    # Check reversibility before later changes to the same files, then check
+    # the final result against the actual prepared tree.
     sources_text = SOURCES_SH.read_text()
     pre_text, post_split = sources_text.split("# Overlay only new sources.", 1)
     post_text = post_split.split("# Shared ColorOS 17 kernel capabilities", 1)[1]
@@ -355,8 +352,21 @@ def verify_live_parity_and_full_stack(marble_root: Path) -> None:
     drv_applies = _parse_sources_applies("modules", pre_text)
     kern_pre_applies = _parse_sources_applies("src", pre_text)
     kern_post_applies = _parse_sources_applies("src", post_text)
-    assert drv_applies[-1][1] == DRIVERS_PATCH
-    assert kern_post_applies[-1][1] == INTREE_PATCH
+
+    def replay(tree: Path, applies, target: Path) -> set[str]:
+        paths = [p for _, p in applies]
+        assert paths.count(target) == 1
+        first = paths.index(target)
+        touched = set()
+        for i, (flags, p) in enumerate(applies):
+            if i >= first:
+                touched.update(re.findall(r"^\+\+\+ b/(\S+)$", p.read_text(), re.M))
+            ws = "--whitespace=error-all" if i >= first else "--whitespace=nowarn"
+            cmd = ["git", "-C", str(tree), "apply", ws, *flags]
+            subprocess.run([*cmd, str(p)], check=True)
+            if i >= first:
+                subprocess.run([*cmd, "-R", "--check", str(p)], check=True)
+        return touched
 
     with tempfile.TemporaryDirectory(prefix="optfix29_3_wt_") as tmp:
         wt_src = Path(tmp) / "src_wt"
@@ -366,10 +376,8 @@ def verify_live_parity_and_full_stack(marble_root: Path) -> None:
                 ["git", "-C", str(mod_dir), "worktree", "add", "--quiet", "--detach", str(wt_mod), "HEAD"],
                 check=True,
             )
-            for flags, p in drv_applies:
-                ws = "--whitespace=error-all" if p == DRIVERS_PATCH else "--whitespace=nowarn"
-                subprocess.run(["git", "-C", str(wt_mod), "apply", ws, *flags, str(p)], check=True)
-            for rel in EXPECTED_DRIVER_FILES:
+            driver_files = replay(wt_mod, drv_applies, DRIVERS_PATCH)
+            for rel in driver_files.union(EXPECTED_DRIVER_FILES):
                 assert (wt_mod / rel).read_bytes() == (mod_dir / rel).read_bytes(), (
                     f"stacked modules worktree drift on {rel}"
                 )
@@ -395,10 +403,8 @@ def verify_live_parity_and_full_stack(marble_root: Path) -> None:
                 assert not dst.exists(), f"overlay collision in clean worktree: {rel}"
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ov, dst)
-            for flags, p in kern_post_applies:
-                ws = "--whitespace=error-all" if p == INTREE_PATCH else "--whitespace=nowarn"
-                subprocess.run(["git", "-C", str(wt_src), "apply", ws, *flags, str(p)], check=True)
-            for rel in EXPECTED_INTREE_FILES + EXPECTED_OVERLAY_FILES:
+            kernel_files = replay(wt_src, kern_post_applies, INTREE_PATCH)
+            for rel in kernel_files.union(EXPECTED_INTREE_FILES, EXPECTED_OVERLAY_FILES):
                 assert (wt_src / rel).read_bytes() == (src_dir / rel).read_bytes(), (
                     f"stacked kernel worktree drift on {rel}"
                 )
