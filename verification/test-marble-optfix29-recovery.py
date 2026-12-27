@@ -464,6 +464,119 @@ int main(void)
 """
 
 
+GOODIX = r"""
+#include <stddef.h>
+#undef mutex_lock
+#undef mutex_unlock
+static bool goodix_fw_lock, reject;
+static int queued;
+#define mutex_lock(l) do { assert(!*(l)); *(l) = true; } while (0)
+#define mutex_unlock(l) do { assert(*(l)); *(l) = false; } while (0)
+#define mutex_trylock(l) (!*(l) && (*(l) = true))
+#define lockdep_assert_held(l) assert(*(l))
+#define queue_work(wq, work) (!reject && ++queued)
+#define UPDATE_MODE_DEFAULT 0
+#define UPDATE_MODE_BLOCK 2
+struct goodix_ic_config { int id; };
+struct fw_update_ctrl {
+    int mode;
+    bool initialized, busy;
+    struct goodix_ic_config *ic_config;
+} goodix_fw_update_ctrl;
+static int goodix_fw_update_run(struct fw_update_ctrl *ctrl);
+@functions@
+static int goodix_fw_update_run(struct fw_update_ctrl *ctrl)
+{
+    assert(ctrl->busy && !goodix_fw_lock);
+    assert(goodix_do_fw_update(NULL, 0) == -EBUSY);
+    mutex_lock(&goodix_fw_lock);
+    goodix_fw_unreserve(ctrl);
+    mutex_unlock(&goodix_fw_lock);
+    return -EIO;
+}
+int main(void)
+{
+    struct fw_update_ctrl *u = &goodix_fw_update_ctrl;
+    struct goodix_ic_config cfg;
+    assert(goodix_do_fw_update(NULL, 0) == -ENODEV);
+    u->initialized = true;
+    mutex_lock(&goodix_fw_lock);
+    assert(goodix_do_fw_update(NULL, 0) == -EBUSY);
+    mutex_unlock(&goodix_fw_lock);
+    assert(!goodix_do_fw_update(&cfg, 1));
+    assert(goodix_do_fw_update(NULL, 0) == -EBUSY);
+    assert(queued == 1 && u->ic_config == &cfg && u->mode == 1);
+    assert(goodix_fw_update_run(u) == -EIO);
+    reject = true;
+    assert(goodix_do_fw_update(&cfg, 1) == -EBUSY);
+    assert(!u->busy && !u->ic_config && !u->mode);
+    assert(goodix_do_fw_update(NULL, UPDATE_MODE_BLOCK) == -EIO);
+    assert(!u->busy && !goodix_fw_lock && queued == 1);
+}
+"""
+
+
+RMNET_CTL = r"""
+#include <stddef.h>
+struct work_struct { int dummy; };
+struct sk_buff { unsigned int len; int error; struct sk_buff *next; };
+struct rmnet_ctl_ipa3_context {
+    int state, retries, rmnet_ctl_pm_hdl;
+    bool draining, tx_lock;
+    struct sk_buff *tx_queue;
+    struct { int tx_pkt_dropped, tx_byte_dropped, outstanding_pkts, tx_pkt_sent, tx_byte_sent; } stats;
+} ctl, *rmnet_ctl_ipa3_ctx = &ctl;
+#define IPA_RMNET_CTL_START 3
+#define READ_ONCE(x) (x)
+#define spin_lock_irqsave(l,f) do { assert(!*(l)); *(l) = true; } while (0)
+#define spin_unlock_irqrestore(l,f) do { assert(*(l)); *(l) = false; } while (0)
+#define atomic_inc(p) (++*(p))
+#define ipa_tx_dp(ep, skb, meta) ((skb)->error)
+#define ipa_pm_activate_sync(hdl) (pm_error)
+#define ipa_pm_deferred_deactivate(hdl) (++unvotes)
+#define msecs_to_jiffies(ms) (ms)
+#define queue_delayed_work(q, work, ms) do { assert(!delay); delay = (ms); } while (0)
+#define kfree_skb(skb) (++drops)
+static int pm_error, drops, unvotes, delay;
+static struct sk_buff *skb_dequeue(struct sk_buff **q)
+{
+    struct sk_buff *head = *q;
+    if (head) *q = head->next;
+    return head;
+}
+static void skb_queue_head(struct sk_buff **q, struct sk_buff *s)
+{
+    s->next = *q;
+    *q = s;
+}
+@functions@
+int main(void)
+{
+    struct sk_buff good = { .len = 48 }, bad = { 16, -EINVAL, &good };
+    ctl.state = IPA_RMNET_CTL_START;
+    ctl.tx_queue = &bad;
+    rmnet_ctl_wakeup_ipa(NULL);
+    assert(!delay && drops == 1 && ctl.stats.tx_pkt_sent == 1 && !ctl.tx_queue);
+    assert(ctl.stats.tx_byte_sent == 48 && ctl.stats.tx_byte_dropped == 16);
+    ctl.stats.outstanding_pkts = 0;
+    bad.error = -EAGAIN;
+    ctl.tx_queue = &bad;
+    for (int i = 0; i < 3; i++) {
+        rmnet_ctl_wakeup_ipa(NULL);
+        assert(delay == (1 << i) && ctl.tx_queue == &bad && !ctl.draining);
+        delay = 0;
+    }
+    rmnet_ctl_wakeup_ipa(NULL);
+    assert(!delay && !ctl.tx_queue && drops == 2 && ctl.stats.tx_pkt_sent == 2);
+    ctl.tx_queue = &good;
+    pm_error = -EPERM;
+    rmnet_ctl_wakeup_ipa(NULL);
+    assert(!delay && drops == 3 && !ctl.tx_queue && !ctl.retries && !ctl.tx_lock);
+    assert(unvotes == 3);
+}
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="prepared Marble root containing src/ and modules/")
@@ -484,6 +597,10 @@ def main():
         states = ipa[ipa.index("enum ipa_pm_state {"):ipa.index("/*\n * struct ipa_pm_client -")]
         check(folder, "ipa", ipa, ["ipa_pm_activate_helper", "ipa_pm_activate", "ipa_pm_activate_sync",
                                    "ipa_pm_deferred_deactivate", "activate_work_func"], IPA, states)
+        check(folder, "rmnet-ctl", (vendor / "dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c").read_text(),
+              ["rmnet_ctl_wakeup_ipa"], RMNET_CTL)
+        check(folder, "goodix", (vendor / "touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c").read_text(),
+              ["goodix_fw_unreserve", "goodix_do_fw_update"], GOODIX)
         check(folder, "camera", (vendor / "camera-kernel/drivers/cam_sync/cam_sync.c").read_text(),
               ["cam_sync_get_obj_ref", "cam_sync_signal", "cam_sync_put_obj_ref"], CAM)
         check(folder, "drm", (vendor / "display-drivers/msm/msm_atomic.c").read_text(),

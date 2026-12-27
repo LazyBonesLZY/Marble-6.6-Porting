@@ -96,6 +96,9 @@ jobs:
       - name: Restore pinned sources and AOSP Clang
         run: bash ci/marble-sources.sh
 
+      - name: Verify prepared Marble source parity and replay both patch stacks
+        run: python3 verification/test-marble-optfix29-3-fullreview.py --marble-root "$RUNNER_TEMP/marble"
+
       - name: Run host C and structural verification suites
         shell: bash
         run: |

@@ -14,7 +14,7 @@ Validates:
    - Zero DEFINE_PER_CPU / DECLARE_PER_CPU additions, zero trailing whitespace,
      zero KMI abi_symbollist.raw signature drift (qcom_create_ramdump_device)
    - ci/marble-sources.sh syntax (`bash -n`) and exact top-of-stack wiring
-2. Stacked applicability & 0-byte parity (when live Marble workspace is present):
+2. Stacked applicability and parity (required unless explicitly --host-only):
    - 308/308 kernel-overlay/** <-> marble/src/** 0-byte parity
    - Reverse --check of OptFix29.3 and subsequent patches at their stack positions
    - Full isolated git worktree replay of the ENTIRE ci/marble-sources.sh
@@ -29,6 +29,7 @@ Validates:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -44,7 +45,6 @@ INTREE_PATCH = REPO / "patches/kernel/marble-optfix29-3-intree.patch"
 DRIVERS_PATCH = REPO / "patches/drivers/marble-optfix29-3-drivers.patch"
 FR_INTREE_PATCH = REPO / "patches/kernel/marble-optfix29-fr-intree.patch"
 FR_DISP_PATCH = REPO / "patches/drivers/marble-optfix29-fr-disp-gpu-cam.patch"
-DEFAULT_MARBLE_ROOT = Path("/home/lazybones/work-tmp/marble-optfix29-2-rootless/marble")
 
 EXPECTED_INTREE_FILES = (
     "drivers/power/supply/qti_battery_charger.c",
@@ -177,6 +177,14 @@ def verify_contracts_and_static() -> None:
         '    git -C modules apply "$repo/patches/drivers/marble-goodix-replay.patch"\n'
         '    git -C modules apply "$repo/patches/drivers/marble-ipa-queue-recovery.patch"\n'
         '    git -C modules apply "$repo/patches/drivers/marble-wcd938x-mbhc-lifetime.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-goodix-reservation.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-ipa-ready-lifetime.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-ipa-pipe-state.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-rmnet-ll-client.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-bt-frontend-cleanup.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-camera-start-rollback.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-wlan-counter-order.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-mbhc-card-resources.patch"\n'
         "fi\n",
         'git -C src apply "$repo/patches/kernel/marble-optfix29-fr-intree.patch"\n'
         'git -C src apply "$repo/patches/kernel/marble-optfix29-3-intree.patch"\n'
@@ -190,7 +198,12 @@ def verify_contracts_and_static() -> None:
         'git -C src apply "$repo/patches/kernel/marble-charger-monitor.patch"\n'
         'git -C src apply "$repo/patches/kernel/marble-hv-haptics-runtime.patch"\n'
         'git -C src apply "$repo/patches/kernel/marble-charger-online-work.patch"\n'
-        'git -C src apply "$repo/patches/kernel/marble-ufs-thermal-affinity.patch"\n',
+        'git -C src apply "$repo/patches/kernel/marble-ufs-thermal-affinity.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-battery-temperature-samples.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-glink-link-recovery.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-lpm-sample-validity.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-haptics-fifo-rollback.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-ufs-policy-recovery.patch"\n',
         label="ci/marble-sources.sh wiring",
     )
 
@@ -291,7 +304,6 @@ def verify_contracts_and_static() -> None:
         "kthread_flush_worker(&node->kworker);\n+\t\t\tkthread_stop(node->task);",
         "platform_driver_unregister(&cdsp_rm);",
         "return -ENOTCONN;",
-        "cancel_work_sync(&udev->unregister_work);\n+\t\tatomic_set(&udev->state, PMIC_GLINK_STATE_UP);",
         "thermal_zone_device_enable(psy->tzd);",
         label="marble-optfix29-3-intree.patch invariants",
     )
@@ -341,9 +353,14 @@ def _parse_sources_applies(target_repo: str, section_text: str) -> list[tuple[li
 def verify_live_parity_and_full_stack(marble_root: Path) -> None:
     src_dir = marble_root / "src"
     mod_dir = marble_root / "modules"
-    if not (src_dir / ".git").exists() or not (mod_dir / ".git").exists():
-        print(f"SKIP: live workspace not present at {marble_root}")
-        return
+    pins = json.loads((REPO / "config/upstream-lock.json").read_text())["sources"]
+    for tree, key in ((src_dir, "kernel"), (mod_dir, "vendor_modules")):
+        if not (tree / ".git").exists():
+            raise SystemExit(f"ERROR: missing prepared {key} tree: {tree}")
+        rev = subprocess.check_output(["git", "-C", tree, "rev-parse", "HEAD"], text=True).strip()
+        if rev != pins[key]["revision"]:
+            raise SystemExit(f"ERROR: unpinned {key} tree: {rev}")
+    verify_live_ucsi(src_dir)
 
     # 1. 308/308 kernel-overlay <-> marble/src 0-byte parity
     overlay_root = REPO / "kernel-overlay"
@@ -896,65 +913,6 @@ static void test_bug13_soundwire_wakeup(void)
     assert(s.wakeup_active_cnt == 0 && s.rpm_usage == 0);
 }
 
-/* ---------------- BUG-14: ucsi_qti_glink SSR & remove lifecycle --------- */
-enum { GLINK_DOWN = 0, GLINK_UP = 1 };
-struct bug14_udev {
-    int state;
-    bool dev_inited, client_reg, ucsi_live, setup_pending, unreg_pending;
-    int ack_wakes, unreg_calls;
-};
-
-static int bug14_read(struct bug14_udev *u, uint32_t *out)
-{
-    if (u->state == GLINK_DOWN)
-        return -ENOTCONN; /* never return 0 leaving *out uninitialized! */
-    *out = 0x20000000U; /* COMMAND_COMPLETE */
-    return 0;
-}
-
-static void bug14_run_unreg_work(struct bug14_udev *u)
-{
-    u->unreg_pending = false;
-    if (!u->ucsi_live)
-        return;
-    u->ucsi_live = false;
-    u->unreg_calls++;
-}
-
-static void bug14_remove(struct bug14_udev *u)
-{
-    u->state = GLINK_DOWN;
-    u->ack_wakes++;
-    u->client_reg = false;
-    u->setup_pending = false;
-    u->unreg_pending = false; /* cancel_work_sync(&unregister_work) */
-    if (u->ucsi_live) {
-        u->ucsi_live = false;
-        u->unreg_calls++;
-    }
-}
-
-static void test_bug14_ucsi_qti_glink(void)
-{
-    uint32_t cci = 0xdeadbeefU;
-    struct bug14_udev u = { .state = GLINK_DOWN, .dev_inited = true };
-    assert(bug14_read(&u, &cci) == -ENOTCONN && cci == 0xdeadbeefU);
-
-    /* Case A: remove after SSR already ran unregister_work (ucsi_live == false) -> zero NULL deref */
-    u = (struct bug14_udev){ .state = GLINK_UP, .dev_inited = true, .client_reg = true, .ucsi_live = true };
-    u.state = GLINK_DOWN; u.unreg_pending = true;
-    bug14_run_unreg_work(&u);
-    assert(!u.ucsi_live && u.unreg_calls == 1);
-    bug14_remove(&u);
-    assert(!u.ucsi_live && u.unreg_calls == 1 && !u.client_reg);
-
-    /* Case B: remove while unregister_work is still pending (ucsi_live == true) -> cleanly unregisters 1x */
-    u = (struct bug14_udev){ .state = GLINK_DOWN, .dev_inited = true, .client_reg = true,
-                             .ucsi_live = true, .unreg_pending = true };
-    bug14_remove(&u);
-    assert(!u.ucsi_live && u.unreg_calls == 1 && !u.unreg_pending);
-}
-
 /* ---------------- BUG-15: qti_battery_charger single battery tzd -------- */
 static void test_bug15_battery_tzd(void)
 {
@@ -969,15 +927,7 @@ static void test_bug15_battery_tzd(void)
     tz_enabled = true;
     assert(battery_tz_count == 1 && tz_enabled);
 
-    /* first_init with support_soc_update=true still queries GLINK and returns -EAGAIN on error */
-    bool support_soc_update = true, first_init = true;
-    int glink_rc = -ENOTCONN;
-    int ret = 0;
-    if (!support_soc_update || first_init) {
-        if (glink_rc < 0)
-            ret = -EAGAIN;
-    }
-    assert(ret == -EAGAIN && first_init);
+    /* Freshness and real transport checks run in test-coloros-oplus-battery-telemetry.py. */
 }
 
 /* ---------------- BUG-16: wonder/ssr NETDEV_DOWN no hw re-register ------ */
@@ -1163,7 +1113,6 @@ int main(void)
     test_bug10_ramdump_errptr();
     test_bug11_12_init_unwinds();
     test_bug13_soundwire_wakeup();
-    test_bug14_ucsi_qti_glink();
     test_bug15_battery_tzd();
     test_bug16_wonder_ssr();
     test_bug17_18_19_camera();
@@ -1174,35 +1123,152 @@ int main(void)
 """
 
 
-def run_host_c_models() -> None:
+UCSI_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+/* BUG-14: compile the live UCSI worker, callback and stop functions.
+ * These stubs model scheduling, not the timing of a real USB controller.
+ */
+#include <stddef.h>
+enum pmic_glink_state { PMIC_GLINK_STATE_DOWN, PMIC_GLINK_STATE_UP };
+struct work_struct { int unused; };
+struct delayed_work { struct work_struct work; bool pending; unsigned int delay; };
+struct ucsi_dev {
+    struct delayed_work state_work;
+    bool stopping, link_up, probing, ucsi, state_lock;
+    unsigned int generation, retries, attempts, destroyed;
+    int state, read_ack, write_ack, sync_write_ack;
+    int result;
+    bool bounce;
+};
+#define container_of(p,type,member) ((type *)((char *)(p) - offsetof(type,member)))
+#define to_delayed_work(p) container_of(p, struct delayed_work, work)
+#define atomic_set(p,v) (*(p) = (v))
+#define atomic_read(p) (*(p))
+#define complete_all(p) (++*(p))
+#define smp_mb() ((void)0)
+#define dev_err(...) ((void)0)
+#define mutex_lock(p) do { assert(!*(p)); *(p) = true; } while (0)
+#define mutex_unlock(p) do { assert(*(p)); *(p) = false; } while (0)
+#define UCSI_ROLE_SWITCH_INTERVAL 1
+#define mod_delayed_work(q,w,d) do { (w)->pending = true; (w)->delay = (d); } while (0)
+#define cancel_delayed_work_sync(w) ((w)->pending = false)
+#define pmic_glink_unregister_client(c) 0
+#define debugfs_remove_recursive(d) ((void)0)
+#define ipc_log_context_destroy(d) ((void)0)
+static void *ucsi_ipc_log;
+static void ucsi_qti_state_cb(void *, enum pmic_glink_state);
+static void ucsi_qti_teardown(struct ucsi_dev *u)
+{
+    assert(!u->state_lock);
+    if (u->ucsi) u->destroyed++;
+    u->ucsi = false;
+}
+static int ucsi_setup(struct ucsi_dev *u)
+{
+    assert(!u->state_lock && !u->ucsi && u->link_up && !u->stopping);
+    u->attempts++;
+    if (u->bounce) {
+        u->bounce = false;
+        ucsi_qti_state_cb(u, PMIC_GLINK_STATE_DOWN);
+        ucsi_qti_state_cb(u, PMIC_GLINK_STATE_UP);
+    }
+    u->ucsi = !u->result;
+    return u->result;
+}
+/* LIVE_UCSI */
+static void run_one(struct ucsi_dev *u)
+{
+    assert(u->state_work.pending);
+    u->state_work.pending = false;
+    ucsi_qti_state_work(&u->state_work.work);
+    assert(!u->state_lock);
+}
+int main(void)
+{
+    struct ucsi_dev u = { .result = -ETIMEDOUT };
+    ucsi_qti_state_cb(&u, PMIC_GLINK_STATE_UP);
+    for (unsigned int i = 0; i <= UCSI_SETUP_MAX_RETRIES; i++) {
+        run_one(&u);
+        assert(!u.ucsi && u.state == PMIC_GLINK_STATE_DOWN);
+        ucsi_qti_state_cb(&u, PMIC_GLINK_STATE_UP); /* no budget reset */
+        if (i < UCSI_SETUP_MAX_RETRIES) assert(u.state_work.delay > 0);
+    }
+    assert(!u.state_work.pending && u.attempts == UCSI_SETUP_MAX_RETRIES + 1);
+    ucsi_qti_state_cb(&u, PMIC_GLINK_STATE_DOWN);
+    ucsi_qti_state_cb(&u, PMIC_GLINK_STATE_UP);
+    u.result = 0;
+    u.bounce = true;
+    run_one(&u); /* old VERSION reply after a fresh DOWN/UP */
+    assert(!u.ucsi && u.destroyed == 1 && u.retries == 0 && !u.state_work.delay);
+    run_one(&u);
+    assert(u.ucsi && u.state == PMIC_GLINK_STATE_UP);
+    ucsi_qti_state_cb(&u, PMIC_GLINK_STATE_DOWN);
+    assert(u.read_ack && u.write_ack && u.sync_write_ack);
+    assert(!ucsi_qti_stop(&u));
+    ucsi_qti_state_cb(&u, PMIC_GLINK_STATE_UP);
+    assert(!u.state_work.pending && !u.ucsi && u.destroyed == 2);
+    u = (struct ucsi_dev){ .result = -EIO };
+    ucsi_qti_state_cb(&u, PMIC_GLINK_STATE_UP);
+    run_one(&u);
+    assert(u.state_work.pending && u.retries == 1);
+    assert(!ucsi_qti_stop(&u) && !u.state_work.pending && !u.destroyed);
+    return 0;
+}
+"""
+
+
+def verify_live_ucsi(src_dir: Path) -> None:
+    text = (src_dir / "drivers/usb/typec/ucsi/ucsi_qti_glink.c").read_text()
+    need(extract_function(text, "static int ucsi_qti_read("), "return -ENOTCONN;", label="UCSI down")
+    need(text, "UCSI_CCI_ACK_COMPLETE | UCSI_CCI_COMMAND_COMPLETE",
+         "INIT_DELAYED_WORK(&udev->state_work, ucsi_qti_state_work);", label="UCSI state work")
+    forbid(text, "UCSI_CCI_BUSY", "udev->unregister_work", label="UCSI completion and teardown")
+    limit = re.search(r"(?m)^#define UCSI_SETUP_MAX_RETRIES[ \t]+([0-9]+)$", text)
+    assert limit and 0 < int(limit[1]) <= 10, "expected bounded UCSI retries"
+    live = [limit[0]] + [extract_function(text, marker) for marker in (
+        "static void ucsi_qti_disconnect(", "static void ucsi_qti_state_work(",
+        "static void ucsi_qti_state_cb(", "static int ucsi_qti_stop(",
+    )]
+    run_host_c(UCSI_HARNESS.replace("/* LIVE_UCSI */", "\n".join(live)))
+    print("PASS: compiled prepared UCSI state worker, link generation, retry budget and stop")
+
+
+def run_host_c(source: str) -> None:
     cc = os.environ.get("HOSTCC") or shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
     assert cc, "no host C compiler found"
     with tempfile.TemporaryDirectory(prefix="optfix29_3_hostc_") as tmp:
         exe = Path(tmp) / "optfix29_3_models"
         subprocess.run(
             [cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
-            input=HOST_C_SUITE,
+            input=source,
             text=True,
             check=True,
         )
         subprocess.run([str(exe)], check=True)
-    print("PASS: compiled host C regression & concurrency models for BUG-01..BUG-23")
 
 
 def main() -> None:
+    if not __debug__:
+        raise SystemExit("Assertions are required for this suite")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--marble-root",
-        type=Path,
-        default=Path(os.environ["RUNNER_TEMP"]) / "marble"
-        if "RUNNER_TEMP" in os.environ
-        else DEFAULT_MARBLE_ROOT,
-    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--marble-root", type=Path, help="prepared root containing pinned src/ and modules/")
+    mode.add_argument("--host-only", action="store_true", help="explicitly omit live checks and stack replay")
     args = parser.parse_args()
-
+    root = args.marble_root
+    if root is None and "RUNNER_TEMP" in os.environ:
+        root = Path(os.environ["RUNNER_TEMP"]) / "marble"
+    if not args.host_only and root is None:
+        parser.error("provide --marble-root or explicitly select --host-only")
     verify_contracts_and_static()
-    run_host_c_models()
-    verify_live_parity_and_full_stack(args.marble_root.resolve())
+    run_host_c(HOST_C_SUITE)
+    print("PASS: compiled host C models (BUG-14 runs separately against prepared source)")
+    if args.host_only:
+        print("SKIP: live UCSI, source parity and patch replay (--host-only); NOT a full review")
+        return
+    verify_live_parity_and_full_stack(root.resolve())
     print("ALL OPTFIX29.3 FULL-REVIEW VERIFICATION CHECKS PASSED (BUG-01..BUG-23)")
 
 
