@@ -1,0 +1,12 @@
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_power.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_power.c
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_power.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_power.c
+@@ -159,7 +159,7 @@
+ 			break;
+ 		}
+ 
+-		if (!is_realtime_session(inst)) {
++		if (!is_realtime_session(temp)) {
+ 			temp->power.ddr_bw = core->platform->data.bus_bw_nrt[0];
+ 			temp->power.sys_cache_bw = core->platform->data.bus_bw_nrt[0];
+ 		}
