@@ -1,0 +1,98 @@
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -1913,7 +1913,12 @@
+ 	int ret;
+ 	cpumask_t *affinity_mask;
+ 
+-	if (prime) {
++	/* Pair IRQ_NO_BALANCING and the mask under the same lock. A sysfs
++	 * write racing a thermal transition must observe the current limit.
++	 */
++	mutex_lock(&host->irq_affinity_lock);
++	if (prime && READ_ONCE(host->irq_affinity_support) &&
++	    !atomic_read(&host->therm_mitigation)) {
+ 		set = IRQ_NO_BALANCING;
+ 		affinity_mask = &host->perf_mask;
+ 	} else {
+@@ -1923,6 +1928,7 @@
+ 
+ 	irq_modify_status(hba->irq, clear, set);
+ 	ret = irq_set_affinity_hint(hba->irq, affinity_mask);
++	mutex_unlock(&host->irq_affinity_lock);
+ 	if (ret < 0)
+ 		dev_err(host->hba->dev, "prime=%d, err=%d\n", prime, ret);
+ }
+@@ -2016,7 +2022,7 @@
+ 	if (cur_thres > host->max_boost_thres && !host->cur_freq_vote) {
+ 		if (ufs_qcom_vote_cpufreq(host, true))
+ 			ufs_qcom_vote_cpufreq(host, false);
+-		else if (host->irq_affinity_support)
++		else if (READ_ONCE(host->irq_affinity_support))
+ 			ufs_qcom_toggle_pri_affinity(host->hba, true);
+ 	} else if (cur_thres < host->min_boost_thres && host->cur_freq_vote) {
+ 		ufs_qcom_toggle_pri_affinity(host->hba, false);
+@@ -3678,6 +3684,11 @@
+ 		/* Stop setting hi-pri to requests and set irq affinity to default value */
+ 		atomic_set(&host->therm_mitigation, 1);
+ 		cancel_dwork_unvote_cpufreq(hba);
++		/* Sysfs can select the performance mask independently of a
++		 * frequency/WALT boost. Reset that hint even when hi_pri_en was 0.
++		 */
++		if (READ_ONCE(host->irq_affinity_support))
++			ufs_qcom_set_affinity_hint(hba, false);
+ 
+ 		/* Set the default auto-hiberate idle timer to 1 ms */
+ 		ufshcd_auto_hibern8_update(hba, ufs_qcom_us_to_ahit(1000));
+@@ -4191,6 +4202,7 @@
+ 
+ 	/* Make a two way bind between the qcom host and the hba */
+ 	host->hba = hba;
++	mutex_init(&host->irq_affinity_lock);
+ 	host->cpufreq_dis = true;
+ 	ufshcd_set_variant(hba, host);
+ 	ut = &host->uqt;
+@@ -6038,7 +6050,7 @@
+ 		return -EINVAL;
+ 
+ 	/* if current irq_affinity_support is same as requested one, don't proceed */
+-	if (value == host->irq_affinity_support)
++	if (value == READ_ONCE(host->irq_affinity_support))
+ 		goto out;
+ 
+ 	/* if perf-mask is not set, don't proceed */
+@@ -6048,12 +6060,8 @@
+ 	if (ufs_qcom_partial_cpu_found(host) && !host->is_qultivate_support)
+ 		goto out;
+ 
+-	host->irq_affinity_support = !!value;
+-	/* Reset cpu affinity accordingly */
+-	if (host->irq_affinity_support)
+-		ufs_qcom_set_affinity_hint(hba, true);
+-	else
+-		ufs_qcom_set_affinity_hint(hba, false);
++	WRITE_ONCE(host->irq_affinity_support, value);
++	ufs_qcom_set_affinity_hint(hba, value);
+ 
+ 	return count;
+ 
+@@ -6067,7 +6075,7 @@
+ 	struct ufs_hba *hba = dev_get_drvdata(dev);
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 
+-	return scnprintf(buf, PAGE_SIZE, "%d\n", !!host->irq_affinity_support);
++	return scnprintf(buf, PAGE_SIZE, "%d\n", READ_ONCE(host->irq_affinity_support));
+ }
+ 
+ static DEVICE_ATTR_RW(irq_affinity_support);
+diff --git a/drivers/ufs/host/ufs-qcom.h b/drivers/ufs/host/ufs-qcom.h
+--- a/drivers/ufs/host/ufs-qcom.h
++++ b/drivers/ufs/host/ufs-qcom.h
+@@ -613,6 +613,7 @@
+ 	struct ufs_qcom_ber_hist ber_hist[UFS_QCOM_BER_MODE_MAX];
+ 	struct list_head regs_list_head;
+ 	bool ber_th_exceeded;
++	struct mutex irq_affinity_lock;
+ 	bool irq_affinity_support;
+ 	bool esi_enabled;
+ 	bool enforce_high_irq_cpus;
