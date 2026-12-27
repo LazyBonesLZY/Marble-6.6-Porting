@@ -1,0 +1,150 @@
+diff --git a/drivers/cpuidle/governors/qcom-lpm.c b/drivers/cpuidle/governors/qcom-lpm.c
+--- a/drivers/cpuidle/governors/qcom-lpm.c
++++ b/drivers/cpuidle/governors/qcom-lpm.c
+@@ -78,7 +78,6 @@
+ 
+ #if IS_ENABLED(CONFIG_SCHED_WALT)
+ 	if (!sched_lpm_disallowed_time(cpu, &bias_time)) {
+-		cpu_gov->last_idx = 0;
+ 		cpu_gov->bias = bias_time;
+ 		return true;
+ 	}
+@@ -362,12 +361,14 @@
+ 	bool tmr = false;
+ 	int idx = cpu_gov->last_idx;
+ 	struct history_lpm *lpm_history = &cpu_gov->lpm_history;
+-	u64 measured_us = ktime_to_us(cpu_gov->dev->last_residency_ns);
++	s64 measured_us = ktime_to_us(cpu_gov->dev->last_residency_ns);
+ 	struct cpuidle_state *target;
+ 
+-	if (sleep_disabled || prediction_disabled || idx < 0 ||
+-	    idx > cpu_gov->drv->state_count - 1)
+-		return;
++	if (READ_ONCE(sleep_disabled) || READ_ONCE(prediction_disabled) ||
++	    idx < 0 || idx >= cpu_gov->drv->state_count || measured_us <= 0) {
++		cpu_gov->htmr_wkup = false;
++		return;
++	}
+ 
+ 	target = &cpu_gov->drv->states[idx];
+ 
+@@ -555,7 +556,7 @@
+ 	uint32_t htime = 0, max_residency;
+ 	uint32_t last_level = cpu_gov->drv->state_count - 1;
+ 
+-	if (!cpu_gov->predicted || cpu_gov->last_idx >= last_level)
++	if (!cpu_gov->predicted || cpu_gov->requested_idx >= last_level)
+ 		return 0;
+ 
+ 	/* Prediction is in us; absolute deadlines are ktime_t (ns). */
+@@ -563,7 +564,7 @@
+ 			ktime_add_us(cpu_gov->now, cpu_gov->predicted));
+ 
+ 	s = &cpu_gov->drv->states[0];
+-	max_residency  = s[cpu_gov->last_idx + 1].target_residency - 1;
++	max_residency  = s[cpu_gov->requested_idx + 1].target_residency - 1;
+ 	htime = cpu_gov->predicted + PRED_TIMER_ADD;
+ 
+ 	if (htime > max_residency)
+@@ -605,6 +606,14 @@
+ 	if (!cpu_gov)
+ 		return 0;
+ 
++	/* A cancelled entry may skip both the exit hook and reflect(). */
++	if (cpu_gov->requested_idx >= 0) {
++		histtimer_cancel();
++		biastimer_cancel();
++		cpu_gov->htmr_wkup = false;
++		cpu_gov->history_invalid = false;
++	}
++	cpu_gov->requested_idx = 0;
+ 	if (cpu_gov->cpu_off_invoked)
+ 		return 0;
+ 
+@@ -613,7 +622,6 @@
+ 	cpu_gov->predict_started = false;
+ 	cpu_gov->now = ktime_get();
+ 	duration_ns = tick_nohz_get_sleep_length(&delta_tick);
+-	update_cpu_history(cpu_gov);
+ 
+ 	if (duration_ns < 0 || lpm_disallowed(duration_ns, dev->cpu))
+ 		goto done;
+@@ -651,20 +659,20 @@
+ 		break;
+ 	}
+ 
+-	cpu_gov->last_idx = i;
++	cpu_gov->requested_idx = i;
+ 	/* tick_nohz may report a deadline of KTIME_MAX. */
+ 	cpu_gov->next_wakeup = ktime_add(cpu_gov->now,
+ 			min(duration_ns, KTIME_MAX - cpu_gov->now));
+ 	htime = start_prediction_timer(cpu_gov, ktime_to_us(duration_ns));
+ 
+ 	/* update this cpu next_wakeup into its parent power domain device */
+-	if (cpu_gov->last_idx == drv->state_count - 1) {
++	if (cpu_gov->requested_idx == drv->state_count - 1) {
+ 		if (cluster_gov_ops && cluster_gov_ops->select)
+ 			cluster_gov_ops->select(cpu_gov);
+ 	}
+ 
+ done:
+-	if ((!cpu_gov->last_idx) && cpu_gov->bias) {
++	if ((!cpu_gov->requested_idx) && cpu_gov->bias) {
+ 		biastimer_start(cpu_gov->bias);
+ 		reason |= UPDATE_REASON(i, LPM_SELECT_STATE_SCHED_BIAS);
+ 	}
+@@ -684,6 +692,14 @@
+ {
+ 	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
+ 
++	/* 6.6 publishes last_residency_ns after the idle-exit hook. Only a
++	 * successful entry reaches reflect(), including a fallback to WFI.
++	 */
++	if (cpu_gov->requested_idx < 0 || cpu_gov->dev != dev)
++		return;
++	cpu_gov->requested_idx = -1;
++	cpu_gov->last_idx = state;
++	update_cpu_history(cpu_gov);
+ 	if (state && cluster_gov_ops && cluster_gov_ops->reflect)
+ 		cluster_gov_ops->reflect(cpu_gov);
+ }
+@@ -727,10 +743,6 @@
+ 	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, dev->cpu);
+ 
+ 	if (cpu_gov->enable) {
+-		/* A pending IPI or broadcast fallback can force WFI after
+-		 * select(). Account the actual state, not the requested C4.
+-		 */
+-		cpu_gov->last_idx = state;
+ 		histtimer_cancel();
+ 		biastimer_cancel();
+ 	}
+@@ -811,6 +823,7 @@
+ 	cpu_gov->cpu = dev->cpu;
+ 	cpu_gov->drv = drv;
+ 	cpu_gov->dev = dev;
++	cpu_gov->requested_idx = -1;
+ 	cpu_gov->last_idx = -1;
+ 	cpu_gov->bias = 0;
+ 	WRITE_ONCE(cpu_gov->ipi_pending, false);
+@@ -833,6 +846,7 @@
+ 	WRITE_ONCE(cpu_gov->enable, false);
+ 	hrtimer_cancel(&cpu_gov->histtimer);
+ 	hrtimer_cancel(&cpu_gov->biastimer);
++	cpu_gov->requested_idx = -1;
+ 	cpu_gov->last_idx = -1;
+ 	for_each_possible_cpu(cpu) {
+ 		struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, cpu);
+diff --git a/drivers/cpuidle/governors/qcom-lpm.h b/drivers/cpuidle/governors/qcom-lpm.h
+--- a/drivers/cpuidle/governors/qcom-lpm.h
++++ b/drivers/cpuidle/governors/qcom-lpm.h
+@@ -46,7 +46,8 @@
+ struct lpm_cpu {
+ 	int cpu;
+ 	int enable;
+-	int last_idx;
++	int requested_idx;	/* governor selection, before any fallback */
++	int last_idx;		/* actual state from reflect */
+ 	struct notifier_block nb;
+ 	struct cpuidle_driver *drv;
+ 	struct cpuidle_device *dev;
