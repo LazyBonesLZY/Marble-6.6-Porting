@@ -1,0 +1,182 @@
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/internal.h b/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/internal.h
+--- a/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/internal.h
++++ b/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/internal.h
+@@ -114,6 +114,7 @@
+ 	/* wcd to swr dmic notification */
+ 	bool notify_swr_dmic;
+ 	struct blocking_notifier_head notifier;
++	struct extcon_dev *mbhc_extdev; /* borrowed from codec devres */
+ };
+ 
+ struct wcd938x_micbias_setting {
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c b/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c
+--- a/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/wcd938x/wcd938x-mbhc.c
+@@ -1054,6 +1054,18 @@
+ EXPORT_SYMBOL(wcd938x_mbhc_post_ssr_init);
+ 
+ /*
++ * The first card may bind inside the codec master's devres group or
++ * later, outside it. Drop the borrowed pointer in the same devres scope
++ * as the extcon, before its managed unregister and free callbacks run.
++ */
++static void wcd938x_forget_extcon(struct device *dev, void *res)
++{
++	struct wcd938x_priv *priv = *(struct wcd938x_priv **)res;
++
++	priv->mbhc_extdev = NULL;
++}
++
++/*
+  * wcd938x_mbhc_init: initialize mbhc for wcd938x
+  * @mbhc: poniter to wcd938x_mbhc struct pointer to store the configs
+  * @codec: handle to snd_soc_component *
+@@ -1069,11 +1081,16 @@
+ 	struct wcd_mbhc *wcd_mbhc = NULL;
+ 	int ret = 0;
+ 	struct wcd938x_pdata *pdata;
++	struct wcd938x_priv *priv, **owner = NULL;
+ 
+ 	if (!component) {
+ 		pr_err("%s: component is NULL\n", __func__);
+ 		return -EINVAL;
+ 	}
++
++	priv = snd_soc_component_get_drvdata(component);
++	if (!priv)
++		return -ENODEV;
+ 
+ 	wcd938x_mbhc = devm_kzalloc(component->dev, sizeof(struct wcd938x_mbhc),
+ 				    GFP_KERNEL);
+@@ -1101,6 +1118,17 @@
+ 	}
+ 	wcd_mbhc->micb_mv = pdata->micbias.micb2_mv;
+ 
++	/* Keep first registration in wcd_mbhc_init(), after IRQ setup. */
++	wcd_mbhc->extdev = priv->mbhc_extdev;
++	if (!wcd_mbhc->extdev) {
++		owner = devres_alloc(wcd938x_forget_extcon, sizeof(*owner), GFP_KERNEL);
++		if (!owner) {
++			ret = -ENOMEM;
++			goto err;
++		}
++		*owner = priv;
++	}
++
+ 	ret = wcd_mbhc_init(wcd_mbhc, component, &mbhc_cb,
+ 				&intr_ids, wcd_mbhc_registers,
+ 				WCD938X_ZDET_SUPPORTED);
+@@ -1110,6 +1138,10 @@
+ 		goto err;
+ 	}
+ 
++	if (owner) {
++		priv->mbhc_extdev = wcd_mbhc->extdev;
++		devres_add(component->dev, owner);
++	}
+ 	(*mbhc) = wcd938x_mbhc;
+ 
+ #if !defined(CONFIG_TARGET_PRODUCT_ZIYI) && !defined(CONFIG_TARGET_PRODUCT_YUDI)
+@@ -1121,6 +1153,8 @@
+ 
+ 	return 0;
+ err:
++	if (owner)
++		devres_free(owner);
+ 	devm_kfree(component->dev, wcd938x_mbhc);
+ 	return ret;
+ }
+@@ -1148,13 +1182,19 @@
+ 
+ 	wcd938x_mbhc = wcd938x->mbhc;
+ 	if (wcd938x_mbhc) {
++		static const unsigned int jacks[] = {
++			EXTCON_JACK_MICROPHONE, EXTCON_JACK_HEADPHONE,
++			EXTCON_JACK_LINE_OUT, EXTCON_MECHANICAL,
++		};
++		struct extcon_dev *edev = wcd938x_mbhc->wcd_mbhc.extdev;
++		int i;
++
+ 		wcd938x_mbhc_ssr_down(wcd938x_mbhc, component);
+-		/* Across SSR the extcon stays live. A new card bind instead
+-		 * allocates a fresh MBHC instance on this same codec device.
+-		 */
+-		if (wcd938x_mbhc->wcd_mbhc.extdev)
+-			devm_extcon_dev_unregister(component->dev,
+-						   wcd938x_mbhc->wcd_mbhc.extdev);
++		/* Only card detach clears state. SSR reuses the live jack. */
++		for (i = 0; edev && i < ARRAY_SIZE(jacks); i++) {
++			if (extcon_get_state(edev, jacks[i]) > 0)
++				extcon_set_state_sync(edev, jacks[i], false);
++		}
+ 		wcd938x->mbhc = NULL;
+ 		devm_kfree(component->dev, wcd938x_mbhc);
+ 	}
+diff --git a/qcom/opensource/audio-kernel/asoc/waipio.c b/qcom/opensource/audio-kernel/asoc/waipio.c
+--- a/qcom/opensource/audio-kernel/asoc/waipio.c
++++ b/qcom/opensource/audio-kernel/asoc/waipio.c
+@@ -103,6 +103,7 @@
+ 	int backend_used;
+ 	struct prm_earpa_hw_intf_config upd_config;
+ 	int wsa_hac_enabled; /* four wsa connected to single wsa master */
++	void *mbhc_default_cal;
+ };
+ 
+ static bool is_initial_boot;
+@@ -1504,6 +1505,23 @@
+ 	{},
+ };
+ 
++/*
++ * ASoC removes components before this callback, even if the machine
++ * device stays bound. An audio SSR alone does not remove the card.
++ */
++static int msm_snd_card_remove(struct snd_soc_card *card)
++{
++	struct msm_asoc_mach_data *pdata = snd_soc_card_get_drvdata(card);
++
++	if (!pdata || !pdata->mbhc_default_cal)
++		return 0;
++	if (wcd_mbhc_cfg.calibration == pdata->mbhc_default_cal)
++		wcd_mbhc_cfg.calibration = NULL;
++	devm_kfree(card->dev, pdata->mbhc_default_cal);
++	pdata->mbhc_default_cal = NULL;
++	return 0;
++}
++
+ static int msm_snd_card_late_probe(struct snd_soc_card *card)
+ {
+ 	struct snd_soc_component *component = NULL;
+@@ -1547,6 +1565,7 @@
+ 	mbhc_calibration = def_wcd_mbhc_cal(card->dev);
+ 	if (!mbhc_calibration)
+ 		return -ENOMEM;
++	pdata->mbhc_default_cal = mbhc_calibration;
+ 	wcd_mbhc_cfg.calibration = mbhc_calibration;
+ 
+ 	if (!is_wcd937x)
+@@ -1557,13 +1576,9 @@
+ 	if (ret) {
+ 		dev_err(component->dev, "%s: mbhc hs detect failed, err:%d\n",
+ 			__func__, ret);
+-		goto err_hs_detect;
+-	}
+-	return 0;
+-
+-err_hs_detect:
+-	wcd_mbhc_cfg.calibration = NULL;
+-	devm_kfree(card->dev, mbhc_calibration);
++		/* Without a card probe callback a failed late_probe skips remove. */
++		msm_snd_card_remove(card);
++	}
+ 	return ret;
+ }
+ 
+@@ -1735,6 +1750,7 @@
+ 		card->dai_link = dailink;
+ 		card->num_links = total_links;
+ 		card->late_probe = msm_snd_card_late_probe;
++		card->remove = msm_snd_card_remove;
+ 	}
+ 
+ 	printk("<%s><%d>: X.\n", __func__, __LINE__);
