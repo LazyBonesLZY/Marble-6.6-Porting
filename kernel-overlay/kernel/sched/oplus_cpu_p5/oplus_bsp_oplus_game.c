@@ -6,6 +6,7 @@
  */
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
+#include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
 #include <linux/cred.h>
 #include <linux/export.h>
@@ -19,6 +20,7 @@
 #include <linux/sched/task.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #define OG_MAX_ARGS	12
 
@@ -40,6 +42,8 @@ static unsigned int og_target_fps = 120;
 static int og_ed_args[OG_MAX_ARGS] = { 10, 0, 0, 2, 4, 0, 3000, 5000, 8000, 4000, 12000, 2 };
 static u64 og_frames;
 static struct og_qos_slot og_qos[NR_CPUS];
+static cpumask_t og_pending[2]; /* Offline writes, indexed by is_max. */
+static int og_hp_state = -1;
 static bool og_policy_nb_registered;
 static bool og_ready;
 
@@ -70,6 +74,8 @@ static void og_release_qos_locked(void)
 {
 	int cpu;
 
+	cpumask_clear(&og_pending[0]);
+	cpumask_clear(&og_pending[1]);
 	for_each_possible_cpu(cpu) {
 		struct og_qos_slot *s = &og_qos[cpu];
 
@@ -134,9 +140,8 @@ static int og_set_policy_req_locked(struct cpufreq_policy *pol, bool is_max,
 	req = is_max ? &s->max_req : &s->min_req;
 	type = is_max ? FREQ_QOS_MAX : FREQ_QOS_MIN;
 
-	down_read(&pol->rwsem);
+	lockdep_assert_held(&pol->rwsem);
 	hw_max = pol->cpuinfo.max_freq;
-	up_read(&pol->rwsem);
 
 	if (!val) {
 		if (freq_qos_request_active(req))
@@ -168,6 +173,48 @@ static int og_set_policy_req_locked(struct cpufreq_policy *pol, bool is_max,
 	return 0;
 }
 
+static int og_apply_online_locked(bool is_max, cpumask_t *touched,
+				  const unsigned int *parsed)
+{
+	int cpu, ret = 0;
+
+	lockdep_assert_held(&og_lock);
+	for_each_online_cpu(cpu) {
+		struct cpufreq_policy *pol;
+		unsigned int agg = 0;
+		int c;
+
+		if (cpumask_empty(touched))
+			break;
+		pol = cpufreq_cpu_get(cpu);
+		if (!pol)
+			continue;
+		down_read(&pol->rwsem);
+		if (policy_is_inactive(pol) ||
+		    !cpumask_intersects(touched, pol->related_cpus))
+			goto put;
+
+		for_each_cpu_and(c, touched, pol->related_cpus) {
+			if (!is_max)
+				agg = max(agg, parsed[c]);
+			else if (parsed[c] && (!agg || parsed[c] < agg))
+				agg = parsed[c];
+		}
+		ret = og_set_policy_req_locked(pol, is_max, agg);
+		if (!ret) {
+			cpumask_andnot(touched, touched, pol->related_cpus);
+			cpumask_andnot(&og_pending[is_max], &og_pending[is_max],
+				       pol->related_cpus);
+		}
+put:
+		up_read(&pol->rwsem);
+		cpufreq_cpu_put(pol);
+		if (ret)
+			break;
+	}
+	return ret;
+}
+
 static int og_apply_limit(bool is_max, char *text)
 {
 	unsigned int parsed[NR_CPUS] = { 0 };
@@ -180,50 +227,9 @@ static int og_apply_limit(bool is_max, char *text)
 
 	cpus_read_lock();
 	mutex_lock(&og_lock);
-	if (!og_ready) {
-		ret = -ENODEV;
-		goto out;
-	}
-
-	for_each_online_cpu(cpu) {
-		struct cpufreq_policy *pol;
-		unsigned int agg = 0;
-		bool any_nonzero = false;
-		int c;
-
-		if (!cpumask_intersects(&touched, cpumask_of(cpu))) {
-			pol = cpufreq_cpu_get(cpu);
-			if (!pol)
-				continue;
-			if (!cpumask_intersects(&touched, pol->related_cpus)) {
-				cpufreq_cpu_put(pol);
-				continue;
-			}
-		} else {
-			pol = cpufreq_cpu_get(cpu);
-			if (!pol)
-				continue;
-		}
-
-		for_each_cpu_and(c, &touched, pol->related_cpus) {
-			if (is_max) {
-				if (parsed[c]) {
-					agg = any_nonzero ? min(agg, parsed[c]) : parsed[c];
-					any_nonzero = true;
-				}
-			} else {
-				agg = max(agg, parsed[c]);
-			}
-		}
-		cpumask_andnot(&touched, &touched, pol->related_cpus);
-		ret = og_set_policy_req_locked(pol, is_max, agg);
-		cpufreq_cpu_put(pol);
-		if (ret < 0 || cpumask_empty(&touched))
-			break;
-	}
-
-	if (ret >= 0 && !cpumask_empty(&touched)) {
-		/* Stage values cleanly for currently-offline single-CPU clusters (e.g. cpu7). */
+	ret = og_ready ? og_apply_online_locked(is_max, &touched, parsed) : -ENODEV;
+	if (!ret) {
+		/* Preserve explicit clears and votes for non-leading siblings too. */
 		for_each_cpu(cpu, &touched) {
 			struct og_qos_slot *s = &og_qos[cpu];
 			struct freq_qos_request *req = is_max ? &s->max_req : &s->min_req;
@@ -235,12 +241,43 @@ static int og_apply_limit(bool is_max, char *text)
 			else
 				s->min_khz = parsed[cpu];
 		}
-		ret = 0;
+		cpumask_or(&og_pending[is_max], &og_pending[is_max], &touched);
 	}
-out:
 	mutex_unlock(&og_lock);
 	cpus_read_unlock();
-	return ret < 0 ? ret : 0;
+	return ret;
+}
+
+/* CPUFREQ_CREATE_POLICY runs under policy->rwsem for write. Reacquire
+ * policies in process context after hotplug, never from the notifier.
+ * A reactivated policy does not generate another CREATE notification.
+ */
+static void og_replay_workfn(struct work_struct *work)
+{
+	unsigned int parsed[NR_CPUS];
+	int i, cpu;
+
+	cpus_read_lock();
+	mutex_lock(&og_lock);
+	for (i = 1; og_ready && i >= 0; i--) {
+		cpumask_t touched = og_pending[i];
+
+		if (cpumask_empty(&touched))
+			continue;
+		for_each_cpu(cpu, &touched)
+			parsed[cpu] = i ? og_qos[cpu].max_khz : og_qos[cpu].min_khz;
+		if (og_apply_online_locked(i, &touched, parsed))
+			pr_warn_ratelimited("oplus_game: failed to replay offline QoS\n");
+	}
+	mutex_unlock(&og_lock);
+	cpus_read_unlock();
+}
+static DECLARE_WORK(og_replay_work, og_replay_workfn);
+
+static int og_cpu_online(unsigned int cpu)
+{
+	schedule_work(&og_replay_work);
+	return 0;
 }
 
 static int og_policy_notifier(struct notifier_block *nb, unsigned long event,
@@ -251,7 +288,11 @@ static int og_policy_notifier(struct notifier_block *nb, unsigned long event,
 	struct og_qos_slot *s;
 	int c;
 
-	if (!pol || cpumask_empty(pol->related_cpus))
+	if (event == CPUFREQ_CREATE_POLICY) {
+		schedule_work(&og_replay_work);
+		return NOTIFY_OK;
+	}
+	if (event != CPUFREQ_REMOVE_POLICY || !pol || cpumask_empty(pol->related_cpus))
 		return NOTIFY_DONE;
 	first = cpumask_first(pol->related_cpus);
 	if (first >= NR_CPUS)
@@ -259,22 +300,15 @@ static int og_policy_notifier(struct notifier_block *nb, unsigned long event,
 
 	mutex_lock(&og_lock);
 	s = &og_qos[first];
-	if (event == CPUFREQ_REMOVE_POLICY) {
-		if (freq_qos_request_active(&s->min_req))
-			freq_qos_remove_request(&s->min_req);
-		if (freq_qos_request_active(&s->max_req))
-			freq_qos_remove_request(&s->max_req);
-		for_each_cpu(c, pol->related_cpus) {
-			if (c < NR_CPUS) {
-				og_qos[c].min_khz = 0;
-				og_qos[c].max_khz = 0;
-			}
-		}
-	} else if (event == CPUFREQ_CREATE_POLICY && og_ready) {
-		if (s->max_khz)
-			og_set_policy_req_locked(pol, true, s->max_khz);
-		if (s->min_khz)
-			og_set_policy_req_locked(pol, false, s->min_khz);
+	if (freq_qos_request_active(&s->min_req))
+		freq_qos_remove_request(&s->min_req);
+	if (freq_qos_request_active(&s->max_req))
+		freq_qos_remove_request(&s->max_req);
+	for_each_cpu(c, pol->related_cpus) {
+		if (!cpumask_test_cpu(c, &og_pending[0]))
+			og_qos[c].min_khz = 0;
+		if (!cpumask_test_cpu(c, &og_pending[1]))
+			og_qos[c].max_khz = 0;
 	}
 	mutex_unlock(&og_lock);
 	return NOTIFY_OK;
@@ -427,11 +461,16 @@ static void og_cleanup(void)
 	og_render_pid = NULL;
 	mutex_unlock(&og_lock);
 	cpus_read_unlock();
+	if (og_hp_state >= 0) {
+		cpuhp_remove_state_nocalls(og_hp_state);
+		og_hp_state = -1;
+	}
 	if (og_policy_nb_registered) {
 		cpufreq_unregister_notifier(&og_policy_nb,
 					    CPUFREQ_POLICY_NOTIFIER);
 		og_policy_nb_registered = false;
 	}
+	cancel_work_sync(&og_replay_work);
 }
 
 static void __exit og_exit(void)
@@ -457,6 +496,13 @@ static int __init og_init(void)
 	if (ret)
 		return ret;
 	og_policy_nb_registered = true;
+	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN, "oplus_game:online",
+				       og_cpu_online, NULL);
+	if (ret < 0) {
+		og_cleanup();
+		return ret;
+	}
+	og_hp_state = ret;
 	mutex_lock(&og_lock);
 	og_ready = true;
 	mutex_unlock(&og_lock);

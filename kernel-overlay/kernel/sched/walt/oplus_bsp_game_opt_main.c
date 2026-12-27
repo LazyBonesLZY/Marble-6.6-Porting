@@ -78,8 +78,18 @@ static void game_expire(struct work_struct *work)
 	mutex_lock(&game_lock);
 	if (ready && owner && !game_owner_alive())
 		game_bind(0, false);
-	else if (ready && active && ktime_get_ns() >= until)
-		game_stop();
+	else if (ready && active) {
+		u64 now = ktime_get_ns();
+
+		/* A tick-based wakeup or a concurrent renewal can precede the
+		 * nanosecond deadline. Never leave an active frame without expiry.
+		 */
+		if (now >= until)
+			game_stop();
+		else
+			mod_delayed_work(system_wq, &expiry,
+					 nsecs_to_jiffies(until - now) + 1);
+	}
 	mutex_unlock(&game_lock);
 }
 
@@ -118,9 +128,9 @@ static int game_bind(int nr, bool thread)
 		put_task_struct(p);
 	memset(seen, 0, sizeof(seen));
 	last = busy = util = 0;
-	game_rt_task_on_bind(owner ? pid_vnr(owner) : 0, render ? pid_vnr(render) : 0);
-	game_cpu_load_on_bind(owner ? pid_vnr(owner) : 0);
-	game_yield_rwsem_on_bind(owner ? pid_vnr(owner) : 0);
+	game_rt_task_on_bind(pid_nr(owner));
+	game_cpu_load_on_bind(pid_nr(owner));
+	game_yield_rwsem_on_bind(pid_nr(owner));
 	game_frame_detect_on_bind(owner ? pid_vnr(owner) : 0, render ? pid_vnr(render) : 0);
 	walt_cb_set_game_bypass(owner != NULL);
 	if (ready && owner)
@@ -179,11 +189,10 @@ static int game_frame(int type, struct frame_event *event, bool missed)
 			events[PRODUCE].buffer = event->buffer;
 		until = now + period;
 		if ((settings[HTB] && (!settings[STRATEGY] || late)) || (settings[ED] && late)) {
-			marble_sa_game_hint(p, until, late);
-			game_rt_task_on_frame(until, late, true);
+			game_rt_task_on_frame(p, until, late);
 		} else {
 			marble_sa_game_hint(p, 0, false);
-			game_rt_task_on_frame(0, false, false);
+			game_rt_task_clear_hints();
 		}
 		game_cpu_load_on_frame(period);
 		game_yield_on_frame(period);

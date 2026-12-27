@@ -57,10 +57,12 @@ static void gcl_account_cpu_locked(int cpu, u64 now)
 	struct gcl_cpu_state *s = &gcl_cpus[cpu];
 	u64 delta;
 
-	if (!s->last_ts || now <= s->last_ts) {
+	if (!s->last_ts) {
 		s->last_ts = now;
 		return;
 	}
+	if (now <= s->last_ts)
+		return;
 	delta = now - s->last_ts;
 	s->last_ts = now;
 	if (!s->idle) {
@@ -113,8 +115,8 @@ static void gcl_fast_switch(void *unused, struct cpufreq_policy *policy,
 
 	if (!READ_ONCE(gcl_game_tgid) || !policy || !target_freq)
 		return;
-	now = ktime_get_mono_fast_ns();
 	raw_spin_lock_irqsave(&gcl_lock, flags);
+	now = ktime_get_mono_fast_ns();
 	for_each_cpu(cpu, policy->cpus) {
 		if (cpu >= nr_cpu_ids)
 			continue;
@@ -128,10 +130,11 @@ static void gcl_fast_switch(void *unused, struct cpufreq_policy *policy,
 static void gcl_snapshot(void)
 {
 	unsigned long flags;
-	u64 now = ktime_get_mono_fast_ns(), interval;
+	u64 now, interval;
 	int cpu;
 
 	raw_spin_lock_irqsave(&gcl_lock, flags);
+	now = ktime_get_mono_fast_ns();
 	interval = gcl_snap_ts && now > gcl_snap_ts ? now - gcl_snap_ts : 0;
 	gcl_snap_ts = now;
 	gcl_interval_us = div64_u64(interval, NSEC_PER_USEC);
@@ -215,6 +218,7 @@ static bool tlt_enabled;
 static struct tlt_slot tlt_slots[TLT_MAX_TASKS];
 
 static DEFINE_RAW_SPINLOCK(tt_lock);
+static DEFINE_MUTEX(tt_ctl_lock);
 static struct pid *tt_target_pid_ref;
 static u64 tt_target_start;
 static pid_t tt_target_pid = -1;
@@ -364,12 +368,16 @@ void game_cpu_load_on_bind(pid_t game_tgid)
 	raw_spin_lock_irqsave(&gcl_lock, flags);
 	WRITE_ONCE(gcl_game_tgid, game_tgid);
 	gcl_snap_ts = ktime_get_mono_fast_ns();
+	gcl_interval_us = 0;
 	for_each_possible_cpu(cpu) {
 		if (cpu >= NR_CPUS)
 			continue;
 		gcl_cpus[cpu].last_ts = gcl_snap_ts;
 		gcl_cpus[cpu].busy_ns = 0;
 		gcl_cpus[cpu].util_ns = 0;
+		gcl_cpus[cpu].idle = !cpu_online(cpu) || available_idle_cpu(cpu);
+		gcl_busy_pct[cpu] = 0;
+		gcl_util_pct[cpu] = 0;
 		gcl_cpus[cpu].cur_freq = cur_f[cpu];
 		gcl_cpus[cpu].max_freq = max_f[cpu];
 	}
@@ -520,7 +528,11 @@ static ssize_t gcl_write(struct file *file, const char __user *buf, size_t count
 				return -ESRCH;
 			}
 		}
+		/* Drain callbacks for the old PID before publishing the new one. */
+		mutex_lock(&tt_ctl_lock);
 		hrtimer_cancel(&tt_timer);
+		irq_work_sync(&tt_irq_work);
+		cancel_work_sync(&tt_sig_work);
 		raw_spin_lock_irqsave(&tt_lock, flags);
 		old_id = tt_target_pid_ref;
 		tt_target_pid_ref = next_id;
@@ -531,6 +543,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf, size_t count
 		if (next_id)
 			hrtimer_start(&tt_timer, ns_to_ktime(5ULL * NSEC_PER_MSEC), HRTIMER_MODE_REL);
 		raw_spin_unlock_irqrestore(&tt_lock, flags);
+		mutex_unlock(&tt_ctl_lock);
 		put_pid(old_id);
 	}
 	return count;
@@ -918,23 +931,8 @@ err:
 	proc_remove(tb_ct_en_e);
 	proc_remove(gamt_e);
 	proc_remove(gcl_e);
-	tt_e = tlt_e = hfs_e = chb_dir = gamt_e = gcl_e = NULL;
-	tb_ct_name_e = tb_ct_exp_e = tb_ct_en_e = NULL;
-	hrtimer_cancel(&tt_timer);
-	irq_work_sync(&tt_irq_work);
-	cancel_work_sync(&tt_sig_work);
-	{
-		struct pid *old;
-		unsigned long flags;
-
-		raw_spin_lock_irqsave(&tt_lock, flags);
-		old = tt_target_pid_ref;
-		tt_target_pid_ref = NULL;
-		tt_target_start = 0;
-		tt_target_pid = -1;
-		raw_spin_unlock_irqrestore(&tt_lock, flags);
-		put_pid(old);
-	}
+	/* tlt_ctrl may already have installed the sched_switch probe. */
+	game_cpu_load_exit();
 	return ret ? ret : -ENOMEM;
 }
 

@@ -64,6 +64,7 @@ struct game_thread_stat {
 	u64 wake_count;
 	u64 exec_scale;
 	u64 last_seen_ns;
+	u64 start_time;
 };
 
 static DEFINE_MUTEX(grt_hook_lock);
@@ -72,10 +73,9 @@ static struct game_thread_stat stats[MAX_TRACK_TIDS];
 static pid_t tracked_tgids[MAX_MULTI_TGIDS];
 static unsigned int tracked_tgid_nr;
 static pid_t primary_tgid;
-static pid_t primary_render_tid;
 static u32 multi_task_enabled;
 static u32 rt_num_cfg = 2;
-static pid_t boosted_tids[8];
+static struct pid *boosted_pids[8];
 static unsigned int boosted_nr;
 static bool hooks_registered;
 static bool grt_exiting;
@@ -105,6 +105,10 @@ static struct game_thread_stat *find_or_alloc_stat_locked(struct task_struct *p,
 
 	for (i = 0; i < MAX_TRACK_TIDS; i++) {
 		if (stats[i].tid == p->pid && stats[i].tgid == p->tgid) {
+			if (stats[i].start_time != p->start_time) {
+				free_idx = i;
+				break;
+			}
 			stats[i].last_seen_ns = now;
 			return &stats[i];
 		}
@@ -119,6 +123,7 @@ static struct game_thread_stat *find_or_alloc_stat_locked(struct task_struct *p,
 	memset(&stats[i], 0, sizeof(stats[i]));
 	stats[i].tid = p->pid;
 	stats[i].tgid = p->tgid;
+	stats[i].start_time = p->start_time;
 	data_race(memcpy(stats[i].comm, p->comm, TASK_COMM_LEN));
 	stats[i].comm[TASK_COMM_LEN - 1] = '\0';
 	stats[i].last_seen_ns = now;
@@ -224,15 +229,26 @@ static int cmp_by_wake(const void *a, const void *b)
 }
 
 static DEFINE_MUTEX(game_rt_boost_lock);
+/* Only one frame can select workers at a time. Keep the 64-entry snapshot
+ * off the kernel stack and out of the allocator on the frame path.
+ */
+static struct game_thread_stat frame_stats[MAX_TRACK_TIDS];
 
-static void game_rt_task_clear_hints_locked(void)
+static void game_rt_drop_previous(struct pid **prev, unsigned int nr)
 {
-	unsigned int i;
+	unsigned int i, j;
 
-	for (i = 0; i < boosted_nr; i++) {
-		struct pid *id = find_get_pid(boosted_tids[i]);
-		struct task_struct *p = id ? get_pid_task(id, PIDTYPE_PID) : NULL;
+	lockdep_assert_held(&game_rt_boost_lock);
+	for (i = 0; i < nr; i++) {
+		struct pid *id = prev[i];
+		struct task_struct *p;
 
+		/* Renewed threads already have the new deadline and cluster. */
+		for (j = 0; j < boosted_nr; j++)
+			if (boosted_pids[j] == id)
+				break;
+		p = j == boosted_nr ? get_pid_task(id, PIDTYPE_PID) : NULL;
+		prev[i] = NULL;
 		put_pid(id);
 		if (p) {
 			marble_sa_game_hint(p, 0, false);
@@ -240,7 +256,14 @@ static void game_rt_task_clear_hints_locked(void)
 			put_task_struct(p);
 		}
 	}
+}
+
+static void game_rt_task_clear_hints_locked(void)
+{
+	unsigned int nr = boosted_nr;
+
 	boosted_nr = 0;
+	game_rt_drop_previous(boosted_pids, nr);
 }
 
 void game_rt_task_clear_hints(void)
@@ -250,7 +273,7 @@ void game_rt_task_clear_hints(void)
 	mutex_unlock(&game_rt_boost_lock);
 }
 
-void game_rt_task_on_bind(pid_t game_tgid, pid_t render_tid)
+void game_rt_task_on_bind(pid_t game_tgid)
 {
 	unsigned long flags;
 
@@ -258,7 +281,6 @@ void game_rt_task_on_bind(pid_t game_tgid, pid_t render_tid)
 	game_rt_task_clear_hints_locked();
 	raw_spin_lock_irqsave(&rt_stat_lock, flags);
 	WRITE_ONCE(primary_tgid, game_tgid);
-	WRITE_ONCE(primary_render_tid, render_tid);
 	if (!game_tgid)
 		memset(stats, 0, sizeof(stats));
 	raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
@@ -266,58 +288,61 @@ void game_rt_task_on_bind(pid_t game_tgid, pid_t render_tid)
 	grt_sync_hooks();
 }
 
-static void game_rt_try_promote_tid(pid_t tgid, pid_t tid, u64 until_ns,
+static void game_rt_try_promote_tid(pid_t tgid, pid_t tid, u64 start_time, u64 until_ns,
 				    bool rescue, int pref_cluster)
 {
 	unsigned int j;
 	struct pid *id;
 	struct task_struct *p;
 
-	if (tid <= 0 || boosted_nr >= ARRAY_SIZE(boosted_tids))
+	if (tid <= 0 || boosted_nr >= ARRAY_SIZE(boosted_pids))
 		return;
 	for (j = 0; j < boosted_nr; j++)
-		if (boosted_tids[j] == tid)
+		if (pid_nr(boosted_pids[j]) == tid)
 			return;
-	id = find_get_pid(tid);
+	rcu_read_lock();
+	id = get_pid(find_pid_ns(tid, &init_pid_ns));
+	rcu_read_unlock();
 	p = id ? get_pid_task(id, PIDTYPE_PID) : NULL;
-	put_pid(id);
-	if (!p)
-		return;
-	if (p->tgid == tgid && marble_sa_normal(p)) {
+	if (p && p->tgid == tgid && p->start_time == start_time &&
+	    marble_sa_normal(p)) {
 		marble_sa_game_hint(p, until_ns, rescue);
 		if (pref_cluster >= 1)
 			marble_sa_set_pref_cluster(p, pref_cluster);
-		boosted_tids[boosted_nr++] = tid;
+		/* Expiry may run after the numeric TID has been reused. */
+		boosted_pids[boosted_nr++] = id;
+	} else {
+		put_pid(id);
 	}
-	put_task_struct(p);
+	if (p)
+		put_task_struct(p);
 }
 
-void game_rt_task_on_frame(u64 until_ns, bool rescue, bool boost)
+void game_rt_task_on_frame(struct task_struct *render, u64 until_ns, bool rescue)
 {
-	struct game_thread_stat *snap;
+	struct game_thread_stat *snap = frame_stats;
+	struct pid *prev[ARRAY_SIZE(boosted_pids)], *id;
 	unsigned long flags;
-	unsigned int k, rem, heavy_target, i, n = 0;
-	pid_t tgid = READ_ONCE(primary_tgid);
-	pid_t rtid = READ_ONCE(primary_render_tid);
+	unsigned int k, rem, heavy_target, i, n = 0, prev_nr;
+	pid_t tgid;
 
-	if (!boost || !tgid) {
-		game_rt_task_clear_hints();
-		return;
-	}
-	snap = kmalloc_array(MAX_TRACK_TIDS, sizeof(*snap), GFP_KERNEL);
-	if (!snap)
-		return;
-
+	k = clamp_t(unsigned int, READ_ONCE(rt_num_cfg), 1U, ARRAY_SIZE(boosted_pids));
 	mutex_lock(&game_rt_boost_lock);
 	tgid = READ_ONCE(primary_tgid);
-	rtid = READ_ONCE(primary_render_tid);
-	if (!tgid) {
-		game_rt_task_clear_hints_locked();
-		mutex_unlock(&game_rt_boost_lock);
-		kfree(snap);
-		return;
-	}
-	k = clamp_t(unsigned int, READ_ONCE(rt_num_cfg), 1U, (unsigned int)ARRAY_SIZE(boosted_tids));
+	prev_nr = boosted_nr;
+	memcpy(prev, boosted_pids, prev_nr * sizeof(*prev));
+	boosted_nr = 0;
+	if (!tgid || render->tgid != tgid)
+		goto out;
+	/* The caller already resolved and pinned this exact render task. */
+	id = get_task_pid(render, PIDTYPE_PID);
+	if (!id)
+		goto out;
+	boosted_pids[boosted_nr++] = id;
+	marble_sa_game_hint(render, until_ns, rescue);
+	marble_sa_set_pref_cluster(render, rescue ? 2 : 1);
+	if (k == 1)
+		goto out;
 
 	raw_spin_lock_irqsave(&rt_stat_lock, flags);
 	for (i = 0; i < MAX_TRACK_TIDS; i++) {
@@ -327,12 +352,34 @@ void game_rt_task_on_frame(u64 until_ns, bool rescue, bool boost)
 	}
 	raw_spin_unlock_irqrestore(&rt_stat_lock, flags);
 
-	game_rt_task_clear_hints_locked();
-	/* 1. Anchor primary RenderThread on Prime/Gold first even on initial frames (n == 0). */
-	if (rtid > 0 && boosted_nr < k)
-		game_rt_try_promote_tid(tgid, rtid, until_ns, rescue, rescue ? 2 : 1);
+	/* Marble defaults to two slots. A unique heaviest non-render worker
+	 * needs only a linear scan. Keep the existing sort for ties and exits.
+	 */
+	if (k == 2) {
+		const struct game_thread_stat *best = NULL;
+		bool tied = false;
 
-	if (n && boosted_nr < k) {
+		for (i = 0; i < n; i++) {
+			if (snap[i].tid == render->pid)
+				continue;
+			if (!best || snap[i].exec_scale > best->exec_scale) {
+				best = &snap[i];
+				tied = false;
+			} else if (snap[i].exec_scale == best->exec_scale) {
+				tied = true;
+			}
+		}
+		if (!best)
+			goto out;
+		if (!tied) {
+			game_rt_try_promote_tid(tgid, best->tid, best->start_time,
+						until_ns, rescue, 1);
+			if (boosted_nr == k)
+				goto out;
+		}
+	}
+
+	if (n) {
 		/*
 		 * 2. Split remaining slots after RenderThread so default rt_num=2
 		 * always promotes the heaviest exec_scale RHI/render worker into slot 2.
@@ -341,17 +388,20 @@ void game_rt_task_on_frame(u64 until_ns, bool rescue, bool boost)
 		rem = k - boosted_nr;
 		heavy_target = boosted_nr + (rem + 1U) / 2U;
 		for (i = 0; i < n && boosted_nr < heavy_target; i++)
-			game_rt_try_promote_tid(tgid, snap[i].tid, until_ns, rescue, 1);
+			game_rt_try_promote_tid(tgid, snap[i].tid, snap[i].start_time,
+						until_ns, rescue, 1);
 
 		/* 3. Top intra-process wake_count critical pipeline threads -> Gold cluster (1). */
 		if (boosted_nr < k) {
 			sort(snap, n, sizeof(snap[0]), cmp_by_wake, NULL);
 			for (i = 0; i < n && boosted_nr < k; i++)
-				game_rt_try_promote_tid(tgid, snap[i].tid, until_ns, rescue, 1);
+				game_rt_try_promote_tid(tgid, snap[i].tid, snap[i].start_time,
+							until_ns, rescue, 1);
 		}
 	}
+out:
+	game_rt_drop_previous(prev, prev_nr);
 	mutex_unlock(&game_rt_boost_lock);
-	kfree(snap);
 }
 
 enum grt_node {
@@ -616,7 +666,8 @@ err_heavy:
 	heavy_e = NULL;
 err_rt:
 	proc_remove(rt_num_e);
-	rt_num_e = NULL;
+	/* A multi_rt_ctrl write can have registered the scheduling probes. */
+	game_rt_task_exit();
 	return ret ? ret : -ENOMEM;
 }
 
