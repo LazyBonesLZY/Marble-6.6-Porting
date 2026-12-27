@@ -1,0 +1,76 @@
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -1249,14 +1249,16 @@
+ /* Prevent a power-supply read from queueing work after remove starts. */
+ static void battery_chg_queue_debug(struct battery_chg_dev *bcdev)
+ {
+-	if (READ_ONCE(bcdev->debug_work_en))
++	struct delayed_work *monitor = &bcdev->charger_debug_info_print_work;
++
++	/* Do not let the monitor's own ONLINE read schedule an early poll.
++	 * An external ONLINE read during an offline sample must still arm it.
++	 */
++	if (delayed_work_pending(monitor) || current_work() == &monitor->work)
+ 		return;
+ 	down_read(&bcdev->state_sem);
+-	/* Claim the monitor before dispatch. Its own ONLINE read must not
+-	 * requeue it at 5s instead of the normal 30s charging interval.
+-	 */
+-	if (bcdev->initialized && !cmpxchg(&bcdev->debug_work_en, false, true))
+-		schedule_delayed_work(&bcdev->charger_debug_info_print_work, 5 * HZ);
++	if (bcdev->initialized)
++		schedule_delayed_work(monitor, 5 * HZ);
+ 	up_read(&bcdev->state_sem);
+ }
+ 
+diff --git a/drivers/power/supply/qti_battery_charger.h b/drivers/power/supply/qti_battery_charger.h
+--- a/drivers/power/supply/qti_battery_charger.h
++++ b/drivers/power/supply/qti_battery_charger.h
+@@ -628,7 +628,6 @@
+ 	bool				panel_blank[2];
+ 	u8				panel_retries[2];
+ 	void				*charge_panel_cookie[2];
+-	bool				debug_work_en;
+ 	u32				wls_fw_version;
+ 	u16				wls_fw_crc;
+ 	u32				wls_fw_update_time_ms;
+diff --git a/drivers/power/supply/qti_battery_charger_xiaomi.c b/drivers/power/supply/qti_battery_charger_xiaomi.c
+--- a/drivers/power/supply/qti_battery_charger_xiaomi.c
++++ b/drivers/power/supply/qti_battery_charger_xiaomi.c
+@@ -5249,7 +5249,6 @@
+ 	struct power_supply *wls_psy = NULL;
+ 	int rc, usb_present = 0, wls_present = 0;
+ 	int vbus_vol_uv = 0, ibus_ua = 0;
+-	int interval = CHARGING_PERIOD_S;
+ 	union power_supply_propval val = {0, };
+ 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
+ 
+@@ -5261,7 +5260,6 @@
+ 		else
+ 			usb_present = 0;
+ 	} else {
+-		WRITE_ONCE(bcdev->debug_work_en, false);
+ 		return;
+ 	}
+ 
+@@ -5330,13 +5328,13 @@
+ 					XM_PROP_SLAVE_AUTHENTIC, bcdev->slave_battery_auth);
+ 		}
+ 
+-		interval = CHARGING_PERIOD_S;
+-		schedule_delayed_work(&bcdev->charger_debug_info_print_work, interval * HZ);
+-		WRITE_ONCE(bcdev->debug_work_en, 1);
+-	} else {
+-		WRITE_ONCE(bcdev->debug_work_en, 0);
++		/* Coalesce any concurrent online kick into the normal period. */
++		down_read(&bcdev->state_sem);
++		if (bcdev->initialized)
++			mod_delayed_work(system_wq, &bcdev->charger_debug_info_print_work,
++					 CHARGING_PERIOD_S * HZ);
++		up_read(&bcdev->state_sem);
+ 	}
+-
+ }
+ 
+ #define MAX_UEVENT_LENGTH 50
