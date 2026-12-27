@@ -172,6 +172,7 @@ if (( ! offline_rootless )); then
     git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/marble-wlan-tx-ac-threshold.patch"
     git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/marble-wlan-event-handoff.patch"
     git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/marble-wlan-wlfw-arrival.patch"
+    git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/E1-sde-poll-unwind.patch"
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"
