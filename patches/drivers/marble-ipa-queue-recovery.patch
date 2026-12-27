@@ -1,0 +1,126 @@
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c
+@@ -554,23 +554,21 @@
+ 	 */
+ 	ret = ipa_tx_dp(IPA_CLIENT_APPS_WAN_LOW_LAT_PROD, skb, NULL);
+ 	if (ret) {
+-		if (ret == -EPIPE) {
++		enum ipa_rmnet_ctl_state state;
++
++		if (ret == -EPIPE)
+ 			IPAERR("Low lat fatal: pipe is not valid\n");
+-			spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock,
+-				flags);
++		spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
++		state = READ_ONCE(rmnet_ctl_ipa3_ctx->state);
++		if (ret == -EPIPE || state != IPA_RMNET_CTL_START) {
+ 			rmnet_ctl_ipa3_ctx->stats.tx_pkt_dropped++;
+-			rmnet_ctl_ipa3_ctx->stats.tx_byte_dropped +=
+-				skb->len;
+-			if (!atomic_read(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts))
++			rmnet_ctl_ipa3_ctx->stats.tx_byte_dropped += len;
++			/* Pipe teardown leaves a registered PM client. Unregister
++			 * instead owns the final synchronous deactivation.
++			 */
++			if ((state == IPA_RMNET_CTL_START || state == IPA_RMNET_CTL_REGD) &&
++			    !atomic_read(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts))
+ 				ipa_pm_deferred_deactivate(rmnet_ctl_ipa3_ctx->rmnet_ctl_pm_hdl);
+-			spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock,
+-				flags);
+-			kfree_skb(skb);
+-			return 0;
+-		}
+-		spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
+-		/* The send above ran outside tx_lock. Don't restart a stopped queue. */
+-		if (rmnet_ctl_ipa3_ctx->state != IPA_RMNET_CTL_START) {
+ 			spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
+ 			kfree_skb(skb);
+ 			return 0;
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c
+@@ -739,23 +739,21 @@
+ 	 */
+ 	ret = ipa_tx_dp(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_PROD, skb, NULL);
+ 	if (ret) {
+-		if (ret == -EPIPE) {
++		enum ipa_rmnet_ll_state state;
++
++		if (ret == -EPIPE)
+ 			IPAERR("Low lat data fatal: pipe is not valid\n");
+-			spin_lock_irqsave(&rmnet_ll_ipa3_ctx->tx_lock,
+-				flags);
++		spin_lock_irqsave(&rmnet_ll_ipa3_ctx->tx_lock, flags);
++		state = READ_ONCE(rmnet_ll_ipa3_ctx->state);
++		if (ret == -EPIPE || state != IPA_RMNET_LL_START) {
+ 			rmnet_ll_ipa3_ctx->stats.tx_pkt_dropped++;
+-			rmnet_ll_ipa3_ctx->stats.tx_byte_dropped +=
+-				skb->len;
+-			if (!atomic_read(&rmnet_ll_ipa3_ctx->stats.outstanding_pkts))
++			rmnet_ll_ipa3_ctx->stats.tx_byte_dropped += len;
++			/* Pipe teardown leaves a registered PM client. Unregister
++			 * instead owns the final synchronous deactivation.
++			 */
++			if ((state == IPA_RMNET_LL_START || state == IPA_RMNET_LL_REGD) &&
++			    !atomic_read(&rmnet_ll_ipa3_ctx->stats.outstanding_pkts))
+ 				ipa_pm_deferred_deactivate(rmnet_ll_ipa3_ctx->rmnet_ll_pm_hdl);
+-			spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock,
+-				flags);
+-			kfree_skb(skb);
+-			return ret;
+-		}
+-		spin_lock_irqsave(&rmnet_ll_ipa3_ctx->tx_lock, flags);
+-		/* The send above ran outside tx_lock. Don't restart a stopped queue. */
+-		if (rmnet_ll_ipa3_ctx->state != IPA_RMNET_LL_START) {
+ 			spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock, flags);
+ 			kfree_skb(skb);
+ 			return -EPIPE;
+diff --git a/qcom/opensource/datarmnet/core/qmi_rmnet.c b/qcom/opensource/datarmnet/core/qmi_rmnet.c
+--- a/qcom/opensource/datarmnet/core/qmi_rmnet.c
++++ b/qcom/opensource/datarmnet/core/qmi_rmnet.c
+@@ -629,9 +629,11 @@
+ 		if (!qmi)
+ 			return -ENOMEM;
+ 
+-		/* One queue reference per port, not per client instance. */
+-		rmnet_ll_wq_init();
++		rmnet_ll_wq_init(true);
+ 		rmnet_init_qmi_pt(port, qmi);
++	} else {
++		/* Retry allocation without acquiring a second port reference. */
++		rmnet_ll_wq_init(false);
+ 	}
+ 
+ 	qmi->flag = tcm->tcm_ifindex;
+diff --git a/qcom/opensource/datarmnet/core/qmi_rmnet_i.h b/qcom/opensource/datarmnet/core/qmi_rmnet_i.h
+--- a/qcom/opensource/datarmnet/core/qmi_rmnet_i.h
++++ b/qcom/opensource/datarmnet/core/qmi_rmnet_i.h
+@@ -208,7 +208,7 @@
+ 
+ int rmnet_ll_switch(struct net_device *dev, struct tcmsg *tcm, int attrlen);
+ void rmnet_ll_guard_fn(struct timer_list *t);
+-void rmnet_ll_wq_init(void);
++void rmnet_ll_wq_init(bool new_port);
+ void rmnet_ll_wq_exit(void);
+ #else
+ static inline struct rmnet_flow_map *
+diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_qmap.c b/qcom/opensource/datarmnet/core/rmnet_ll_qmap.c
+--- a/qcom/opensource/datarmnet/core/rmnet_ll_qmap.c
++++ b/qcom/opensource/datarmnet/core/rmnet_ll_qmap.c
+@@ -153,12 +153,13 @@
+ 	spin_unlock_bh(&ll_wq_lock);
+ }
+ 
+-void rmnet_ll_wq_init(void)
++void rmnet_ll_wq_init(bool new_port)
+ {
+ 	struct workqueue_struct *wq;
+ 
+ 	ASSERT_RTNL();
+-	ll_wq_ports++;
++	if (new_port)
++		ll_wq_ports++;
+ 	if (ll_wq)
+ 		return;
+ 
