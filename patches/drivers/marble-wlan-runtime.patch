@@ -1,0 +1,146 @@
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+@@ -11468,10 +11468,7 @@
+ 	struct hdd_adapter *adapter = NULL, *next_adapter = NULL,
+ 		*con_sap_adapter = NULL;
+ 	uint64_t tx_packets = 0, rx_packets = 0, tx_bytes = 0;
+-	uint64_t fwd_tx_packets = 0, fwd_rx_packets = 0;
+ 	uint64_t fwd_tx_packets_diff = 0, fwd_rx_packets_diff = 0;
+-	uint64_t total_tx = 0, total_rx = 0;
+-	A_STATUS ret;
+ 	bool connected = false;
+ 	uint32_t ipa_tx_packets = 0, ipa_rx_packets = 0;
+ 	uint64_t sta_tx_bytes = 0, sap_tx_bytes = 0;
+@@ -11495,6 +11492,10 @@
+ 
+ 	hdd_for_each_adapter_dev_held_safe(hdd_ctx, adapter, next_adapter,
+ 					   dbgid) {
++		unsigned long curr_tx_packets, curr_rx_packets, curr_tx_bytes;
++		uint64_t fwd_tx_packets = 0, fwd_rx_packets = 0;
++		bool have_fwd = false;
++
+ 		/*
+ 		 * Validate magic so we don't end up accessing
+ 		 * an invalid adapter.
+@@ -11521,13 +11522,6 @@
+ 		if (hdd_ctx->dp_agg_param.tc_based_dyn_gro)
+ 			hdd_rx_check_qdisc_for_adapter(adapter);
+ 
+-		tx_packets += HDD_BW_GET_DIFF(adapter->stats.tx_packets,
+-					      adapter->prev_tx_packets);
+-		rx_packets += HDD_BW_GET_DIFF(adapter->stats.rx_packets,
+-					      adapter->prev_rx_packets);
+-		tx_bytes = HDD_BW_GET_DIFF(adapter->stats.tx_bytes,
+-					   adapter->prev_tx_bytes);
+-
+ 		if (adapter->device_mode == QDF_STA_MODE &&
+ 		   hdd_cm_is_vdev_associated(adapter))
+ 			hdd_send_mscs_action_frame(hdd_ctx, adapter);
+@@ -11536,27 +11530,42 @@
+ 		    adapter->device_mode == QDF_P2P_GO_MODE ||
+ 		    adapter->device_mode == QDF_NDI_MODE) {
+ 
+-			ret = cdp_get_intra_bss_fwd_pkts_count(
++			have_fwd = cdp_get_intra_bss_fwd_pkts_count(
+ 				cds_get_context(QDF_MODULE_ID_SOC),
+ 				adapter->vdev_id,
+-				&fwd_tx_packets, &fwd_rx_packets);
+-			if (ret == A_OK) {
+-				fwd_tx_packets_diff += HDD_BW_GET_DIFF(
+-					fwd_tx_packets,
+-					adapter->prev_fwd_tx_packets);
+-				fwd_rx_packets_diff += HDD_BW_GET_DIFF(
+-					fwd_tx_packets,
+-					adapter->prev_fwd_rx_packets);
+-			}
++				&fwd_tx_packets, &fwd_rx_packets) == A_OK;
+ 		}
++
++		/* Use the same sample for each delta and its next baseline. */
++		qdf_spin_lock_bh(&hdd_ctx->bus_bw_lock);
++		curr_tx_packets = READ_ONCE(adapter->stats.tx_packets);
++		curr_rx_packets = READ_ONCE(adapter->stats.rx_packets);
++		curr_tx_bytes = READ_ONCE(adapter->stats.tx_bytes);
++		tx_packets += HDD_BW_GET_DIFF(curr_tx_packets,
++					      adapter->prev_tx_packets);
++		rx_packets += HDD_BW_GET_DIFF(curr_rx_packets,
++					      adapter->prev_rx_packets);
++		tx_bytes = HDD_BW_GET_DIFF(curr_tx_bytes, adapter->prev_tx_bytes);
++		adapter->prev_tx_packets = curr_tx_packets;
++		adapter->prev_rx_packets = curr_rx_packets;
++		if (have_fwd) {
++			fwd_tx_packets_diff += HDD_BW_GET_DIFF(fwd_tx_packets,
++							adapter->prev_fwd_tx_packets);
++			fwd_rx_packets_diff += HDD_BW_GET_DIFF(fwd_rx_packets,
++							adapter->prev_fwd_rx_packets);
++			adapter->prev_fwd_tx_packets = fwd_tx_packets;
++			adapter->prev_fwd_rx_packets = fwd_rx_packets;
++		}
++		adapter->prev_tx_bytes = curr_tx_bytes;
++		qdf_spin_unlock_bh(&hdd_ctx->bus_bw_lock);
+ 
+ 		if (adapter->device_mode == QDF_SAP_MODE) {
+ 			con_sap_adapter = adapter;
+-			sap_tx_bytes = adapter->stats.tx_bytes;
++			sap_tx_bytes = curr_tx_bytes;
+ 		}
+ 
+ 		if (adapter->device_mode == QDF_STA_MODE)
+-			sta_tx_bytes = adapter->stats.tx_bytes;
++			sta_tx_bytes = curr_tx_bytes;
+ 
+ 		hdd_set_driver_del_ack_enable(adapter->vdev_id, hdd_ctx,
+ 					      rx_packets);
+@@ -11564,16 +11573,6 @@
+ 		hdd_set_vdev_bundle_require_flag(adapter->vdev_id, hdd_ctx,
+ 						 tx_bytes);
+ 
+-		total_rx += adapter->stats.rx_packets;
+-		total_tx += adapter->stats.tx_packets;
+-
+-		qdf_spin_lock_bh(&hdd_ctx->bus_bw_lock);
+-		adapter->prev_tx_packets = adapter->stats.tx_packets;
+-		adapter->prev_rx_packets = adapter->stats.rx_packets;
+-		adapter->prev_fwd_tx_packets = fwd_tx_packets;
+-		adapter->prev_fwd_rx_packets = fwd_rx_packets;
+-		adapter->prev_tx_bytes = adapter->stats.tx_bytes;
+-		qdf_spin_unlock_bh(&hdd_ctx->bus_bw_lock);
+ 		connected = true;
+ 		hdd_adapter_dev_put_debug(adapter, dbgid);
+ 	}
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_stats.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_stats.c
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_stats.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_stats.c
+@@ -1914,12 +1914,11 @@
+ static QDF_STATUS
+ wlan_hdd_set_ll_stats_request_pending(struct hdd_adapter *adapter)
+ {
+-	if (qdf_atomic_read(&adapter->hdd_stats.is_ll_stats_req_pending)) {
++	if (atomic_cmpxchg(&adapter->hdd_stats.is_ll_stats_req_pending, 0, 1)) {
+ 		hdd_nofl_debug("Previous ll_stats request is in progress");
+ 		return QDF_STATUS_E_ALREADY;
+ 	}
+ 
+-	qdf_atomic_set(&adapter->hdd_stats.is_ll_stats_req_pending, 1);
+ 	return QDF_STATUS_SUCCESS;
+ }
+ 
+@@ -2107,6 +2106,7 @@
+ 		hdd_err("Request Allocation Failure");
+ 		wlan_hdd_reset_station_stats_request_pending(hdd_ctx->psoc,
+ 							     adapter);
++		qdf_atomic_set(&adapter->hdd_stats.is_ll_stats_req_pending, 0);
+ 		return -ENOMEM;
+ 	}
+ 
+@@ -2157,8 +2157,8 @@
+ 	}
+ 	qdf_list_destroy(&priv->ll_stats_q);
+ exit:
++	wlan_hdd_reset_station_stats_request_pending(hdd_ctx->psoc, adapter);
+ 	qdf_atomic_set(&adapter->hdd_stats.is_ll_stats_req_pending, 0);
+-	wlan_hdd_reset_station_stats_request_pending(hdd_ctx->psoc, adapter);
+ 	hdd_exit();
+ 	osif_request_put(request);
+ 
