@@ -1,0 +1,723 @@
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -24,6 +24,7 @@
+ #include <linux/blk-mq.h>
+ #include <linux/blk_types.h>
+ #include <linux/thermal.h>
++#include <scsi/scsi.h>
+ #include <linux/cpufreq.h>
+ #include <linux/debugfs.h>
+ #include <trace/hooks/ufshcd.h>
+@@ -189,6 +190,8 @@
+ static struct ufs_qcom_host *ufs_qcom_hosts[MAX_UFS_QCOM_HOSTS];
+ static DEFINE_MUTEX(ufs_qcom_hosts_lock);
+ 
++static void ufs_qcom_register_hooks(struct ufs_qcom_host *host);
++static void ufs_qcom_unregister_hooks(void *data);
+ static void ufs_qcom_get_default_testbus_cfg(struct ufs_qcom_host *host);
+ static int ufs_qcom_set_dme_vs_core_clk_ctrl_clear_div(struct ufs_hba *hba,
+ 						       u32 clk_1us_cycles,
+@@ -198,7 +201,6 @@
+ static void ufs_qcom_parse_lpm(struct ufs_qcom_host *host);
+ static void ufs_qcom_parse_wb(struct ufs_qcom_host *host);
+ static int ufs_qcom_set_dme_vs_core_clk_ctrl_max_freq_mode(struct ufs_hba *hba);
+-static int ufs_qcom_init_sysfs(struct ufs_hba *hba);
+ static int ufs_qcom_update_qos_constraints(struct qos_cpu_group *qcg,
+ 					   enum constraint type);
+ static int ufs_qcom_unvote_qos_all(struct ufs_hba *hba);
+@@ -1233,6 +1235,14 @@
+ 
+ 	switch (status) {
+ 	case PRE_CHANGE:
++		/* Reset can retire commands without a completion tracepoint. */
++		if (host->broken_ahit_wa && !host->disable_lpm) {
++			unsigned long flags;
++
++			spin_lock_irqsave(hba->host->host_lock, flags);
++			bitmap_zero(host->ahit_tags, MAX_SUPP_MAC);
++			spin_unlock_irqrestore(hba->host->host_lock, flags);
++		}
+ 		ufs_qcom_force_mem_config(hba);
+ 		ufs_qcom_power_up_sequence(hba);
+ 		/*
+@@ -1738,23 +1748,44 @@
+ 	}
+ }
+ 
++/* CREATE already holds policy->rwsem. Never acquire it from freq_lock. */
++static int ufs_qcom_add_minfreq_req(struct ufs_qcom_host *host,
++				    struct cpu_freq_info *info,
++				    struct cpufreq_policy *policy)
++{
++	if (freq_qos_request_active(&info->min_req))
++		return 0;
++
++	info->min_cpu_scale_freq = policy->cpuinfo.min_freq;
++	info->max_cpu_scale_freq = policy->cpuinfo.max_freq;
++	return freq_qos_add_request(&policy->constraints, &info->min_req, FREQ_QOS_MIN,
++			host->cur_freq_vote ? info->max_cpu_scale_freq : FREQ_QOS_MIN_DEFAULT_VALUE);
++}
++
+ static int ufs_qcom_policy_event(struct notifier_block *nb, unsigned long event,
+ 				 void *data)
+ {
+ 	struct ufs_qcom_host *host = container_of(nb, struct ufs_qcom_host, policy_nb);
+ 	struct cpufreq_policy *policy = data;
+-	int i;
+-
+-	if (event != CPUFREQ_REMOVE_POLICY)
++	int i, ret;
++
++	if (event != CPUFREQ_REMOVE_POLICY && event != CPUFREQ_CREATE_POLICY)
+ 		return NOTIFY_DONE;
+ 
+-	/* A policy can disappear independently of the UFS device. */
+ 	mutex_lock(&host->ufs_qos->freq_lock);
+ 	for (i = 0; i < host->num_cpus; i++) {
+-		struct freq_qos_request *req = &host->cpu_info[i].min_req;
+-
+-		if (req->qos == &policy->constraints)
+-			freq_qos_remove_request(req);
++		struct cpu_freq_info *info = &host->cpu_info[i];
++
++		if (event == CPUFREQ_REMOVE_POLICY) {
++			if (info->min_req.qos == &policy->constraints)
++				freq_qos_remove_request(&info->min_req);
++		} else if (!host->cpufreq_dis &&
++			   cpumask_test_cpu(info->first_cpu, policy->related_cpus)) {
++			ret = ufs_qcom_add_minfreq_req(host, info, policy);
++			if (ret < 0)
++				dev_warn(host->hba->dev, "CPU%u QoS rebind: %d\n",
++					 info->first_cpu, ret);
++		}
+ 	}
+ 	mutex_unlock(&host->ufs_qos->freq_lock);
+ 	return NOTIFY_OK;
+@@ -1771,6 +1802,8 @@
+ 	if (ret)
+ 		return ret;
+ 	mutex_lock(&host->ufs_qos->freq_lock);
++	host->cpufreq_dis = false;
++	mutex_unlock(&host->ufs_qos->freq_lock);
+ 	for (i = 0; i < host->num_cpus; i++) {
+ 		struct cpu_freq_info *info = &host->cpu_info[i];
+ 
+@@ -1779,17 +1812,23 @@
+ 			ret = -ENODEV;
+ 			goto fail;
+ 		}
+-		info->min_cpu_scale_freq = policy->cpuinfo.min_freq;
+-		info->max_cpu_scale_freq = policy->cpuinfo.max_freq;
+-		ret = freq_qos_add_request(&policy->constraints, &info->min_req,
+-					   FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE);
++		/* A kobject reference alone does not prevent REMOVE. */
++		down_read(&policy->rwsem);
++		mutex_lock(&host->ufs_qos->freq_lock);
++		if (cpumask_test_cpu(info->first_cpu, policy->cpus))
++			ret = ufs_qcom_add_minfreq_req(host, info, policy);
++		else
++			ret = -ENODEV;
++		mutex_unlock(&host->ufs_qos->freq_lock);
++		up_read(&policy->rwsem);
+ 		cpufreq_cpu_put(policy);
+ 		if (ret < 0)
+ 			goto fail;
+ 	}
+-	mutex_unlock(&host->ufs_qos->freq_lock);
+ 	return 0;
+ fail:
++	mutex_lock(&host->ufs_qos->freq_lock);
++	host->cpufreq_dis = true;
+ 	ufs_qcom_remove_minfreq_reqs(host);
+ 	mutex_unlock(&host->ufs_qos->freq_lock);
+ 	cpufreq_unregister_notifier(&host->policy_nb, CPUFREQ_POLICY_NOTIFIER);
+@@ -1905,7 +1944,7 @@
+ 	}
+ }
+ 
+-static void ufs_qcom_set_affinity_hint(struct ufs_hba *hba, bool prime)
++static void __ufs_qcom_set_affinity_hint(struct ufs_hba *hba, bool prime)
+ {
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 	unsigned int set = 0;
+@@ -1916,7 +1955,7 @@
+ 	/* Pair IRQ_NO_BALANCING and the mask under the same lock. A sysfs
+ 	 * write racing a thermal transition must observe the current limit.
+ 	 */
+-	mutex_lock(&host->irq_affinity_lock);
++	lockdep_assert_held(&host->irq_affinity_lock);
+ 	if (prime && READ_ONCE(host->irq_affinity_support) &&
+ 	    !atomic_read(&host->therm_mitigation)) {
+ 		set = IRQ_NO_BALANCING;
+@@ -1928,9 +1967,17 @@
+ 
+ 	irq_modify_status(hba->irq, clear, set);
+ 	ret = irq_set_affinity_hint(hba->irq, affinity_mask);
+-	mutex_unlock(&host->irq_affinity_lock);
+ 	if (ret < 0)
+ 		dev_err(host->hba->dev, "prime=%d, err=%d\n", prime, ret);
++}
++
++static void ufs_qcom_set_affinity_hint(struct ufs_hba *hba, bool prime)
++{
++	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
++
++	mutex_lock(&host->irq_affinity_lock);
++	__ufs_qcom_set_affinity_hint(hba, prime);
++	mutex_unlock(&host->irq_affinity_lock);
+ }
+ 
+ static void ufs_qcom_set_esi_affinity_hint(struct ufs_hba *hba)
+@@ -3216,8 +3263,8 @@
+ 		return;
+ 	if (!host->cpufreq_dis) {
+ 		cancel_dwork_unvote_cpufreq(host->hba);
++		mutex_lock(&qr->freq_lock);
+ 		host->cpufreq_dis = true;
+-		mutex_lock(&qr->freq_lock);
+ 		ufs_qcom_remove_minfreq_reqs(host);
+ 		mutex_unlock(&qr->freq_lock);
+ 		cpufreq_unregister_notifier(&host->policy_nb, CPUFREQ_POLICY_NOTIFIER);
+@@ -3257,13 +3304,10 @@
+ 		return -ENOMEM;
+ 
+ 	if (use_cpufreq) {
++		INIT_DELAYED_WORK(&host->fwork, ufs_qcom_cpufreq_dwork);
+ 		err = ufs_qcom_init_cpu_minfreq_req(host);
+-		if (err) {
++		if (err)
+ 			dev_warn(hba->dev, "Failed to register for freq_qos: %d\n", err);
+-		} else {
+-			INIT_DELAYED_WORK(&host->fwork, ufs_qcom_cpufreq_dwork);
+-			host->cpufreq_dis = false;
+-		}
+ 	}
+ 	return 0;
+ }
+@@ -3634,7 +3678,7 @@
+ 	struct ufs_hba *hba = dev_get_drvdata(tcd->devdata);
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 
+-	*data = host->uqt.curr_state;
++	*data = READ_ONCE(host->uqt.curr_state);
+ 
+ 	return 0;
+ }
+@@ -3649,6 +3693,50 @@
+ 
+ 	return FIELD_PREP(UFSHCI_AHIBERN8_TIMER_MASK, timer) |
+ 	       FIELD_PREP(UFSHCI_AHIBERN8_SCALE_MASK, scale);
++}
++
++/* Runtime PM can re-enter setup_clocks and resume. Do not hold freq_lock
++ * or the SCSI scan mutex here. Only the thermal callback and scan work
++ * take uqt.lock; neither depends on the other for progress.
++ */
++static void ufs_qcom_apply_thermal_pm(struct ufs_qcom_host *host)
++{
++	struct ufs_hba *hba = host->hba;
++	bool hot = host->uqt.curr_state != UFS_QCOM_LVL_NO_THERM;
++	struct scsi_device *sdev;
++
++	lockdep_assert_held(&host->uqt.lock);
++	if (!host->uqt.scan_ready || IS_ERR_OR_NULL(READ_ONCE(hba->ufs_device_wlun)))
++		return;
++	ufshcd_auto_hibern8_update(hba, ufs_qcom_us_to_ahit(hot ? 1000 : 5000));
++	shost_for_each_device(sdev, hba->host)
++		pm_runtime_set_autosuspend_delay(&sdev->sdev_gendev,
++						 hot ? 100 : UFS_QCOM_AUTO_SUSPEND_DELAY);
++	host->uqt.pm_pending = false;
++}
++
++static void ufs_qcom_thermal_ready(struct ufs_qcom_host *host)
++{
++	mutex_lock(&host->uqt.lock);
++	if (!IS_ERR_OR_NULL(READ_ONCE(host->hba->ufs_device_wlun))) {
++		WRITE_ONCE(host->uqt.scan_ready, true);
++		if (host->uqt.pm_pending)
++			ufs_qcom_apply_thermal_pm(host);
++	}
++	mutex_unlock(&host->uqt.lock);
++}
++
++static void ufs_qcom_thermal_scan_work(struct work_struct *work)
++{
++	struct ufs_qcom_host *host = container_of(work, struct ufs_qcom_host, uqt.scan_work);
++	struct Scsi_Host *shost = host->hba->host;
++
++	/* slave_alloc runs inside the scan. Wait for it to leave before
++	 * setting autosuspend delays on the newly configured LUs.
++	 */
++	mutex_lock(&shost->scan_mutex);
++	mutex_unlock(&shost->scan_mutex);
++	ufs_qcom_thermal_ready(host);
+ }
+ 
+ /* Sets the mitigation level to requested level */
+@@ -3657,54 +3745,30 @@
+ {
+ 	struct ufs_hba *hba = dev_get_drvdata(tcd->devdata);
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+-	struct scsi_device *sdev;
+-
++	bool hot = data != UFS_QCOM_LVL_NO_THERM;
++
++	if (data > UFS_QCOM_LVL_MAX_THERM)
++		return -EINVAL;
++	mutex_lock(&host->uqt.lock);
+ 	if (data == host->uqt.curr_state)
+-		return 0;
+-
+-	switch (data) {
+-	case UFS_QCOM_LVL_NO_THERM:
+-		dev_warn(tcd->devdata, "UFS host thermal mitigation stops\n");
+-
+-		atomic_set(&host->therm_mitigation, 0);
+-
+-		/* Set the default auto-hiberate idle timer to 5 ms */
+-		ufshcd_auto_hibern8_update(hba, ufs_qcom_us_to_ahit(5000));
+-
+-		/* Set the default auto suspend delay to 3000 ms */
+-		shost_for_each_device(sdev, hba->host)
+-			pm_runtime_set_autosuspend_delay(&sdev->sdev_gendev,
+-						UFS_QCOM_AUTO_SUSPEND_DELAY);
+-		break;
+-	case UFS_QCOM_LVL_AGGR_THERM:
+-	case UFS_QCOM_LVL_MAX_THERM:
+-		dev_warn(tcd->devdata,
+-			"Going into UFS host thermal mitigation state, performance may be impacted before UFS host thermal mitigation stops\n");
+-
+-		/* Stop setting hi-pri to requests and set irq affinity to default value */
+-		atomic_set(&host->therm_mitigation, 1);
++		goto out;
++
++	dev_warn(hba->dev, "UFS host thermal mitigation state %lu\n", data);
++	atomic_set(&host->therm_mitigation, hot);
++	if (hot) {
+ 		cancel_dwork_unvote_cpufreq(hba);
+-		/* Sysfs can select the performance mask independently of a
+-		 * frequency/WALT boost. Reset that hint even when hi_pri_en was 0.
+-		 */
+ 		if (READ_ONCE(host->irq_affinity_support))
+ 			ufs_qcom_set_affinity_hint(hba, false);
+-
+-		/* Set the default auto-hiberate idle timer to 1 ms */
+-		ufshcd_auto_hibern8_update(hba, ufs_qcom_us_to_ahit(1000));
+-
+-		/* Set the default auto suspend delay to 100 ms */
+-		shost_for_each_device(sdev, hba->host)
+-			pm_runtime_set_autosuspend_delay(&sdev->sdev_gendev,
+-							 100);
+-		break;
+-	default:
+-		dev_err(tcd->devdata, "Invalid UFS thermal state (%lu)\n", data);
+-		return -EINVAL;
+-	}
+-
+-	host->uqt.curr_state = data;
+-
++	}
++
++	/* thermal_cdev_update marks even a failed set as updated. Accept the
++	 * limit now and replay only the latest PM settings after enumeration.
++	 */
++	WRITE_ONCE(host->uqt.curr_state, data);
++	host->uqt.pm_pending = true;
++	ufs_qcom_apply_thermal_pm(host);
++out:
++	mutex_unlock(&host->uqt.lock);
+ 	return 0;
+ }
+ 
+@@ -4191,7 +4255,6 @@
+ 	int err;
+ 	struct device *dev = hba->dev;
+ 	struct ufs_qcom_host *host;
+-	struct ufs_qcom_thermal *ut;
+ 	struct ufs_clk_info *clki;
+ 
+ 	host = devm_kzalloc(dev, sizeof(*host), GFP_KERNEL);
+@@ -4203,9 +4266,10 @@
+ 	/* Make a two way bind between the qcom host and the hba */
+ 	host->hba = hba;
+ 	mutex_init(&host->irq_affinity_lock);
++	mutex_init(&host->uqt.lock);
++	INIT_WORK(&host->uqt.scan_work, ufs_qcom_thermal_scan_work);
+ 	host->cpufreq_dis = true;
+ 	ufshcd_set_variant(hba, host);
+-	ut = &host->uqt;
+ #if defined(CONFIG_UFS_DBG)
+ 	host->dbg_en = true;
+ #endif
+@@ -4351,7 +4415,6 @@
+ 		dev_warn(dev, "%s: failed to configure the testbus %d\n",
+ 				__func__, err);
+ 
+-	ufs_qcom_init_sysfs(hba);
+ 	ufs_qcom_init_bus_vote_sysfs(host);
+ 
+ 	ufs_qcom_save_host_ptr(hba);
+@@ -4362,12 +4425,6 @@
+ 	ufs_qcom_ber_mon_init(hba);
+ 	ufs_qcom_storage_boost_param_init(hba);
+ 
+-	ut->tcd = thermal_of_cooling_device_register(dev->of_node, "ufs", dev,
+-						     &ufs_thermal_ops);
+-	if (IS_ERR(ut->tcd))
+-		dev_warn(dev, "Thermal mitigation registration failed.\n");
+-	else
+-		host->uqt.curr_state = UFS_QCOM_LVL_NO_THERM;
+ 	host->ufs_ipc_log_ctx = ipc_log_context_create(UFS_QCOM_MAX_LOG_SZ,
+ 							"ufs-qcom", 0);
+ 	if (!host->ufs_ipc_log_ctx)
+@@ -4393,6 +4450,8 @@
+ 		}
+ 	}
+ 
++	/* Install before ufshcd_init() can start its asynchronous scan. */
++	ufs_qcom_register_hooks(host);
+ 	return 0;
+ 
+ out_disable_parent_vreg:
+@@ -4435,6 +4494,11 @@
+ 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+ 	int i;
+ 
++	/* The core has removed SCSI devices and stopped the controller.
++	 * Drain trace callbacks before freeing the QoS workqueue. The devres
++	 * fallback is idempotent and never dereferences a released hba.
++	 */
++	ufs_qcom_unregister_hooks(host);
+ 	mutex_lock(&ufs_qcom_hosts_lock);
+ 	for (i = 0; i < MAX_UFS_QCOM_HOSTS; i++)
+ 		if (ufs_qcom_hosts[i] == host)
+@@ -4443,12 +4507,12 @@
+ 	if (host->ufs_qcom_panic_nb.notifier_call)
+ 		atomic_notifier_chain_unregister(&panic_notifier_list,
+ 						 &host->ufs_qcom_panic_nb);
+-	if (!IS_ERR_OR_NULL(host->uqt.tcd))
+-		thermal_cooling_device_unregister(host->uqt.tcd);
+ 	ufs_qcom_qos_exit(host);
+ 	ufs_qcom_free_esi(host);
+-	if (host->perf_mask.bits[0])
++	if (host->perf_mask.bits[0]) {
++		irq_modify_status(hba->irq, IRQ_NO_BALANCING, 0);
+ 		irq_set_affinity_hint(hba->irq, NULL);
++	}
+ 	device_remove_file(hba->dev, &host->bus_vote.max_bus_bw);
+ 
+ 	ufs_qcom_disable_lane_clks(host);
+@@ -5480,6 +5544,14 @@
+ 					struct devfreq_dev_profile *p,
+ 					struct devfreq_simple_ondemand_data *d)
+ {
++	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
++
++	/* If the optional slave_alloc hook failed, ufshcd_add_lus still
++	 * enters devfreq init only after the required WLUNs were added.
++	 */
++	if (!(host->hook_mask & BIT(4)))
++		ufs_qcom_thermal_ready(host);
++
+ 	p->polling_ms = 60;
+ 	p->timer = DEVFREQ_TIMER_DELAYED;
+ 	d->upthreshold = 70;
+@@ -6049,24 +6121,19 @@
+ 	if (kstrtobool(buf, &value))
+ 		return -EINVAL;
+ 
+-	/* if current irq_affinity_support is same as requested one, don't proceed */
+-	if (value == READ_ONCE(host->irq_affinity_support))
+-		goto out;
+-
+-	/* if perf-mask is not set, don't proceed */
+-	if (!host->perf_mask.bits[0])
+-		goto out;
+-
+-	if (ufs_qcom_partial_cpu_found(host) && !host->is_qultivate_support)
+-		goto out;
+-
++	if (!host->perf_mask.bits[0] ||
++	    (ufs_qcom_partial_cpu_found(host) && !host->is_qultivate_support))
++		return -EINVAL;
++
++	mutex_lock(&host->irq_affinity_lock);
++	if (value == host->irq_affinity_support) {
++		mutex_unlock(&host->irq_affinity_lock);
++		return -EINVAL;
++	}
+ 	WRITE_ONCE(host->irq_affinity_support, value);
+-	ufs_qcom_set_affinity_hint(hba, value);
+-
++	__ufs_qcom_set_affinity_hint(hba, value);
++	mutex_unlock(&host->irq_affinity_lock);
+ 	return count;
+-
+-out:
+-	return -EINVAL;
+ }
+ 
+ static ssize_t irq_affinity_support_show(struct device *dev,
+@@ -6240,7 +6307,7 @@
+ {
+ 	int ret;
+ 
+-	ret = devm_device_add_group(hba->dev, &ufs_qcom_sysfs_group);
++	ret = sysfs_create_group(&hba->dev->kobj, &ufs_qcom_sysfs_group);
+ 	if (ret)
+ 		dev_err(hba->dev, "%s: Failed to create qcom sysfs group (err = %d)\n",
+ 				 __func__, ret);
+@@ -6248,21 +6315,43 @@
+ 	return ret;
+ }
+ 
++/* SDB has at most 32 slots and this variant limits MCQ to MAX_SUPP_MAC.
++ * Use the LRB tag for both SCSI and device management commands: an abort,
++ * reset or timeout can skip a normal completion or reuse the same tag.
++ */
++static void ufs_qcom_track_ahit(struct ufs_qcom_host *host, struct ufshcd_lrb *lrbp,
++				 bool send)
++{
++	struct ufs_hba *hba = host->hba;
++	unsigned long flags;
++	unsigned int tag;
++
++	if (!host->broken_ahit_wa || host->disable_lpm || !lrbp)
++		return;
++	tag = lrbp->task_tag;
++	if (tag >= MAX_SUPP_MAC || tag >= (unsigned int)hba->nutrs)
++		return;
++
++	spin_lock_irqsave(hba->host->host_lock, flags);
++	if (send) {
++		if (bitmap_empty(host->ahit_tags, MAX_SUPP_MAC))
++			ufshcd_writel(hba, 0, REG_AUTO_HIBERNATE_IDLE_TIMER);
++		__set_bit(tag, host->ahit_tags);
++	} else if (__test_and_clear_bit(tag, host->ahit_tags) &&
++		   bitmap_empty(host->ahit_tags, MAX_SUPP_MAC)) {
++		ufshcd_writel(hba, hba->ahit, REG_AUTO_HIBERNATE_IDLE_TIMER);
++	}
++	spin_unlock_irqrestore(hba->host->host_lock, flags);
++}
++
+ static void ufs_qcom_hook_send_command(void *param, struct ufs_hba *hba,
+ 				       struct ufshcd_lrb *lrbp)
+ {
+ 	struct ufs_qcom_host *host = param;
+-	unsigned long flags;
+ 
+ 	if (hba != host->hba)
+ 		return;
+-	if (!host->disable_lpm && host->broken_ahit_wa) {
+-		spin_lock_irqsave(hba->host->host_lock, flags);
+-		if ((++host->active_cmds) == 1)
+-			/* Stop the auto-hiberate idle timer */
+-			ufshcd_writel(hba, 0, REG_AUTO_HIBERNATE_IDLE_TIMER);
+-		spin_unlock_irqrestore(hba->host->host_lock, flags);
+-	}
++	ufs_qcom_track_ahit(host, lrbp, true);
+ 
+ 	if (lrbp && lrbp->cmd && lrbp->cmd->cmnd[0]) {
+ 		struct request *rq = scsi_cmd_to_rq(lrbp->cmd);
+@@ -6313,18 +6402,10 @@
+ 				       struct ufshcd_lrb *lrbp)
+ {
+ 	struct ufs_qcom_host *host = param;
+-	unsigned long flags;
+ 
+ 	if (hba != host->hba)
+ 		return;
+-	if (!host->disable_lpm && host->broken_ahit_wa) {
+-		spin_lock_irqsave(hba->host->host_lock, flags);
+-		if ((--host->active_cmds) == 0)
+-			/* Activate the auto-hiberate idle timer */
+-			ufshcd_writel(hba, hba->ahit,
+-				      REG_AUTO_HIBERNATE_IDLE_TIMER);
+-		spin_unlock_irqrestore(hba->host->host_lock, flags);
+-	}
++	ufs_qcom_track_ahit(host, lrbp, false);
+ 
+ 	if (lrbp && lrbp->cmd) {
+ 		struct request *rq = scsi_cmd_to_rq(lrbp->cmd);
+@@ -6428,19 +6509,41 @@
+ {
+ 	struct ufs_qcom_host *host = param;
+ 
+-	if (sdev->host == host->hba->host)
+-		sdev->broken_fua = 1;
+-}
+-
+-/* Hooks are global; pair each successful registration with its own host. */
++	if (shost_priv(sdev->host) != host->hba)
++		return;
++	sdev->broken_fua = 1;
++	/* ufshcd_add_lus scans ordinary LUs only after adding the WLUNs. */
++	if (!scsi_is_wlun(sdev->lun) && !READ_ONCE(host->uqt.scan_ready))
++		schedule_work(&host->uqt.scan_work);
++}
++
++/* Publish send last. If either registration fails, never leave half of
++ * the command pair installed. Other tracepoints are independent.
++ */
++static int ufs_qcom_register_cmd_hooks(struct ufs_qcom_host *host)
++{
++	int ret;
++
++	ret = register_trace_android_vh_ufs_compl_command(ufs_qcom_hook_compl_command, host);
++	if (ret)
++		return ret;
++	ret = register_trace_android_vh_ufs_send_command(ufs_qcom_hook_send_command, host);
++	if (ret) {
++		unregister_trace_android_vh_ufs_compl_command(ufs_qcom_hook_compl_command, host);
++		tracepoint_synchronize_unregister();
++		return ret;
++	}
++	host->hook_mask |= BIT(0);
++	return 0;
++}
++
+ static void ufs_qcom_register_hooks(struct ufs_qcom_host *host)
+ {
+-	if (!register_trace_android_vh_ufs_send_command(
+-			ufs_qcom_hook_send_command, host))
+-		host->hook_mask |= BIT(0);
+-	if (!register_trace_android_vh_ufs_compl_command(
+-			ufs_qcom_hook_compl_command, host))
+-		host->hook_mask |= BIT(1);
++	int ret;
++
++	ret = ufs_qcom_register_cmd_hooks(host);
++	if (ret)
++		dev_warn(host->hba->dev, "UFS command hooks unavailable: %d\n", ret);
+ 	if (!register_trace_android_vh_ufs_send_uic_command(
+ 			ufs_qcom_hook_send_uic_command, host))
+ 		host->hook_mask |= BIT(2);
+@@ -6450,16 +6553,21 @@
+ 	if (!register_trace_android_vh_ufs_update_sdev(
+ 			ufs_qcom_update_sdev, host))
+ 		host->hook_mask |= BIT(4);
+-}
+-
+-static void ufs_qcom_unregister_hooks(struct ufs_qcom_host *host)
+-{
+-	if (host->hook_mask & BIT(0))
+-		unregister_trace_android_vh_ufs_send_command(
+-			ufs_qcom_hook_send_command, host);
+-	if (host->hook_mask & BIT(1))
+-		unregister_trace_android_vh_ufs_compl_command(
+-			ufs_qcom_hook_compl_command, host);
++	ret = devm_add_action_or_reset(host->hba->dev, ufs_qcom_unregister_hooks, host);
++	if (ret)
++		dev_warn(host->hba->dev, "UFS hooks rolled back: %d\n", ret);
++}
++
++static void ufs_qcom_unregister_hooks(void *data)
++{
++	struct ufs_qcom_host *host = data;
++
++	if (!host->hook_mask)
++		return;
++	if (host->hook_mask & BIT(0)) {
++		unregister_trace_android_vh_ufs_send_command(ufs_qcom_hook_send_command, host);
++		unregister_trace_android_vh_ufs_compl_command(ufs_qcom_hook_compl_command, host);
++	}
+ 	if (host->hook_mask & BIT(2))
+ 		unregister_trace_android_vh_ufs_send_uic_command(
+ 			ufs_qcom_hook_send_uic_command, host);
+@@ -6470,6 +6578,8 @@
+ 		unregister_trace_android_vh_ufs_update_sdev(
+ 			ufs_qcom_update_sdev, host);
+ 	tracepoint_synchronize_unregister();
++	cancel_work_sync(&host->uqt.scan_work);
++	host->hook_mask = 0;
+ }
+ 
+ #ifdef CONFIG_ARM_QCOM_CPUFREQ_HW
+@@ -6584,6 +6694,7 @@
+ 	int err = 0;
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *np = dev->of_node;
++	struct ufs_qcom_host *host;
+ 
+ 	if (!ufs_qcom_read_boot_config(pdev)) {
+ 		dev_err(dev, "UFS is not boot dev.\n");
+@@ -6624,7 +6735,14 @@
+ 	if (err)
+ 		return dev_err_probe(dev, err, "ufshcd_pltfrm_init() failed\n");
+ 
+-	ufs_qcom_register_hooks(ufshcd_get_variant(platform_get_drvdata(pdev)));
++	host = ufshcd_get_variant(platform_get_drvdata(pdev));
++	/* Publish only after QoS, masks and the primary IRQ are initialized.
++	 * Registration can synchronously call set_cur_state; do not reset it.
++	 */
++	host->sysfs_added = !ufs_qcom_init_sysfs(host->hba);
++	host->uqt.tcd = thermal_of_cooling_device_register(np, "ufs", dev, &ufs_thermal_ops);
++	if (IS_ERR(host->uqt.tcd))
++		dev_warn(dev, "Thermal mitigation registration failed.\n");
+ 	return err;
+ }
+ 
+@@ -6647,7 +6765,22 @@
+ 	hba =  platform_get_drvdata(pdev);
+ 	host = ufshcd_get_variant(hba);
+ 
+-	ufs_qcom_unregister_hooks(host);
++	/* Drain callbacks before ufshcd_remove() deletes the WLUN and before
++	 * variant exit clears the IRQ hint and destroys the QoS workqueue.
++	 */
++	if (host->sysfs_added)
++		sysfs_remove_group(&hba->dev->kobj, &ufs_qcom_sysfs_group);
++	if (!IS_ERR_OR_NULL(host->uqt.tcd))
++		thermal_cooling_device_unregister(host->uqt.tcd);
++	/* Stop the scan producer separately; command hooks must remain live
++	 * through the I/O issued by scsi_remove_host().
++	 */
++	if (host->hook_mask & BIT(4)) {
++		unregister_trace_android_vh_ufs_update_sdev(ufs_qcom_update_sdev, host);
++		tracepoint_synchronize_unregister();
++		host->hook_mask &= ~BIT(4);
++		cancel_work_sync(&host->uqt.scan_work);
++	}
+ 	pm_runtime_get_sync(&pdev->dev);
+ 	ufshcd_remove(hba);
+ 	pm_runtime_put_noidle(&pdev->dev);
+diff --git a/drivers/ufs/host/ufs-qcom.h b/drivers/ufs/host/ufs-qcom.h
+--- a/drivers/ufs/host/ufs-qcom.h
++++ b/drivers/ufs/host/ufs-qcom.h
+@@ -6,6 +6,7 @@
+ #ifndef UFS_QCOM_H_
+ #define UFS_QCOM_H_
+ 
++#include <linux/bitmap.h>
+ #include <linux/reset-controller.h>
+ #include <linux/reset.h>
+ #include <linux/phy/phy.h>
+@@ -344,6 +345,10 @@
+ };
+ 
+ struct ufs_qcom_thermal {
++	struct mutex lock;
++	struct work_struct scan_work;
++	bool scan_ready;
++	bool pm_pending;
+ 	struct thermal_cooling_device *tcd;
+ 	unsigned long curr_state;
+ };
+@@ -614,6 +619,7 @@
+ 	struct list_head regs_list_head;
+ 	bool ber_th_exceeded;
+ 	struct mutex irq_affinity_lock;
++	bool sysfs_added;
+ 	bool irq_affinity_support;
+ 	bool esi_enabled;
+ 	bool enforce_high_irq_cpus;
+@@ -624,7 +630,7 @@
+ 	struct notifier_block ufs_qcom_panic_nb;
+ 
+ 	bool broken_ahit_wa;
+-	unsigned long active_cmds;
++	DECLARE_BITMAP(ahit_tags, MAX_SUPP_MAC);
+ 	u32 hs_gear;
+ 	u32 max_cpus;
+ 	unsigned int boost_monitor_timer;
