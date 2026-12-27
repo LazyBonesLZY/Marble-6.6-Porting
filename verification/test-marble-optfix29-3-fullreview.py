@@ -172,6 +172,9 @@ def verify_contracts_and_static() -> None:
         '    git -C modules apply "$repo/patches/drivers/marble-wlan-runtime.patch"\n'
         '    git -C modules apply "$repo/patches/drivers/marble-kgsl-runtime.patch"\n'
         '    git -C modules apply "$repo/patches/drivers/marble-ipa-runtime.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-video-runtime.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-bt-runtime.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-goodix-replay.patch"\n'
         "fi\n",
         'git -C src apply "$repo/patches/kernel/marble-optfix29-fr-intree.patch"\n'
         'git -C src apply "$repo/patches/kernel/marble-optfix29-3-intree.patch"\n'
@@ -182,7 +185,9 @@ def verify_contracts_and_static() -> None:
         'git -C src apply "$repo/patches/kernel/marble-pmic-glink-lifetime.patch"\n'
         'git -C src apply "$repo/patches/kernel/marble-ufs-qos-lifetime.patch"\n'
         'git -C src apply "$repo/patches/kernel/marble-qcom-lpm-runtime.patch"\n'
-        'git -C src apply "$repo/patches/kernel/marble-charger-monitor.patch"\n',
+        'git -C src apply "$repo/patches/kernel/marble-charger-monitor.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-hv-haptics-runtime.patch"\n'
+        'git -C src apply "$repo/patches/kernel/marble-charger-online-work.patch"\n',
         label="ci/marble-sources.sh wiring",
     )
 
