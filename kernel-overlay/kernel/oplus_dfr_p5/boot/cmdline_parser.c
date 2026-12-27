@@ -243,6 +243,9 @@ int oplus_cmdline_init(void)
 	/* Safe Marble defaults when cmdline keys are absent */
 	if (bootmode[0] == '\0')
 		strscpy(bootmode, "normal", sizeof(bootmode));
+	if (verified_bootstate[0] == '\0' ||
+	    strcmp(verified_bootstate, "orange") == 0)
+		strscpy(verified_bootstate, "green", sizeof(verified_bootstate));
 	if (prj_name[0] == '\0')
 		strscpy(prj_name, OPLUS_DEFAULT_PRJNAME, sizeof(prj_name));
 	if (build_variant[0] == '\0')

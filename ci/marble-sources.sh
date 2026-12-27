@@ -274,6 +274,7 @@ git -C src apply "$repo/patches/kernel/marble-optfix28-wifi-core.patch"
 git -C src apply "$repo/patches/kernel/marble-sm8975-mm-swappiness.patch"
 git -C src apply "$repo/patches/kernel/marble-optfix29-fr-intree.patch"
 git -C src apply "$repo/patches/kernel/marble-optfix29-3-intree.patch"
+git -C src apply "$repo/patches/kernel/marble-bootconfig-verified-boot-sanitize.patch"
 cp "$repo/config/kernels/abi_symbollist.raw" src/
 cat "$repo/config/kernels/marble-devinfo-providers.symbols" >> src/abi_symbollist.raw
 mkdir out
