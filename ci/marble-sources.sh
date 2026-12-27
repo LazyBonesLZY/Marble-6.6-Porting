@@ -145,6 +145,7 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/marble-display-hotpath.patch"
     git -C modules apply "$repo/patches/drivers/marble-wlan-runtime.patch"
     git -C modules apply "$repo/patches/drivers/marble-kgsl-runtime.patch"
+    git -C modules apply "$repo/patches/drivers/marble-ipa-runtime.patch"
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"

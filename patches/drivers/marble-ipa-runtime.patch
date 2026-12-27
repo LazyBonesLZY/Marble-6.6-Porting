@@ -1,0 +1,358 @@
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c
+@@ -128,6 +128,8 @@
+ 	void *user_data3, void *rx_data),
+ 	void *user_data3)
+ {
++	int ret;
++
+ 	/* check ipa3_ctx existed or not */
+ 	if (!ipa3_ctx) {
+ 		IPADBG("rmnet_ctl_ctx haven't initialized\n");
+@@ -150,6 +152,12 @@
+ 		IPADBG("rmnet_ctl registered already\n");
+ 		mutex_unlock(&rmnet_ctl_ipa3_ctx->lock);
+ 		return -EEXIST;
++	}
++	/* No TX callback may use a partially registered PM client. */
++	ret = ipa3_rmnet_ctl_register_pm_client();
++	if (ret) {
++		mutex_unlock(&rmnet_ctl_ipa3_ctx->lock);
++		return ret;
+ 	}
+ 	rmnet_ctl_ipa3_ctx->cb_info.ready_cb = ipa_rmnet_ctl_ready_cb;
+ 	rmnet_ctl_ipa3_ctx->cb_info.ready_cb_user_data = user_data1;
+@@ -163,7 +171,6 @@
+ 		(*ipa_rmnet_ctl_ready_cb)(user_data1);
+ 		rmnet_ctl_ipa3_ctx->state = IPA_RMNET_CTL_START;
+ 	}
+-	ipa3_rmnet_ctl_register_pm_client();
+ 	mutex_unlock(&rmnet_ctl_ipa3_ctx->lock);
+ 	IPADBG("rmnet_ctl registered successfually\n");
+ 	return 0;
+@@ -172,6 +179,8 @@
+ 
+ int ipa_unregister_rmnet_ctl_cb(void)
+ {
++	unsigned long flags;
++
+ 	/* check ipa3_ctx existed or not */
+ 	if (!ipa3_ctx) {
+ 		IPADBG("IPA driver haven't initialized\n");
+@@ -201,11 +210,15 @@
+ 	rmnet_ctl_ipa3_ctx->cb_info.stop_cb_user_data = NULL;
+ 	rmnet_ctl_ipa3_ctx->cb_info.rx_notify_cb = NULL;
+ 	rmnet_ctl_ipa3_ctx->cb_info.rx_notify_cb_user_data = NULL;
++	spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
+ 	if (rmnet_ctl_ipa3_ctx->state == IPA_RMNET_CTL_REGD)
+ 		rmnet_ctl_ipa3_ctx->state = IPA_RMNET_CTL_NOT_REG;
+ 	else
+ 		rmnet_ctl_ipa3_ctx->state = IPA_RMNET_CTL_PIPE_READY;
+ 
++	spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
++	cancel_delayed_work_sync(&rmnet_ctl_wakeup_work);
++	skb_queue_purge(&rmnet_ctl_ipa3_ctx->tx_queue);
+ 	ipa3_rmnet_ctl_deregister_pm_client();
+ 	mutex_unlock(&rmnet_ctl_ipa3_ctx->lock);
+ 
+@@ -548,13 +561,23 @@
+ 			rmnet_ctl_ipa3_ctx->stats.tx_pkt_dropped++;
+ 			rmnet_ctl_ipa3_ctx->stats.tx_byte_dropped +=
+ 				skb->len;
++			if (!atomic_read(&rmnet_ctl_ipa3_ctx->stats.outstanding_pkts))
++				ipa_pm_deferred_deactivate(rmnet_ctl_ipa3_ctx->rmnet_ctl_pm_hdl);
+ 			spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock,
+ 				flags);
+ 			kfree_skb(skb);
+ 			return 0;
+ 		}
+ 		spin_lock_irqsave(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
++		/* The send above ran outside tx_lock. Don't restart a stopped queue. */
++		if (rmnet_ctl_ipa3_ctx->state != IPA_RMNET_CTL_START) {
++			spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
++			kfree_skb(skb);
++			return 0;
++		}
+ 		skb_queue_head(&rmnet_ctl_ipa3_ctx->tx_queue, skb);
++		queue_delayed_work(rmnet_ctl_ipa3_ctx->wq,
++			&rmnet_ctl_wakeup_work, 0);
+ 		ret = 0;
+ 		goto out;
+ 	}
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ipa.c
+@@ -3348,6 +3348,8 @@
+ 	pm_reg.skip_clk_vote = true;
+ 	result = ipa_pm_register(&pm_reg, &rmnet_ipa3_ctx->q6_teth_pm_hdl);
+ 	if (result) {
++		ipa_pm_deactivate_sync(rmnet_ipa3_ctx->q6_pm_hdl);
++		ipa_pm_deregister(rmnet_ipa3_ctx->q6_pm_hdl);
+ 		IPAERR("failed to create IPA PM client %d\n", result);
+ 		return result;
+ 	}
+@@ -3357,6 +3359,8 @@
+ 
+ static void ipa3_q6_deregister_pm(void)
+ {
++	ipa_pm_deactivate_sync(rmnet_ipa3_ctx->q6_teth_pm_hdl);
++	ipa_pm_deregister(rmnet_ipa3_ctx->q6_teth_pm_hdl);
+ 	ipa_pm_deactivate_sync(rmnet_ipa3_ctx->q6_pm_hdl);
+ 	ipa_pm_deregister(rmnet_ipa3_ctx->q6_pm_hdl);
+ }
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c
+@@ -285,6 +285,8 @@
+ 	void *user_data3, void *rx_data),
+ 	void *user_data3)
+ {
++	int ret;
++
+ 	/* check ipa3_ctx existed or not */
+ 	if (!ipa3_ctx) {
+ 		IPADBG("rmnet_ll_ctx haven't initialized\n");
+@@ -307,6 +309,12 @@
+ 		IPADBG("rmnet_ll registered already\n");
+ 		mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
+ 		return -EEXIST;
++	}
++	/* No TX callback may use a partially registered PM client. */
++	ret = ipa3_rmnet_ll_register_pm_client();
++	if (ret) {
++		mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
++		return ret;
+ 	}
+ 	rmnet_ll_ipa3_ctx->cb_info.ready_cb = ipa_rmnet_ll_ready_cb;
+ 	rmnet_ll_ipa3_ctx->cb_info.ready_cb_user_data = user_data1;
+@@ -320,7 +328,6 @@
+ 		(*ipa_rmnet_ll_ready_cb)(user_data1);
+ 		rmnet_ll_ipa3_ctx->state = IPA_RMNET_LL_START;
+ 	}
+-	ipa3_rmnet_ll_register_pm_client();
+ 	mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
+ 	IPADBG("rmnet_ll registered successfually\n");
+ 	return 0;
+@@ -329,6 +336,8 @@
+ 
+ int ipa_unregister_rmnet_ll_cb(void)
+ {
++	unsigned long flags;
++
+ 	/* check ipa3_ctx existed or not */
+ 	if (!ipa3_ctx) {
+ 		IPADBG("IPA driver haven't initialized\n");
+@@ -358,11 +367,15 @@
+ 	rmnet_ll_ipa3_ctx->cb_info.stop_cb_user_data = NULL;
+ 	rmnet_ll_ipa3_ctx->cb_info.rx_notify_cb = NULL;
+ 	rmnet_ll_ipa3_ctx->cb_info.rx_notify_cb_user_data = NULL;
++	spin_lock_irqsave(&rmnet_ll_ipa3_ctx->tx_lock, flags);
+ 	if (rmnet_ll_ipa3_ctx->state == IPA_RMNET_LL_REGD)
+ 		rmnet_ll_ipa3_ctx->state = IPA_RMNET_LL_NOT_REG;
+ 	else
+ 		rmnet_ll_ipa3_ctx->state = IPA_RMNET_LL_PIPE_READY;
+ 
++	spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock, flags);
++	cancel_delayed_work_sync(&rmnet_ll_wakeup_work);
++	skb_queue_purge(&rmnet_ll_ipa3_ctx->tx_queue);
+ 	ipa3_rmnet_ll_deregister_pm_client();
+ 	mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
+ 
+@@ -733,12 +746,20 @@
+ 			rmnet_ll_ipa3_ctx->stats.tx_pkt_dropped++;
+ 			rmnet_ll_ipa3_ctx->stats.tx_byte_dropped +=
+ 				skb->len;
++			if (!atomic_read(&rmnet_ll_ipa3_ctx->stats.outstanding_pkts))
++				ipa_pm_deferred_deactivate(rmnet_ll_ipa3_ctx->rmnet_ll_pm_hdl);
+ 			spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock,
+ 				flags);
+ 			kfree_skb(skb);
+ 			return ret;
+ 		}
+ 		spin_lock_irqsave(&rmnet_ll_ipa3_ctx->tx_lock, flags);
++		/* The send above ran outside tx_lock. Don't restart a stopped queue. */
++		if (rmnet_ll_ipa3_ctx->state != IPA_RMNET_LL_START) {
++			spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock, flags);
++			kfree_skb(skb);
++			return -EPIPE;
++		}
+ 		skb_queue_head(&rmnet_ll_ipa3_ctx->tx_queue, skb);
+ 		queue_delayed_work(rmnet_ll_ipa3_ctx->wq,
+ 			&rmnet_ll_wakeup_work, 0);
+diff --git a/qcom/opensource/datarmnet/core/qmi_rmnet.c b/qcom/opensource/datarmnet/core/qmi_rmnet.c
+--- a/qcom/opensource/datarmnet/core/qmi_rmnet.c
++++ b/qcom/opensource/datarmnet/core/qmi_rmnet.c
+@@ -629,6 +629,8 @@
+ 		if (!qmi)
+ 			return -ENOMEM;
+ 
++		/* One queue reference per port, not per client instance. */
++		rmnet_ll_wq_init();
+ 		rmnet_init_qmi_pt(port, qmi);
+ 	}
+ 
+@@ -680,6 +682,7 @@
+ 	if (!qmi_rmnet_has_client(qmi) && !qmi_rmnet_has_pending(qmi)) {
+ 		rmnet_reset_qmi_pt(port);
+ 		kfree(qmi);
++		rmnet_ll_wq_exit();
+ 		return 0;
+ 	}
+ 
+@@ -753,6 +756,7 @@
+ 			    !qmi_rmnet_has_pending(qmi)) {
+ 				rmnet_reset_qmi_pt(port);
+ 				kfree(qmi);
++				rmnet_ll_wq_exit();
+ 			}
+ 
+ 			return rc;
+@@ -762,7 +766,6 @@
+ 			qmi_rmnet_work_init(port);
+ 			rmnet_set_powersave_format(port);
+ 		}
+-		rmnet_ll_wq_init();
+ 		break;
+ 	case NLMSG_CLIENT_DELETE:
+ 		if (!qmi)
+@@ -777,7 +780,6 @@
+ 			qmi_rmnet_work_exit(port);
+ 		}
+ 		qmi_rmnet_delete_client(port, qmi, tcm);
+-		rmnet_ll_wq_exit();
+ 		break;
+ 	case NLMSG_SCALE_FACTOR:
+ 		if (!tcm->tcm_ifindex)
+@@ -824,7 +826,6 @@
+ 
+ 	wda_qmi_client_release(data);
+ 	qmi_rmnet_work_exit(port);
+-	rmnet_ll_wq_exit();
+ 
+ 	if (data) {
+ 		wda_qmi_client_exit(data);
+diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_qmap.c b/qcom/opensource/datarmnet/core/rmnet_ll_qmap.c
+--- a/qcom/opensource/datarmnet/core/rmnet_ll_qmap.c
++++ b/qcom/opensource/datarmnet/core/rmnet_ll_qmap.c
+@@ -85,6 +85,7 @@
+  */
+ static DEFINE_SPINLOCK(ll_wq_lock);
+ static struct workqueue_struct *ll_wq;
++static unsigned int ll_wq_ports;
+ 
+ struct ll_ack_work {
+ 	struct work_struct work;
+@@ -154,13 +155,26 @@
+ 
+ void rmnet_ll_wq_init(void)
+ {
+-	WARN_ON(ll_wq);
+-	ll_wq = alloc_ordered_workqueue("rmnet_ll_wq", 0);
++	struct workqueue_struct *wq;
++
++	ASSERT_RTNL();
++	ll_wq_ports++;
++	if (ll_wq)
++		return;
++
++	wq = alloc_ordered_workqueue("rmnet_ll_wq", 0);
++	spin_lock_bh(&ll_wq_lock);
++	ll_wq = wq;
++	spin_unlock_bh(&ll_wq_lock);
+ }
+ 
+ void rmnet_ll_wq_exit(void)
+ {
+ 	struct workqueue_struct *tmp = NULL;
++
++	ASSERT_RTNL();
++	if (WARN_ON_ONCE(!ll_wq_ports) || --ll_wq_ports)
++		return;
+ 
+ 	spin_lock_bh(&ll_wq_lock);
+ 	if (ll_wq) {
+diff --git a/qcom/opensource/datarmnet-ext/perf/rmnet_perf_main.c b/qcom/opensource/datarmnet-ext/perf/rmnet_perf_main.c
+--- a/qcom/opensource/datarmnet-ext/perf/rmnet_perf_main.c
++++ b/qcom/opensource/datarmnet-ext/perf/rmnet_perf_main.c
+@@ -404,6 +404,9 @@
+ DATARMNET4b5170a1ef();DATARMNETb042feb7e2:DATARMNET38bb6f2b7a();
+ DATARMNET27d4697979:return DATARMNETb14e52a504;}static void __exit 
+ DATARMNETa343229e33(void){DATARMNET41e8cc085c();DATARMNET8e1548cd2e();
+-DATARMNET4b5170a1ef();DATARMNET38bb6f2b7a();pr_info(
++DATARMNET4b5170a1ef();DATARMNET38bb6f2b7a();
++/* Both final sweeps queue module-local RCU callbacks. */
++rcu_barrier();
++pr_info(
+ "\x25\x73\x28\x29\x3a\x20\x65\x78\x69\x74\x69\x6e\x67" "\n",__func__);}
+ module_init(DATARMNET63abbdc3d3);module_exit(DATARMNETa343229e33);
+diff --git a/qcom/opensource/datarmnet-ext/perf/rmnet_perf_tcp.c b/qcom/opensource/datarmnet-ext/perf/rmnet_perf_tcp.c
+--- a/qcom/opensource/datarmnet-ext/perf/rmnet_perf_tcp.c
++++ b/qcom/opensource/datarmnet-ext/perf/rmnet_perf_tcp.c
+@@ -248,5 +248,5 @@
+ return(0xd2d+202-0xdf7);}void DATARMNET38bb6f2b7a(void){cancel_delayed_work_sync
+ (&DATARMNETac6535da80.DATARMNET190b4452e8);DATARMNETac6535da80.
+ DATARMNETcd94e0d3c7=true;schedule_delayed_work(&DATARMNETac6535da80.
+-DATARMNET190b4452e8,(0xd2d+202-0xdf7));cancel_delayed_work_sync(&
++DATARMNET190b4452e8,(0xd2d+202-0xdf7));flush_delayed_work(&
+ DATARMNETac6535da80.DATARMNET190b4452e8);}
+diff --git a/qcom/opensource/datarmnet-ext/perf/rmnet_perf_udp.c b/qcom/opensource/datarmnet-ext/perf/rmnet_perf_udp.c
+--- a/qcom/opensource/datarmnet-ext/perf/rmnet_perf_udp.c
++++ b/qcom/opensource/datarmnet-ext/perf/rmnet_perf_udp.c
+@@ -172,5 +172,5 @@
+ return(0xd2d+202-0xdf7);}void DATARMNET4b5170a1ef(void){cancel_delayed_work_sync
+ (&DATARMNET3ed0b852e9.DATARMNET190b4452e8);DATARMNET3ed0b852e9.
+ DATARMNETcd94e0d3c7=true;schedule_delayed_work(&DATARMNET3ed0b852e9.
+-DATARMNET190b4452e8,(0xd2d+202-0xdf7));cancel_delayed_work_sync(&
++DATARMNET190b4452e8,(0xd2d+202-0xdf7));flush_delayed_work(&
+ DATARMNET3ed0b852e9.DATARMNET190b4452e8);}
+diff --git a/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c b/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c
+--- a/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c
++++ b/qcom/opensource/datarmnet-ext/shs/rmnet_shs_main.c
+@@ -962,7 +962,10 @@
+ rmnet_module_hook_unregister_no_sync(&DATARMNET28a9685974,(0xd26+209-0xdf6));}
+ void DATARMNET8f9da46b14(void){rmnet_module_hook_register(&DATARMNET28a9685974,
+ (0xd26+209-0xdf6));}void DATARMNET9297340f58(unsigned int DATARMNET9f4bc49c6f){
++/* The power-save reset can reinstall the switch hook during teardown. */
++DATARMNETa871eeb7e7();
+ synchronize_rcu();hrtimer_cancel(&DATARMNETecc0627c70.DATARMNET6fd692fc7a);
++cancel_work_sync(&shs_rx_work.DATARMNET33110a3ff5);
+ hrtimer_cancel(&DATARMNETecc0627c70.DATARMNET645fb3b468);hrtimer_cancel(&
+ DATARMNETecc0627c70.hrtimer_wake);hrtimer_cancel(&DATARMNETecc0627c70.
+ DATARMNET533dba0f29);DATARMNETdf74db7e38();DATARMNET90fe3a4b56();
+diff --git a/qcom/opensource/datarmnet-ext/shs/rmnet_shs_wq.c b/qcom/opensource/datarmnet-ext/shs/rmnet_shs_wq.c
+--- a/qcom/opensource/datarmnet-ext/shs/rmnet_shs_wq.c
++++ b/qcom/opensource/datarmnet-ext/shs/rmnet_shs_wq.c
+@@ -929,11 +929,12 @@
+ (0x16e8+787-0xc0c),(0x16e8+787-0xc0c),(0x16e8+787-0xc0c),(0x16e8+787-0xc0c),ep,
+ NULL);DATARMNETf7d317ed55(ep);ep->DATARMNET0763436b8d.next=NULL;ep->
+ DATARMNET0763436b8d.prev=NULL;kfree(ep);}}void DATARMNETf7dcab9a9e(void){if(!
+-DATARMNETf141197982||!DATARMNET9dc7755be5)return;DATARMNET28d33bd09f();
++DATARMNETf141197982||!DATARMNET9dc7755be5)return;
++cancel_delayed_work_sync(&DATARMNET9dc7755be5->DATARMNET1150269da2);
++DATARMNET28d33bd09f();
+ DATARMNET5945236cd3(DATARMNET19092afcc2);trace_rmnet_shs_wq_high(
+ DATARMNETc1e19aa345,DATARMNET7cf840e991,(0x16e8+787-0xc0c),(0x16e8+787-0xc0c),
+ (0x16e8+787-0xc0c),(0x16e8+787-0xc0c),NULL,NULL);DATARMNET4063c95208();
+-cancel_delayed_work_sync(&DATARMNET9dc7755be5->DATARMNET1150269da2);
+ drain_workqueue(DATARMNETf141197982);destroy_workqueue(DATARMNETf141197982);
+ kfree(DATARMNET9dc7755be5);DATARMNET9dc7755be5=NULL;DATARMNETf141197982=NULL;
+ DATARMNET39391a8bc5(DATARMNETc5db038c35);DATARMNET5fb4151598();
+@@ -960,14 +961,15 @@
+ DATARMNET7e039054c6++;if(DATARMNETf141197982&&DATARMNET9dc7755be5)
+ queue_delayed_work(DATARMNETf141197982,&DATARMNET9dc7755be5->DATARMNET1150269da2
+ ,(0xd2d+202-0xdf7));}void DATARMNET3ae0d614d6(void){if(DATARMNETf141197982)
+-return;DATARMNETf5f83b943f();trace_rmnet_shs_wq_high(DATARMNET9104d544fa,
++return;trace_rmnet_shs_wq_high(DATARMNET9104d544fa,
+ DATARMNET1b421b0381,(0x16e8+787-0xc0c),(0x16e8+787-0xc0c),(0x16e8+787-0xc0c),
+ (0x16e8+787-0xc0c),NULL,NULL);DATARMNETf141197982=alloc_workqueue(
+ "\x72\x6d\x6e\x65\x74\x5f\x73\x68\x73\x5f\x77\x71",WQ_UNBOUND,(0xd26+209-0xdf6))
+ ;if(!DATARMNETf141197982){DATARMNET68d84e7b98[DATARMNETecdf13872c]++;return;}
+ DATARMNET9dc7755be5=kmalloc(sizeof(struct DATARMNETa144e2bd00),GFP_ATOMIC);if(!
+ DATARMNET9dc7755be5){DATARMNET68d84e7b98[DATARMNETd1687e0776]++;
+-DATARMNETf7dcab9a9e();return;}DATARMNETf5b8fce55d(DATARMNET138a989ecb,
++destroy_workqueue(DATARMNETf141197982);DATARMNETf141197982=NULL;return;}
++DATARMNETf5f83b943f();DATARMNETf5b8fce55d(DATARMNET138a989ecb,
+ (0xd26+209-0xdf6));DATARMNETd3d1d13f44();INIT_DELAYED_WORK(&DATARMNET9dc7755be5
+ ->DATARMNET1150269da2,DATARMNETb4b5fc9686);trace_rmnet_shs_wq_high(
+ DATARMNET9104d544fa,DATARMNETb196f64ee0,(0x16e8+787-0xc0c),(0x16e8+787-0xc0c),
