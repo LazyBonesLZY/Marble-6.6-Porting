@@ -1,0 +1,99 @@
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c
+@@ -923,18 +923,22 @@
+ /**
+  * goodix_update_finish - update finished, FREE resource
+  *  and reset flags---
+- * @fwu_ctrl: pointer to fw_update_ctrl structrue
++ * @fwu_ctrl: firmware update controller
++ * @recovered: reset and running firmware verification both succeeded
+  * return: 0 ok, < 0 error
+  */
+-static int goodix_update_finish(struct fw_update_ctrl *fwu_ctrl)
+-{
+-	int ret;
+-
+-	if (goodix_fw_update_reset(100))
++static int goodix_update_finish(struct fw_update_ctrl *fwu_ctrl, bool *recovered)
++{
++	int reset_ret, ret;
++
++	reset_ret = goodix_fw_update_reset(100);
++	if (reset_ret)
+ 		ts_err("reset abnormal");
+ 	ret = goodix_fw_version_compare(fwu_ctrl);
+-	if (ret == COMPARE_EQUAL || ret == COMPARE_CFG_NOTEQUAL)
++	if (ret == COMPARE_EQUAL || ret == COMPARE_CFG_NOTEQUAL) {
++		*recovered = !reset_ret;
+ 		return 0;
++	}
+ 
+ 	return -EINVAL;
+ }
+@@ -943,9 +947,10 @@
+  * goodix_fw_update_proc - firmware update process, the entry of
+  *  firmware update flow
+  * @fwu_ctrl: firmware control
+- * return: = 0 update ok, < 0 error or NO_NEED_UPDATE
+- */
+-int goodix_fw_update_proc(struct fw_update_ctrl *fwu_ctrl)
++ * @recovered: set only if the final reset restored verified firmware
++ * return: 0 on success, negative error on failure
++ */
++static int goodix_fw_update_proc(struct fw_update_ctrl *fwu_ctrl, bool *recovered)
+ {
+ #define FW_UPDATE_RETRY		2
+ 	struct goodix_ts_core *cd = fwu_ctrl->core_data;
+@@ -1007,7 +1012,7 @@
+ 	/* Always leave ISP mode, but don't turn a failed write into success
+ 	 * just because the previous firmware still answers the version read.
+ 	 */
+-	finish_ret = goodix_update_finish(fwu_ctrl);
++	finish_ret = goodix_update_finish(fwu_ctrl, recovered);
+ 	if (!ret)
+ 		ret = finish_ret;
+ 	if (!ret)
+@@ -1265,6 +1270,7 @@
+ 
+ static int goodix_fw_update_run(struct fw_update_ctrl *fwu_ctrl)
+ {
++	bool recovered = false;
+ 	ktime_t start, end;
+ 	int r = -EINVAL;
+ 
+@@ -1305,7 +1311,7 @@
+ 
+ 	/* ready to update */
+ 	ts_debug("start update proc");
+-	r = goodix_fw_update_proc(fwu_ctrl);
++	r = goodix_fw_update_proc(fwu_ctrl, &recovered);
+ 
+ 	/* clean */
+ 	if (fwu_ctrl->mode & UPDATE_MODE_SRC_SYSFS) {
+@@ -1322,7 +1328,11 @@
+ 	if (r) {
+ 		ts_err("fw update failed, %d", r);
+ 		fwu_ctrl->status = UPSTA_FAILED;
+-		goodix_ts_blocking_notify(NOTIFY_FWUPDATE_FAILED, NULL);
++		/* A failed same-version reflash may still reset a working IC.
++		 * Identify it for settings replay without reporting a successful write.
++		 */
++		goodix_ts_blocking_notify(NOTIFY_FWUPDATE_FAILED,
++					  recovered ? fwu_ctrl->core_data : NULL);
+ 	} else {
+ 		ts_info("fw update success");
+ 		fwu_ctrl->status = UPSTA_SUCCESS;
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -3463,7 +3463,8 @@
+ 			}
+ 			cd->game.updating = false;
+ 		}
+-		if (action == NOTIFY_FWUPDATE_SUCCESS)
++		/* A failure carries this device only after a verified reset. */
++		if (action == NOTIFY_FWUPDATE_SUCCESS || (data == cd && !ret))
+ 			goodix_game_restore(cd);
+ 		mutex_unlock(&cd->game.lock);
+ 		break;
