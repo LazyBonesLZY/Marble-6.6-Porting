@@ -1,0 +1,257 @@
+diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-haptics.c
+--- a/drivers/input/misc/qcom-hv-haptics.c
++++ b/drivers/input/misc/qcom-hv-haptics.c
+@@ -2587,7 +2587,6 @@
+ 		return rc;
+ 	}
+ 
+-	atomic_set(&status->is_busy, 1);
+ 	status->samples_written = num;
+ 	trace_qcom_haptics_fifo_prgm_status(fifo->num_s, status->samples_written, num);
+ 	if (num == fifo->num_s) {
+@@ -2607,6 +2606,8 @@
+ 	if (rc < 0)
+ 		return rc;
+ 
++	/* A failed threshold write must not make the next upload see -EBUSY. */
++	atomic_set(&status->is_busy, 1);
+ 	haptics_fifo_empty_irq_config(chip, true);
+ 
+ 	return 0;
+@@ -4191,6 +4192,9 @@
+ 
+ 	mutex_lock(&chip->play.lock);
+ 	status = &chip->play.fifo_status;
++	/* The stop path uses disable_irq_nosync() under play.lock. */
++	if (!atomic_read(&status->is_busy))
++		goto unlock;
+ 	if (atomic_read(&status->written_done) == 1) {
+ 		/*
+ 		 * Check the FIFO real time fill status before stopping
+@@ -4869,9 +4873,8 @@
+ 	}
+ 
+ 	chip->fifo_empty_irq = platform_get_irq_byname(pdev, "fifo-empty");
+-	if (!chip->fifo_empty_irq) {
+-		dev_err(chip->dev, "Get fifo-empty IRQ failed\n");
+-		rc = -EINVAL;
++	if (chip->fifo_empty_irq <= 0) {
++		rc = chip->fifo_empty_irq ?: -EINVAL;
+ 		goto free_pbs;
+ 	}
+ 
+@@ -6387,6 +6390,36 @@
+ };
+ #endif
+ 
++static void haptics_put_pbs(void *node)
++{
++	of_node_put(node);
++}
++
++static void haptics_drain_playback(void *data)
++{
++	struct haptics_chip *chip = data;
++
++	cancel_work_sync(&chip->set_gain_work);
++	cancel_delayed_work_sync(&chip->stop_work);
++	hrtimer_cancel(&chip->hbst_off_timer);
++	kvfree(chip->custom_effect->fifo->samples);
++	chip->custom_effect->fifo->samples = NULL;
++}
++
++static int haptics_request_fifo_irq(struct haptics_chip *chip)
++{
++	int rc;
++
++	/* Only haptics_set_fifo() may arm the IRQ after programming a FIFO. */
++	chip->fifo_empty_irq_en = false;
++	rc = devm_request_threaded_irq(chip->dev, chip->fifo_empty_irq,
++			NULL, fifo_empty_irq_handler, IRQF_ONESHOT | IRQF_NO_AUTOEN,
++			"fifo-empty", chip);
++	if (rc < 0)
++		dev_err(chip->dev, "request fifo-empty IRQ failed, rc=%d\n", rc);
++	return rc;
++}
++
+ static int haptics_probe(struct platform_device *pdev)
+ {
+ 	struct haptics_chip *chip;
+@@ -6417,6 +6450,12 @@
+ 		return rc;
+ 	}
+ 
++	if (IS_ENABLED(CONFIG_OF_DYNAMIC) && chip->pbs_node) {
++		rc = devm_add_action_or_reset(chip->dev, haptics_put_pbs, chip->pbs_node);
++		if (rc)
++			return rc;
++	}
++
+ 	rc = haptics_init_custom_effect(chip);
+ 	if (rc < 0) {
+ 		dev_err(chip->dev, "Init custom effect failed, rc=%d\n", rc);
+@@ -6446,18 +6485,7 @@
+ 		}
+ 	}
+ 
+-	rc = devm_request_threaded_irq(chip->dev, chip->fifo_empty_irq,
+-			NULL, fifo_empty_irq_handler,
+-			IRQF_ONESHOT, "fifo-empty", chip);
+-	if (rc < 0) {
+-		dev_err(chip->dev, "request fifo-empty IRQ failed, rc=%d\n",
+-				rc);
+-		return rc;
+-	}
+-
+ 	mutex_init(&chip->play.lock);
+-	disable_irq_nosync(chip->fifo_empty_irq);
+-	chip->fifo_empty_irq_en = false;
+ 	hrtimer_init(&chip->hbst_off_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 	chip->hbst_off_timer.function = haptics_disable_hbst_timer;
+ 	INIT_DELAYED_WORK(&chip->stop_work, haptics_stop_constant_effect_play);
+@@ -6466,6 +6494,16 @@
+ 	atomic_set(&chip->play.fifo_status.is_busy, 0);
+ 	atomic_set(&chip->play.fifo_status.written_done, 0);
+ 	atomic_set(&chip->play.fifo_status.cancelled, 0);
++	/* Register before the managed IRQ and input device. Reverse devres
++	 * order drains both producers before playback work on all exits.
++	 */
++	rc = devm_add_action_or_reset(chip->dev, haptics_drain_playback, chip);
++	if (rc)
++		return rc;
++	rc = haptics_request_fifo_irq(chip);
++	if (rc)
++		return rc;
++
+ 	input_dev->name = "qcom-hv-haptics";
+ 	input_set_drvdata(input_dev, chip);
+ 	chip->input_dev = input_dev;
+@@ -6499,7 +6537,7 @@
+ 	if (rc < 0) {
+ 		dev_err(chip->dev, "register input device failed, rc=%d\n",
+ 				rc);
+-		goto destroy_ff;
++		return rc;
+ 	}
+ 
+ 	chip->hap_class.name = "qcom-haptics";
+@@ -6507,14 +6545,14 @@
+ 	rc = class_register(&chip->hap_class);
+ 	if (rc < 0) {
+ 		dev_err(chip->dev, "register hap_class failed, rc=%d\n", rc);
+-		goto destroy_ff;
++		return rc;
+ 	}
+ 
+ 	if (chip->hw_type >= HAP530_HV && chip->visense_enabled) {
+ 		rc = class_create_file(&chip->hap_class, &class_attr_i_gain_error);
+ 		if (rc) {
+ 			dev_err(chip->dev, "failed to add i_gain_error, rc=%d\n", rc);
+-			goto destroy_ff;
++			goto unregister_class;
+ 		}
+ 
+ 		rc = class_create_file(&chip->hap_class, &class_attr_v_gain_error);
+@@ -6534,10 +6572,10 @@
+ 		if (IS_ERR(chip->lpass_ssr_handle)) {
+ 			rc = PTR_ERR(chip->lpass_ssr_handle);
+ 			dev_err(chip->dev, "register SSR notifier failed, rc=%d\n", rc);
++			unregister_hboost_event_notifier(&chip->hboost_nb);
+ 			if (chip->visense_enabled)
+ 				goto remove_v_gain_error;
+-			else
+-				goto destroy_ff;
++			goto unregister_class;
+ 		}
+ 	}
+ 
+@@ -6556,8 +6594,8 @@
+ 	class_remove_file(&chip->hap_class, &class_attr_v_gain_error);
+ remove_i_gain_error:
+ 	class_remove_file(&chip->hap_class, &class_attr_i_gain_error);
+-destroy_ff:
+-	input_ff_destroy(chip->input_dev);
++unregister_class:
++	class_unregister(&chip->hap_class);
+ 	return rc;
+ }
+ 
+@@ -6570,8 +6608,6 @@
+ 	qcom_hv_bridge_ops.ctx = NULL;
+ #endif
+ 	phapchip = NULL;
+-	if (chip->pbs_node)
+-		of_node_put(chip->pbs_node);
+ 
+ 	if (chip->hw_type == HAP530_HV)
+ 		qcom_unregister_ssr_notifier(chip->lpass_ssr_handle, &chip->lpass_ssr_nb);
+@@ -6580,10 +6616,6 @@
+ 	class_unregister(&chip->hap_class);
+ 	haptics_remove_debugfs(chip);
+ 	input_unregister_device(chip->input_dev);
+-	cancel_work_sync(&chip->set_gain_work);
+-	cancel_delayed_work_sync(&chip->stop_work);
+-	hrtimer_cancel(&chip->hbst_off_timer);
+-	dev_set_drvdata(chip->dev, NULL);
+ 
+ 	return 0;
+ }
+@@ -6607,21 +6639,7 @@
+ 		return rc;
+ 	}
+ 
+-	if (chip->fifo_empty_irq > 0) {
+-		rc = devm_request_threaded_irq(chip->dev, chip->fifo_empty_irq,
+-					NULL, fifo_empty_irq_handler,
+-					IRQF_ONESHOT, "fifo-empty", chip);
+-		if (rc < 0) {
+-			dev_err(chip->dev, "request fifo-empty IRQ failed, rc=%d\n",
+-					rc);
+-			return rc;
+-		}
+-
+-		disable_irq_nosync(chip->fifo_empty_irq);
+-		chip->fifo_empty_irq_en = false;
+-	}
+-
+-	return rc;
++	return haptics_request_fifo_irq(chip);
+ }
+ 
+ static int haptics_suspend_config(struct device *dev)
+diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
+--- a/drivers/power/supply/qti_battery_charger.c
++++ b/drivers/power/supply/qti_battery_charger.c
+@@ -131,17 +131,20 @@
+ 	"Unknown", "BPP", "EPP", "HPP"
+ };
+ 
+-static RAW_NOTIFIER_HEAD(hboost_notifier);
++/* PMIC GLINK delivers clamp updates in its RX workqueue. Wait for any
++ * in-flight register access before the haptics device is released.
++ */
++static BLOCKING_NOTIFIER_HEAD(hboost_notifier);
+ 
+ int register_hboost_event_notifier(struct notifier_block *nb)
+ {
+-	return raw_notifier_chain_register(&hboost_notifier, nb);
++	return blocking_notifier_chain_register(&hboost_notifier, nb);
+ }
+ EXPORT_SYMBOL(register_hboost_event_notifier);
+ 
+ int unregister_hboost_event_notifier(struct notifier_block *nb)
+ {
+-	return raw_notifier_chain_unregister(&hboost_notifier, nb);
++	return blocking_notifier_chain_unregister(&hboost_notifier, nb);
+ }
+ EXPORT_SYMBOL(unregister_hboost_event_notifier);
+ 
+@@ -1171,7 +1174,7 @@
+ 	pr_debug("notification: %#x\n", notification);
+ 	if ((notification & 0xffff) == BC_HBOOST_VMAX_CLAMP_NOTIFY) {
+ 		hboost_vmax_mv = (notification >> 16) & 0xffff;
+-		raw_notifier_call_chain(&hboost_notifier, VMAX_CLAMP, &hboost_vmax_mv);
++		blocking_notifier_call_chain(&hboost_notifier, VMAX_CLAMP, &hboost_vmax_mv);
+ 		pr_debug("hBoost is clamped at %u mV\n", hboost_vmax_mv);
+ 		return;
+ 	}
