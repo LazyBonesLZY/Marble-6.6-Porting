@@ -464,6 +464,115 @@ int main(void)
 """
 
 
+WLAN_IDLE = r"""
+#include <stddef.h>
+#undef errno
+struct device { int unused; } dev;
+struct osif_psoc_sync { int unused; } trans;
+enum pld_bus_type { PLD_BUS_TYPE_PCIE };
+enum cnss_driver_event_type { CNSS_DRIVER_EVENT_RECOVERY, CNSS_DRIVER_EVENT_IDLE_RESTART,
+                              CNSS_DRIVER_EVENT_IDLE_SHUTDOWN, CNSS_DRIVER_EVENT_POWER_DOWN };
+enum { CNSS_DRIVER_RECOVERY, CNSS_DRIVER_IDLE_RESTART, DRIVER_MODULES_CLOSED, DRIVER_MODULES_ENABLED };
+struct cnss_plat_data {
+    unsigned int recovery_events, driver_state;
+    int power_up_complete, power_up_error, event_lock;
+} plat;
+struct hdd_context { struct device *parent_dev; int driver_status; } hdd;
+static int opened, reopen, stopped, busy, held, recovering, fw_down, next_down;
+static int hdd_fw_down_lock, hdd_recovery_trans_held, restart_rc, done, last_result;
+static u32 hdd_fw_down_seq;
+static bool is_mode_change_psoc_idle_shutdown;
+#define lockdep_assert_held(p) assert(*(p))
+#define spin_lock_irqsave(l,f) assert(!(*(l))++)
+#define spin_unlock_irqrestore(l,f) assert((*(l))-- == 1)
+#define test_bit(b,p) (!!(*(p) & (1U << (b))))
+#define qdf_atomic_test_bit test_bit
+#define test_and_clear_bit(b,p) (__sync_fetch_and_and(p, ~(1U << (b))) & (1U << (b)))
+#define reinit_completion(p) (*(p) = 0)
+#define complete_all(p) (++*(p))
+#define cnss_bus_dev_powerup(p) (restart_rc)
+#define hdd_enter()
+#define hdd_exit()
+#define hdd_debug(...)
+#define hdd_info(...)
+#define cds_get_context(id) (&hdd)
+#define cds_is_driver_recovering() (recovering)
+#define cds_set_recovery_in_progress(v) (recovering = (v))
+#define qdf_is_fw_down() (fw_down)
+#define hdd_start_complete(rc) do { done++; last_result = (rc); } while (0)
+#define hdd_is_any_interface_open(c) (opened)
+#define osif_psoc_sync_wait_for_ops(t) do { if (reopen) opened = 1; } while (0)
+#define osif_psoc_sync_trans_stop(t) assert(held-- == 1)
+static int osif_psoc_sync_trans_start(struct device *d, struct osif_psoc_sync **t)
+{
+    if (busy) return -EBUSY;
+    assert(!held++); *t = &trans; return 0;
+}
+static int hdd_wlan_stop_modules(struct hdd_context *c, bool forced)
+{
+    assert(held && !opened); c->driver_status = DRIVER_MODULES_CLOSED;
+    stopped++; return 0;
+}
+static int hdd_psoc_idle_restart(struct device *d)
+{
+    assert(!hdd_fw_down_lock);
+    if (next_down) hdd_fw_down_seq++;
+    if (!restart_rc) hdd.driver_status = DRIVER_MODULES_ENABLED;
+    return restart_rc;
+}
+int hdd_psoc_idle_shutdown(struct device *d);
+#define cnss_bus_dev_shutdown(p) hdd_psoc_idle_shutdown(&dev)
+@functions@
+int main(void)
+{
+    plat.event_lock = 1;
+    plat.power_up_complete = 1;
+    assert(cnss_admit_driver_event(&plat, CNSS_DRIVER_EVENT_RECOVERY));
+    assert(plat.recovery_events == 1);
+    for (int active = 0; active < 2; active++) {
+        plat.recovery_events = !active;
+        plat.driver_state = active << CNSS_DRIVER_RECOVERY;
+        assert(!cnss_admit_driver_event(&plat, CNSS_DRIVER_EVENT_IDLE_SHUTDOWN));
+        assert(!cnss_admit_driver_event(&plat, CNSS_DRIVER_EVENT_IDLE_RESTART));
+        assert(plat.power_up_complete == 1);
+    }
+    plat.driver_state = 0;
+    assert(cnss_admit_driver_event(&plat, CNSS_DRIVER_EVENT_IDLE_RESTART));
+    assert(!plat.power_up_complete);
+    plat.event_lock = 0;
+    plat.driver_state = 1U << CNSS_DRIVER_IDLE_RESTART;
+    restart_rc = -EIO;
+    assert(cnss_power_up_hdlr(&plat) == -EIO && plat.power_up_error == -EIO);
+    assert(!plat.driver_state && plat.power_up_complete == 1);
+    cnss_complete_failed_idle_restart(&plat);
+    assert(plat.power_up_complete == 1);
+    hdd.driver_status = DRIVER_MODULES_ENABLED;
+    busy = 1;
+    assert(cnss_power_down_hdlr(&plat, CNSS_DRIVER_EVENT_IDLE_SHUTDOWN) == -EAGAIN);
+    busy = 0; reopen = 1;
+    assert(cnss_power_down_hdlr(&plat, CNSS_DRIVER_EVENT_IDLE_SHUTDOWN) == -EAGAIN);
+    assert(cnss_power_down_hdlr(&plat, CNSS_DRIVER_EVENT_IDLE_SHUTDOWN) == -EAGAIN);
+    assert(!held && !stopped);
+    reopen = opened = 0;
+    assert(!cnss_power_down_hdlr(&plat, CNSS_DRIVER_EVENT_IDLE_SHUTDOWN));
+    assert(!held && stopped == 1);
+    recovering = 1;
+    assert(wlan_hdd_pld_idle_restart(&dev, PLD_BUS_TYPE_PCIE) == -EIO);
+    assert(done == 1 && last_result == -EIO && !recovering);
+    restart_rc = 0;
+    for (int i = 0; i < 5; i++) {
+        hdd.driver_status = DRIVER_MODULES_CLOSED;
+        done = 0; recovering = i != 0;
+        hdd_recovery_trans_held = i == 1; fw_down = i == 2; next_down = i == 3;
+        assert(!wlan_hdd_pld_idle_restart(&dev, PLD_BUS_TYPE_PCIE));
+        assert(!hdd_fw_down_lock && done == (i == 4));
+        assert(recovering == (i > 0 && i < 4));
+    }
+    assert(!last_result);
+}
+"""
+
+
 PMIC_GLINK = r"""
 #include <stddef.h>
 enum pmic_glink_state { PMIC_GLINK_STATE_DOWN, PMIC_GLINK_STATE_UP };
@@ -728,6 +837,17 @@ def main():
               "obs_fg_splice_live_procs", "obs_vh_binder_release_special_work", "obs_vh_binder_free_proc"], BINDER)
         check(folder, "mhi", (args.root / "src/drivers/bus/mhi/host/pm.c").read_text(),
               ["mhi_pm_suspend"], MHI)
+        wlan = vendor / "wlan"
+        cnss = (wlan / "platform/cnss2/main.c").read_text()
+        hdd = wlan / "qcacld-3.0/core/hdd/src"
+        post = function(cnss, "cnss_driver_event_post")
+        assert post.index("cnss_admit_driver_event(") < post.index("list_add_tail(")
+        assert "plat_priv->recovery_events--;" in function(cnss, "cnss_driver_event_work")
+        check(folder, "wlan-idle", cnss + "\n" + (hdd / "wlan_hdd_main.c").read_text() +
+              "\n" + (hdd / "wlan_hdd_driver_ops.c").read_text(),
+              ["cnss_admit_driver_event", "cnss_complete_failed_idle_restart", "cnss_power_up_hdlr",
+               "__hdd_psoc_idle_shutdown", "__hdd_mode_change_psoc_idle_shutdown", "hdd_psoc_idle_shutdown",
+               "cnss_power_down_hdlr", "wlan_hdd_pld_idle_restart"], WLAN_IDLE)
         glink = (args.root / "src/drivers/soc/qcom/qti_pmic_glink.c").read_text()
         start = glink.index("enum pmic_glink_transport_state {")
         check(folder, "pmic-glink", glink, ["pmic_glink_notify_clients", "pmic_glink_restart",
