@@ -89,18 +89,21 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  			break; /* filter notifications received before */
  		atomic_set(&(fsa_priv->usbc_mode), acc);
  
-@@ -368,7 +388,9 @@
+@@ -368,7 +388,12 @@
  			gpiod_set_value_cansleep(fsa_priv->typec_gpio, 1);
  
  		/* activate switches */
 -		fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
 +		rc = fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
-+		if (rc)
++		if (rc) {
++			if (fsa_priv->typec_gpio)
++				gpiod_set_value_cansleep(fsa_priv->typec_gpio, 0);
 +			break;
++		}
  
  		/* notify call chain on event */
  		blocking_notifier_call_chain(&fsa_priv->fsa4480_notifier,
-@@ -383,13 +405,14 @@
+@@ -383,13 +408,14 @@
  				TYPEC_ACCESSORY_NONE, NULL);
  
  		/* deactivate switches */
@@ -116,18 +119,21 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  	mutex_unlock(&fsa_priv->notification_lock);
  	return rc;
  }
-@@ -421,7 +444,9 @@
+@@ -421,7 +447,12 @@
  			gpiod_set_value_cansleep(fsa_priv->typec_gpio, 1);
  
  		/* activate switches */
 -		fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
 +		rc = fsa4480_usbc_update_settings(fsa_priv, 0x00, 0x9F);
-+		if (rc)
++		if (rc) {
++			if (fsa_priv->typec_gpio)
++				gpiod_set_value_cansleep(fsa_priv->typec_gpio, 0);
 +			break;
++		}
  
  		/* notify call chain on event */
  		blocking_notifier_call_chain(&fsa_priv->fsa4480_notifier,
-@@ -436,13 +461,14 @@
+@@ -436,13 +467,14 @@
  				TYPEC_ACCESSORY_NONE, NULL);
  
  		/* deactivate switches */
@@ -143,7 +149,7 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  	mutex_unlock(&fsa_priv->notification_lock);
  	return rc;
  }
-@@ -471,7 +497,9 @@
+@@ -471,7 +503,9 @@
  	/* add all modes FSA should notify for in here */
  	case TYPEC_ACCESSORY_AUDIO:
  		/* activate switches */
@@ -154,7 +160,7 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  
  		/* notify call chain on event */
  		blocking_notifier_call_chain(&fsa_priv->fsa4480_notifier,
-@@ -483,13 +511,14 @@
+@@ -483,13 +517,14 @@
  				TYPEC_ACCESSORY_NONE, NULL);
  
  		/* deactivate switches */
@@ -170,7 +176,7 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  	mutex_unlock(&fsa_priv->notification_lock);
  	return rc;
  }
-@@ -529,7 +558,9 @@
+@@ -529,7 +564,9 @@
  	/* add all modes FSA should notify for in here */
  	case TYPEC_ACCESSORY_AUDIO:
  		/* activate switches */
@@ -181,7 +187,7 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  
  		/* notify call chain on event */
  		blocking_notifier_call_chain(&fsa_priv->fsa4480_notifier,
-@@ -541,13 +572,14 @@
+@@ -541,13 +578,14 @@
  				TYPEC_ACCESSORY_NONE, NULL);
  
  		/* deactivate switches */

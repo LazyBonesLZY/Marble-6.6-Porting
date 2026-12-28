@@ -32,7 +32,8 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  
  	mutex_lock(&bcdev->rw_lock);
  	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN ||
- 	    (battery_reply && !bcdev->initialized)) {
+-	    (battery_reply && !bcdev->initialized)) {
++	    (need_reply && !bcdev->initialized)) {
  		pr_debug("glink state went down while waiting for rw_lock\n");
  		mutex_unlock(&bcdev->rw_lock);
 -		return battery_reply ? -ENOTCONN : 0;
