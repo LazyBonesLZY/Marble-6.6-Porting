@@ -1,0 +1,46 @@
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_pm.c
+@@ -1332,6 +1332,20 @@
+  *
+  * Returns: 0 on success, negative on failure
+  */
++static enum ipa_client_type ipa_pm_resolve_client_type(u32 pipe)
++{
++	enum ipa_client_type type;
++
++	if (ipa3_ctx && pipe < ipa3_ctx->ipa_num_pipes &&
++	    ipa3_ctx->ep[pipe].valid) {
++		type = ipa3_get_client_mapping(pipe);
++		if ((int)type >= 0 && type < IPA_CLIENT_MAX)
++			return type;
++	}
++
++	return ipa3_get_client_by_pipe(pipe);
++}
++
+ int ipa_pm_handle_suspend(u32 pipe_bitmask, u32 pipe_arr_idx)
+ {
+ 	int i;
+@@ -1356,9 +1370,10 @@
+ 	mutex_lock(&ipa_pm_ctx->client_mutex);
+ 	for (i = 0; i < IPA_EP_PER_REG && (i + pipe_add) < max_pipes; i++) {
+ 		if (pipe_bitmask & (1 << i)) {
+-			type = ipa3_get_client_by_pipe(i + pipe_add);
++			type = ipa_pm_resolve_client_type(i + pipe_add);
+ 			IPA_PM_ERR("Client %s woke up the system\n",
+-					ipa_clients_strings[type]);
++					((int)type >= 0 && type < IPA_CLIENT_MAX) ?
++					ipa_clients_strings[type] : "Invalid Client");
+ 			client = ipa_pm_ctx->clients_by_pipe[i + pipe_add];
+ 			if (client && !client_notified[client->hdl]) {
+ 				if (client->callback) {
+@@ -1636,7 +1651,7 @@
+ 	pm_stats_ptr->pm_client_type = IPA_CLIENT_MAX;
+ 	for (i = 0; i < ipa3_get_max_num_pipes(); i++) {
+ 		if (ipa_pm_ctx->clients_by_pipe[i] == client) {
+-			pm_stats_ptr->pm_client_type = ipa3_get_client_by_pipe(i);
++			pm_stats_ptr->pm_client_type = ipa_pm_resolve_client_type(i);
+ 			break;
+ 		}
+ 	}

@@ -1,0 +1,228 @@
+diff --git a/drivers/soc/qcom/qcom_cpuss_sleep_stats.c b/drivers/soc/qcom/qcom_cpuss_sleep_stats.c
+--- a/drivers/soc/qcom/qcom_cpuss_sleep_stats.c
++++ b/drivers/soc/qcom/qcom_cpuss_sleep_stats.c
+@@ -681,6 +681,8 @@
+ 	struct qcom_target_info *t_info;
+ 	struct resource *res;
+ 	int cpu, pcpu;
++	phys_addr_t probe_addr = 0;
++	u32 probe_val = 0;
+ 
+ 	t_info = devm_kzalloc(&pdev->dev, sizeof(struct qcom_target_info),
+ 			      GFP_KERNEL);
+@@ -688,9 +690,6 @@
+ 		return -ENOMEM;
+ 
+ 	INIT_LIST_HEAD(&t_info->complete_stats.node);
+-
+-	root_dir = debugfs_create_dir("qcom_cpuss_sleep_stats", NULL);
+-	t_info->stats_rootdir = root_dir;
+ 	t_info->pdev = pdev;
+ 
+ 	memset(t_info->cpu_pcpu_map, U8_MAX, MAX_POSSIBLE_CPUS);
+@@ -698,7 +697,8 @@
+ 	for_each_possible_cpu(cpu) {
+ 		char reg_name[SEQ_LPM_STR_SZ] = {0};
+ 
+-		smp_call_function_single(cpu, get_mpidr_cpu, &pcpu, true);
++		if (smp_call_function_single(cpu, get_mpidr_cpu, &pcpu, true))
++			continue;
+ 		snprintf(reg_name, sizeof(reg_name), "seq_lpm_cntr_cfg_cpu%u",
+ 			 pcpu);
+ 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+@@ -709,6 +709,8 @@
+ 		t_info->cpu_pcpu_map[cpu] = pcpu;
+ 		t_info->per_cpu_lpm_cfg[cpu] = res->start;
+ 		t_info->per_cpu_lpm_cfg_size[cpu] = resource_size(res);
++		if (!probe_addr)
++			probe_addr = res->start;
+ 	}
+ 
+ 	res =  platform_get_resource_byname(pdev, IORESOURCE_MEM,
+@@ -726,6 +728,8 @@
+ 
+ 	t_info->l3_seq_lpm_cfg = res->start;
+ 	t_info->l3_seq_lpm_size = resource_size(res);
++	if (!probe_addr)
++		probe_addr = res->start;
+ 
+ 	of_property_read_u32(pdev->dev.of_node, "num-cpus", &t_info->ncpu);
+ 	if (t_info->ncpu < MIN_POSSIBLE_CPUS ||  t_info->ncpu > MAX_POSSIBLE_CPUS)
+@@ -734,14 +738,32 @@
+ 	t_info->offsets = (u32 *)device_get_match_data(&pdev->dev);
+ 	if (!t_info->offsets)
+ 		return -ENODEV;
++
++	/*
++	 * Production firmware may restrict SCM IO access to CPUSS LPM
++	 * sequencer config registers. Check access before creating debugfs
++	 * entries and reject quietly with -ENODEV when unavailable.
++	 */
++	ret = qcom_scm_io_readl(probe_addr, &probe_val);
++	if (ret) {
++		dev_info(&pdev->dev,
++			 "CPUSS LPM config inaccessible via SCM (%d); hardware counters disabled\n",
++			 ret);
++		return -ENODEV;
++	}
++
++	root_dir = debugfs_create_dir("qcom_cpuss_sleep_stats", NULL);
++	t_info->stats_rootdir = root_dir;
+ 
+ 	/*
+ 	 * Function to read cfgs register to know lpm stats per cpu/cluster and
+ 	 * create debugfs
+ 	 */
+ 	ret = qcom_cpuss_read_lpm_and_residency_cfg_informaion(t_info);
+-	if (ret)
++	if (ret) {
++		debugfs_remove_recursive(root_dir);
+ 		return ret;
++	}
+ 
+ 	debugfs_create_file("stats", 0444, root_dir,
+ 				(void *) &t_info->complete_stats.node,
+diff --git a/drivers/soc/qcom/qcom_stats.c b/drivers/soc/qcom/qcom_stats.c
+--- a/drivers/soc/qcom/qcom_stats.c
++++ b/drivers/soc/qcom/qcom_stats.c
+@@ -868,7 +868,23 @@
+ 	u64 accumulated_duration = 0, accumulated_duration_ddr_mode = 0;
+ 	int i, lpm_count = 0;
+ 
++	mutex_lock(&sleep_stats_mutex);
++	if (drv && drv->config->ddr_freq_update &&
++	    drv->config->read_ddr_votes && drv->qmp) {
++		int ret = qcom_stats_ddr_freqsync_msg();
++
++		if (!ret) {
++			ktime_t now = ktime_get_boottime();
++
++			while (now < drv->ddr_freqsync_msg_time) {
++				udelay(500);
++				now = ktime_get_boottime();
++			}
++		}
++	}
++
+ 	accumulated_duration = qcom_stats_fill_ddr_stats(reg, data, &entry_count);
++	mutex_unlock(&sleep_stats_mutex);
+ 
+ 	for (i = 0; i < DDR_STATS_NUM_MODES_ADDR; i++)
+ 		accumulated_duration_ddr_mode += data[i].accumulated;
+@@ -1080,31 +1096,32 @@
+ 	for (i = 0; i < config->num_records; i++)
+ 		d[i].appended_stats_avail = config->appended_stats_avail;
+ 
++	drv->d = d;
++	drv->config = config;
++	drv->base = reg;
++	drv->ddr_freqsync_msg_time = 0;
++	mutex_init(&drv->lock);
++
++	if (config->read_ddr_votes && config->ddr_stats_offset) {
++		drv->qmp = qmp_get(&pdev->dev);
++		if (IS_ERR(drv->qmp)) {
++			ret = PTR_ERR(drv->qmp);
++			drv->qmp = NULL;
++			return ret;
++		}
++	}
++
+ 	root = debugfs_create_dir("qcom_stats", NULL);
++	drv->root = root;
+ 
+ 	qcom_create_subsystem_stat_files(root, config, pdev->dev.of_node);
+ 	qcom_create_soc_sleep_stat_files(root, reg, d, config);
+ 	qcom_create_ddr_stat_files(root, reg, d, config);
+ 	qcom_create_island_stat_files(root, reg, d, config);
+ 
+-	drv->d = d;
+-	drv->config = config;
+-	drv->base = reg;
+-	drv->root = root;
+-	drv->ddr_freqsync_msg_time = 0;
+-	mutex_init(&drv->lock);
+-
+ 	ret = qcom_create_stats_device(drv);
+ 	if (ret)
+ 		goto fail_create_stats_device;
+-
+-	if (config->read_ddr_votes && config->ddr_stats_offset) {
+-		drv->qmp = qmp_get(&pdev->dev);
+-		if (IS_ERR(drv->qmp)) {
+-			ret = PTR_ERR(drv->qmp);
+-			goto fail;
+-		}
+-	}
+ 
+ 	subsystem_stats_debug_on = false;
+ 	b_subsystem_stats = devm_kcalloc(&pdev->dev, ARRAY_SIZE(subsystems),
+@@ -1146,6 +1163,8 @@
+ 	unregister_chrdev_region(drv->dev_no, 1);
+ fail_create_stats_device:
+ 	debugfs_remove_recursive(drv->root);
++	if (drv->qmp)
++		qmp_put(drv->qmp);
+ 	return ret;
+ }
+ 
+@@ -1159,6 +1178,8 @@
+ 	unregister_chrdev_region(drv->dev_no, 1);
+ 
+ 	debugfs_remove_recursive(drv->root);
++	if (drv->qmp)
++		qmp_put(drv->qmp);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -2875,7 +2875,10 @@
+ 			UFSHCD_CAP_CLK_SCALING |
+ 			UFSHCD_CAP_AUTO_BKOPS_SUSPEND |
+ 			UFSHCD_CAP_AGGR_POWER_COLLAPSE |
+-			UFSHCD_CAP_WB_WITH_CLK_SCALING;
++			UFSHCD_CAP_WB_WITH_CLK_SCALING |
++			UFSHCD_CAP_RPM_AUTOSUSPEND;
++		if (hba->host && hba->host->rpm_autosuspend_delay == 0)
++			hba->host->rpm_autosuspend_delay = UFS_QCOM_AUTO_SUSPEND_DELAY;
+ 		if (!host->disable_wb_support)
+ 			hba->caps |= UFSHCD_CAP_WB_EN;
+ 	}
+diff --git a/net/ipv6/mcast.c b/net/ipv6/mcast.c
+--- a/net/ipv6/mcast.c
++++ b/net/ipv6/mcast.c
+@@ -951,7 +951,9 @@
+ 	mc->mca_sfcount[mode] = 1;
+ 
+ 	if (ipv6_addr_is_ll_all_nodes(&mc->mca_addr) ||
+-	    IPV6_ADDR_MC_SCOPE(&mc->mca_addr) < IPV6_ADDR_SCOPE_LINKLOCAL)
++	    IPV6_ADDR_MC_SCOPE(&mc->mca_addr) < IPV6_ADDR_SCOPE_LINKLOCAL ||
++	    (idev->dev->type == ARPHRD_RAWIP &&
++	     !(idev->dev->flags & IFF_MULTICAST)))
+ 		mc->mca_flags |= MAF_NOREPORT;
+ 
+ 	return mc;
+@@ -2318,6 +2320,10 @@
+ 
+ void ipv6_mc_dad_complete(struct inet6_dev *idev)
+ {
++	if (idev->dev->type == ARPHRD_RAWIP &&
++	    !(idev->dev->flags & IFF_MULTICAST))
++		return;
++
+ 	mutex_lock(&idev->mc_lock);
+ 	idev->mc_dad_count = idev->mc_qrv;
+ 	if (idev->mc_dad_count) {
+@@ -2752,6 +2758,10 @@
+ {
+ 	mc_assert_locked(idev);
+ 
++	if (idev->dev->type == ARPHRD_RAWIP &&
++	    !(idev->dev->flags & IFF_MULTICAST))
++		return;
++
+ 	if (mld_in_v1_mode(idev))
+ 		return;
+ 
