@@ -43,6 +43,7 @@ struct sock;
 #define MSA_IM_TPD_SET_CPU_AFFINITY	BIT(16)
 #define MSA_IM_COMPRESS_THREAD		BIT(17)
 #define MSA_IM_RENDER_THREAD	BIT(18)
+#define MSA_IM_GC_DAEMON	BIT(19)
 
 #define MSA_LAUNCH	BIT(0)
 #define MSA_SLIDE	BIT(1)

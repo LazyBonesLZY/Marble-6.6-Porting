@@ -43,6 +43,7 @@ def check_static_invariants() -> None:
         "MSA_IM_FORBID_SET_CPU_AFFINITY\tBIT(11)",
         "MSA_IM_TPD_SET_CPU_AFFINITY\tBIT(16)",
         "MSA_IM_COMPRESS_THREAD\t\tBIT(17)",
+        "MSA_IM_GC_DAEMON\tBIT(19)",
         "MSA_BINDER_UX_SHIFT\t56U",
         "MSA_BINDER_UX_MASK\tGENMASK_ULL(57, 56)",
     ):
@@ -258,6 +259,12 @@ def check_static_invariants() -> None:
     assert "get_pid(task_pid(" not in bs_c
     assert "pid_ref = get_task_pid(task, PIDTYPE_PID);" in bs_c
     assert "fail_binder:\n\tsa_binder_async_exit();\n\tmarble_sa_clear_all_inherit();" in sam_c
+    # ColorOS 17 ART gc_priority_optimize ux_task_app ("p <pid> <tid> <val>" + MSA_RESET) & same-TGID permission invariants
+    assert "msa_update_ux(READ_ONCE(*field), val, ioctl || app, &next);" in sam_c
+    assert "msa_parse_ux_app(s, task_tgid_vnr(current), task_pid_vnr(current)," in sam_c
+    msa_perm_fn = extract_func(sam_c, "static int msa_permission(")
+    assert "same_thread_group(p, current) && uid_eq(task_uid(p), current_uid())" in msa_perm_fn
+    assert "uid != 1000 && (uid < 10000 || uid > 19999)" not in msa_perm_fn
     assert "rcu_access_pointer(p->thread_pid)" in ti_c
     assert memload_c.count("lru_gen_enabled() || !atomic_read(&mapcount_protect_ready)") == 3
     aiz_s = (REPO / "kernel-overlay/mm/oplus_mm_p5/aizerofs/aizerofs_shrink.c").read_text()
@@ -526,7 +533,11 @@ def run_host_c_tests() -> None:
     fbg_c = FBG_FREQ_C.read_text()
 
     im_defs = "\n".join(re.findall(r"^#define MSA_(?:AUDIO|IM_[A-Z_]+)\s+BIT\(\d+\)$", sa_h, re.M))
+    update_ux = extract_func(sa_abi, "static int msa_update_ux(")
     update_im = extract_func(sa_abi, "static int msa_update_im(")
+    sam_c = (REPO / "kernel-overlay/kernel/sched/walt/oplus_bsp_sched_assist_main.c").read_text()
+    msa_tok_fn = extract_func(sam_c, "static char *msa_token(")
+    msa_parse_ux_app_fn = extract_func(sam_c, "static int msa_parse_ux_app(")
     apply_stune = extract_func(fbg_c, "int fbg_freq_apply_stune(")
     init_defaults = extract_func(fbg_c, "static void fbg_init_group_defaults(")
     eff_period = extract_func(fbg_c, "static u64 fbg_effective_period(")
@@ -575,20 +586,55 @@ def run_host_c_tests() -> None:
     c_code = f"""
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 
 typedef uint32_t u32;
 #define BIT(n) (1U << (n))
+#define GENMASK(h, l) (((~0U) - (1U << (l)) + 1U) & (~0U >> (31 - (h))))
+#define MSA_LIGHT BIT(0)
+#define MSA_HEAVY BIT(1)
+#define MSA_ANIMATOR BIT(2)
+#define MSA_LISTPICK BIT(3)
+#define MSA_TYPES GENMASK(3, 0)
+#define MSA_PRIO GENMASK(31, 24)
+#define MSA_PRIO_MAX 10U
+#define MSA_SET BIT(7)
+#define MSA_RESET BIT(8)
+#define MSA_SET_PRIO BIT(9)
 #define clamp(val, lo, hi) ((val) < (lo) ? (lo) : ((val) > (hi) ? (hi) : (val)))
 #define raw_spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 #define raw_spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
 
+static char *host_strsep(char **stringp, const char *delim) {{
+    char *s = *stringp, *p;
+    if (!s) return NULL;
+    p = strpbrk(s, delim);
+    if (p) {{ *p = '\\0'; *stringp = p + 1; }} else {{ *stringp = NULL; }}
+    return s;
+}}
+#define strsep host_strsep
+static int kstrtoint(const char *s, unsigned int base, int *res) {{
+    char *end = NULL;
+    long v;
+    if (!s || !*s) return -EINVAL;
+    errno = 0;
+    v = strtol(s, &end, (int)base);
+    if (errno || end == s || *end != '\\0' || v < INT_MIN || v > INT_MAX) return -EINVAL;
+    *res = (int)v;
+    return 0;
+}}
+
 {im_defs}
+{update_ux}
 {update_im}
+{msa_tok_fn}
+{msa_parse_ux_app_fn}
 
 #define STUNE_DEF 0x444546
 #define FBG_ED_DURATION_MAX_NS 100000000
@@ -637,7 +683,6 @@ typedef int pid_t;
 #define MAX_RT_PRIO 100
 #define PF_EXITING 0x00000004U
 #define PF_KTHREAD 0x00200000U
-#define MSA_PRIO_MAX 10U
 #define MSA_INH_IO 5U
 #define MSA_INH_SHIFT(t) ((unsigned int)(t) * 4U)
 #define MSA_INH_MASK(t) (0xFULL << MSA_INH_SHIFT(t))
@@ -827,11 +872,51 @@ int main(void) {{
     assert(msa_update_im(0, 17, true, &next) == -EPERM);
     assert(msa_update_im(0, 18, true, &next) == 0 && next == MSA_IM_RENDER_THREAD);
     assert(msa_update_im(next, 82, true, &next) == 0 && next == 0);
+    assert(msa_update_im(0, 19, true, &next) == 0 && next == MSA_IM_GC_DAEMON);
+    assert(msa_update_im(next, 83, true, &next) == 0 && next == 0);
+    assert(msa_update_im(0, 19, false, &next) == 0 && next == MSA_IM_GC_DAEMON);
     assert(msa_update_im(0, 6, true, &next) == 0 && next == MSA_AUDIO);
     assert(msa_update_im(0, 0, false, &next) == -EOPNOTSUPP);
-    assert(msa_update_im(0, 19, false, &next) == -EOPNOTSUPP);
+    assert(msa_update_im(0, 20, false, &next) == -EOPNOTSUPP);
     assert(msa_update_im(0, 2, false, &next) == -EOPNOTSUPP);
     assert(msa_update_im(0, 9, false, &next) == -EOPNOTSUPP);
+
+    /* ColorOS 17 ART gc_priority_optimize: ux_task_app parser & MSA_SET/MSA_RESET ABI */
+    {{
+        int pid = 0, tid = 0, val = 0;
+        char b1[] = "p 2546 2806 136";
+        assert(msa_parse_ux_app(b1, 99, 100, &pid, &tid, &val) == 0 && pid == 2546 && tid == 2806 && val == 136);
+        char b2[] = "p 2546 2806 256";
+        assert(msa_parse_ux_app(b2, 99, 100, &pid, &tid, &val) == 0 && pid == 2546 && tid == 2806 && val == 256);
+        char b3[] = "p 2806 136";
+        assert(msa_parse_ux_app(b3, 2546, 2546, &pid, &tid, &val) == 0 && pid == 2546 && tid == 2806 && val == 136);
+        char b4[] = "2546 2806 136";
+        assert(msa_parse_ux_app(b4, 99, 100, &pid, &tid, &val) == 0 && pid == 2546 && tid == 2806 && val == 136);
+        char b5[] = "136";
+        assert(msa_parse_ux_app(b5, 2546, 2806, &pid, &tid, &val) == 0 && pid == 2546 && tid == 2806 && val == 136);
+        char bad1[] = "p 2546 2806 136 999";
+        char bad2[] = "p 2546";
+        char bad3[] = "2546 2806";
+        char bad4[] = "x 2546 2806 136";
+        char bad5[] = "";
+        assert(msa_parse_ux_app(bad1, 1, 1, &pid, &tid, &val) == -EINVAL);
+        assert(msa_parse_ux_app(bad2, 1, 1, &pid, &tid, &val) == -EINVAL);
+        assert(msa_parse_ux_app(bad3, 1, 1, &pid, &tid, &val) == -EINVAL);
+        assert(msa_parse_ux_app(bad4, 1, 1, &pid, &tid, &val) == -EINVAL);
+        assert(msa_parse_ux_app(bad5, 1, 1, &pid, &tid, &val) == -EINVAL);
+
+        u32 ux = 0;
+        /* ART ScopedRaiseThreadPriority enter (0x88 = MSA_SET|MSA_LISTPICK) and exit (0x100 = MSA_RESET) */
+        assert(msa_update_ux(0, 0x88, true, &ux) == 0 && ux == MSA_LISTPICK);
+        assert(msa_update_ux(ux, 0x100, true, &ux) == 0 && ux == 0);
+        assert(msa_update_ux(0, 0x100, true, &ux) == 0 && ux == 0);
+        /* Mutual exclusion of MSA_SET | MSA_RESET */
+        assert(msa_update_ux(0, MSA_SET | MSA_RESET, true, &ux) == -EINVAL);
+        /* Legacy ux_task text path still rejects MSA_RESET and preserves MSA_ANIMATOR on 0 */
+        assert(msa_update_ux(0, 0x100, false, &ux) == -EINVAL);
+        assert(msa_update_ux(MSA_ANIMATOR | MSA_LIGHT, 0, false, &ux) == 0 && ux == MSA_ANIMATOR);
+        assert(msa_update_ux(MSA_ANIMATOR | MSA_LIGHT, 0, true, &ux) == 0 && ux == 0);
+    }}
 
     for (int i = SF_FRAME_GROUP_ID; i < MAX_NUM_FBG_ID; i++)
         fbg_init_group_defaults(i);

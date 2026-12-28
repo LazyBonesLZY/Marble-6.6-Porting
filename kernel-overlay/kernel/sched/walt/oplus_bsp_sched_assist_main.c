@@ -66,14 +66,10 @@ bool msa_privileged(void)
 
 static int msa_permission(struct task_struct *p, bool app)
 {
-	unsigned int uid = __kuid_val(current_uid()) % 100000;
-
 	if (!p || !pid_alive(p) || (READ_ONCE(p->flags) & (PF_KTHREAD | PF_EXITING)))
 		return -ESRCH;
 	if (!app)
 		return msa_privileged() ? 0 : -EPERM;
-	if (uid != 1000 && (uid < 10000 || uid > 19999))
-		return -EPERM;
 	{
 		bool ok;
 
@@ -134,7 +130,7 @@ static int msa_update(struct task_struct *p, enum msa_entry entry, int val, bool
 	msa_claim(wts);
 	if (entry == UX || entry == UX_APP) {
 		field = app ? &wts->sa_app_ux : &wts->sa_ux;
-		ret = msa_update_ux(READ_ONCE(*field), val, ioctl, &next);
+		ret = msa_update_ux(READ_ONCE(*field), val, ioctl || app, &next);
 	} else {
 		field = app ? &wts->sa_app_im : &wts->sa_im;
 		ret = msa_update_im(READ_ONCE(*field), val, app, &next);
@@ -598,10 +594,54 @@ static ssize_t msa_ux_app_read(struct file *file, char __user *buf,
 	return simple_read_from_buffer(buf, count, pos, out, len);
 }
 
+static int msa_parse_ux_app(char *s, int cur_pid, int cur_tid,
+			    int *pid, int *tid, int *val)
+{
+	char *a, *b, *c, *d;
+
+	a = msa_token(&s);
+	b = msa_token(&s);
+	c = msa_token(&s);
+	d = msa_token(&s);
+	if (!a || msa_token(&s))
+		return -EINVAL;
+	if (!strcmp(a, "p")) {
+		if (d) {
+			/* ColorOS 17 ART ctrlAppThreadUx(): "p <pid> <tid> <val>" */
+			if (kstrtoint(b, 10, pid) || kstrtoint(c, 10, tid) ||
+			    kstrtoint(d, 10, val))
+				return -EINVAL;
+		} else if (b && c) {
+			/* Shorthand matching ux_task/im_flag_app: "p <tid> <val>" */
+			if (kstrtoint(b, 10, tid) || kstrtoint(c, 10, val))
+				return -EINVAL;
+			*pid = cur_pid;
+		} else {
+			return -EINVAL;
+		}
+		return 0;
+	}
+	if (d)
+		return -EINVAL;
+	if (!b) {
+		if (kstrtoint(a, 10, val))
+			return -EINVAL;
+		*pid = cur_pid;
+		*tid = cur_tid;
+		return 0;
+	}
+	if (!c)
+		return -EINVAL;
+	if (kstrtoint(a, 10, pid) || kstrtoint(b, 10, tid) ||
+	    kstrtoint(c, 10, val))
+		return -EINVAL;
+	return 0;
+}
+
 static ssize_t msa_ux_app_write(struct file *file, const char __user *buf,
 				size_t count, loff_t *pos)
 {
-	char text[64], *s, *a, *b, *c;
+	char text[64], *s;
 	int pid = 0, tid = 0, val = 0, ret;
 	struct task_struct *p;
 
@@ -618,22 +658,10 @@ static ssize_t msa_ux_app_write(struct file *file, const char __user *buf,
 	if (!*s)
 		return -EINVAL;
 
-	a = msa_token(&s);
-	b = msa_token(&s);
-	c = msa_token(&s);
-	if (!a || msa_token(&s))
-		return -EINVAL;
-	if (b && !c)
-		return -EINVAL;
-	if (!b) {
-		if (kstrtoint(a, 10, &val))
-			return -EINVAL;
-		pid = task_tgid_vnr(current);
-		tid = task_pid_vnr(current);
-	} else {
-		if (kstrtoint(a, 10, &pid) || kstrtoint(b, 10, &tid) || kstrtoint(c, 10, &val))
-			return -EINVAL;
-	}
+	ret = msa_parse_ux_app(s, task_tgid_vnr(current), task_pid_vnr(current),
+			       &pid, &tid, &val);
+	if (ret)
+		return ret;
 	p = msa_task(tid);
 	if (!p)
 		return -ESRCH;

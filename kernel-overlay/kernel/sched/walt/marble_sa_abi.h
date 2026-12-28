@@ -14,7 +14,9 @@ static int msa_update_ux(u32 old, u32 value, bool ioctl, u32 *next)
 	u32 mask = value & MSA_TYPES;
 
 	if ((value & ~(MSA_TYPES | MSA_PRIO | MSA_SET | MSA_RESET | MSA_SET_PRIO)) ||
-	    (value >> 24) > MSA_PRIO_MAX || (!ioctl && (value & MSA_RESET)))
+	    (value >> 24) > MSA_PRIO_MAX ||
+	    ((value & MSA_SET) && (value & MSA_RESET)) ||
+	    (!ioctl && (value & MSA_RESET)))
 		return -EINVAL;
 	if (value & MSA_SET_PRIO)
 		prio = value & MSA_PRIO;
@@ -49,11 +51,12 @@ static int msa_update_im(u32 old, int value, bool app, u32 *next)
 		      MSA_IM_SS_LOCK_OWNER | MSA_IM_FORBID_SET_CPU_AFFINITY |
 		      MSA_IM_SYSTEMSERVER | MSA_IM_MIDASD | MSA_IM_AUDIO_CAMERA_HAL |
 		      MSA_IM_AFFINITY_THREAD | MSA_IM_TPD_SET_CPU_AFFINITY |
-		      MSA_IM_COMPRESS_THREAD | MSA_IM_RENDER_THREAD;
+		      MSA_IM_COMPRESS_THREAD | MSA_IM_RENDER_THREAD |
+		      MSA_IM_GC_DAEMON;
 
-	if (bit <= 0 || bit > 18 || !(allowed & BIT(bit)))
+	if (bit <= 0 || bit > 19 || !(allowed & BIT(bit)))
 		return -EOPNOTSUPP;
-	if (app && !(BIT(bit) & (MSA_AUDIO | MSA_IM_RENDER_THREAD)))
+	if (app && !(BIT(bit) & (MSA_AUDIO | MSA_IM_RENDER_THREAD | MSA_IM_GC_DAEMON)))
 		return -EPERM;
 	*next = value > 64 ? old & ~BIT(bit) : old | BIT(bit);
 	return 0;
