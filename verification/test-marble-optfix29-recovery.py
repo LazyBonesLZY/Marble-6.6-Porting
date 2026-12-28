@@ -827,6 +827,125 @@ int main(void)
 """
 
 
+VIDC = r"""
+#include <poll.h>
+typedef uint8_t u8;
+struct file;
+struct poll_table_struct;
+struct hfi_packet { u32 size; };
+enum msm_vidc_inst_state { MSM_VIDC_OPEN = 1, MSM_VIDC_START, MSM_VIDC_ERROR };
+enum msm_vidc_allow { MSM_VIDC_DISALLOW, MSM_VIDC_ALLOW, MSM_VIDC_DEFER };
+enum { INPUT_META_PORT, OUTPUT_META_PORT, INPUT_PORT, OUTPUT_PORT };
+enum { DECODE_BATCH_TIMEOUT, MSM_VIDC_ATTR_QUEUED, MSM_VIDC_ATTR_DEFERRED };
+enum { HFI_PROP_WORST_COMPRESSION_RATIO, HFI_PROP_WORST_COMPLEXITY_FACTOR,
+       HFI_PROP_PICTURE_TYPE, HFI_PROP_DPB_LIST };
+struct msm_vidc_core { struct { int value; } capabilities[1]; };
+struct msm_vidc_inst {
+    enum msm_vidc_inst_state state;
+    struct { int vdev, wait; } event_handler;
+    struct { int done_wq; } vb2q[4];
+    struct msm_vidc_core *core;
+    struct { int buffer_counter; } power;
+    struct { int size; } decode_batch;
+    int capabilities;
+    u32 dpb_list_payload[MAX_DPB_LIST_ARRAY_SIZE];
+};
+static int wakes, queued, deferred, now, due, inject;
+#define i_vpr_e(...)
+#define i_vpr_l(...)
+#define i_vpr_h(...)
+#define d_vpr_e(...)
+#define trace_msm_vidc_common_state_change(...)
+#define READ_ONCE(x) (x)
+#define try_cmpxchg(p,o,n) __atomic_compare_exchange_n(p,o,n,0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST)
+#define EPOLLERR POLLERR
+#define wake_up_interruptible_poll(w,mask) do { assert((mask) == POLLERR); wakes += *(w); } while (0)
+#define poll_wait(f,w,t) do { if (inject) { inject = 0; \
+    msm_vidc_change_inst_state(inst, MSM_VIDC_ERROR, __func__); } *(w) = 1; } while (0)
+#define get_poll_flags(...) 0
+#define v4l2_event_pending(...) 0
+#define msm_vidc_update_cap_value(...)
+#define msm_vidc_num_buffers(i,t,a) ((a) == MSM_VIDC_ATTR_QUEUED ? queued : deferred)
+#define msecs_to_jiffies(ms) (ms)
+#define queue_delayed_work(q,w,delay) do { if (!due) due = now + (delay); } while (0)
+#define mod_delayed_work(q,w,delay) (due = now + (delay))
+@functions@
+int main(void)
+{
+    struct msm_vidc_core core = { .capabilities[0].value = 200 };
+    struct msm_vidc_inst s = { .state = MSM_VIDC_START, .core = &core, .capabilities = 1,
+        .event_handler.vdev = 1, .power.buffer_counter = SKIP_BATCH_WINDOW + 1,
+        .decode_batch.size = MAX_DEC_BATCH_SIZE };
+    struct { struct hfi_packet header; u32 data[MAX_DPB_LIST_ARRAY_SIZE]; } msg;
+    memset(msg.data, 0xaa, sizeof(msg.data));
+    msg.header.size = sizeof(msg);
+    assert(!handle_dpb_list_property(&s, &msg.header));
+    msg.header.size = sizeof(msg.header) + 4 * sizeof(u32);
+    assert(!handle_dpb_list_property(&s, &msg.header));
+    assert(s.dpb_list_payload[3] == 0xaaaaaaaa);
+    for (int i = 4; i < MAX_DPB_LIST_ARRAY_SIZE; i++) assert(!s.dpb_list_payload[i]);
+    msg.header.size = sizeof(msg);
+    assert(!handle_dpb_list_property(&s, &msg.header));
+    assert(!msm_vidc_update_property_cap(&s, HFI_PROP_DPB_LIST, false));
+    for (int i = 0; i < MAX_DPB_LIST_ARRAY_SIZE; i++) assert(!s.dpb_list_payload[i]);
+
+    deferred = 1;
+    assert(msm_vdec_allow_queue_deferred_buffers(&s) == MSM_VIDC_ALLOW);
+    queued = 2;
+    for (; deferred < MAX_DEC_BATCH_SIZE; deferred++, now += 35) {
+        assert(msm_vdec_allow_queue_deferred_buffers(&s) == MSM_VIDC_DEFER);
+        assert(!schedule_batch_work(&s) && due == 200);
+    }
+    assert(msm_vdec_allow_queue_deferred_buffers(&s) == MSM_VIDC_ALLOW);
+
+    assert(!msm_vidc_poll(&s, NULL, NULL));
+    assert(!msm_vidc_change_inst_state(&s, MSM_VIDC_ERROR, "async"));
+    assert(!msm_vidc_change_inst_state(&s, MSM_VIDC_START, "late"));
+    assert(wakes == 1 && msm_vidc_poll(&s, NULL, NULL) == POLLERR);
+    s.state = MSM_VIDC_START;
+    s.event_handler.wait = 0;
+    inject = 1; /* error immediately before wait registration */
+    assert(msm_vidc_poll(&s, NULL, NULL) == POLLERR && wakes == 1);
+}
+"""
+
+
+SDE_VSYNC = r"""
+enum sde_intr_idx { INTR_IDX_VSYNC, INTR_IDX_WB_DONE, INTR_IDX_MAX };
+enum { SDE_ENC_DISABLED, EVT_TIME_OUT_SPLIT = 2 };
+struct sde_encoder_irq { int irq_idx; struct { void (*func)(void *, int); } cb; };
+struct sde_encoder_phys { int hw_pp, enable_state; struct sde_encoder_irq irq[2]; };
+struct sde_encoder_wait_info { int *atomic_cnt, count_check; };
+static int pending, flushed, irq_pending, dispatched;
+#define SDE_ERROR(...)
+#define SDE_ERROR_PHYS(...)
+#define SDE_DEBUG_PHYS(...)
+#define SDE_EVT32(...)
+#define SDE_EVT32_VERBOSE(...)
+#define local_irq_save(x)
+#define local_irq_restore(x)
+#define _sde_encoder_wait_timeout(...) 0
+#define sde_core_irq_read(...) irq_pending
+#define sde_core_irq_dispatch_pending_wb(...) (++dispatched)
+static void vsync(void *p, int irq) { if (flushed && pending) pending--; }
+@functions@
+int main(void)
+{
+    struct sde_encoder_phys phys = { .hw_pp = 1, .enable_state = 1, .irq[0].cb.func = vsync };
+    struct sde_encoder_wait_info info = { .atomic_cnt = &pending };
+    pending = 1;
+    assert(sde_encoder_helper_wait_for_irq(&phys, INTR_IDX_VSYNC, &info) == -ETIMEDOUT);
+    irq_pending = 1;
+    assert(sde_encoder_helper_wait_for_irq(&phys, INTR_IDX_VSYNC, &info) == -ETIMEDOUT);
+    assert(pending == 1);
+    flushed = 1;
+    assert(!sde_encoder_helper_wait_for_irq(&phys, INTR_IDX_VSYNC, &info) && !pending);
+    pending = 1;
+    assert(!sde_encoder_helper_wait_for_irq(&phys, INTR_IDX_WB_DONE, &info) && dispatched == 1);
+}
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="prepared Marble root containing src/ and modules/")
@@ -874,6 +993,17 @@ def main():
               ["cam_sync_get_obj_ref", "cam_sync_signal", "cam_sync_put_obj_ref"], CAM)
         check(folder, "drm", (vendor / "display-drivers/msm/msm_atomic.c").read_text(),
               ["msm_atomic_collect_fences"], DRM)
+        check(folder, "sde-vsync", (vendor / "display-drivers/msm/sde/sde_encoder.c").read_text(),
+              ["sde_encoder_helper_wait_for_irq"], SDE_VSYNC)
+        vidc = vendor / "video-driver/driver/vidc"
+        video = "\n".join((vidc / path).read_text() for path in (
+            "inc/msm_vidc_internal.h", "inc/msm_vidc_driver.h", "src/msm_vidc_driver.c",
+            "src/msm_vidc.c", "src/msm_vdec.c", "src/venus_hfi_response.c"))
+        limits = "\n".join(re.findall(r"^#define (?:MAX_DPB_LIST_\w+|SKIP_BATCH_WINDOW|MAX_DEC_BATCH_SIZE) .+$",
+                                      video, re.M))
+        check(folder, "vidc-playback", video, ["is_session_error", "msm_vidc_change_inst_state",
+              "msm_vidc_poll", "handle_dpb_list_property", "msm_vidc_update_property_cap",
+              "msm_vdec_allow_queue_deferred_buffers", "schedule_batch_work"], VIDC, limits + "\n")
         check(folder, "bt", (vendor / "bt-kernel/pwr/btpower.c").read_text(),
               ["btpower_register_client", "btpower_handoff_grant", "btpower_access_ctrl"], BT)
 
