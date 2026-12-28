@@ -1,0 +1,19 @@
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -3272,6 +3272,15 @@ static void goodix_set_gesture_work(struct work_struct *work)
+ 	} else {
+ 		ts_info("enter gesture mode");
+ 	}
++	/*
++	 * hw_ops->reset() can pulse INT while IRQ is disabled, latching a
++	 * stale pending IRQ that fires into gsx_gesture_ist with pre_buf[0]==0
++	 * (-EINVAL) and grabs a spurious 1s suspend wakelock. Clear both the
++	 * IC event status byte and any latched IRQ pending state before unmask.
++	 */
++	if (hw_ops->after_event_handler)
++		hw_ops->after_event_handler(core_data);
++	irq_set_irqchip_state(core_data->irq, IRQCHIP_STATE_PENDING, false);
+ 	hw_ops->irq_enable(core_data, true);
+ 	goodix_ts_set_irq_wake(core_data, true);
+ 

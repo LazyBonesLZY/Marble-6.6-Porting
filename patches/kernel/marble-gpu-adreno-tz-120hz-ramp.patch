@@ -1,0 +1,98 @@
+diff --git a/drivers/devfreq/governor_msm_adreno_tz.c b/drivers/devfreq/governor_msm_adreno_tz.c
+index 0c2136cea..e35a0e8de 100644
+--- a/drivers/devfreq/governor_msm_adreno_tz.c
++++ b/drivers/devfreq/governor_msm_adreno_tz.c
+@@ -17,6 +17,9 @@
+ #include <linux/mm.h>
+ #include <linux/qtee_shmbridge.h>
+ #include <linux/soc/qcom/msm_adreno_devfreq.h>
++#ifdef CONFIG_MARBLE_SA_CORE
++#include <linux/marble_sa.h>
++#endif
+ 
+ #include "governor.h"
+ 
+@@ -52,6 +55,19 @@ static DEFINE_SPINLOCK(suspend_lock);
+ #define TZ_V2_INIT_CA_ID_64        0xC
+ #define TZ_V2_UPDATE_WITH_CA_ID_64 0xD
+ 
++/*
++ * Marble (SM7475 / Adreno 725) DT qcom,gpu-pwrlevels has a 2.84x DDR bus
++ * bandwidth jump at 439 MHz (pwrlevel@2: 6.07 GB/s vs pwrlevel@3 364 MHz:
++ * 2.14 GB/s). 120 Hz Material Blur & live animations stall at 285-364 MHz
++ * under default TZ DCVS; clear the bus cliff when GPU is actively busy
++ * without affecting idle/slumber residency at 220 MHz.
++ */
++#define MARBLE_GPU_BUS_CLIFF_HZ		439000000UL
++#ifdef CONFIG_MARBLE_SA_CORE
++#define MARBLE_GPU_ANIM_SCENES \
++	(MSA_LAUNCH | MSA_SLIDE | MSA_ANIM_START | MSA_ANIM | MSA_LAUNCHER_SI | MSA_SCENE_EXT)
++#endif
++
+ #define TAG "msm_adreno_tz: "
+ 
+ static u64 suspend_time;
+@@ -341,6 +357,17 @@ static inline int devfreq_get_freq_level(struct devfreq *devfreq,
+ 	return -EINVAL;
+ }
+ 
++static inline int marble_gpu_bus_cliff_level(struct devfreq *devfreq)
++{
++	int lev, cliff = -1;
++
++	for (lev = 0; lev < devfreq->profile->max_state; lev++) {
++		if (devfreq->profile->freq_table[lev] >= MARBLE_GPU_BUS_CLIFF_HZ)
++			cliff = lev;
++	}
++	return cliff;
++}
++
+ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
+ {
+ 	int result = 0;
+@@ -348,7 +375,7 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
+ 	struct devfreq_dev_status *stats = &devfreq->last_status;
+ 	int val, level = 0;
+ 	int context_count = 0;
+-	u64 busy_time;
++	u64 busy_time, raw_total, raw_busy;
+ 
+ 	if (!priv)
+ 		return 0;
+@@ -407,6 +434,8 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
+ 			priv->bin.busy_time, context_count, priv);
+ 	}
+ 
++	raw_total = priv->bin.total_time;
++	raw_busy = priv->bin.busy_time;
+ 	priv->bin.total_time = 0;
+ 	priv->bin.busy_time = 0;
+ 
+@@ -420,6 +449,27 @@ static int tz_get_target_freq(struct devfreq *devfreq, unsigned long *freq)
+ 		level = min_t(int, level, devfreq->profile->max_state - 1);
+ 	}
+ 
++	if (raw_total > 0) {
++		int cliff = marble_gpu_bus_cliff_level(devfreq);
++		bool in_anim = false;
++
++#ifdef CONFIG_MARBLE_SA_CORE
++		in_anim = READ_ONCE(marble_sa.enabled) &&
++			  (READ_ONCE(marble_sa.scene) & MARBLE_GPU_ANIM_SCENES);
++#endif
++		if (cliff >= 0) {
++			if (level > cliff &&
++			    ((in_anim && raw_busy * 100ULL >= raw_total * 20ULL) ||
++			     (raw_busy * 100ULL >= raw_total * 50ULL))) {
++				level = cliff;
++			} else if (level == cliff && cliff > 0 &&
++				   ((in_anim && raw_busy * 100ULL >= raw_total * 60ULL) ||
++				    (raw_busy * 100ULL >= raw_total * 75ULL))) {
++				level = cliff - 1;
++			}
++		}
++	}
++
+ 	*freq = devfreq->profile->freq_table[level];
+ 	return 0;
+ }

@@ -564,6 +564,9 @@ static int ofb_system(struct ofb_ctrl_data *d)
 	} else if (id < MULTI_FBG_ID || id >= MAX_NUM_FBG_ID) {
 		return -EINVAL;
 	} else if (!groups[id].ui && !(d->stage == BOOST_MOVE_FG && d->pid != -1 && d->tid != -1)) {
+		if ((d->stage == BOOST_ADD_FRAME_TASK || d->stage == BOOST_ADD_FRAME_TASK_IMS) &&
+		    d->capacity_need == 0)
+			return 0;
 		return -ENOENT;
 	}
 
@@ -582,12 +585,19 @@ static int ofb_system(struct ofb_ctrl_data *d)
 		return id;
 	case BOOST_ADD_FRAME_TASK:
 	case BOOST_ADD_FRAME_TASK_IMS:
-		if (!groups[id].ui || d->pid != pid_vnr(groups[id].ui->pid))
-			return -ESRCH;
 		if (d->capacity_need != 0 && d->capacity_need != 1)
 			return -EINVAL;
+		if (!groups[id].ui || d->pid != pid_vnr(groups[id].ui->pid))
+			return d->capacity_need == 0 ? 0 : -ESRCH;
 		ret = fb_members(id, &d->tid, 1, d->capacity_need, groups[id].ui->pid);
-		return ret ?: id;
+		if (d->capacity_need == 0 && ret == -ENOENT)
+			return 0;
+		/*
+		 * ColorOS libSchedAssistExtImpl::ofbCfgFrameTask checks
+		 * ioctl() == 0 on success (any non-zero return logs stale TLS
+		 * errno and returns false). Return 0 on success, not group id.
+		 */
+		return ret;
 	default:
 		return -EOPNOTSUPP;
 	}

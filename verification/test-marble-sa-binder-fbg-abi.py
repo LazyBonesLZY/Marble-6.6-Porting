@@ -175,13 +175,33 @@ def check_static_invariants() -> None:
     assert "marble-p7-oplus-upstream-opt.patch" in SOURCES_SH.read_text()
 
     assert "MSA_IM_HIT_SYSTEMSERVER," in sa_h
+    assert "MSA_SCENE_EXT\tBIT(8)" in sa_h
     assert "bool (*apply_util)(int cpu, unsigned long *util);" in sa_h
     assert "marble_register_mm_rvh_ops" not in sa_h
     assert "if (im & MSA_IM_COMPRESS_THREAD)" in sa_walt
+    assert "MSA_LAUNCHER_SI | MSA_SCENE_EXT" in sa_walt
+    assert "app_rt || (app_im & MSA_IM_RENDER_THREAD)" in sa_walt
     assert "if ((im & MSA_IM_SYSTEMSERVER) &&" in sa_walt
     assert ".skip_migration = fbg_skip_migration," in fbg_c
     assert "BIT(SF_FRAME_GROUP_ID) |" not in fbg_c
     assert ".apply_util = stune_apply_util," in stune_c
+    assert "if (d->capacity_need == 0 && ret == -ENOENT)\n\t\t\treturn 0;" in fbm
+    assert "return d->capacity_need == 0 ? 0 : -ESRCH;" in fbm
+    assert "return ret ?: id;" not in fbm
+
+    gpu_tz_p = (REPO / "patches/kernel/marble-gpu-adreno-tz-120hz-ramp.patch").read_text()
+    assert "marble-gpu-adreno-tz-120hz-ramp.patch" in SOURCES_SH.read_text()
+    assert "#define MARBLE_GPU_BUS_CLIFF_HZ\t\t439000000UL" in gpu_tz_p
+    assert "marble_gpu_bus_cliff_level(struct devfreq *devfreq)" in gpu_tz_p
+    assert "raw_total = priv->bin.total_time;" in gpu_tz_p
+    assert "raw_busy = priv->bin.busy_time;" in gpu_tz_p
+    assert "READ_ONCE(marble_sa.scene) & MARBLE_GPU_ANIM_SCENES" in gpu_tz_p
+
+    girq_p = (REPO / "patches/drivers/marble-goodix-gesture-reset-irq-clear.patch").read_text()
+    assert "marble-goodix-gesture-reset-irq-clear.patch" in SOURCES_SH.read_text()
+    assert "+\tif (hw_ops->after_event_handler)\n+\t\thw_ops->after_event_handler(core_data);" in girq_p
+    assert "+\tirq_set_irqchip_state(core_data->irq, IRQCHIP_STATE_PENDING, false);" in girq_p
+    assert girq_p.index("IRQCHIP_STATE_PENDING, false") < girq_p.index("hw_ops->irq_enable(core_data, true);")
 
     kcomp_c = (REPO / "kernel-overlay/drivers/block/zram/hybridswap/kcompressd.c").read_text()
     assert "static bool g_kcomp_enable = true;" in kcomp_c
@@ -248,6 +268,7 @@ def check_static_invariants() -> None:
     assert "READ_ONCE(sk->android_oem_data1)" in gf_c
     cb_c = (REPO / "kernel-overlay/kernel/sched/walt/cpufreq_bouncing.c").read_text()
     assert "c->req_min_limit_idx" in cb_c and "cb_game_bypass" in cb_c
+    assert "MSA_SCENE_EXT" in cb_c
     go_c = (REPO / "kernel-overlay/kernel/sched/walt/oplus_bsp_game_opt_main.c").read_text()
     assert "walt_cb_set_game_bypass(owner != NULL);" in go_c
     assert "if (!READ_ONCE(stune_enable) || !p" not in stune_c
@@ -567,6 +588,13 @@ def run_host_c_tests() -> None:
         if ln.startswith("+") and not ln.startswith("+++")
     ]
     fg_grp_fn = extract_func("\n".join(fgio_lines), "static bool marble_fg_group(")
+    gpu_tz_lines = [
+        ln[1:] for ln in (REPO / "patches/kernel/marble-gpu-adreno-tz-120hz-ramp.patch").read_text().splitlines()
+        if ln.startswith("+") and not ln.startswith("+++")
+    ]
+    gpu_tz_added = "\n".join(gpu_tz_lines)
+    gpu_cliff_fn = extract_func(gpu_tz_added, "static inline int marble_gpu_bus_cliff_level(")
+    gpu_ramp_block = re.search(r"if \(raw_total > 0\) \{.*?\n\t\}\n", gpu_tz_added, re.S).group(0)
     bsched_c = BINDER_SCHED_C.read_text()
     obs_seq_before_fn = extract_func(bsched_c, "static inline bool obs_seq_before(")
     obs_fg_dec_fn = extract_func(bsched_c, "static bool obs_fg_select_decision(")
@@ -784,9 +812,20 @@ static int cgroup_name(struct cgroup *g, char *buf, size_t sz) {{
 #define MSA_ANIM BIT(4)
 #define MSA_INPUT BIT(5)
 #define MSA_LAUNCHER_SI BIT(6)
+#define MSA_SCENE_EXT BIT(8)
 #define CB_MAX_CLUSTERS 3
 #define CB_MAX_FREQS 48
-#define CB_BYPASS_SCENES (MSA_LAUNCH | MSA_SLIDE | MSA_ANIM_START | MSA_ANIM | MSA_INPUT | MSA_LAUNCHER_SI)
+#define CB_BYPASS_SCENES (MSA_LAUNCH | MSA_SLIDE | MSA_ANIM_START | MSA_ANIM | MSA_INPUT | MSA_LAUNCHER_SI | MSA_SCENE_EXT)
+#define MARBLE_GPU_BUS_CLIFF_HZ 439000000UL
+#define MARBLE_GPU_ANIM_SCENES (MSA_LAUNCH | MSA_SLIDE | MSA_ANIM_START | MSA_ANIM | MSA_LAUNCHER_SI | MSA_SCENE_EXT)
+struct devfreq_dev_profile {{ int max_state; unsigned long *freq_table; }};
+struct devfreq {{ struct devfreq_dev_profile *profile; }};
+{gpu_cliff_fn}
+static int marble_gpu_ramp_sim(struct devfreq *devfreq, int level, u64 raw_busy, u64 raw_total)
+{{
+    {gpu_ramp_block}
+    return level;
+}}
 typedef int raw_spinlock_t;
 typedef struct {{ int counter; }} atomic_t;
 static inline int atomic_read(const atomic_t *v) {{ return v->counter; }}
@@ -1159,6 +1198,8 @@ int main(void) {{
         assert(marble_cb_cap(&pol, 2496000) == 2496000);
         marble_sa.scene = MSA_SLIDE;
         assert(marble_cb_cap(&pol, 2496000) == 2496000);
+        marble_sa.scene = MSA_SCENE_EXT;
+        assert(marble_cb_cap(&pol, 2496000) == 2496000);
         marble_sa.scene = 0;
         pol.min = 1766400;
         assert(marble_cb_cap(&pol, 2496000) == 2496000);
@@ -1288,6 +1329,41 @@ int main(void) {{
         msg.target_uid = 1000;
         msg.code = 1;
         assert(!hans_incoming(&req_t, NULL, &msg, true, 900) && msg.code == 1);
+    }}
+    /* Marble 120Hz GPU Adreno TZ bus-cliff fast-ramp checks */
+    {{
+        unsigned long marble_gpu_tbl[] = {{
+            580000000UL, 515000000UL, 439000000UL, 364000000UL,
+            324000000UL, 285000000UL, 220000000UL,
+        }};
+        struct devfreq_dev_profile prof = {{ .max_state = 7, .freq_table = marble_gpu_tbl }};
+        struct devfreq df = {{ .profile = &prof }};
+        assert(marble_gpu_bus_cliff_level(&df) == 2);
+
+        unsigned long low_tbl[] = {{ 364000000UL, 220000000UL }};
+        struct devfreq_dev_profile low_prof = {{ .max_state = 2, .freq_table = low_tbl }};
+        struct devfreq low_df = {{ .profile = &low_prof }};
+        assert(marble_gpu_bus_cliff_level(&low_df) == -1);
+        assert(marble_gpu_ramp_sim(&low_df, 1, 9000, 10000) == 1);
+
+        /* Idle / slumber (raw_total == 0) and low-load stay strictly at 220 MHz (level 6) */
+        marble_sa.enabled = 1;
+        marble_sa.scene = 0;
+        assert(marble_gpu_ramp_sim(&df, 6, 0, 0) == 6);
+        assert(marble_gpu_ramp_sim(&df, 6, 4900, 10000) == 6);
+        /* Non-anim sustained >=50% busy jumps to 439 MHz cliff (level 2), >=75% at cliff jumps to 515 MHz (level 1) */
+        assert(marble_gpu_ramp_sim(&df, 3, 5000, 10000) == 2);
+        assert(marble_gpu_ramp_sim(&df, 2, 7400, 10000) == 2);
+        assert(marble_gpu_ramp_sim(&df, 2, 7500, 10000) == 1);
+        /* Active animation scene (including MSA_SCENE_EXT): <20% stays idle, >=20% jumps to 439 MHz, >=60% at cliff jumps to 515 MHz */
+        marble_sa.scene = MSA_SCENE_EXT;
+        assert(marble_gpu_ramp_sim(&df, 6, 1900, 10000) == 6);
+        assert(marble_gpu_ramp_sim(&df, 6, 2000, 10000) == 2);
+        assert(marble_gpu_ramp_sim(&df, 2, 5900, 10000) == 2);
+        assert(marble_gpu_ramp_sim(&df, 2, 6000, 10000) == 1);
+        /* Already above cliff (580 MHz = level 0) is never pulled down */
+        assert(marble_gpu_ramp_sim(&df, 0, 1000, 10000) == 0);
+        marble_sa.scene = 0;
     }}
     puts("PASS: sched_assist IM_FLAG, binder ux_flag ABI, frame_boost 2-tier ED, stune sentinels, KGSL, vetted Opt18, OptFix19, FullReviewFix22, kcomp/cb/ra & SM8975 Slice-1 checks");
     return 0;

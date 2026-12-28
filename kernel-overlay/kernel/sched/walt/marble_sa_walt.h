@@ -58,9 +58,9 @@ static bool msa_wake_idle(struct task_struct *p)
 		marble_sa_im_hit(MSA_IM_HIT_CAMERA);
 		return true;
 	}
-	if ((scene & (MSA_ANIM | MSA_ANIM_START | MSA_SLIDE | MSA_LAUNCHER_SI)) &&
+	if ((scene & (MSA_ANIM | MSA_ANIM_START | MSA_SLIDE | MSA_LAUNCHER_SI | MSA_SCENE_EXT)) &&
 	    ((im & (MSA_IM_SF | MSA_IM_RENDERENGINE | MSA_IM_LAUNCHER | MSA_IM_RENDER_THREAD)) ||
-	     app_rt || (top && (im & MSA_IM_HWBINDER)))) {
+	     app_rt || (app_im & MSA_IM_RENDER_THREAD) || (top && (im & MSA_IM_HWBINDER)))) {
 		marble_sa_im_hit((im & MSA_IM_HWBINDER) ? MSA_IM_HIT_HWBINDER : MSA_IM_HIT_ANIM);
 		return true;
 	}

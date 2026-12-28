@@ -52,6 +52,7 @@ struct sock;
 #define MSA_ANIM	BIT(4)
 #define MSA_INPUT	BIT(5)
 #define MSA_LAUNCHER_SI BIT(6)
+#define MSA_SCENE_EXT	BIT(8)
 #define MSA_AFS_SCENE_BITS	7U
 
 /*
