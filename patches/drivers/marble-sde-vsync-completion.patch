@@ -1,0 +1,18 @@
+diff --git a/qcom/opensource/display-drivers/msm/sde/sde_encoder.c b/qcom/opensource/display-drivers/msm/sde/sde_encoder.c
+--- a/qcom/opensource/display-drivers/msm/sde/sde_encoder.c
++++ b/qcom/opensource/display-drivers/msm/sde/sde_encoder.c
+@@ -575,7 +575,14 @@
+ 				irq->cb.func(phys_enc, irq->irq_idx);
+ 				local_irq_restore(flags);
+ 			}
++			/* VSYNC may precede CTL_FLUSH consumption. The callback
++			 * leaves the kickoff pending in that case; let the video
++			 * encoder run its usual timeout and fence recovery.
++			 */
+ 			ret = 0;
++			if (intr_idx == INTR_IDX_VSYNC &&
++			    atomic_read(wait_info->atomic_cnt) != wait_info->count_check)
++				ret = -ETIMEDOUT;
+ 		} else {
+ 			ret = -ETIMEDOUT;
+ 			SDE_EVT32(DRMID(phys_enc->parent), intr_idx,
