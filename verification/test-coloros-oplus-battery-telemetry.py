@@ -17,11 +17,17 @@ for op in ('BC_BATTERY_STATUS_GET','BC_USB_STATUS_GET','BC_XM_STATUS_GET'):
     seq=grab(r'\tcase '+op+r':\n\t\tpst = &bcdev->psy_list\[[^\n]+\n.*?\n\tcase [^\n]+')
     assert seq.count('oplus_chg_capture_reply(bcdev, resp_msg, len);')==1,op
     assert seq.index('validate_message(')<seq.index('oplus_chg_capture_reply(')<seq.rindex('ack_set = true;'),op
-header='\n'.join([grab(r'^#define '+op+r'\s+[^\n]+',hdr)
-                  for op in ('BC_BATTERY_STATUS_GET','BC_USB_STATUS_GET','BC_XM_STATUS_GET')] +
-    [grab(r'^enum battery_property_id \{.*?^\};',hdr),
-     grab(r'^enum usb_property_id \{.*?^\};',hdr),
-     grab(r'^enum xm_property_id \{.*?^\};',hdr)])
+header='\n'.join(re.findall(r'^#define (?:BC_\w+|MSG_OWNER_BC|MSG_TYPE_REQ_RESP|MAX_STR_LEN|CHG_DEBUG_DATA_LEN|BATTERY_SS_AUTH_DATA_LEN)\s+[^\n]+',hdr,re.M))
+header+="\n"+grab(r'^#define MODEL_DEBUG_BOARD\s+[^\n]+')
+wire=(Path(sys.argv[1])/'include/linux/soc/qcom/qti_pmic_glink.h').read_text()
+wire_types='\n'.join([grab(r'^enum pmic_glink_state \{.*?^\};',wire),
+    grab(r'^struct pmic_glink_hdr \{.*?^\};',wire)] +
+    [grab(r'^enum '+name+r' \{.*?^\};',hdr) for name in
+     ('psy_type','battery_property_id','usb_property_id','xm_property_id','xm_temp_state','xm_chg_debug_type')] +
+    [grab(r'^struct '+name+r' \{.*?^\};',hdr) for name in
+     ('battery_charger_req_msg','battery_charger_resp_msg','battery_model_resp_msg','xm_verify_digest_resp_msg',
+      'xm_ss_auth_resp_msg','wls_fw_resp_msg','chg_debug_msg','wireless_fw_check_resp','wireless_fw_push_buf_resp',
+      'wireless_fw_update_status','wireless_fw_get_version_resp','psy_state')])
 shim=r'''
 #include <assert.h>
 #include <errno.h>
@@ -33,21 +39,29 @@ shim=r'''
 #include <string.h>
 
 #define CONFIG_OPLUS_BATTERY_TELEMETRY 1
-#define PMIC_GLINK_STATE_DOWN 0
-#define PMIC_GLINK_STATE_UP 1
 #define CONFIG_BQ_FG_UPDATE 1
 #define IS_BUILTIN(option) (option)
 #define READ_ONCE(x) (x)
 #define MSEC_PER_SEC 1000
 #define ktime_before(a, b) ((a) < (b))
 #define ktime_add_ms(t, ms) ((t) + (ms))
-static uint64_t simulated_ms;
+static int64_t simulated_ms;
 #define ktime_get_boottime() simulated_ms
-#define BC_WAIT_TIME_MS 1000
-#define MSG_OWNER_BC 32778
-#define MSG_TYPE_REQ_RESP 1
-#define PSY_TYPE_BATTERY 0
-#define PSY_TYPE_XM 1
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define lockdep_assert_held(x) assert(*(x))
+#define lockdep_assert_held_write(x) assert(*(x))
+#define check_mul_overflow(a,b,p) __builtin_mul_overflow((a),(b),(p))
+#define complete(p) (++*(p))
+#define strscpy(dst,src,n) memcpy(dst,src,n)
+#define pr_err_ratelimited(...) do {} while (0)
+#define pr_warn(...) do {} while (0)
+#define atomic_set(p,n) atomic_store(p,n)
+#define spin_lock_irqsave(lock,flags) ((flags)=0)
+#define spin_unlock_irqrestore(lock,flags) ((void)(flags))
+#define schedule_work(...) do {} while (0)
+#define oplus_wired_sample(...) do {} while (0)
+#define handle_notification(...) do {} while (0)
+#define BATTERY_DIGEST_LEN 32
 #define BIT(n) (1UL << (n))
 #define clamp_t(type, val, lo, hi) \
 	((type)(val) < (type)(lo) ? (type)(lo) : ((type)(val) > (type)(hi) ? (type)(hi) : (type)(val)))
@@ -67,20 +81,25 @@ typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
 typedef _Atomic u64 atomic64_t;
-struct hdr_stub { u32 owner, type, opcode; };
-struct battery_charger_req_msg { struct hdr_stub hdr; u32 property_id, battery_id, value; };
-struct battery_charger_resp_msg { struct hdr_stub hdr; u32 property_id, value, ret_code; };
+typedef uint8_t u8;
+typedef int64_t ktime_t;
+/* WIRE_TYPES */
+struct thermal_zone_device { struct battery_chg_dev *bcdev; };
+#define thermal_zone_device_priv(tzd) ((struct power_supply *)(tzd))
+#define power_supply_get_drvdata(psy) (((struct thermal_zone_device *)(psy))->bcdev)
 struct class { int live; };
 struct device { void *data; };
 struct device_attribute;
-struct psy_state { struct device *psy; u32 prop_count, opcode_get; };
 struct battery_chg_dev {
 	struct device *dev, *oplus_battery_dev, *oplus_usb_dev, *oplus_common_dev;
 	struct class *oplus_battery_class;
-	struct psy_state psy_list[2];
-	int state_sem, rw_lock, ack, thermal_sample;
-	bool panel_blank[2], thermal_get_pending, support_soc_update;
-	u64 thermal_sample_until;
+	struct psy_state psy_list[PSY_TYPE_MAX];
+	int state_sem, rw_lock, ack, thermal_ack, thermal_sample, thermal_reply;
+	int fw_buf_ack, fw_update_ack, wls_fw_version, oplus_wired_seen, oplus_wired_pending;
+	bool panel_blank[2], support_soc_update, wls_fw_update_reqd, oplus_wired_changed, notify_en;
+	void *digest, *ss_auth_data, *wls_debug_data, *batt_sn_data;
+	enum xm_temp_state thermal_state;
+	ktime_t thermal_sample_until;
 	_Atomic int state;
 	atomic64_t oplus_battery_reply, oplus_usb_reply;
 	bool initialized, debug_battery_detected, block_tx, error_prop;
@@ -88,7 +107,7 @@ struct battery_chg_dev {
 };
 static struct battery_chg_dev *target;
 static u32 sent_property, sent_opcode, response_value;
-enum transport { OK, WRONG_PROPERTY, OTHER_COMPLETION, OTHER_OPCODE, SEND_ERROR, TIMEOUT, REMOTE_ERROR, FOLLOWED_BY_OTHER_OPCODE };
+enum transport { OK, WRONG_PROPERTY, OTHER_COMPLETION, OTHER_OPCODE, SEND_ERROR, TIMEOUT, REMOTE_ERROR, FOLLOWED_BY_OTHER_OPCODE, DOWN_IN_FLIGHT, LATE_XM, RX_AT_TIMEOUT };
 static enum transport mode;
 static int txs;
 static void oplus_chg_capture_reply(struct battery_chg_dev *,
@@ -97,7 +116,16 @@ static void down_read(int *p) { assert(!*p); ++*p; }
 static void up_read(int *p) { assert(*p == 1); --*p; }
 static void down_write(int *p) { down_read(p); }
 static void up_write(int *p) { up_read(p); }
-static void xm_batt_temp_reply(struct battery_chg_dev *, s32);
+static int battery_chg_callback(void *, void *, size_t);
+static void battery_chg_state_cb(void *, enum pmic_glink_state);
+static void inject_xm(u32 value, u32 error)
+{
+	struct battery_charger_resp_msg late = {
+		.hdr = { MSG_OWNER_BC, MSG_TYPE_REQ_RESP, BC_XM_STATUS_GET },
+		.property_id = XM_PROP_THERMAL_TEMP, .value = value, .ret_code = error,
+	};
+	assert(!battery_chg_callback(target, &late, sizeof(late)));
+}
 static void mutex_lock(int *p) { down_read(p); }
 static void mutex_unlock(int *p) { up_read(p); }
 static void reinit_completion(int *p) { *p = 0; }
@@ -117,53 +145,51 @@ static int pmic_glink_write(void *client, const void *data, int len)
 	switch (mode) {
 	case WRONG_PROPERTY:
 		reply.property_id = req->property_id == BATT_SOH ? BATT_CYCLE_COUNT : BATT_SOH;
-		oplus_chg_capture_reply(target, &reply, sizeof(reply));
 		break;
 	case OTHER_COMPLETION:
-		break;
+		complete(&target->ack);
+		return 0;
 	case OTHER_OPCODE:
-		if (req->hdr.opcode == BC_XM_STATUS_GET) {
-			reply.hdr.opcode = BC_BATTERY_STATUS_GET;
-			reply.property_id = BATT_SOH;
-		} else {
-			reply.hdr.opcode = BC_XM_STATUS_GET;
-			reply.property_id = XM_PROP_CC_ORIENTATION;
-		}
-		oplus_chg_capture_reply(target, &reply, sizeof(reply));
 		break;
 	case SEND_ERROR:
 		return -EIO;
 	case TIMEOUT:
 		return 0;
 	case REMOTE_ERROR:
-		target->error_prop = true;
+		reply.ret_code = 1;
 		break;
-	case OK:
-		if (req->hdr.opcode == BC_XM_STATUS_GET && req->property_id == XM_PROP_THERMAL_TEMP)
-			xm_batt_temp_reply(target, (s32)reply.value);
-		oplus_chg_capture_reply(target, &reply, sizeof(reply));
+	case DOWN_IN_FLIGHT:
+		battery_chg_state_cb(target, PMIC_GLINK_STATE_DOWN);
+		return 0;
+	case LATE_XM:
+		assert(req->hdr.opcode == BC_BATTERY_STATUS_GET && req->property_id == BATT_TEMP);
+		inject_xm(210, 0);
+		assert(!target->ack && !target->error_prop);
 		break;
 	case FOLLOWED_BY_OTHER_OPCODE:
-		oplus_chg_capture_reply(target, &reply, sizeof(reply));
-		if (req->hdr.opcode==BC_BATTERY_STATUS_GET) {
-			reply.hdr.opcode=BC_XM_STATUS_GET;
-			reply.property_id=XM_PROP_CC_ORIENTATION;
-			reply.value=2;
-		} else {
-			reply.hdr.opcode=BC_BATTERY_STATUS_GET;
-			reply.property_id=BATT_SOH;
-			reply.value=93;
-		}
-		oplus_chg_capture_reply(target, &reply, sizeof(reply));
+		assert(!battery_chg_callback(target, &reply, sizeof(reply)));
+		break;
+	case OK:
+	case RX_AT_TIMEOUT:
 		break;
 	}
-	target->ack = 1;
-	return 0;
+	if (mode == OTHER_OPCODE || mode == FOLLOWED_BY_OTHER_OPCODE) {
+		if (req->hdr.opcode == BC_XM_STATUS_GET) {
+			reply.hdr.opcode = BC_BATTERY_STATUS_GET;
+			reply.property_id = BATT_SOH;
+			reply.value = 93;
+		} else {
+			reply.hdr.opcode = BC_XM_STATUS_GET;
+			reply.property_id = XM_PROP_CC_ORIENTATION;
+			reply.value = 2;
+		}
+	}
+	return battery_chg_callback(target, &reply, sizeof(reply));
 }
 static int wait_for_completion_timeout(int *p, int t)
 {
 	assert(t == BC_WAIT_TIME_MS);
-	return *p;
+	return mode == RX_AT_TIMEOUT ? 0 : *p;
 }
 static int class_failure, battery_failure, usb_failure, common_failure, warnings, live_devices, unbound[3], unbind_count;
 static struct class object;
@@ -233,12 +259,13 @@ static void expect_orientation(char *out,int expected)
 
 int main(void)
 {
+	u32 battery[BATT_PROP_MAX] = {}, xm_props[XM_PROP_MAX] = {};
 	struct device parent={};
 	struct battery_chg_dev provider={
 		.dev=&parent,.initialized=true,.state=1,
 		.psy_list={
-			[PSY_TYPE_BATTERY]={.prop_count=BATT_PROP_MAX,.opcode_get=BC_BATTERY_STATUS_GET},
-			[PSY_TYPE_XM]={.prop_count=XM_PROP_CC_ORIENTATION+1,.opcode_get=BC_XM_STATUS_GET}
+			[PSY_TYPE_BATTERY]={.prop=battery,.prop_count=BATT_PROP_MAX,.opcode_get=BC_BATTERY_STATUS_GET},
+			[PSY_TYPE_XM]={.prop=xm_props,.prop_count=XM_PROP_CC_ORIENTATION+1,.opcode_get=BC_XM_STATUS_GET}
 		}
 	};
 	target=&provider;
@@ -403,11 +430,19 @@ int main(void)
 	response_value = 0; /* zero is a valid sample only after a real response */
 	assert(!read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP));
 	assert(xm_batt_cached_temp(&provider, &temp) && temp == 0);
-	u64 deadline = provider.thermal_sample_until;
+	ktime_t deadline = provider.thermal_sample_until;
 	simulated_ms = deadline;
 	for (mode = WRONG_PROPERTY; mode <= REMOTE_ERROR; ++mode) {
 		assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) < 0);
-		assert(!provider.thermal_get_pending && !provider.state_sem && !provider.rw_lock);
+		assert(!provider.state_sem && !provider.rw_lock);
+		if (mode == WRONG_PROPERTY || mode == OTHER_COMPLETION || mode == OTHER_OPCODE || mode == TIMEOUT) {
+			assert(provider.thermal_state == XM_TEMP_DRAIN);
+			before = txs;
+			assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) == -EINPROGRESS);
+			assert(txs == before);
+			inject_xm(210, mode == WRONG_PROPERTY);
+		}
+		assert(provider.thermal_state == XM_TEMP_IDLE && !xm_props[XM_PROP_THERMAL_TEMP]);
 		assert(!xm_batt_cached_temp(&provider, &temp) && provider.thermal_sample_until == deadline);
 	}
 	mode = OK;
@@ -418,14 +453,43 @@ int main(void)
 	provider.debug_battery_detected = provider.block_tx = true;
 	assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) == -EAGAIN && txs == before);
 	provider.debug_battery_detected = provider.block_tx = false;
-	xm_batt_temp_reply(&provider, 31); /* late, unrequested */
+	inject_xm(31, 0); /* unsolicited */
+	struct thermal_zone_device zone = { &provider };
+	response_value = INT_MAX;
+	assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) == -ERANGE);
+	assert(provider.thermal_sample_until == deadline);
+	mode = RX_AT_TIMEOUT;
+	response_value = 210;
+	assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) == -ETIMEDOUT);
+	assert(provider.thermal_state == XM_TEMP_IDLE && !xm_props[XM_PROP_THERMAL_TEMP]);
+	mode = TIMEOUT;
+	assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) == -ETIMEDOUT);
+	/* The second read cannot arm a fresh XM request. Even an old response
+	 * during a typed BQ gauge fallback must not supply its value or ACK. */
+	mode = REMOTE_ERROR;
+	assert(power_supply_read_temp(&zone, &temp) == -EAGAIN);
+	assert(provider.thermal_state == XM_TEMP_DRAIN && provider.thermal_sample_until == deadline);
+	mode = LATE_XM;
+	response_value = 3200;
+	assert(!power_supply_read_temp(&zone, &temp) && temp == 32000);
+	assert(!xm_props[XM_PROP_THERMAL_TEMP] && provider.thermal_sample_until == deadline);
+	mode = DOWN_IN_FLIGHT;
+	assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) < 0);
+	assert(!provider.thermal_sample_until && provider.thermal_state == XM_TEMP_IDLE);
+	battery_chg_state_cb(&provider, PMIC_GLINK_STATE_UP);
+	mode = TIMEOUT;
+	assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) == -ETIMEDOUT);
+	battery_chg_state_cb(&provider, PMIC_GLINK_STATE_DOWN);
+	battery_chg_state_cb(&provider, PMIC_GLINK_STATE_UP);
+	assert(provider.thermal_state == XM_TEMP_IDLE);
+	mode = OK;
 	assert(!xm_batt_cached_temp(&provider, &temp));
 	provider.panel_blank[0] = provider.panel_blank[1] = true;
 	response_value = 321;
 	assert(!read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP));
 	assert(xm_batt_cached_temp(&provider, &temp) && temp == 32100);
 	assert(provider.thermal_sample_until == simulated_ms + 20000 + BC_WAIT_TIME_MS);
-	puts("PASS: XM temperature freshness, timeout, unrelated ACK, offline and blocked transport");
+	puts("PASS: production battery RX, XM drain, gauge fallback, timeout race, unrelated ACK and link reset");
 	oplus_battery_unregister(&provider);
 	assert(!object.live && live_devices==0 && unbind_count==3 &&
 	       unbound[0]==2 && unbound[1]==1 && unbound[2]==0);
@@ -435,8 +499,11 @@ int main(void)
 '''
 header += "\n" + "\n".join(grab(r'^#define '+key+r'\s+[^\n]+') for key in
                            ("BATT_UPDATE_PERIOD_10S", "BATT_UPDATE_PERIOD_20S"))
-order=("xm_batt_update_period","xm_batt_temp_reply","xm_batt_cached_temp","oplus_chg_reply_key","oplus_chg_reply_slot","oplus_chg_capture_reply","battery_chg_xfer","battery_read_property",
-       "read_property_id","oplus_battery_decode","oplus_battery_metric","battery_fcc_show","gauge_vbat_show",
+shim=shim.replace("/* WIRE_TYPES */",wire_types)
+order=("xm_batt_update_period","xm_batt_temp_invalidate","xm_batt_temp_reply","xm_batt_temp_xfer","xm_batt_cached_temp",
+       "oplus_chg_reply_key","oplus_chg_reply_slot","oplus_chg_capture_reply","validate_message","handle_message",
+       "battery_chg_callback","battery_chg_state_cb","battery_chg_xfer","battery_read_property",
+       "read_property_id","power_supply_read_temp","oplus_battery_decode","oplus_battery_metric","battery_fcc_show","gauge_vbat_show",
        "typec_cc_orientation_show","oplus_battery_register","oplus_battery_unregister")
 func=lambda name: grab(r'^[^\n]+\b'+name+r'\([^;{}]*?\n\{.*?^\}')
 with tempfile.TemporaryDirectory(prefix="oplus-cc-orientation-") as tmp:

@@ -1,9 +1,101 @@
 diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/qti_battery_charger.c
 --- a/drivers/power/supply/qti_battery_charger.c
 +++ b/drivers/power/supply/qti_battery_charger.c
-@@ -251,8 +251,9 @@
+@@ -250,9 +250,101 @@
+ }
  #endif
  
++#define BATT_UPDATE_PERIOD_10S		10
++#define BATT_UPDATE_PERIOD_20S		20
++
++static int xm_batt_update_period(struct battery_chg_dev *bcdev)
++{
++	if (READ_ONCE(bcdev->panel_blank[0]) && READ_ONCE(bcdev->panel_blank[1]))
++		return BATT_UPDATE_PERIOD_20S;
++	return BATT_UPDATE_PERIOD_10S;
++}
++
++/* The scalar XM reply has no transaction ID. Never have two unresolved
++ * temperature requests on the same channel. After a timeout, consume the
++ * old response (including a remote error) or wait for a drained link reset.
++ * Other properties must neither wake this waiter nor wait for that drain.
++ */
++static void xm_batt_temp_invalidate(struct battery_chg_dev *bcdev)
++{
++	lockdep_assert_held_write(&bcdev->state_sem);
++	if (bcdev->thermal_state == XM_TEMP_WAIT)
++		complete(&bcdev->thermal_ack);
++	bcdev->thermal_state = XM_TEMP_IDLE;
++	bcdev->thermal_sample_until = 0;
++}
++
++static void xm_batt_temp_reply(struct battery_chg_dev *bcdev,
++			       const struct battery_charger_resp_msg *resp)
++{
++	down_write(&bcdev->state_sem);
++	if (bcdev->thermal_state == XM_TEMP_DRAIN) {
++		bcdev->thermal_state = XM_TEMP_IDLE;
++	} else if (bcdev->thermal_state == XM_TEMP_WAIT) {
++		bcdev->thermal_reply = resp->value;
++		bcdev->thermal_state = resp->ret_code ? XM_TEMP_IDLE : XM_TEMP_READY;
++		complete(&bcdev->thermal_ack);
++	}
++	up_write(&bcdev->state_sem);
++}
++
++static int xm_batt_temp_xfer(struct battery_chg_dev *bcdev, void *data, int len)
++{
++	unsigned int lifetime_ms = BATT_UPDATE_PERIOD_10S * MSEC_PER_SEC;
++	ktime_t start;
++	int rc;
++
++	lockdep_assert_held(&bcdev->rw_lock);
++	down_write(&bcdev->state_sem);
++	if (!bcdev->initialized || atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP) {
++		rc = -ENOTCONN;
++		goto out;
++	}
++	if (bcdev->thermal_state == XM_TEMP_DRAIN) {
++		rc = -EINPROGRESS;
++		goto out;
++	}
++	reinit_completion(&bcdev->thermal_ack);
++	bcdev->thermal_state = XM_TEMP_WAIT;
++	start = ktime_get_boottime();
++	up_write(&bcdev->state_sem);
++
++	rc = pmic_glink_write(bcdev->client, data, len);
++	if (!rc && !wait_for_completion_timeout(&bcdev->thermal_ack,
++					       msecs_to_jiffies(BC_WAIT_TIME_MS))) {
++		down_write(&bcdev->state_sem);
++		/* RX may have crossed the timeout before we got the lock. */
++		bcdev->thermal_state = bcdev->thermal_state == XM_TEMP_WAIT ?
++			XM_TEMP_DRAIN : XM_TEMP_IDLE;
++		rc = -ETIMEDOUT;
++		goto out;
++	}
++
++	down_write(&bcdev->state_sem);
++	if (!rc && bcdev->thermal_state != XM_TEMP_READY)
++		rc = -ENODATA;
++	if (!rc && (bcdev->thermal_reply > INT_MAX / 100 ||
++		    bcdev->thermal_reply < INT_MIN / 100))
++		rc = -ERANGE;
++	if (!rc) {
++		/* Bound age from the request, not from a preempted reader. */
++		if (IS_BUILTIN(CONFIG_BQ_FG_UPDATE) && bcdev->support_soc_update)
++			lifetime_ms = xm_batt_update_period(bcdev) * MSEC_PER_SEC + BC_WAIT_TIME_MS;
++		bcdev->thermal_sample = bcdev->thermal_reply;
++		bcdev->thermal_sample_until = ktime_add_ms(start, lifetime_ms);
++		WRITE_ONCE(bcdev->psy_list[PSY_TYPE_XM].prop[XM_PROP_THERMAL_TEMP],
++			   bcdev->thermal_sample);
++	}
++	bcdev->thermal_state = XM_TEMP_IDLE;
++out:
++	up_write(&bcdev->state_sem);
++	return rc;
++}
++
  static int battery_chg_xfer(struct battery_chg_dev *bcdev, void *data,
 -			    int len, u32 *battery_reply)
 -{
@@ -13,7 +105,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
  	atomic64_t *reply_slot = NULL;
  	u32 key = 0;
-@@ -266,22 +267,22 @@
+@@ -266,22 +358,26 @@
  	 */
  	down_read(&bcdev->state_sem);
  	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN ||
@@ -38,27 +130,14 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  		mutex_unlock(&bcdev->rw_lock);
 -		return battery_reply ? -ENOTCONN : 0;
 +		return need_reply ? -ENOTCONN : 0;
++	}
++	if (thermal_get) {
++		rc = xm_batt_temp_xfer(bcdev, data, len);
++		goto out;
  	}
  #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
  	if (battery_reply) {
-@@ -298,14 +299,25 @@
- #endif
- 	reinit_completion(&bcdev->ack);
- 	bcdev->error_prop = false;
-+	if (thermal_get) {
-+		/* Arm only the serialized XM GET, never a reader waiting for rw_lock. */
-+		down_write(&bcdev->state_sem);
-+		if (!bcdev->initialized || atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP) {
-+			up_write(&bcdev->state_sem);
-+			mutex_unlock(&bcdev->rw_lock);
-+			return -ENOTCONN;
-+		}
-+		bcdev->thermal_get_pending = true;
-+		up_write(&bcdev->state_sem);
-+	}
- 	rc = pmic_glink_write(bcdev->client, data, len);
- 	if (!rc) {
- 		rc = wait_for_completion_timeout(&bcdev->ack,
+@@ -304,8 +400,8 @@
  					msecs_to_jiffies(BC_WAIT_TIME_MS));
  		if (!rc) {
  			pr_err("Error, timed out sending message\n");
@@ -69,23 +148,15 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  		}
  		rc = 0;
  
-@@ -333,6 +345,15 @@
+@@ -333,6 +429,7 @@
  			*battery_reply = lower_32_bits(reply);
  	}
  #endif
 +out:
-+	if (thermal_get) {
-+		down_write(&bcdev->state_sem);
-+		/* An unrelated ACK cannot satisfy a temperature request. */
-+		if (!rc && (bcdev->thermal_get_pending || !bcdev->thermal_sample_until))
-+			rc = -ENODATA;
-+		bcdev->thermal_get_pending = false;
-+		up_write(&bcdev->state_sem);
-+	}
  	mutex_unlock(&bcdev->rw_lock);
  
  	return rc;
-@@ -340,7 +361,7 @@
+@@ -340,7 +437,7 @@
  
  int battery_chg_write(struct battery_chg_dev *bcdev, void *data, int len)
  {
@@ -94,7 +165,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  }
  
  int write_property_id(struct battery_chg_dev *bcdev,
-@@ -384,7 +405,9 @@
+@@ -384,7 +481,9 @@
  		pr_debug("psy: %s prop_id: %u\n", pst->psy->desc->name,
  			req_msg.property_id);
  
@@ -105,67 +176,31 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  }
  
  int read_property_id(struct battery_chg_dev *bcdev, struct psy_state *pst, u32 prop_id)
-@@ -543,6 +566,10 @@
+@@ -543,6 +642,8 @@
  		return;
  	}
  	atomic_set(&bcdev->state, state);
-+	if (state == PMIC_GLINK_STATE_DOWN) {
-+		bcdev->thermal_get_pending = false;
-+		bcdev->thermal_sample_until = 0;
-+	}
++	if (state == PMIC_GLINK_STATE_DOWN)
++		xm_batt_temp_invalidate(bcdev);
  #ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
  	if (state == PMIC_GLINK_STATE_DOWN)
  		bcdev->devinfo_model[0] = '\0';
-@@ -737,6 +764,37 @@
- 	return ret;
- }
- #endif
+@@ -805,6 +906,14 @@
+ 		break;
+ 	case BC_XM_STATUS_GET:
+ 		pst = &bcdev->psy_list[PSY_TYPE_XM];
 +
-+#define BATT_UPDATE_PERIOD_10S		10
-+#define BATT_UPDATE_PERIOD_20S		20
-+
-+static int xm_batt_update_period(struct battery_chg_dev *bcdev)
-+{
-+	if (READ_ONCE(bcdev->panel_blank[0]) && READ_ONCE(bcdev->panel_blank[1]))
-+		return BATT_UPDATE_PERIOD_20S;
-+	return BATT_UPDATE_PERIOD_10S;
-+}
-+
-+static void xm_batt_temp_reply(struct battery_chg_dev *bcdev, s32 value)
-+{
-+	unsigned int lifetime_ms = BATT_UPDATE_PERIOD_10S * MSEC_PER_SEC;
-+
-+	/*
-+	 * Allow the next periodic GET one response timeout. Deferrable work
-+	 * can sleep much longer; count suspend and never renew on a cache hit.
-+	 */
-+	if (IS_BUILTIN(CONFIG_BQ_FG_UPDATE) && bcdev->support_soc_update)
-+		lifetime_ms = xm_batt_update_period(bcdev) * MSEC_PER_SEC + BC_WAIT_TIME_MS;
-+
-+	down_write(&bcdev->state_sem);
-+	if (bcdev->thermal_get_pending && bcdev->initialized &&
-+	    atomic_read(&bcdev->state) == PMIC_GLINK_STATE_UP) {
-+		bcdev->thermal_sample = value;
-+		bcdev->thermal_sample_until = ktime_add_ms(ktime_get_boottime(), lifetime_ms);
-+		bcdev->thermal_get_pending = false;
-+	}
-+	up_write(&bcdev->state_sem);
-+}
++		/* Even a discarded reply must bypass error_prop and the shared ACK. */
++		if (len == sizeof(*resp_msg) && resp_msg->property_id == XM_PROP_THERMAL_TEMP) {
++			if (resp_msg->hdr.owner == MSG_OWNER_BC &&
++			    resp_msg->hdr.type == MSG_TYPE_REQ_RESP)
++				xm_batt_temp_reply(bcdev, resp_msg);
++			return;
++		}
  
- static void handle_message(struct battery_chg_dev *bcdev, void *data,
- 				size_t len)
-@@ -838,6 +896,10 @@
- 		}
- 		if (validate_message(bcdev, resp_msg, len) && resp_msg->property_id < pst->prop_count) {
- 			WRITE_ONCE(pst->prop[resp_msg->property_id], resp_msg->value);
-+			if (len == sizeof(*resp_msg) && !resp_msg->ret_code &&
-+			    resp_msg->hdr.type == MSG_TYPE_REQ_RESP &&
-+			    resp_msg->property_id == XM_PROP_THERMAL_TEMP)
-+				xm_batt_temp_reply(bcdev, resp_msg->value);
- #ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
- 			oplus_chg_capture_reply(bcdev, resp_msg, len);
- #endif
-@@ -2981,33 +3043,39 @@
+ 		/* Handle digest response uniquely as it's a string */
+ 		if (bcdev->digest && len == sizeof(*verify_digest_resp_msg)) {
+@@ -2981,33 +3090,56 @@
  };
  
  #if defined(CONFIG_BQ_FUEL_GAUGE)
@@ -193,13 +228,14 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
 -
 -	/* The zone lock serializes the cache. A new device must obtain its
 -	 * own first sample, even when the previous probe was recent.
++	int rc;
 +
 +	if (xm_batt_cached_temp(bcdev, temp))
 +		return 0;
 +
 +	/*
 +	 * First read, overdue worker or link recovery. Never hold state_sem
-+	 * across the transfer: RX takes it to publish the sample before ACK.
++	 * across the transfer: RX takes it to deliver the dedicated reply.
  	 */
 -	if (!bcdev->thermal_sample_valid ||
 -	    ktime_ms_delta(now, bcdev->thermal_sample_time) >= 10000) {
@@ -214,8 +250,24 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
 -		bcdev->thermal_sample_valid = true;
 -	}
 -	*temp = bcdev->thermal_sample * 100;
-+	if (read_property_id(bcdev, pst, XM_PROP_THERMAL_TEMP) < 0 ||
-+	    !xm_batt_cached_temp(bcdev, temp))
++	rc = read_property_id(bcdev, pst, XM_PROP_THERMAL_TEMP);
++#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
++	if (rc == -EINPROGRESS) {
++		u32 raw;
++
++		/* If the XM reply was lost, the battery tripless zone can
++		 * still read the BQ gauge's BATT_TEMP (centi-C). Require a
++		 * live, typed battery reply. Never refresh XM from this path.
++		 */
++		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
++		if (battery_read_property(bcdev, pst, BATT_TEMP, &raw) ||
++		    atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP ||
++		    check_mul_overflow((s32)raw, 10, temp))
++			return -EAGAIN;
++		return 0;
++	}
++#endif
++	if (rc < 0 || !xm_batt_cached_temp(bcdev, temp))
 +		return -EAGAIN;
  	return 0;
  }
@@ -223,7 +275,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  static struct thermal_zone_device_ops psy_tzd_ops = {
  	.get_temp = power_supply_read_temp,
  };
-@@ -4218,25 +4286,17 @@
+@@ -4218,25 +4350,17 @@
  }
  
  #if defined(CONFIG_BQ_FG_UPDATE)
@@ -253,19 +305,40 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  }
  #endif
  
-@@ -4408,6 +4468,8 @@
+@@ -4408,6 +4532,7 @@
  {
  	down_write(&bcdev->state_sem);
  	atomic_set(&bcdev->state, PMIC_GLINK_STATE_DOWN);
-+	bcdev->thermal_get_pending = false;
-+	bcdev->thermal_sample_until = 0;
++	xm_batt_temp_invalidate(bcdev);
  	bcdev->initialized = false;
  	up_write(&bcdev->state_sem);
  
+@@ -4508,6 +4633,7 @@
+ #endif
+ 	init_rwsem(&bcdev->state_sem);
+ 	init_completion(&bcdev->ack);
++	init_completion(&bcdev->thermal_ack);
+ 	init_completion(&bcdev->fw_buf_ack);
+ 	init_completion(&bcdev->fw_update_ack);
+ 	INIT_WORK(&bcdev->subsys_up_work, battery_chg_subsys_up_work);
 diff --git a/drivers/power/supply/qti_battery_charger.h b/drivers/power/supply/qti_battery_charger.h
 --- a/drivers/power/supply/qti_battery_charger.h
 +++ b/drivers/power/supply/qti_battery_charger.h
-@@ -621,10 +621,10 @@
+@@ -583,6 +583,13 @@
+ 	u32				batt_prop_count;
+ };
+ 
++enum xm_temp_state {
++	XM_TEMP_IDLE,
++	XM_TEMP_WAIT,
++	XM_TEMP_READY,
++	XM_TEMP_DRAIN,
++};
++
+ struct battery_chg_dev {
+ #ifdef CONFIG_MARBLE_OPLUS_UFS_DEVINFO
+ 	struct proc_dir_entry		*model_entry;
+@@ -621,10 +628,12 @@
  	bool				ship_mode_immediate;
  	bool				debug_battery_detected;
  	bool				wls_fw_update_reqd;
@@ -275,7 +348,9 @@ diff --git a/drivers/power/supply/qti_battery_charger.h b/drivers/power/supply/q
 +	ktime_t				thermal_sample_until;
  	int				thermal_sample;
 -	bool				thermal_sample_valid;
-+	bool				thermal_get_pending;
++	struct completion		thermal_ack;
++	enum xm_temp_state		thermal_state;
++	s32				thermal_reply;
  	bool				panel_blank[2];
  	u8				panel_retries[2];
  	void				*charge_panel_cookie[2];
