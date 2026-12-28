@@ -21,11 +21,11 @@
 #include <linux/spinlock.h>
 #include <linux/sysctl.h>
 #include <linux/timekeeping.h>
+#include <linux/tracepoint.h>
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <trace/events/sched.h>
 #include <trace/hooks/cpuidle.h>
-#include <trace/hooks/cpufreq.h>
 #include "game_opt_internal.h"
 
 /* ---------------- 1. CPU Load & GAMT ---------------- */
@@ -41,6 +41,7 @@ struct gcl_cpu_state {
 
 static DEFINE_MUTEX(gcl_hook_lock);
 static DEFINE_RAW_SPINLOCK(gcl_lock);
+static struct tracepoint *gcl_freq_tp;
 static bool gcl_load_hooks_on;
 static bool gcl_sched_hook_on;
 static bool gcl_exiting;
@@ -108,25 +109,26 @@ static void gcl_idle_exit(void *unused, int state, struct cpuidle_device *dev)
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
 }
 
-static void gcl_fast_switch(void *unused, struct cpufreq_policy *policy,
-			    unsigned int *target_freq, unsigned int old_target_freq)
+/* cpu_frequency carries the driver's result, not the requested OPP. It
+ * covers fast and slow transitions without disabling fast switching via
+ * a CPUFREQ_TRANSITION_NOTIFIER. The tracepoint is built in but not exported.
+ */
+static void gcl_find_freq_tp(struct tracepoint *tp, void *unused)
+{
+	if (tp->name && !strcmp(tp->name, "cpu_frequency"))
+		gcl_freq_tp = tp;
+}
+
+static void gcl_frequency(void *unused, unsigned int freq, unsigned int cpu)
 {
 	unsigned long flags;
-	u64 now;
-	int cpu;
 
-	if (!READ_ONCE(gcl_game_tgid) || !policy || !target_freq)
+	if (!READ_ONCE(gcl_game_tgid) || !freq || cpu >= nr_cpu_ids)
 		return;
 	raw_spin_lock_irqsave(&gcl_lock, flags);
-	now = ktime_get_mono_fast_ns();
-	for_each_cpu(cpu, policy->cpus) {
-		if (cpu >= nr_cpu_ids)
-			continue;
-		gcl_account_cpu_locked(cpu, now);
-		gcl_cpus[cpu].cur_freq = *target_freq;
-		gcl_cpus[cpu].max_freq = READ_ONCE(policy->cpuinfo.max_freq);
-		gcl_cpus[cpu].freq_gen = gcl_bind_gen;
-	}
+	gcl_account_cpu_locked(cpu, ktime_get_mono_fast_ns());
+	gcl_cpus[cpu].cur_freq = freq;
+	gcl_cpus[cpu].freq_gen = gcl_bind_gen;
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
 }
 
@@ -373,13 +375,23 @@ void game_cpu_load_on_bind(pid_t game_tgid)
 	/* Do not nest cpufreq_driver_lock under gcl_lock. */
 	if (game_tgid) {
 		for_each_possible_cpu(cpu) {
-			struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
+			struct cpufreq_policy *policy;
+			unsigned int cur, max, member;
 
+			if (max_f[cpu])
+				continue;
+			policy = cpufreq_cpu_get(cpu);
 			if (!policy)
 				continue;
-			cur_f[cpu] = READ_ONCE(policy->cur);
-			/* Match fast switch, not the current policy QoS cap. */
-			max_f[cpu] = READ_ONCE(policy->cpuinfo.max_freq);
+			cur = READ_ONCE(policy->cur);
+			max = READ_ONCE(policy->cpuinfo.max_freq);
+			/* Seed offline siblings too. The per-CPU event only
+			 * carries kHz, not the hardware normalization limit.
+			 */
+			for_each_cpu(member, policy->related_cpus) {
+				cur_f[member] = cur;
+				max_f[member] = max;
+			}
 			cpufreq_cpu_put(policy);
 		}
 	}
@@ -396,11 +408,10 @@ void game_cpu_load_on_bind(pid_t game_tgid)
 		gcl_cpus[cpu].idle = !cpu_online(cpu) || available_idle_cpu(cpu);
 		gcl_busy_pct[cpu] = 0;
 		gcl_util_pct[cpu] = 0;
-		/* A fast switch during this bind supersedes the unlocked seed. */
-		if (!game_tgid || gcl_cpus[cpu].freq_gen != gcl_bind_gen) {
+		/* A transition during this bind supersedes the unlocked seed. */
+		if (!game_tgid || gcl_cpus[cpu].freq_gen != gcl_bind_gen)
 			gcl_cpus[cpu].cur_freq = cur_f[cpu];
-			gcl_cpus[cpu].max_freq = max_f[cpu];
-		}
+		gcl_cpus[cpu].max_freq = max_f[cpu];
 	}
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
 }
@@ -819,7 +830,8 @@ static int gcl_sync_hooks(void)
 			tracepoint_synchronize_unregister();
 			goto out;
 		}
-		ret = register_trace_android_vh_cpufreq_fast_switch(gcl_fast_switch, NULL);
+		ret = gcl_freq_tp ? tracepoint_probe_register(gcl_freq_tp, gcl_frequency, NULL) :
+			-ENOENT;
 		if (ret) {
 			unregister_trace_android_vh_cpu_idle_exit(gcl_idle_exit, NULL);
 			unregister_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
@@ -829,7 +841,7 @@ static int gcl_sync_hooks(void)
 		gcl_load_hooks_on = true;
 	} else if (!need_load && gcl_load_hooks_on) {
 		gcl_load_hooks_on = false;
-		unregister_trace_android_vh_cpufreq_fast_switch(gcl_fast_switch, NULL);
+		tracepoint_probe_unregister(gcl_freq_tp, gcl_frequency, NULL);
 		unregister_trace_android_vh_cpu_idle_exit(gcl_idle_exit, NULL);
 		unregister_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
 		need_sync = true;
@@ -860,6 +872,7 @@ int game_cpu_load_init(struct proc_dir_entry *root,
 	struct proc_dir_entry *e;
 	int ret = -ENOMEM;
 
+	for_each_kernel_tracepoint(gcl_find_freq_tp, NULL);
 	INIT_WORK(&tt_sig_work, tt_sig_work_fn);
 	init_irq_work(&tt_irq_work, tt_irq_fn);
 	hrtimer_init(&tt_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
@@ -977,7 +990,7 @@ void game_cpu_load_exit(void)
 		}
 		if (gcl_load_hooks_on) {
 			gcl_load_hooks_on = false;
-			unregister_trace_android_vh_cpufreq_fast_switch(gcl_fast_switch, NULL);
+			tracepoint_probe_unregister(gcl_freq_tp, gcl_frequency, NULL);
 			unregister_trace_android_vh_cpu_idle_exit(gcl_idle_exit, NULL);
 			unregister_trace_android_vh_cpu_idle_enter(gcl_idle_enter, NULL);
 		}
