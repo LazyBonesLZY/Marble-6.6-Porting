@@ -46,14 +46,18 @@ diff --git a/drivers/cpuidle/governors/qcom-lpm.c b/drivers/cpuidle/governors/qc
  	htime = cpu_gov->predicted + PRED_TIMER_ADD;
  
  	if (htime > max_residency)
-@@ -605,6 +606,14 @@
+@@ -605,6 +606,18 @@
  	if (!cpu_gov)
  		return 0;
  
 +	/* A cancelled entry may skip both the exit hook and reflect(). */
 +	if (cpu_gov->requested_idx >= 0) {
-+		histtimer_cancel();
-+		biastimer_cancel();
++		/* No residency to attribute to an expired-but-undispatched
++		 * timer. Retire both pinned timers even with <1 us left.
++		 */
++		hrtimer_try_to_cancel(&cpu_gov->histtimer);
++		hrtimer_try_to_cancel(&cpu_gov->biastimer);
++		cpu_gov->bias = 0;
 +		cpu_gov->htmr_wkup = false;
 +		cpu_gov->history_invalid = false;
 +	}
@@ -61,7 +65,7 @@ diff --git a/drivers/cpuidle/governors/qcom-lpm.c b/drivers/cpuidle/governors/qc
  	if (cpu_gov->cpu_off_invoked)
  		return 0;
  
-@@ -613,7 +622,6 @@
+@@ -613,7 +626,6 @@
  	cpu_gov->predict_started = false;
  	cpu_gov->now = ktime_get();
  	duration_ns = tick_nohz_get_sleep_length(&delta_tick);
@@ -69,7 +73,7 @@ diff --git a/drivers/cpuidle/governors/qcom-lpm.c b/drivers/cpuidle/governors/qc
  
  	if (duration_ns < 0 || lpm_disallowed(duration_ns, dev->cpu))
  		goto done;
-@@ -651,20 +659,20 @@
+@@ -651,20 +663,20 @@
  		break;
  	}
  
@@ -93,7 +97,7 @@ diff --git a/drivers/cpuidle/governors/qcom-lpm.c b/drivers/cpuidle/governors/qc
  		biastimer_start(cpu_gov->bias);
  		reason |= UPDATE_REASON(i, LPM_SELECT_STATE_SCHED_BIAS);
  	}
-@@ -684,6 +692,14 @@
+@@ -684,6 +696,14 @@
  {
  	struct lpm_cpu *cpu_gov = this_cpu_ptr(&lpm_cpu_data);
  
@@ -108,7 +112,7 @@ diff --git a/drivers/cpuidle/governors/qcom-lpm.c b/drivers/cpuidle/governors/qc
  	if (state && cluster_gov_ops && cluster_gov_ops->reflect)
  		cluster_gov_ops->reflect(cpu_gov);
  }
-@@ -727,10 +743,6 @@
+@@ -727,10 +747,6 @@
  	struct lpm_cpu *cpu_gov = per_cpu_ptr(&lpm_cpu_data, dev->cpu);
  
  	if (cpu_gov->enable) {
@@ -119,7 +123,7 @@ diff --git a/drivers/cpuidle/governors/qcom-lpm.c b/drivers/cpuidle/governors/qc
  		histtimer_cancel();
  		biastimer_cancel();
  	}
-@@ -811,6 +823,7 @@
+@@ -811,6 +827,7 @@
  	cpu_gov->cpu = dev->cpu;
  	cpu_gov->drv = drv;
  	cpu_gov->dev = dev;
@@ -127,7 +131,7 @@ diff --git a/drivers/cpuidle/governors/qcom-lpm.c b/drivers/cpuidle/governors/qc
  	cpu_gov->last_idx = -1;
  	cpu_gov->bias = 0;
  	WRITE_ONCE(cpu_gov->ipi_pending, false);
-@@ -833,6 +846,7 @@
+@@ -833,6 +850,7 @@
  	WRITE_ONCE(cpu_gov->enable, false);
  	hrtimer_cancel(&cpu_gov->histtimer);
  	hrtimer_cancel(&cpu_gov->biastimer);
