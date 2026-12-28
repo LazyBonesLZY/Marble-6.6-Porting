@@ -25,10 +25,18 @@ diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/p
  }
  
  static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
-@@ -1703,6 +1713,30 @@
+@@ -1703,6 +1713,37 @@
  	return "UNKNOWN";
  };
  
++static bool cnss_recovery_pending(struct cnss_plat_data *plat_priv)
++{
++	lockdep_assert_held(&plat_priv->event_lock);
++	return plat_priv->recovery_events ||
++	       test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state) ||
++	       test_bit(CNSS_DEV_ERR_NOTIFY, &plat_priv->driver_state);
++}
++
 +static bool cnss_admit_driver_event(struct cnss_plat_data *plat_priv,
 +				    enum cnss_driver_event_type type)
 +{
@@ -41,8 +49,7 @@ diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/p
 +	 */
 +	if (type == CNSS_DRIVER_EVENT_IDLE_SHUTDOWN ||
 +	    type == CNSS_DRIVER_EVENT_IDLE_RESTART) {
-+		if (plat_priv->recovery_events ||
-+		    test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state))
++		if (cnss_recovery_pending(plat_priv))
 +			return false;
 +		/* Do not reset the completion on rejected requests. */
 +		if (type == CNSS_DRIVER_EVENT_IDLE_RESTART)
@@ -116,8 +123,22 @@ diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/p
  
  	return 0;
  }
-@@ -4830,7 +4878,7 @@
+@@ -4827,10 +4881,21 @@
+ 			break;
+ 		case CNSS_DRIVER_EVENT_IDLE_SHUTDOWN:
++			spin_lock_irqsave(&plat_priv->event_lock, flags);
+ 			set_bit(CNSS_DRIVER_IDLE_SHUTDOWN,
  				&plat_priv->driver_state);
++			smp_mb__after_atomic();
++			if (cnss_recovery_pending(plat_priv)) {
++				clear_bit(CNSS_DRIVER_IDLE_SHUTDOWN,
++					  &plat_priv->driver_state);
++				spin_unlock_irqrestore(&plat_priv->event_lock,
++						       flags);
++				ret = -EBUSY;
++				break;
++			}
++			spin_unlock_irqrestore(&plat_priv->event_lock, flags);
  			fallthrough;
  		case CNSS_DRIVER_EVENT_POWER_DOWN:
 -			ret = cnss_power_down_hdlr(plat_priv);
@@ -499,7 +520,7 @@ diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcom
  		return;
  
  	hif_ctx = cds_get_context(QDF_MODULE_ID_HIF);
-@@ -13377,13 +13420,19 @@
+@@ -13377,13 +13420,22 @@
  	hdd_info("Psoc idle timeout elapsed; starting psoc shutdown");
  
  	ret = pld_idle_shutdown(hdd_ctx->parent_dev, hdd_psoc_idle_shutdown);
@@ -510,6 +531,7 @@ diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcom
 -
 -	/* Clear the recovery flag for PCIe discrete soc after idle shutdown*/
 -	if (PLD_BUS_TYPE_PCIE == pld_get_bus_type(hdd_ctx->parent_dev))
+-		cds_set_recovery_in_progress(false);
 +	if (ret) {
 +		/* A rejected idle request did not shut down the hardware. In
 +		 * particular it must not clear a concurrent FW_DOWN indication.
@@ -522,10 +544,23 @@ diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcom
 +	}
 +
 +	if (hdd_ctx->driver_status == DRIVER_MODULES_CLOSED &&
-+	    PLD_BUS_TYPE_PCIE == pld_get_bus_type(hdd_ctx->parent_dev))
- 		cds_set_recovery_in_progress(false);
++	    PLD_BUS_TYPE_PCIE == pld_get_bus_type(hdd_ctx->parent_dev) &&
++	    cds_is_driver_recovering()) {
++		cds_set_recovery_in_progress(false);
++		hdd_start_complete(0);
++	}
  }
  
+@@ -17754,8 +17806,9 @@
+ #endif
+ 
+ void hdd_init_start_completion(void)
+ {
++	WRITE_ONCE(wlan_start_ret_val, 0);
+ 	INIT_COMPLETION(wlan_start_comp);
+ }
+ 
+ #ifdef WLAN_CTRL_NAME
 @@ -17935,10 +17984,15 @@
  		rc = wait_for_completion_timeout(&wlan_start_comp,
  				msecs_to_jiffies(HDD_WLAN_START_WAIT_TIME));

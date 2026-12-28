@@ -472,7 +472,7 @@ struct osif_psoc_sync { int unused; } trans;
 enum pld_bus_type { PLD_BUS_TYPE_PCIE };
 enum cnss_driver_event_type { CNSS_DRIVER_EVENT_RECOVERY, CNSS_DRIVER_EVENT_IDLE_RESTART,
                               CNSS_DRIVER_EVENT_IDLE_SHUTDOWN, CNSS_DRIVER_EVENT_POWER_DOWN };
-enum { CNSS_DRIVER_RECOVERY, CNSS_DRIVER_IDLE_RESTART, DRIVER_MODULES_CLOSED, DRIVER_MODULES_ENABLED };
+enum { CNSS_DRIVER_RECOVERY, CNSS_DEV_ERR_NOTIFY, CNSS_DRIVER_IDLE_RESTART, DRIVER_MODULES_CLOSED, DRIVER_MODULES_ENABLED };
 struct cnss_plat_data {
     unsigned int recovery_events, driver_state;
     int power_up_complete, power_up_error, event_lock;
@@ -529,14 +529,18 @@ int main(void)
     plat.power_up_complete = 1;
     assert(cnss_admit_driver_event(&plat, CNSS_DRIVER_EVENT_RECOVERY));
     assert(plat.recovery_events == 1);
-    for (int active = 0; active < 2; active++) {
-        plat.recovery_events = !active;
-        plat.driver_state = active << CNSS_DRIVER_RECOVERY;
+    for (int active = 0; active < 3; active++) {
+        plat.recovery_events = active == 0;
+        plat.driver_state = active == 1 ? (1U << CNSS_DRIVER_RECOVERY) :
+                            active == 2 ? (1U << CNSS_DEV_ERR_NOTIFY) : 0;
+        assert(cnss_recovery_pending(&plat));
         assert(!cnss_admit_driver_event(&plat, CNSS_DRIVER_EVENT_IDLE_SHUTDOWN));
         assert(!cnss_admit_driver_event(&plat, CNSS_DRIVER_EVENT_IDLE_RESTART));
         assert(plat.power_up_complete == 1);
     }
+    plat.recovery_events = 0;
     plat.driver_state = 0;
+    assert(!cnss_recovery_pending(&plat));
     assert(cnss_admit_driver_event(&plat, CNSS_DRIVER_EVENT_IDLE_RESTART));
     assert(!plat.power_up_complete);
     plat.event_lock = 0;
@@ -841,13 +845,15 @@ def main():
         cnss = (wlan / "platform/cnss2/main.c").read_text()
         hdd = wlan / "qcacld-3.0/core/hdd/src"
         post = function(cnss, "cnss_driver_event_post")
+        work = function(cnss, "cnss_driver_event_work")
         assert post.index("cnss_admit_driver_event(") < post.index("list_add_tail(")
-        assert "plat_priv->recovery_events--;" in function(cnss, "cnss_driver_event_work")
+        assert "plat_priv->recovery_events--;" in work
+        assert work.index("cnss_recovery_pending(") < work.index("cnss_power_down_hdlr(")
         check(folder, "wlan-idle", cnss + "\n" + (hdd / "wlan_hdd_main.c").read_text() +
               "\n" + (hdd / "wlan_hdd_driver_ops.c").read_text(),
-              ["cnss_admit_driver_event", "cnss_complete_failed_idle_restart", "cnss_power_up_hdlr",
-               "__hdd_psoc_idle_shutdown", "__hdd_mode_change_psoc_idle_shutdown", "hdd_psoc_idle_shutdown",
-               "cnss_power_down_hdlr", "wlan_hdd_pld_idle_restart"], WLAN_IDLE)
+              ["cnss_recovery_pending", "cnss_admit_driver_event", "cnss_complete_failed_idle_restart",
+               "cnss_power_up_hdlr", "__hdd_psoc_idle_shutdown", "__hdd_mode_change_psoc_idle_shutdown",
+               "hdd_psoc_idle_shutdown", "cnss_power_down_hdlr", "wlan_hdd_pld_idle_restart"], WLAN_IDLE)
         glink = (args.root / "src/drivers/soc/qcom/qti_pmic_glink.c").read_text()
         start = glink.index("enum pmic_glink_transport_state {")
         check(folder, "pmic-glink", glink, ["pmic_glink_notify_clients", "pmic_glink_restart",
