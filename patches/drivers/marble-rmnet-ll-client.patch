@@ -1,7 +1,7 @@
 diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c b/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c
 --- a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c
 +++ b/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c
-@@ -21,6 +21,7 @@
+@@ -21,19 +21,28 @@
  #include <linux/if_ether.h>
  #include <linux/interrupt.h>
  #include <linux/version.h>
@@ -9,7 +9,9 @@ diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c b/qcom/opensource/dat
  #include "rmnet_ll.h"
  #include "rmnet_ll_core.h"
  
-@@ -30,6 +31,9 @@
+-#define IPA_RMNET_LL_RECEIVE 1
+-#define IPA_RMNET_LL_FLOW_EVT 2
+-
  #define MAX_Q_LEN 1000
  
  #if !defined(__arch_um__)
@@ -19,19 +21,31 @@ diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c b/qcom/opensource/dat
  static struct rmnet_ll_endpoint *rmnet_ll_ipa_ep;
  static struct sk_buff_head tx_pending_list;
  extern spinlock_t rmnet_ll_tx_lock;
-@@ -44,9 +48,8 @@
+ 
++/* A packet selected or aggregated before TX stop can arrive here later. */
++static bool rmnet_ll_ipa_tx_ready(void)
++{
++	lockdep_assert_held(&rmnet_ll_tx_lock);
++	return rmnet_ll_ipa_ep && !rmnet_ll_ipa_exiting &&
++		READ_ONCE(*rmnet_ll_get_ipa_ready_status()) == RMNET_LL_PIPE_SUCCESS;
++}
++
+ static void rmnet_ll_ipa_tx_pending(struct tasklet_struct *t);
+ DECLARE_TASKLET(tx_pending_task, rmnet_ll_ipa_tx_pending);
+ static void rmnet_ll_ipa_tx_pending(struct tasklet_struct *t)
+@@ -44,9 +53,8 @@
  
  	spin_lock_bh(&rmnet_ll_tx_lock);
  
 -	if (!rmnet_ll_ipa_ep) {
 -		while ((skb = __skb_dequeue(&tx_pending_list)))
 -			kfree_skb(skb);
-+	if (!rmnet_ll_ipa_ep || rmnet_ll_ipa_exiting) {
++	if (!rmnet_ll_ipa_tx_ready()) {
 +		__skb_queue_purge(&tx_pending_list);
  		spin_unlock_bh(&rmnet_ll_tx_lock);
  		return;
  	}
-@@ -69,11 +72,14 @@
+@@ -69,18 +77,36 @@
  
  static void rmnet_ll_ipa_rx(void *arg, void *rx_data)
  {
@@ -40,14 +54,40 @@ diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c b/qcom/opensource/dat
 +	struct rmnet_ll_endpoint *ll_ep = smp_load_acquire(&rmnet_ll_ipa_ep);
  	struct rmnet_ll_stats *stats = rmnet_ll_get_stats();
  	struct sk_buff *skb, *tmp;
- 
- 	if (arg == (void *)(uintptr_t)(IPA_RMNET_LL_FLOW_EVT)) {
+-
+-	if (arg == (void *)(uintptr_t)(IPA_RMNET_LL_FLOW_EVT)) {
++	uintptr_t event = (uintptr_t)arg;
++
++	/* Only lifecycle events take this lock. Flow notifications can race
++	 * with xmit and must not try to reenter it.
++	 */
++	if (event == IPA_RMNET_LL_TX_READY_EVT || event == IPA_RMNET_LL_TX_STOP_EVT) {
++		spin_lock_bh(&rmnet_ll_tx_lock);
++		if (event == IPA_RMNET_LL_TX_READY_EVT && rmnet_ll_ipa_ep &&
++		    !rmnet_ll_ipa_exiting)
++			WRITE_ONCE(*rmnet_ll_get_ipa_ready_status(), RMNET_LL_PIPE_SUCCESS);
++		else
++			WRITE_ONCE(*rmnet_ll_get_ipa_ready_status(), RMNET_LL_PIPE_FAILED);
++		spin_unlock_bh(&rmnet_ll_tx_lock);
++		return;
++	}
++
++	if (event == IPA_RMNET_LL_FLOW_EVT) {
 +		if (!ll_ep)
 +			return;
  		stats->tx_enabled++;
  		tasklet_schedule(&tx_pending_task);
  		return;
-@@ -126,56 +132,60 @@
+ 	}
+ 
+-	if (unlikely(arg != (void *)(uintptr_t)(IPA_RMNET_LL_RECEIVE))) {
+-		pr_err("%s: invalid arg %lu\n", __func__, (uintptr_t)arg);
++	if (unlikely(event != IPA_RMNET_LL_RECEIVE)) {
++		pr_err("%s: invalid arg %lu\n", __func__, event);
+ 		return;
+ 	}
+ 
+@@ -126,56 +152,60 @@
  	}
  
  	spin_lock_bh(&rmnet_ll_tx_lock);
@@ -58,8 +98,8 @@ diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c b/qcom/opensource/dat
 +		kfree(ll_ep);
 +		return;
 +	}
++	/* Publish RX only. IPA notifies us separately when TX is usable. */
 +	smp_store_release(&rmnet_ll_ipa_ep, ll_ep);
-+	WRITE_ONCE(*rmnet_ll_get_ipa_ready_status(), RMNET_LL_PIPE_SUCCESS);
  	spin_unlock_bh(&rmnet_ll_tx_lock);
  }
  
@@ -68,17 +108,15 @@ diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c b/qcom/opensource/dat
 -	struct rmnet_ll_endpoint **ll_ep = arg;
 -	struct rmnet_ll_endpoint *ep = NULL;
 -	struct sk_buff *skb;
--
--	spin_lock_bh(&rmnet_ll_tx_lock);
++	struct rmnet_ll_endpoint *ep;
+ 
+ 	spin_lock_bh(&rmnet_ll_tx_lock);
 -	if (ll_ep) {
 -		ep = *ll_ep;
 -		*ll_ep = NULL;
 -	}
 -	while ((skb = __skb_dequeue(&tx_pending_list)))
 -		kfree_skb(skb);
-+	struct rmnet_ll_endpoint *ep;
-+
-+	spin_lock_bh(&rmnet_ll_tx_lock);
 +	WRITE_ONCE(*rmnet_ll_get_ipa_ready_status(), RMNET_LL_PIPE_FAILED);
 +	ep = rmnet_ll_ipa_ep;
 +	WRITE_ONCE(rmnet_ll_ipa_ep, NULL);
@@ -142,16 +180,17 @@ diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c b/qcom/opensource/dat
  }
  
  static int rmnet_ll_ipa_tx(struct sk_buff *skb)
-@@ -183,7 +193,7 @@
+@@ -183,7 +213,7 @@
  	struct rmnet_ll_stats *stats = rmnet_ll_get_stats();
  	int rc;
  
 -	if (!rmnet_ll_ipa_ep) {
-+	if (!rmnet_ll_ipa_ep || rmnet_ll_ipa_exiting) {
++	if (!rmnet_ll_ipa_tx_ready()) {
  		kfree_skb(skb);
  		return -ENODEV;
  	}
-@@ -222,9 +232,10 @@
+@@ -221,10 +251,11 @@
+ 	int rc;
  
  	__skb_queue_head_init(&tx_pending_list);
 +	rmnet_ll_ipa_exiting = false;
@@ -163,7 +202,7 @@ diff --git a/qcom/opensource/datarmnet/core/rmnet_ll_ipa.c b/qcom/opensource/dat
  		rc = 0;
  	}
  
-@@ -233,11 +244,28 @@
+@@ -233,11 +264,28 @@
  
  static int rmnet_ll_ipa_exit(void)
  {

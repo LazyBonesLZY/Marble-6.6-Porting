@@ -1,3 +1,53 @@
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/include/linux/ipa.h b/qcom/opensource/dataipa/drivers/platform/msm/include/linux/ipa.h
+--- a/qcom/opensource/dataipa/drivers/platform/msm/include/linux/ipa.h
++++ b/qcom/opensource/dataipa/drivers/platform/msm/include/linux/ipa.h
+@@ -1431,6 +1431,16 @@
+ 	uint64_t rsv12;
+ } __packed;
+ 
++/* First argument of the LL notification callback. Only RECEIVE passes an
++ * skb. TX transitions are serialized with pipe setup/stop, not flow control.
++ */
++enum ipa_rmnet_ll_event {
++	IPA_RMNET_LL_RECEIVE = 1,
++	IPA_RMNET_LL_FLOW_EVT = 2,
++	IPA_RMNET_LL_TX_READY_EVT,
++	IPA_RMNET_LL_TX_STOP_EVT,
++};
++
+ #if IS_ENABLED(CONFIG_IPA3)
+ /*
+  * Configuration
+@@ -1617,10 +1627,11 @@
+  *
+  * @skb - tx low lat data packet
+  *
+- * Note: This need to be called after client receive rmnet_ll_
+- * ready_cb and want to send TX ll data message.
+- *
+- * This funciton will return 0 on success, -EAGAIN if pipe if full.
++ * Call only between IPA_RMNET_LL_TX_READY_EVT and IPA_RMNET_LL_TX_STOP_EVT.
++ * The ready callback alone only establishes the RX endpoint.
++ *
++ * Returns remaining credits on success. Only -EAGAIN leaves the skb with
++ * the caller for flow-controlled retry.
+  */
+ int ipa_rmnet_ll_xmit(struct sk_buff *skb);
+ 
+@@ -1904,11 +1915,11 @@
+  * ipa_register_rmnet_ll_cb() - register callbacks to be invoked
+  * to rmnet_ll for low latency data pipes setup/teardown/rx_notify.
+  *
+- * @ipa_rmnet_ll_ready_cb:  CB to be called when pipes setup.
++ * @ipa_rmnet_ll_ready_cb: CB to establish the RX endpoint.
+  * @user_data1: user_data for ipa_rmnet_ctl_ready_cb.
+  * @ipa_rmnet_ll_stop_cb: CB to be called when pipes teardown.
+  * @user_data2: user_data for ipa_rmnet_ctl_stop_cb.
+- * @ipa_rmnet_ll_rx_notify_cb: CB to be called when receive rx pkts.
++ * @ipa_rmnet_ll_rx_notify_cb: Receives an ipa_rmnet_ll_event and skb or NULL.
+  * @user_data3: user_data for ipa_rmnet_ctl_rx_notify_cb.
+  * @rx_data: RX data buffer.
+  *
 diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c
 --- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c
 +++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c
@@ -18,7 +68,35 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c b/
  		goto failure;
  	}
  
-@@ -2393,7 +2401,7 @@
+@@ -2244,6 +2252,27 @@
+ }
+ EXPORT_SYMBOL(ipa_teardown_sys_pipe);
+ 
++/* Called under rmnet_ipa's pipe_handle_guard. Consume the local handle
++ * exactly once, even if the endpoint has gone away. These four clients
++ * never take the coalescing branches: invalid handles are stale, stop
++ * retries happen inside teardown, and remaining GSI errors assert after
++ * potentially deleting NAPI or freeing rings. Never replay teardown or
++ * clear ep->valid here; setup must still reject a live/partial endpoint.
++ */
++int ipa3_teardown_low_lat_pipe(enum ipa_client_type client, u32 *handle)
++{
++	u32 idx = *handle;
++
++	*handle = -1;
++	if (idx >= ipa3_ctx->ipa_num_pipes || !ipa3_ctx->ep[idx].valid ||
++	    ipa3_ctx->ep[idx].client != client) {
++		IPAERR("stale low lat handle %u for client %d\n", idx, client);
++		return -EINVAL;
++	}
++
++	return ipa_teardown_sys_pipe(idx);
++}
++
+ /**
+  * ipa3_teardown_pipe()
+  *
+@@ -2393,7 +2422,7 @@
  	int dst_ep_idx;
  	struct ipa3_sys_context *sys;
  	int src_ep_idx;
@@ -27,7 +105,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c b/
  	const struct ipa_gsi_ep_config *gsi_ep;
  	int data_idx;
  	unsigned int max_desc;
-@@ -2602,7 +2610,8 @@
+@@ -2602,7 +2631,8 @@
  			desc[data_idx].dma_address = meta->dma_address;
  		}
  		if (num_frags == 0) {
@@ -37,7 +115,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c b/
  				IPAERR_RL("fail to send skb %pK HWP\n", skb);
  				goto fail_mem;
  			}
-@@ -2621,8 +2630,8 @@
+@@ -2621,8 +2651,8 @@
  			desc[data_idx+f].user2 = desc[data_idx].user2;
  			desc[data_idx].callback = NULL;
  
@@ -48,7 +126,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c b/
  				IPAERR_RL("fail to send skb %pK num_frags %u\n",
  					skb, num_frags);
  				goto fail_mem;
-@@ -2643,7 +2652,7 @@
+@@ -2643,7 +2673,7 @@
  	if (num_frags)
  		kfree(desc);
  fail_gen:
@@ -57,6 +135,17 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_dp.c b/
  fail_pipe_not_valid:
  	return -EPIPE;
  }
+diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_i.h b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_i.h
+--- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_i.h
++++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_i.h
+@@ -3607,6 +3607,7 @@
+ 	u32 transport_mem_base,
+ 	u32 transport_mem_size,
+ 	enum gsi_ver);
++int ipa3_teardown_low_lat_pipe(enum ipa_client_type client, u32 *handle);
+ int ipa3_rmnet_ctl_init(void);
+ int ipa3_setup_apps_low_lat_prod_pipe(bool rmnet_config,
+ 	struct rmnet_egress_param *egress_param);
 diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c
 --- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c
 +++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c
@@ -171,10 +260,17 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
  	ipa_low_lat_ep_cfg =
  		&rmnet_ctl_ipa3_ctx->ipa_to_apps_low_lat_ep_cfg;
  	/*
-@@ -319,23 +338,12 @@
+@@ -315,27 +334,16 @@
+ 	ret = ipa_setup_sys_pipe(
+ 		&rmnet_ctl_ipa3_ctx->ipa_to_apps_low_lat_ep_cfg,
+ 		&rmnet_ctl_ipa3_ctx->ipa3_to_apps_low_lat_hdl);
+-	if (ret) {
++	if (ret || rmnet_ctl_ipa3_ctx->ipa3_to_apps_low_lat_hdl != ep_idx) {
  		IPADBG("Low lat pipe setup fails\n");
- 		return ret;
- 	}
+-		return ret;
+-	}
++		return ret ?: -EFAULT;
++	}
 +	mutex_lock(&rmnet_ctl_ipa3_ctx->lock);
  	rmnet_ctl_ipa3_ctx->pipe_state |= IPA_RMNET_CTL_PIPE_RX_READY;
 -	if (rmnet_ctl_ipa3_ctx->cb_info.ready_cb) {
@@ -208,11 +304,18 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
  	ep_idx = ipa_get_ep_mapping(
  		IPA_CLIENT_APPS_WAN_LOW_LAT_PROD);
  	if (ep_idx == IPA_EP_NOT_ALLOCATED) {
-@@ -419,60 +429,54 @@
+@@ -415,64 +425,51 @@
+ 
+ 	ret = ipa_setup_sys_pipe(ipa_low_lat_ep_cfg,
+ 		&rmnet_ctl_ipa3_ctx->apps_to_ipa3_low_lat_hdl);
+-	if (ret) {
++	if (ret || rmnet_ctl_ipa3_ctx->apps_to_ipa3_low_lat_hdl != ep_idx) {
  		IPAERR("failed to config apps low lat prod pipe\n");
- 		return ret;
- 	}
+-		return ret;
+-	}
 -	rmnet_ctl_ipa3_ctx->pipe_state |= IPA_RMNET_CTL_PIPE_TX_READY;
++		return ret ?: -EFAULT;
++	}
 +	smp_store_release(&rmnet_ctl_ipa3_ctx->pipe_state,
 +			  rmnet_ctl_ipa3_ctx->pipe_state | IPA_RMNET_CTL_PIPE_TX_READY);
  	return 0;
@@ -237,29 +340,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
 -		} else {
 -			IPAERR("Invalid stop_cb\n");
 -			return -EFAULT;
-+	struct rmnet_ctl_ipa3_context *ctx = rmnet_ctl_ipa3_ctx;
-+	int ret = 0, err;
-+
-+	if (!ctx)
-+		return -ENODEV;
-+	mutex_lock(&ctx->lock);
-+	if (ctx->state == IPA_RMNET_CTL_START) {
-+		rmnet_ctl_quiesce(ctx, IPA_RMNET_CTL_REGD);
-+		if (ctx->cb_info.stop_cb)
-+			ctx->cb_info.stop_cb(ctx->cb_info.stop_cb_user_data);
-+	} else if (ctx->state == IPA_RMNET_CTL_PIPE_READY) {
-+		ctx->state = IPA_RMNET_CTL_NOT_REG;
-+	}
-+
-+	/* Each handle is independently owned, including partial setup and
-+	 * teardown after a client has already unregistered.
-+	 */
-+	if (ctx->pipe_state & IPA_RMNET_CTL_PIPE_RX_READY) {
-+		ret = ipa_teardown_sys_pipe(ctx->ipa3_to_apps_low_lat_hdl);
-+		if (!ret) {
-+			ctx->ipa3_to_apps_low_lat_hdl = -1;
-+			ctx->pipe_state &= ~IPA_RMNET_CTL_PIPE_RX_READY;
- 		}
+-		}
 -		if (rmnet_ctl_ipa3_ctx->state == IPA_RMNET_CTL_PIPE_READY)
 -			rmnet_ctl_ipa3_ctx->state = IPA_RMNET_CTL_NOT_REG;
 -		else
@@ -271,15 +352,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
 -		if (ret < 0) {
 -			IPAERR("Failed to teardown APPS->IPA low lat pipe\n");
 -			return ret;
-+	}
-+	if (ctx->pipe_state & IPA_RMNET_CTL_PIPE_TX_READY) {
-+		err = ipa_teardown_sys_pipe(ctx->apps_to_ipa3_low_lat_hdl);
-+		if (!err) {
-+			ctx->apps_to_ipa3_low_lat_hdl = -1;
-+			ctx->pipe_state &= ~IPA_RMNET_CTL_PIPE_TX_READY;
-+		} else if (!ret) {
-+			ret = err;
- 		}
+-		}
 -		rmnet_ctl_ipa3_ctx->ipa3_to_apps_low_lat_hdl = -1;
 -		rmnet_ctl_ipa3_ctx->pipe_state &= ~IPA_RMNET_CTL_PIPE_RX_READY;
 -	}
@@ -294,9 +367,34 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
 -		rmnet_ctl_ipa3_ctx->apps_to_ipa3_low_lat_hdl = -1;
 -		rmnet_ctl_ipa3_ctx->pipe_state &= ~IPA_RMNET_CTL_PIPE_TX_READY;
 -	}
++	struct rmnet_ctl_ipa3_context *ctx = rmnet_ctl_ipa3_ctx;
++	int ret = 0, err;
++	u8 pipes;
++
++	if (!ctx)
++		return -ENODEV;
++	mutex_lock(&ctx->lock);
++	if (ctx->state == IPA_RMNET_CTL_START) {
++		rmnet_ctl_quiesce(ctx, IPA_RMNET_CTL_REGD);
++		if (ctx->cb_info.stop_cb)
++			ctx->cb_info.stop_cb(ctx->cb_info.stop_cb_user_data);
++	} else if (ctx->state == IPA_RMNET_CTL_PIPE_READY) {
++		ctx->state = IPA_RMNET_CTL_NOT_REG;
 +	}
-+	if (ctx->state == IPA_RMNET_CTL_REGD &&
-+	    !(ctx->pipe_state & IPA_RMNET_CTL_PIPE_TX_READY))
++
++	/* Retire both directions independently, even after unregister. */
++	pipes = ctx->pipe_state;
++	WRITE_ONCE(ctx->pipe_state, IPA_RMNET_CTL_PIPE_NOT_READY);
++	if (pipes & IPA_RMNET_CTL_PIPE_RX_READY)
++		ret = ipa3_teardown_low_lat_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_CONS,
++						 &ctx->ipa3_to_apps_low_lat_hdl);
++	if (pipes & IPA_RMNET_CTL_PIPE_TX_READY) {
++		err = ipa3_teardown_low_lat_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_PROD,
++						 &ctx->apps_to_ipa3_low_lat_hdl);
++		if (!ret)
++			ret = err;
++	}
++	if (ctx->state == IPA_RMNET_CTL_REGD)
 +		ipa_pm_deactivate_sync(ctx->rmnet_ctl_pm_hdl);
 +	mutex_unlock(&ctx->lock);
  	return ret;
@@ -307,7 +405,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
  {
  	int ret;
  	int len;
-@@ -498,7 +502,8 @@
+@@ -498,7 +495,8 @@
  		return -EAGAIN;
  	}
  
@@ -317,7 +415,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
  		IPAERR("bad rmnet_ctl state %d\n",
  			rmnet_ctl_ipa3_ctx->state);
  		rmnet_ctl_ipa3_ctx->stats.tx_pkt_dropped++;
-@@ -511,7 +516,7 @@
+@@ -511,7 +509,7 @@
  	}
  
  	/* if queue is not empty, means we still have pending wq */
@@ -326,7 +424,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
  		skb_queue_tail(&rmnet_ctl_ipa3_ctx->tx_queue, skb);
  		spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock,
  			flags);
-@@ -557,10 +562,10 @@
+@@ -557,10 +555,10 @@
  		enum ipa_rmnet_ctl_state state;
  
  		if (ret == -EPIPE)
@@ -339,7 +437,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
  			rmnet_ctl_ipa3_ctx->stats.tx_pkt_dropped++;
  			rmnet_ctl_ipa3_ctx->stats.tx_byte_dropped += len;
  			/* Pipe teardown leaves a registered PM client. Unregister
-@@ -594,76 +599,80 @@
+@@ -594,76 +592,80 @@
  	spin_unlock_irqrestore(&rmnet_ctl_ipa3_ctx->tx_lock, flags);
  	return ret;
  }
@@ -482,7 +580,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
  }
  
  /**
-@@ -679,29 +688,20 @@
+@@ -679,29 +681,20 @@
  static void apps_rmnet_ctl_tx_complete_notify(void *priv,
  	enum ipa_dp_evt_type evt, unsigned long data)
  {
@@ -522,7 +620,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
  }
  
  /**
-@@ -716,7 +716,6 @@
+@@ -716,7 +709,6 @@
  static void apps_rmnet_ctl_receive_notify(void *priv,
  	enum ipa_dp_evt_type evt, unsigned long data)
  {
@@ -530,7 +628,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
  	struct sk_buff *low_lat_data;
  	int len;
  
-@@ -728,12 +727,7 @@
+@@ -728,12 +720,7 @@
  	len = low_lat_data->len;
  	if (evt == IPA_RECEIVE) {
  		IPADBG_LOW("Rx packet was received");
@@ -547,7 +645,17 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_i
 diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c
 --- a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c
 +++ b/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ipa.c
-@@ -81,6 +81,8 @@
+@@ -29,9 +29,6 @@
+ #define IPA_WWAN_CONS_DESC_FIFO_SZ 256
+ /* Allow max -2 packets, to account for any frags. */
+ #define RMNET_LL_QUEUE_MAX ((2 * IPA_WWAN_CONS_DESC_FIFO_SZ) - 2)
+-
+-#define IPA_RMNET_LL_RECEIVE 1
+-#define IPA_RMNET_LL_FLOW_EVT 2
+ 
+ #define IPA_RMNET_LL_FREE_CREDIT_THRSHLD 64
+ #define IPA_RMNET_LL_FREE_CREDIT_THRSHLD_MAX 128
+@@ -81,6 +78,8 @@
  	atomic_t under_flow_controlled_state;
  	u32 free_credit_thrshld;
  	struct sk_buff_head tx_queue;
@@ -556,19 +664,38 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  	u32 rmnet_ll_pm_hdl;
  	struct rmnet_ll_ipa3_debugfs dbgfs;
  	struct mutex lock;
-@@ -276,6 +278,41 @@
+@@ -96,6 +95,7 @@
+ 	enum ipa_dp_evt_type evt, unsigned long data);
+ static void apps_rmnet_ll_receive_notify(void *priv,
+ 	enum ipa_dp_evt_type evt, unsigned long data);
++static bool rmnet_ll_deliver(enum ipa_rmnet_ll_event event, struct sk_buff *skb);
+ static int ipa3_rmnet_ll_register_pm_client(void);
+ static void ipa3_rmnet_ll_deregister_pm_client(void);
+ #ifdef CONFIG_DEBUG_FS
+@@ -276,6 +276,52 @@
  	return 0;
  }
  
-+/* Serialize client lifetime with pipe transitions. RX publishes the
-+ * endpoint (ingress and egress are separate ioctls); TX needs both bits.
++/* The client may take its TX lock here. Notify only from the serialized
++ * lifecycle paths, never under tx_lock or from TX completion. The last of
++ * registration, ingress and egress publishes TX; RX can start earlier.
 + */
++static void rmnet_ll_notify_tx_locked(struct rmnet_ll_ipa3_context *ctx, bool ready)
++{
++	lockdep_assert_held(&ctx->lock);
++	if (ctx->state == IPA_RMNET_LL_START &&
++	    ctx->pipe_state == IPA_RMNET_LL_PIPE_READY_ALL)
++		rmnet_ll_deliver(ready ? IPA_RMNET_LL_TX_READY_EVT :
++				 IPA_RMNET_LL_TX_STOP_EVT, NULL);
++}
++
 +static void rmnet_ll_start_locked(struct rmnet_ll_ipa3_context *ctx)
 +{
 +	if (ctx->cb_info.ready_cb)
 +		ctx->cb_info.ready_cb(ctx->cb_info.ready_cb_user_data);
 +	atomic_set(&ctx->under_flow_controlled_state, 0);
 +	smp_store_release(&ctx->state, IPA_RMNET_LL_START);
++	rmnet_ll_notify_tx_locked(ctx, true);
 +}
 +
 +static void rmnet_ll_quiesce(struct rmnet_ll_ipa3_context *ctx,
@@ -598,7 +725,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  int ipa_register_rmnet_ll_cb(
  	void (*ipa_rmnet_ll_ready_cb)(void *user_data1),
  	void *user_data1,
-@@ -325,8 +362,7 @@
+@@ -325,8 +371,7 @@
  	if (rmnet_ll_ipa3_ctx->state == IPA_RMNET_LL_NOT_REG) {
  		rmnet_ll_ipa3_ctx->state = IPA_RMNET_LL_REGD;
  	} else {
@@ -608,7 +735,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  	}
  	mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
  	IPADBG("rmnet_ll registered successfually\n");
-@@ -336,8 +372,6 @@
+@@ -336,8 +381,6 @@
  
  int ipa_unregister_rmnet_ll_cb(void)
  {
@@ -617,7 +744,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  	/* check ipa3_ctx existed or not */
  	if (!ipa3_ctx) {
  		IPADBG("IPA driver haven't initialized\n");
-@@ -361,21 +395,10 @@
+@@ -361,21 +404,10 @@
  		mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
  		return 0;
  	}
@@ -643,7 +770,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  	ipa3_rmnet_ll_deregister_pm_client();
  	mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
  
-@@ -402,12 +425,9 @@
+@@ -402,12 +434,9 @@
  		IPADBG("Low lat datapath not supported\n");
  		return -ENXIO;
  	}
@@ -659,10 +786,17 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  	ipa_low_lat_data_ep_cfg =
  		&rmnet_ll_ipa3_ctx->ipa_to_apps_low_lat_data_ep_cfg;
  	/*
-@@ -478,24 +498,12 @@
+@@ -474,28 +503,16 @@
+ 	ret = ipa_setup_sys_pipe(
+ 		&rmnet_ll_ipa3_ctx->ipa_to_apps_low_lat_data_ep_cfg,
+ 		&rmnet_ll_ipa3_ctx->ipa3_to_apps_low_lat_data_hdl);
+-	if (ret) {
++	if (ret || rmnet_ll_ipa3_ctx->ipa3_to_apps_low_lat_data_hdl != ep_idx) {
  		IPADBG("Low lat data pipe setup fails\n");
- 		return ret;
- 	}
+-		return ret;
+-	}
++		return ret ?: -EFAULT;
++	}
 +	mutex_lock(&rmnet_ll_ipa3_ctx->lock);
  	rmnet_ll_ipa3_ctx->pipe_state |= IPA_RMNET_LL_PIPE_RX_READY;
 -	if (rmnet_ll_ipa3_ctx->cb_info.ready_cb) {
@@ -688,7 +822,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  	mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
  
  	return 0;
-@@ -513,6 +521,8 @@
+@@ -513,6 +530,8 @@
  		IPAERR("Low lat pipe is disabled");
  		return 0;
  	}
@@ -697,13 +831,24 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  	ep_idx = ipa_get_ep_mapping(
  		IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_PROD);
  	if (ep_idx == IPA_EP_NOT_ALLOCATED) {
-@@ -591,60 +601,54 @@
- 		IPAERR("failed to config apps low lat dtaa prod pipe\n");
- 		return ret;
- 	}
+@@ -587,64 +606,56 @@
+ 
+ 	ret = ipa_setup_sys_pipe(ipa_low_lat_data_ep_cfg,
+ 		&rmnet_ll_ipa3_ctx->apps_to_ipa3_low_lat_data_hdl);
+-	if (ret) {
+-		IPAERR("failed to config apps low lat dtaa prod pipe\n");
+-		return ret;
+-	}
 -	rmnet_ll_ipa3_ctx->pipe_state |= IPA_RMNET_LL_PIPE_TX_READY;
++	if (ret || rmnet_ll_ipa3_ctx->apps_to_ipa3_low_lat_data_hdl != ep_idx) {
++		IPAERR("failed to config apps low lat data prod pipe\n");
++		return ret ?: -EFAULT;
++	}
++	mutex_lock(&rmnet_ll_ipa3_ctx->lock);
 +	smp_store_release(&rmnet_ll_ipa3_ctx->pipe_state,
 +			  rmnet_ll_ipa3_ctx->pipe_state | IPA_RMNET_LL_PIPE_TX_READY);
++	rmnet_ll_notify_tx_locked(rmnet_ll_ipa3_ctx, true);
++	mutex_unlock(&rmnet_ll_ipa3_ctx->lock);
  	return 0;
  }
  
@@ -755,11 +900,14 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
 -	}
 +	struct rmnet_ll_ipa3_context *ctx = rmnet_ll_ipa3_ctx;
 +	int ret = 0, err;
++	u8 pipes;
 +
 +	if (!ctx)
 +		return -ENODEV;
 +	mutex_lock(&ctx->lock);
 +	if (ctx->state == IPA_RMNET_LL_START) {
++		/* Stop new LL selections before waiting for in-flight RX/TX. */
++		rmnet_ll_notify_tx_locked(ctx, false);
 +		rmnet_ll_quiesce(ctx, IPA_RMNET_LL_REGD);
 +		if (ctx->cb_info.stop_cb)
 +			ctx->cb_info.stop_cb(ctx->cb_info.stop_cb_user_data);
@@ -767,27 +915,19 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
 +		ctx->state = IPA_RMNET_LL_NOT_REG;
 +	}
 +
-+	/* Each handle is independently owned, including partial setup and
-+	 * teardown after a client has already unregistered.
-+	 */
-+	if (ctx->pipe_state & IPA_RMNET_LL_PIPE_RX_READY) {
-+		ret = ipa_teardown_sys_pipe(ctx->ipa3_to_apps_low_lat_data_hdl);
-+		if (!ret) {
-+			ctx->ipa3_to_apps_low_lat_data_hdl = -1;
-+			ctx->pipe_state &= ~IPA_RMNET_LL_PIPE_RX_READY;
-+		}
-+	}
-+	if (ctx->pipe_state & IPA_RMNET_LL_PIPE_TX_READY) {
-+		err = ipa_teardown_sys_pipe(ctx->apps_to_ipa3_low_lat_data_hdl);
-+		if (!err) {
-+			ctx->apps_to_ipa3_low_lat_data_hdl = -1;
-+			ctx->pipe_state &= ~IPA_RMNET_LL_PIPE_TX_READY;
-+		} else if (!ret) {
++	/* Retire both directions independently, even after unregister. */
++	pipes = ctx->pipe_state;
++	WRITE_ONCE(ctx->pipe_state, IPA_RMNET_LL_PIPE_NOT_READY);
++	if (pipes & IPA_RMNET_LL_PIPE_RX_READY)
++		ret = ipa3_teardown_low_lat_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_CONS,
++						 &ctx->ipa3_to_apps_low_lat_data_hdl);
++	if (pipes & IPA_RMNET_LL_PIPE_TX_READY) {
++		err = ipa3_teardown_low_lat_pipe(IPA_CLIENT_APPS_WAN_LOW_LAT_DATA_PROD,
++						 &ctx->apps_to_ipa3_low_lat_data_hdl);
++		if (!ret)
 +			ret = err;
-+		}
 +	}
-+	if (ctx->state == IPA_RMNET_LL_REGD &&
-+	    !(ctx->pipe_state & IPA_RMNET_LL_PIPE_TX_READY))
++	if (ctx->state == IPA_RMNET_LL_REGD)
 +		ipa_pm_deactivate_sync(ctx->rmnet_ll_pm_hdl);
 +	mutex_unlock(&ctx->lock);
  	return ret;
@@ -798,7 +938,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  {
  	int ret;
  	int len, free_desc = 0;
-@@ -658,7 +662,8 @@
+@@ -658,7 +669,8 @@
  
  	spin_lock_irqsave(&rmnet_ll_ipa3_ctx->tx_lock, flags);
  
@@ -808,7 +948,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  		IPAERR("bad rmnet_ll state %d\n",
  			rmnet_ll_ipa3_ctx->state);
  		rmnet_ll_ipa3_ctx->stats.tx_pkt_dropped++;
-@@ -690,7 +695,7 @@
+@@ -690,7 +702,7 @@
  	}
  
  	/* if queue is not empty, means we still have pending wq */
@@ -817,7 +957,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  		skb_queue_tail(&rmnet_ll_ipa3_ctx->tx_queue, skb);
  		free_desc = (RMNET_LL_QUEUE_MAX - (atomic_read(
  		&rmnet_ll_ipa3_ctx->stats.outstanding_pkts)+
-@@ -742,10 +747,10 @@
+@@ -742,10 +754,10 @@
  		enum ipa_rmnet_ll_state state;
  
  		if (ret == -EPIPE)
@@ -830,7 +970,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  			rmnet_ll_ipa3_ctx->stats.tx_pkt_dropped++;
  			rmnet_ll_ipa3_ctx->stats.tx_byte_dropped += len;
  			/* Pipe teardown leaves a registered PM client. Unregister
-@@ -782,76 +787,99 @@
+@@ -782,76 +794,99 @@
  	spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock, flags);
  	return (free_desc > 0) ? free_desc : 0;
  }
@@ -846,7 +986,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
 +}
  EXPORT_SYMBOL(ipa_rmnet_ll_xmit);
  
-+static bool rmnet_ll_deliver(unsigned long event, struct sk_buff *skb)
++static bool rmnet_ll_deliver(enum ipa_rmnet_ll_event event, struct sk_buff *skb)
 +{
 +	struct rmnet_ll_ipa3_context *ctx = rmnet_ll_ipa3_ctx;
 +	bool delivered = false;
@@ -959,7 +1099,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
 -			skb_queue_head(&rmnet_ll_ipa3_ctx->tx_queue, skb);
 -			spin_unlock_irqrestore(&rmnet_ll_ipa3_ctx->tx_lock, flags);
 -			goto delayed_work;
--		}
+ 		}
 -
 -		atomic_inc(&rmnet_ll_ipa3_ctx->stats.outstanding_pkts);
 -		spin_lock_irqsave(&rmnet_ll_ipa3_ctx->tx_lock, flags);
@@ -980,7 +1120,6 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
 -		ipa_pm_deferred_deactivate(rmnet_ll_ipa3_ctx->rmnet_ll_pm_hdl);
 -	}
 -
-+		}
 +		atomic_inc(&ctx->stats.outstanding_pkts);
 +		ctx->stats.tx_pkt_sent++;
 +		ctx->stats.tx_byte_sent += len;
@@ -993,7 +1132,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  }
  
  /**
-@@ -867,64 +895,21 @@
+@@ -867,64 +902,21 @@
  static void apps_rmnet_ll_tx_complete_notify(void *priv,
  	enum ipa_dp_evt_type evt, unsigned long data)
  {
@@ -1069,7 +1208,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  }
  
  /**
-@@ -939,7 +924,6 @@
+@@ -939,7 +931,6 @@
  static void apps_rmnet_ll_receive_notify(void *priv,
  	enum ipa_dp_evt_type evt, unsigned long data)
  {
@@ -1077,7 +1216,7 @@ diff --git a/qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ll_ip
  	struct sk_buff *low_lat_data;
  	int len;
  
-@@ -951,12 +935,7 @@
+@@ -951,12 +942,7 @@
  	len = low_lat_data->len;
  	if (evt == IPA_RECEIVE) {
  		IPADBG_LOW("Rx packet was received");
