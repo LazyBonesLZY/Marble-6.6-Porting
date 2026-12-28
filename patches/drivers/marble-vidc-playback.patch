@@ -1,3 +1,15 @@
+diff --git a/qcom/opensource/video-driver/driver/variant/iris2/src/msm_vidc_power_iris2.c b/qcom/opensource/video-driver/driver/variant/iris2/src/msm_vidc_power_iris2.c
+--- a/qcom/opensource/video-driver/driver/variant/iris2/src/msm_vidc_power_iris2.c
++++ b/qcom/opensource/video-driver/driver/variant/iris2/src/msm_vidc_power_iris2.c
+@@ -143,7 +143,7 @@
+ 		/* VSP */
+ 		base_cycles = inst->has_bframe ?
+ 				80 : inst->capabilities->cap[MB_CYCLES_VSP].value;
+-		bitrate = fps * data_size * 8;
++		bitrate = (u64)fps * data_size * 8;
+ 		vsp_cycles = bitrate;
+ 
+ 		if (inst->codec == MSM_VIDC_VP9) {
 diff --git a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h
 --- a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h
 +++ b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h
@@ -10,6 +22,19 @@ diff --git a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h b/qc
  }
  
  static inline bool is_secure_region(enum msm_vidc_buffer_region region)
+diff --git a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_internal.h b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_internal.h
+--- a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_internal.h
++++ b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_internal.h
+@@ -753,7 +753,8 @@
+ 	enum msm_vidc_power_mode power_mode;
+ 	u32 color_formats[2];
+ 	int num_formats; /* 1 = DPB-OPB unified; 2 = split */
+-	int input_height, input_width, bitrate;
++	int input_height, input_width;
++	s64 bitrate;
+ 	int output_height, output_width;
+ 	int rotation;
+ 	int compression_ratio;
 diff --git a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_memory.h b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_memory.h
 --- a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_memory.h
 +++ b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_memory.h
@@ -272,7 +297,37 @@ diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c b/qc
  	list_del(&buf->list);
  	msm_memory_free(inst, buf);
  	return NULL;
-@@ -3356,14 +3370,14 @@
+@@ -3283,8 +3297,8 @@
+ 
+ void msm_vidc_print_stats(struct msm_vidc_inst *inst)
+ {
+-	u32 frame_rate, operating_rate, achieved_fps, priority, etb, ebd, ftb, fbd, dt_ms;
+-	u64 bitrate_kbps = 0, time_ms = ktime_get_ns() / 1000 / 1000;
++	u32 frame_rate, operating_rate, achieved_fps, priority, etb, ebd, ftb, fbd;
++	u64 dt_ms, bitrate_kbps, time_ms = ktime_get_ns() / NSEC_PER_MSEC;
+ 
+ 	if (!inst || !inst->capabilities) {
+ 		d_vpr_e("%s: invalid params\n", __func__);
+@@ -3299,12 +3313,15 @@
+ 	operating_rate = inst->capabilities->cap[OPERATING_RATE].value >> 16;
+ 	priority =  inst->capabilities->cap[PRIORITY].value;
+ 
++	/* Close can sample in the same millisecond as the periodic worker. */
+ 	dt_ms = time_ms - inst->stats.time_ms;
+-	achieved_fps = (fbd * 1000) / dt_ms;
+-	bitrate_kbps = (inst->stats.data_size * 8 * 1000) / (dt_ms * 1024);
++	if (!dt_ms)
++		return;
++	achieved_fps = div64_u64((u64)fbd * MSEC_PER_SEC, dt_ms);
++	bitrate_kbps = div64_u64(inst->stats.data_size * 8 * MSEC_PER_SEC, dt_ms * 1024);
+ 
+ 	i_vpr_hp(inst,
+-		"stats: counts (etb,ebd,ftb,fbd): %u %u %u %u (total %llu %llu %llu %llu), achieved bitrate %lldKbps fps %u/s, frame rate %u, operating rate %u, priority %u, dt %ums\n",
++		"stats: counts (etb,ebd,ftb,fbd): %u %u %u %u (total %llu %llu %llu %llu), achieved bitrate %lluKbps fps %u/s, frame rate %u, operating rate %u, priority %u, dt %llums\n",
+ 		etb, ebd, ftb, fbd, inst->debug_count.etb, inst->debug_count.ebd,
+ 		inst->debug_count.ftb, inst->debug_count.fbd,
+ 		bitrate_kbps, achieved_fps, frame_rate, operating_rate, priority, dt_ms);
+@@ -3356,14 +3373,14 @@
  
  	inst = container_of(work, struct msm_vidc_inst, stats_work.work);
  	inst = get_inst_ref(g_core, inst);
@@ -292,7 +347,7 @@ diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c b/qc
  	inst_unlock(inst, __func__);
  
  	put_inst(inst);
-@@ -5179,8 +5193,8 @@
+@@ -5179,8 +5196,8 @@
  
  	core = inst->core;
  	inst_lock(inst, __func__);
@@ -366,6 +421,18 @@ diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_memory.c b/qc
  	buf->dmabuf = dmabuf;
  	buf->refcount = 1;
  	INIT_LIST_HEAD(&buf->list);
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_power.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_power.c
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_power.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_power.c
+@@ -268,7 +268,7 @@
+ 		u32 color_format;
+ 
+ 		vote_data->domain = MSM_VIDC_DECODER;
+-		vote_data->bitrate = inst->max_input_data_size * vote_data->fps * 8;
++		vote_data->bitrate = (u64)inst->max_input_data_size * vote_data->fps * 8;
+ 		color_format = v4l2_colorformat_to_driver(
+ 			inst->fmts[OUTPUT_PORT].fmt.pix_mp.pixelformat, __func__);
+ 		if (is_linear_colorformat(color_format)) {
 diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c
 --- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c
 +++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c
