@@ -185,6 +185,8 @@ def verify_contracts_and_static() -> None:
         '    git -C modules apply "$repo/patches/drivers/marble-camera-start-rollback.patch"\n'
         '    git -C modules apply "$repo/patches/drivers/marble-wlan-counter-order.patch"\n'
         '    git -C modules apply "$repo/patches/drivers/marble-mbhc-card-resources.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-wlan-scan-close.patch"\n'
+        '    git -C modules apply "$repo/patches/drivers/marble-wlan-idle-restart.patch"\n'
         "fi\n",
         'git -C src apply "$repo/patches/kernel/marble-optfix29-fr-intree.patch"\n'
         'git -C src apply "$repo/patches/kernel/marble-optfix29-3-intree.patch"\n'

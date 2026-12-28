@@ -1,0 +1,586 @@
+diff --git a/qcom/opensource/wlan/platform/cnss2/main.c b/qcom/opensource/wlan/platform/cnss2/main.c
+--- a/qcom/opensource/wlan/platform/cnss2/main.c
++++ b/qcom/opensource/wlan/platform/cnss2/main.c
+@@ -1540,6 +1540,14 @@
+ 				      cal_file_size, NULL, 0, 0);
+ }
+ 
++/* No FW ready callback will signal the restart or a later driver unload. */
++static void cnss_complete_failed_idle_restart(struct cnss_plat_data *plat_priv)
++{
++	if (test_and_clear_bit(CNSS_DRIVER_IDLE_RESTART,
++			       &plat_priv->driver_state))
++		complete_all(&plat_priv->power_up_complete);
++}
++
+ static void cnss_abort_failed_recovery(struct cnss_plat_data *plat_priv,
+ 				       int err, bool notify_driver)
+ {
+@@ -1560,6 +1568,8 @@
+ 	clear_bit(CNSS_FW_BOOT_RECOVERY, &plat_priv->driver_state);
+ 	clear_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state);
+ 	__pm_relax(plat_priv->recovery_ws);
++
++	cnss_complete_failed_idle_restart(plat_priv);
+ }
+ 
+ static int cnss_fw_ready_hdlr(struct cnss_plat_data *plat_priv)
+@@ -1703,6 +1713,30 @@
+ 	return "UNKNOWN";
+ };
+ 
++static bool cnss_admit_driver_event(struct cnss_plat_data *plat_priv,
++				    enum cnss_driver_event_type type)
++{
++	lockdep_assert_held(&plat_priv->event_lock);
++	/* Recovery runs on this same serial worker. It synchronously drains
++	 * HDD idle work and waits for vdev transitions (including open).
++	 * Neither caller may enqueue a synchronous idle event behind it.
++	 * Checking DRIVER_RECOVERY alone misses a queued recovery and the
++	 * interval after dequeue before its handler sets the bit.
++	 */
++	if (type == CNSS_DRIVER_EVENT_IDLE_SHUTDOWN ||
++	    type == CNSS_DRIVER_EVENT_IDLE_RESTART) {
++		if (plat_priv->recovery_events ||
++		    test_bit(CNSS_DRIVER_RECOVERY, &plat_priv->driver_state))
++			return false;
++		/* Do not reset the completion on rejected requests. */
++		if (type == CNSS_DRIVER_EVENT_IDLE_RESTART)
++			reinit_completion(&plat_priv->power_up_complete);
++	} else if (type == CNSS_DRIVER_EVENT_RECOVERY) {
++		plat_priv->recovery_events++;
++	}
++	return true;
++}
++
+ int cnss_driver_event_post(struct cnss_plat_data *plat_priv,
+ 			   enum cnss_driver_event_type type,
+ 			   u32 flags, void *data)
+@@ -1740,6 +1774,12 @@
+ 	event->sync = !!(flags & CNSS_EVENT_SYNC);
+ 
+ 	spin_lock_irqsave(&plat_priv->event_lock, irq_flags);
++	if (!cnss_admit_driver_event(plat_priv, type)) {
++		spin_unlock_irqrestore(&plat_priv->event_lock, irq_flags);
++		kfree(event);
++		ret = -EBUSY;
++		goto out;
++	}
+ 	list_add_tail(&event->list, &plat_priv->event_list);
+ 	spin_unlock_irqrestore(&plat_priv->event_lock, irq_flags);
+ 
+@@ -1914,8 +1954,6 @@
+ 
+ 	cnss_pr_dbg("Doing idle restart\n");
+ 
+-	reinit_completion(&plat_priv->power_up_complete);
+-
+ 	if (test_bit(CNSS_IN_REBOOT, &plat_priv->driver_state)) {
+ 		cnss_pr_dbg("Reboot or shutdown is in progress, ignore idle restart\n");
+ 		ret = -EINVAL;
+@@ -1954,6 +1992,8 @@
+ 			       timeout);
+ 		ret = -ETIMEDOUT;
+ 		cnss_power_down(dev);
++		plat_priv->power_up_error = ret;
++		cnss_complete_failed_idle_restart(plat_priv);
+ 		CNSS_ASSERT(0);
+ 		goto out;
+ 	}
+@@ -4345,15 +4385,23 @@
+ 	int ret;
+ 
+ 	ret = cnss_bus_dev_powerup(plat_priv);
+-	if (ret)
+-		clear_bit(CNSS_DRIVER_IDLE_RESTART, &plat_priv->driver_state);
++	if (ret && test_bit(CNSS_DRIVER_IDLE_RESTART,
++			    &plat_priv->driver_state)) {
++		plat_priv->power_up_error = ret;
++		cnss_complete_failed_idle_restart(plat_priv);
++	}
+ 
+ 	return ret;
+ }
+ 
+-static int cnss_power_down_hdlr(struct cnss_plat_data *plat_priv)
+-{
+-	cnss_bus_dev_shutdown(plat_priv);
++static int cnss_power_down_hdlr(struct cnss_plat_data *plat_priv,
++			       enum cnss_driver_event_type type)
++{
++	int ret = cnss_bus_dev_shutdown(plat_priv);
++
++	/* The PCI callback clears the idle flag before requesting a retry. */
++	if (type == CNSS_DRIVER_EVENT_IDLE_SHUTDOWN && ret == -EAGAIN)
++		return ret;
+ 
+ 	return 0;
+ }
+@@ -4830,7 +4878,7 @@
+ 				&plat_priv->driver_state);
+ 			fallthrough;
+ 		case CNSS_DRIVER_EVENT_POWER_DOWN:
+-			ret = cnss_power_down_hdlr(plat_priv);
++			ret = cnss_power_down_hdlr(plat_priv, event->type);
+ 			break;
+ 		case CNSS_DRIVER_EVENT_IMS_WFC_CALL_IND:
+ 			ret = cnss_process_wfc_call_ind_event(plat_priv,
+@@ -4884,6 +4932,8 @@
+ 		}
+ 
+ 		spin_lock_irqsave(&plat_priv->event_lock, flags);
++		if (event->type == CNSS_DRIVER_EVENT_RECOVERY)
++			plat_priv->recovery_events--;
+ 		if (event->sync) {
+ 			event->ret = ret;
+ 			complete(&event->complete);
+@@ -6846,6 +6896,7 @@
+ 
+ 	INIT_WORK(&plat_priv->event_work, cnss_driver_event_work);
+ 	INIT_LIST_HEAD(&plat_priv->event_list);
++	plat_priv->recovery_events = 0;
+ 
+ 	return 0;
+ }
+diff --git a/qcom/opensource/wlan/platform/cnss2/main.h b/qcom/opensource/wlan/platform/cnss2/main.h
+--- a/qcom/opensource/wlan/platform/cnss2/main.h
++++ b/qcom/opensource/wlan/platform/cnss2/main.h
+@@ -674,6 +674,7 @@
+ 	struct list_head cnss_tcdev_list;
+ 	struct mutex tcdev_lock; /* mutex for cooling devices list access */
+ 	spinlock_t event_lock; /* spinlock for driver work event handling */
++	unsigned int recovery_events; /* queued or executing, under event_lock */
+ 	struct work_struct event_work;
+ 	struct workqueue_struct *event_wq;
+ 	struct work_struct recovery_work;
+diff --git a/qcom/opensource/wlan/platform/cnss2/pci.c b/qcom/opensource/wlan/platform/cnss2/pci.c
+--- a/qcom/opensource/wlan/platform/cnss2/pci.c
++++ b/qcom/opensource/wlan/platform/cnss2/pci.c
+@@ -4178,8 +4178,8 @@
+ 	int wlan_sw_ctrl_gpio = plat_priv->pinctrl_info.wlan_sw_ctrl_gpio;
+ 
+ 	if (!pci_priv->mhi_ctrl) {
+-		cnss_pr_err("mhi not initiated, exit\n", ret);
+-		goto out;
++		cnss_pr_err("mhi not initiated, exit\n");
++		return -ENODEV;
+ 	}
+ 
+ 	if (plat_priv->ramdump_info_v2.dump_data_valid) {
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/cds/src/cds_api.c b/qcom/opensource/wlan/qcacld-3.0/core/cds/src/cds_api.c
+--- a/qcom/opensource/wlan/qcacld-3.0/core/cds/src/cds_api.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/cds/src/cds_api.c
+@@ -1590,13 +1590,15 @@
+  */
+ enum cds_driver_state cds_get_driver_state(void)
+ {
+-	if (!gp_cds_context) {
++	struct cds_context *ctx = READ_ONCE(gp_cds_context);
++
++	if (!ctx) {
+ 		cds_err("global cds context is NULL");
+ 
+ 		return CDS_DRIVER_STATE_UNINITIALIZED;
+ 	}
+ 
+-	return gp_cds_context->driver_state;
++	return READ_ONCE(ctx->driver_state);
+ }
+ 
+ /**
+@@ -1611,13 +1613,19 @@
+  */
+ void cds_set_driver_state(enum cds_driver_state state)
+ {
+-	if (!gp_cds_context) {
++	struct cds_context *ctx = READ_ONCE(gp_cds_context);
++	uint32_t old;
++
++	if (!ctx) {
+ 		cds_err("global cds context is NULL: %x", state);
+ 
+ 		return;
+ 	}
+ 
+-	gp_cds_context->driver_state |= state;
++	/* FW_DOWN and module start/stop update independent bits concurrently. */
++	do {
++		old = READ_ONCE(ctx->driver_state);
++	} while (cmpxchg(&ctx->driver_state, old, old | state) != old);
+ }
+ 
+ /**
+@@ -1631,13 +1639,19 @@
+  */
+ void cds_clear_driver_state(enum cds_driver_state state)
+ {
+-	if (!gp_cds_context) {
++	struct cds_context *ctx = READ_ONCE(gp_cds_context);
++	uint32_t old;
++
++	if (!ctx) {
+ 		cds_err("global cds context is NULL: %x", state);
+ 
+ 		return;
+ 	}
+ 
+-	gp_cds_context->driver_state &= ~state;
++	/* FW_DOWN and module start/stop update independent bits concurrently. */
++	do {
++		old = READ_ONCE(ctx->driver_state);
++	} while (cmpxchg(&ctx->driver_state, old, old & ~state) != old);
+ }
+ 
+ /**
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c
+@@ -65,6 +65,10 @@
+ /* Tracks whether hdd_soc_recovery_shutdown() holds an active psoc trans */
+ static unsigned long hdd_recovery_trans_held;
+ 
++/* A second FW_DOWN while restarting belongs to the next recovery. */
++static DEFINE_SPINLOCK(hdd_fw_down_lock);
++static u32 hdd_fw_down_seq;
++
+ /* firmware/host hang event data */
+ static uint8_t g_fw_host_hang_event[QDF_HANG_EVENT_DATA_SIZE];
+ 
+@@ -809,9 +813,10 @@
+ 	qdf_atomic_clear_bit(0, &hdd_recovery_trans_held);
+ 	errno = __hdd_soc_recovery_reinit(dev, bdev, bid, bus_type);
+ 
+-
+ 	osif_psoc_sync_trans_stop(psoc_sync);
+-	hdd_start_complete(0);
++	/* Failure was already reported by __hdd_soc_recovery_reinit(). */
++	if (!errno && !cds_is_driver_recovering())
++		hdd_start_complete(0);
+ 
+ 	return errno;
+ }
+@@ -1875,7 +1880,36 @@
+ static int wlan_hdd_pld_idle_restart(struct device *dev,
+ 				      enum pld_bus_type bus_type)
+ {
+-	return hdd_psoc_idle_restart(dev);
++	struct hdd_context *hdd_ctx = cds_get_context(QDF_MODULE_ID_HDD);
++	unsigned long flags;
++	bool boot_retry;
++	u32 seq;
++	int ret;
++
++	/* A firmware crash during an idle boot takes the CNSS boot-retry
++	 * path. It skips host shutdown/reinit because modules were closed.
++	 * FW_DOWN still marked CDS recovering and reset the ON completion.
++	 */
++	spin_lock_irqsave(&hdd_fw_down_lock, flags);
++	seq = hdd_fw_down_seq;
++	boot_retry = bus_type == PLD_BUS_TYPE_PCIE && hdd_ctx &&
++		hdd_ctx->driver_status == DRIVER_MODULES_CLOSED &&
++		cds_is_driver_recovering() &&
++		!qdf_atomic_test_bit(0, &hdd_recovery_trans_held);
++	spin_unlock_irqrestore(&hdd_fw_down_lock, flags);
++
++	ret = hdd_psoc_idle_restart(dev);
++	if (!boot_retry || qdf_is_fw_down())
++		return ret;
++
++	spin_lock_irqsave(&hdd_fw_down_lock, flags);
++	if (seq == hdd_fw_down_seq && cds_is_driver_recovering() &&
++	    !qdf_atomic_test_bit(0, &hdd_recovery_trans_held)) {
++		cds_set_recovery_in_progress(false);
++		hdd_start_complete(ret);
++	}
++	spin_unlock_irqrestore(&hdd_fw_down_lock, flags);
++	return ret;
+ }
+ 
+ /**
+@@ -2125,12 +2159,17 @@
+ 		qdf_set_smmu_fault_state(true);
+ 		hdd_debug("Received smmu fault indication");
+ 		break;
+-	case PLD_FW_DOWN:
++	case PLD_FW_DOWN: {
++		unsigned long flags;
++
+ 		hdd_debug("Received firmware down indication");
+-		hdd_dump_log_buffer();
++		spin_lock_irqsave(&hdd_fw_down_lock, flags);
++		hdd_fw_down_seq++;
++		hdd_init_start_completion();
+ 		cds_set_target_ready(false);
+ 		cds_set_recovery_in_progress(true);
+-		hdd_init_start_completion();
++		spin_unlock_irqrestore(&hdd_fw_down_lock, flags);
++		hdd_dump_log_buffer();
+ 
+ 		/* Notify external threads currently waiting on firmware
+ 		 * by forcefully completing waiting events with a "reset"
+@@ -2155,6 +2194,7 @@
+ 		qdf_atomic_set(&is_recovery_cleanup_done, 1);
+ 
+ 		break;
++	}
+ 	case PLD_FW_HANG_EVENT:
+ 		hdd_info("Received firmware hang event");
+ 		cds_get_recovery_reason(&reason);
+diff --git a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+--- a/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
++++ b/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+@@ -313,6 +313,10 @@
+ #define WLAN_NLINK_CESIUM 30
+ 
+ static qdf_wake_lock_t wlan_wake_lock;
++/* __pm_relax() does not count owners. Cancelling the idle timeout inside
++ * hdd_wlan_start_modules() must not release a restart or SSR wake lock.
++ */
++static qdf_wake_lock_t wlan_iface_timer_lock;
+ 
+ /* The valid PCIe gen speeds are 1, 2, 3 */
+ #define HDD_INVALID_MIN_PCIE_GEN_SPEED (0)
+@@ -664,9 +668,9 @@
+ 
+ void hdd_start_complete(int ret)
+ {
+-	wlan_start_ret_val = ret;
+-
+-	complete(&wlan_start_comp);
++	WRITE_ONCE(wlan_start_ret_val, ret);
++	/* ON and WAIT_FOR_READY can be waiting for the same recovery. */
++	complete_all(&wlan_start_comp);
+ }
+ 
+ /**
+@@ -4591,7 +4595,7 @@
+ 	int ret = 0;
+ 	qdf_device_t qdf_dev;
+ 	QDF_STATUS status;
+-	bool unint = false;
++	bool unint = false, wbuff_ready = false;
+ 	void *hif_ctx;
+ 	struct target_psoc_info *tgt_hdl;
+ 
+@@ -4631,8 +4635,14 @@
+ 			}
+ 		}
+ 
+-		hdd_bus_bandwidth_init(hdd_ctx);
+-		hdd_init_adapter_ops_wq(hdd_ctx);
++		ret = hdd_bus_bandwidth_init(hdd_ctx);
++		if (ret)
++			goto power_off;
++		status = hdd_init_adapter_ops_wq(hdd_ctx);
++		if (QDF_IS_STATUS_ERROR(status)) {
++			ret = qdf_status_to_os_return(status);
++			goto bandwidth_deinit;
++		}
+ 		pld_set_fw_log_mode(hdd_ctx->parent_dev,
+ 				    hdd_ctx->config->enable_fw_log);
+ 		ret = hdd_hif_open(qdf_dev->dev, qdf_dev->drv_hdl, qdf_dev->bid,
+@@ -4697,11 +4707,15 @@
+ 		if (ret) {
+ 			hdd_err("Failed to update configuration; errno: %d",
+ 				ret);
++			/* Components are open, but cds_open has not touched LMAC. */
++			hdd_component_psoc_close(hdd_ctx->psoc);
++			cds_deinit_ini_config();
+ 			goto ipa_component_free;
+ 		}
+ 
+ 		status = wbuff_module_init();
+-		if (QDF_IS_STATUS_ERROR(status))
++		wbuff_ready = QDF_IS_STATUS_SUCCESS(status);
++		if (!wbuff_ready)
+ 			hdd_err("WBUFF init unsuccessful; status: %d", status);
+ 
+ 		status = cds_open(hdd_ctx->psoc);
+@@ -4871,6 +4885,8 @@
+ 	cds_close(hdd_ctx->psoc);
+ 
+ psoc_close:
++	if (wbuff_ready)
++		wbuff_module_deinit();
+ 	hdd_component_psoc_close(hdd_ctx->psoc);
+ 	wlan_global_lmac_if_close(hdd_ctx->psoc);
+ 	cds_deinit_ini_config();
+@@ -4887,7 +4903,9 @@
+ 	hdd_hif_close(hdd_ctx, hif_ctx);
+ power_down:
+ 	hdd_deinit_adapter_ops_wq(hdd_ctx);
++bandwidth_deinit:
+ 	hdd_bus_bandwidth_deinit(hdd_ctx);
++power_off:
+ 	if (!reinit && !unint)
+ 		pld_power_off(qdf_dev->dev);
+ release_lock:
+@@ -11643,6 +11661,11 @@
+ 	status = qdf_periodic_work_create(&hdd_ctx->bus_bw_work,
+ 					  hdd_bus_bw_work_handler,
+ 					  hdd_ctx);
++	if (QDF_IS_STATUS_ERROR(status)) {
++		wlan_hdd_deinit_tx_rx_histogram(hdd_ctx);
++		hdd_pm_qos_remove_request(hdd_ctx);
++		qdf_spinlock_destroy(&hdd_ctx->bus_bw_lock);
++	}
+ 
+ 	hdd_exit();
+ 
+@@ -13206,13 +13229,15 @@
+ 
+ 	qdf_delayed_work_start(&hdd_ctx->psoc_idle_timeout_work, timeout_ms);
+ 	suspend_timeout_ms = timeout_ms + HDD_PSOC_IDLE_SHUTDOWN_SUSPEND_DELAY;
+-	hdd_prevent_suspend_timeout(suspend_timeout_ms, reason);
++	cds_host_diag_log_work(&wlan_iface_timer_lock, suspend_timeout_ms, reason);
++	qdf_wake_lock_timeout_acquire(&wlan_iface_timer_lock, suspend_timeout_ms);
+ }
+ 
+ void hdd_psoc_idle_timer_stop(struct hdd_context *hdd_ctx)
+ {
+ 	qdf_delayed_work_stop_sync(&hdd_ctx->psoc_idle_timeout_work);
+-	hdd_allow_suspend(WIFI_POWER_EVENT_WAKELOCK_IFACE_CHANGE_TIMER);
++	qdf_wake_lock_release(&wlan_iface_timer_lock,
++			      WIFI_POWER_EVENT_WAKELOCK_IFACE_CHANGE_TIMER);
+ 	hdd_debug("Stopped psoc idle timer");
+ }
+ 
+@@ -13243,7 +13268,13 @@
+ 	}
+ 
+ 	osif_psoc_sync_wait_for_ops(psoc_sync);
+-	errno = hdd_wlan_stop_modules(hdd_ctx, false);
++	/* A vdev can reopen between timer expiry and the PSOC transition.
++	 * CNSS only vetoes the subsequent MHI/PCI power-off on -EAGAIN.
++	 */
++	if (hdd_is_any_interface_open(hdd_ctx))
++		errno = -EAGAIN;
++	else
++		errno = hdd_wlan_stop_modules(hdd_ctx, false);
+ 
+ 	osif_psoc_sync_trans_stop(psoc_sync);
+ 
+@@ -13275,8 +13306,8 @@
+ 		 * received from modem subsystem in wearable devices
+ 		 */
+ 		if (hdd_is_any_interface_open(hdd_ctx)) {
+-			hdd_err_rl("all interfaces are not down, ignore idle shutdown");
+-			return -EINVAL;
++			hdd_debug("interface active, veto idle shutdown");
++			return -EAGAIN;
+ 		}
+ 
+ 		ret =  __hdd_psoc_idle_shutdown(hdd_ctx);
+@@ -13345,6 +13376,17 @@
+ 	qdf_mutex_release(&hdd_ctx->regulatory_status_lock);
+ 
+ 	ret = pld_idle_restart(hdd_ctx->parent_dev, hdd_psoc_idle_restart);
++	if (!ret && hdd_ctx->driver_status != DRIVER_MODULES_ENABLED)
++		ret = -EIO;
++	if (ret) {
++		/* A failed start may never deliver a country update. */
++		qdf_mutex_acquire(&hdd_ctx->regulatory_status_lock);
++		hdd_ctx->is_regulatory_update_in_progress = false;
++		qdf_event_set(&hdd_ctx->regulatory_update_event);
++		qdf_mutex_release(&hdd_ctx->regulatory_status_lock);
++		hdd_err_rl("idle restart failed: %d, modules %d, driver state 0x%x",
++			   ret, hdd_ctx->driver_status, cds_get_driver_state());
++	}
+ 	hdd_soc_idle_restart_unlock();
+ 
+ 	return ret;
+@@ -13362,7 +13404,8 @@
+ 	struct hdd_context *hdd_ctx = priv;
+ 	void *hif_ctx;
+ 
+-	if (wlan_hdd_validate_context(hdd_ctx))
++	if (wlan_hdd_validate_context(hdd_ctx) ||
++	    hdd_ctx->driver_status != DRIVER_MODULES_ENABLED)
+ 		return;
+ 
+ 	hif_ctx = cds_get_context(QDF_MODULE_ID_HIF);
+@@ -13377,13 +13420,19 @@
+ 	hdd_info("Psoc idle timeout elapsed; starting psoc shutdown");
+ 
+ 	ret = pld_idle_shutdown(hdd_ctx->parent_dev, hdd_psoc_idle_shutdown);
+-	if (-EAGAIN == ret || hdd_ctx->is_wiphy_suspended) {
+-		hdd_debug("System suspend in progress. Restart idle shutdown timer");
+-		hdd_psoc_idle_timer_start(hdd_ctx);
+-	}
+-
+-	/* Clear the recovery flag for PCIe discrete soc after idle shutdown*/
+-	if (PLD_BUS_TYPE_PCIE == pld_get_bus_type(hdd_ctx->parent_dev))
++	if (ret) {
++		/* A rejected idle request did not shut down the hardware. In
++		 * particular it must not clear a concurrent FW_DOWN indication.
++		 */
++		if (ret == -EAGAIN && !wlan_hdd_validate_context(hdd_ctx) &&
++		    hdd_ctx->driver_status == DRIVER_MODULES_ENABLED &&
++		    !hdd_is_any_interface_open(hdd_ctx))
++			hdd_psoc_idle_timer_start(hdd_ctx);
++		return;
++	}
++
++	if (hdd_ctx->driver_status == DRIVER_MODULES_CLOSED &&
++	    PLD_BUS_TYPE_PCIE == pld_get_bus_type(hdd_ctx->parent_dev))
+ 		cds_set_recovery_in_progress(false);
+ }
+ 
+@@ -17935,10 +17984,15 @@
+ 		rc = wait_for_completion_timeout(&wlan_start_comp,
+ 				msecs_to_jiffies(HDD_WLAN_START_WAIT_TIME));
+ 		if (!rc) {
+-			pr_err("Timed-out!!");
+-			ret = -EINVAL;
+-			return ret;
++			pr_err("WLAN start timed out, driver state 0x%x\n",
++			       cds_get_driver_state());
++			return -ETIMEDOUT;
+ 		}
++		ret = READ_ONCE(wlan_start_ret_val);
++		if (ret)
++			return ret < 0 ? ret : -EIO;
++		if (!cds_is_driver_loaded() || cds_is_driver_recovering())
++			return -EAGAIN;
+ 	}
+ 
+ 	if (is_wait_for_ready)
+@@ -18962,6 +19016,12 @@
+ 		goto comp_deinit;
+ 	}
+ 
++	status = qdf_wake_lock_create(&wlan_iface_timer_lock, "wlan_iface_timer");
++	if (QDF_IS_STATUS_ERROR(status)) {
++		errno = qdf_status_to_os_return(status);
++		goto destroy_wlan_lock;
++	}
++
+ 	hdd_set_conparam(con_mode);
+ 
+ 	errno = pld_init();
+@@ -19015,6 +19075,8 @@
+ 	while (qdf_atomic_read(&wlan_hdd_state_fops_ref))
+ 		;
+ wakelock_destroy:
++	qdf_wake_lock_destroy(&wlan_iface_timer_lock);
++destroy_wlan_lock:
+ 	qdf_wake_lock_destroy(&wlan_wake_lock);
+ comp_deinit:
+ 	hdd_component_deinit();
+@@ -19110,6 +19172,7 @@
+ 	hdd_driver_mode_change_unregister();
+ 	pld_deinit();
+ 	hdd_set_conparam(0);
++	qdf_wake_lock_destroy(&wlan_iface_timer_lock);
+ 	qdf_wake_lock_destroy(&wlan_wake_lock);
+ 	hdd_component_deinit();
+ 	hdd_component_cb_deinit();
+@@ -19661,6 +19724,8 @@
+ 		ret = hdd_update_cds_config_ftm(hdd_ctx);
+ 	else
+ 		ret = hdd_update_cds_config(hdd_ctx);
++	if (ret)
++		return ret;
+ 	ret = hdd_update_user_config(hdd_ctx);
+ 
+ 	hdd_update_regdb_offload_config(hdd_ctx);

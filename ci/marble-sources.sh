@@ -159,6 +159,8 @@ if (( ! offline_rootless )); then
     git -C modules apply "$repo/patches/drivers/marble-camera-start-rollback.patch"
     git -C modules apply "$repo/patches/drivers/marble-wlan-counter-order.patch"
     git -C modules apply "$repo/patches/drivers/marble-mbhc-card-resources.patch"
+    git -C modules apply "$repo/patches/drivers/marble-wlan-scan-close.patch"
+    git -C modules apply "$repo/patches/drivers/marble-wlan-idle-restart.patch"
 fi
 git -C src apply "$repo/patches/kernel/marble-cos-fp.patch"
 git -C src apply "$repo/patches/kernel/marble-oplus-mm-01-swappiness.patch"

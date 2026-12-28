@@ -1,0 +1,192 @@
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/os_if/linux/scan/src/wlan_cfg80211_scan.c b/qcom/opensource/wlan/qca-wifi-host-cmn/os_if/linux/scan/src/wlan_cfg80211_scan.c
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/os_if/linux/scan/src/wlan_cfg80211_scan.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/os_if/linux/scan/src/wlan_cfg80211_scan.c
+@@ -1251,10 +1251,8 @@
+  * @scan_priv: Pointer to scan related data used by cfg80211 scan
+  * @dev: Netdevice pointer
+  *
+- * The function synchrounously iterates through the global scan queue to
+- * identify entries that have to be cleaned up, copies identified entries
+- * to another queue(to send scan complete event to NL later) and removes the
+- * entry from the global scan queue.
++ * Move matching requests to a local queue without allocating during
++ * teardown. Complete them after dropping the global scan queue lock.
+  *
+  * Return: None
+  */
+@@ -1263,7 +1261,7 @@
+ 				  struct osif_scan_pdev *scan_priv,
+ 				  struct net_device *dev)
+ {
+-	struct scan_req *scan_req, *scan_cleanup;
++	struct scan_req *scan_req;
+ 	qdf_list_node_t *node = NULL, *next_node = NULL;
+ 
+ 	qdf_mutex_acquire(&scan_priv->scan_req_q_lock);
+@@ -1283,17 +1281,6 @@
+ 				   node, &next_node);
+ 		scan_req = qdf_container_of(node, struct scan_req, node);
+ 		if (!dev || (dev == scan_req->dev)) {
+-			scan_cleanup = qdf_mem_malloc(sizeof(struct scan_req));
+-			if (!scan_cleanup) {
+-				qdf_mutex_release(&scan_priv->scan_req_q_lock);
+-				return;
+-			}
+-			scan_cleanup->scan_request = scan_req->scan_request;
+-			scan_cleanup->scan_id = scan_req->scan_id;
+-			scan_cleanup->source = scan_req->source;
+-			scan_cleanup->dev = scan_req->dev;
+-			qdf_list_insert_back(scan_cleanup_q,
+-					     &scan_cleanup->node);
+ 			if (QDF_STATUS_SUCCESS !=
+ 				qdf_list_remove_node(&scan_priv->scan_req_q,
+ 						     node)) {
+@@ -1301,7 +1288,7 @@
+ 				osif_err("Failed to remove scan request");
+ 				return;
+ 			}
+-			qdf_mem_free(scan_req);
++			qdf_list_insert_back(scan_cleanup_q, node);
+ 		}
+ 		node = next_node;
+ 		next_node = NULL;
+@@ -1332,7 +1319,7 @@
+ 	}
+ 
+ 	/*
+-	 * To avoid any race conditions, create a local list to copy all the
++	 * To avoid any race conditions, use a local list to hold all the
+ 	 * scan entries to be removed and then send scan complete for each of
+ 	 * the identified entries to NL.
+ 	 */
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/umac/scan/core/src/wlan_scan_manager.c b/qcom/opensource/wlan/qca-wifi-host-cmn/umac/scan/core/src/wlan_scan_manager.c
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/umac/scan/core/src/wlan_scan_manager.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/umac/scan/core/src/wlan_scan_manager.c
+@@ -23,6 +23,7 @@
+ 
+ #include <wlan_serialization_api.h>
+ #include <wlan_scan_ucfg_api.h>
++#include <wlan_scan_utils_api.h>
+ #include <wlan_scan_tgt_api.h>
+ #include "wlan_scan_main.h"
+ #include "wlan_scan_manager.h"
+@@ -97,45 +98,34 @@
+ 	return QDF_STATUS_SUCCESS;
+ }
+ 
+-static QDF_STATUS
+-scm_scan_get_requester_event_handler(struct scan_event_listeners *listeners,
++static bool
++scm_scan_get_requester_event_handler(struct cb_handler *handler,
+ 		struct scan_requester_info *requesters,
+ 		wlan_scan_requester requester_id)
+ {
+ 	uint32_t idx;
+-	struct cb_handler *ev_handler;
+ 
+ 	idx = requester_id & WLAN_SCAN_REQUESTER_ID_PREFIX;
+ 	if (idx != WLAN_SCAN_REQUESTER_ID_PREFIX)
+-		return QDF_STATUS_SUCCESS;
++		return false;
+ 
+ 	idx = requester_id & WLAN_SCAN_REQUESTER_ID_MASK;
+-	if (idx < WLAN_MAX_REQUESTORS) {
+-		ev_handler = &(requesters[idx].ev_handler);
+-		if (ev_handler->func) {
+-			if (listeners->count < MAX_SCAN_EVENT_LISTENERS) {
+-				listeners->cb[listeners->count].func =
+-							     ev_handler->func;
+-				listeners->cb[listeners->count].arg =
+-							     ev_handler->arg;
+-				listeners->count++;
+-			}
+-		}
+-		return QDF_STATUS_SUCCESS;
+-	} else {
++	if (idx >= WLAN_MAX_REQUESTORS) {
+ 		scm_err("invalid requester id");
+-		return QDF_STATUS_E_INVAL;
+-	}
+-
++		return false;
++	}
++
++	*handler = requesters[idx].ev_handler;
++	return !!handler->func;
+ }
+ 
+ static void scm_scan_post_event(struct wlan_objmgr_vdev *vdev,
+ 		struct scan_event *event)
+ {
+-	uint32_t i = 0;
++	uint32_t i, count = 0;
+ 	struct wlan_scan_obj *scan;
+ 	struct pdev_scan_ev_handler *pdev_ev_handler;
+-	struct cb_handler *cb_handlers;
++	struct cb_handler fallback, *cb_handlers = &fallback;
+ 	struct scan_requester_info *requesters;
+ 	struct scan_event_listeners *listeners;
+ 
+@@ -151,17 +141,17 @@
+ 	pdev_ev_handler = wlan_vdev_get_pdev_scan_ev_handlers(vdev);
+ 	if (!pdev_ev_handler)
+ 		return;
+-	cb_handlers = &(pdev_ev_handler->cb_handlers[0]);
+ 	requesters = scan->requesters;
+ 
+ 	listeners = qdf_mem_malloc_atomic(sizeof(*listeners));
+ 	if (!listeners) {
++		bool success;
++
+ 		scm_warn("couldn't allocate listeners list");
+-		return;
+-	}
+-
+-	/* initialize number of listeners */
+-	listeners->count = 0;
++		/* The requester still needs completion to tear down scan/ROC. */
++		if (!util_is_scan_completed(event, &success))
++			return;
++	}
+ 
+ 	/*
+ 	 * Initiator of scan request decides which all scan events
+@@ -172,22 +162,30 @@
+ 	 */
+ 
+ 	qdf_spin_lock_bh(&scan->lock);
+-	/* find all global scan event handlers on this pdev */
+-	scm_scan_get_pdev_global_event_handlers(listeners, pdev_ev_handler);
+-	/* find owner who triggered this scan request */
+-	scm_scan_get_requester_event_handler(listeners, requesters,
+-			event->requester);
++	if (listeners) {
++		listeners->count = 0;
++		scm_scan_get_pdev_global_event_handlers(listeners,
++							pdev_ev_handler);
++		cb_handlers = listeners->cb;
++		count = listeners->count;
++	}
++	/* The last slot, or the sole fallback slot, is for the requester. */
++	if (count < MAX_SCAN_EVENT_LISTENERS &&
++	    scm_scan_get_requester_event_handler(&cb_handlers[count],
++						 requesters, event->requester))
++		count++;
+ 	qdf_spin_unlock_bh(&scan->lock);
+ 
+ 	scm_listener_duration_init(scan);
+ 
+ 	/* notify all interested handlers */
+-	for (i = 0; i < listeners->count; i++) {
++	for (i = 0; i < count; i++) {
+ 		scm_listener_cb_exe_dur_start(scan, i);
+-		listeners->cb[i].func(vdev, event, listeners->cb[i].arg);
++		cb_handlers[i].func(vdev, event, cb_handlers[i].arg);
+ 		scm_listener_cb_exe_dur_end(scan, i);
+ 	}
+-	qdf_mem_free(listeners);
++	if (listeners)
++		qdf_mem_free(listeners);
+ }
+ 
+ static QDF_STATUS
