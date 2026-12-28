@@ -1,0 +1,517 @@
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c b/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
+--- a/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
+@@ -615,12 +615,13 @@
+ 	if (!lpass_cdc_tx_macro_get_data(component, &tx_dev, &tx_priv, __func__))
+ 		return -EINVAL;
+ 
++	/* Count a decoder only when its bit changes; a repeated write must not move the count. */
+ 	if (enable) {
+-		set_bit(dec_id, &tx_priv->active_ch_mask[dai_id]);
+-		tx_priv->active_ch_cnt[dai_id]++;
++		if (!test_and_set_bit(dec_id, &tx_priv->active_ch_mask[dai_id]))
++			tx_priv->active_ch_cnt[dai_id]++;
+ 	} else {
+-		tx_priv->active_ch_cnt[dai_id]--;
+-		clear_bit(dec_id, &tx_priv->active_ch_mask[dai_id]);
++		if (test_and_clear_bit(dec_id, &tx_priv->active_ch_mask[dai_id]))
++			tx_priv->active_ch_cnt[dai_id]--;
+ 	}
+ 	snd_soc_dapm_mixer_update_power(widget->dapm, kcontrol, enable, update);
+ 
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-va-macro.c b/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-va-macro.c
+--- a/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-va-macro.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-va-macro.c
+@@ -1177,12 +1177,13 @@
+ 					 &va_priv, __func__))
+ 		return -EINVAL;
+ 
++	/* Count a decoder only when its bit changes; a repeated write must not move the count. */
+ 	if (enable) {
+-		set_bit(dec_id, &va_priv->active_ch_mask[dai_id]);
+-		va_priv->active_ch_cnt[dai_id]++;
++		if (!test_and_set_bit(dec_id, &va_priv->active_ch_mask[dai_id]))
++			va_priv->active_ch_cnt[dai_id]++;
+ 	} else {
+-		clear_bit(dec_id, &va_priv->active_ch_mask[dai_id]);
+-		va_priv->active_ch_cnt[dai_id]--;
++		if (test_and_clear_bit(dec_id, &va_priv->active_ch_mask[dai_id]))
++			va_priv->active_ch_cnt[dai_id]--;
+ 	}
+ 
+ 	snd_soc_dapm_mixer_update_power(widget->dapm, kcontrol, enable, update);
+diff --git a/qcom/opensource/audio-kernel/asoc/msm_common.c b/qcom/opensource/audio-kernel/asoc/msm_common.c
+--- a/qcom/opensource/audio-kernel/asoc/msm_common.c
++++ b/qcom/opensource/audio-kernel/asoc/msm_common.c
+@@ -111,9 +111,12 @@
+ 		goto done;
+ 	}
+ 
+-	sscanf(buf, "%d %d", &pcm_id, &state);
+-
+-	if ((pcm_id > pdata->num_aud_devs) || (pcm_id < 0)) {
++	if (sscanf(buf, "%u %u", &pcm_id, &state) != 2) {
++		pr_err("%s: invalid input\n", __func__);
++		goto done;
++	}
++
++	if (pcm_id >= pdata->num_aud_devs) {
+ 		pr_err("%s: invalid pcm id %d \n", __func__, pcm_id);
+ 		goto done;
+ 	}
+diff --git a/qcom/opensource/bt-kernel/pwr/btpower.c b/qcom/opensource/bt-kernel/pwr/btpower.c
+--- a/qcom/opensource/bt-kernel/pwr/btpower.c
++++ b/qcom/opensource/bt-kernel/pwr/btpower.c
+@@ -3076,6 +3076,31 @@
+ }
+ #endif
+ 
++/*
++ * The BT HAL still reads the 5.10 layout: int[32], one array for BT and
++ * platform sources, without the ANT and WLAN_AON entries 6.6 added.
++ * A bigger copy overruns its stack buffer.
++ */
++static int copy_power_srcs_legacy(void __user *arg)
++{
++	int legacy[BT_POWER_SRC_SIZE - 4];
++	int itr, j = 0;
++
++	BUILD_BUG_ON(sizeof(legacy) != 32 * sizeof(int));
++
++	for (itr = 0; itr < BT_POWER_SRC_SIZE; itr++) {
++		if (itr == BT_VDD_ANT_LDO || itr == BT_VDD_WLAN_AON_LDO ||
++		    itr == BT_VDD_ANT_LDO_CURRENT ||
++		    itr == BT_VDD_WLAN_AON_LDO_CURRENT)
++			continue;
++		/* GPIOs live in platform_state; bt_state only has placeholders */
++		legacy[j++] = power_src.platform_state[itr] != PWR_SRC_NOT_AVAILABLE ?
++			power_src.platform_state[itr] : power_src.bt_state[itr];
++	}
++
++	return copy_to_user(arg, legacy, sizeof(legacy)) ? -EFAULT : 0;
++}
++
+ static long bt_do_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ {
+ 	int ret = 0;
+@@ -3177,7 +3202,7 @@
+ 	case BT_CMD_GETVAL_POWER_SRCS:
+ 		pr_info("BT_CMD_GETVAL_POWER_SRCS\n");
+ 		log_power_src_val();
+-		if (copy_to_user((void __user *)arg, &power_src, sizeof(power_src))) {
++		if (copy_power_srcs_legacy((void __user *)arg)) {
+ 			pr_err("%s: copy to user failed\n", __func__);
+ 			ret = -EFAULT;
+ 		}
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_spi.c
+@@ -19,6 +19,7 @@
+ #include <linux/delay.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/pm.h>
+ #include <linux/spi/spi.h>
+ #include <linux/version.h>
+@@ -36,11 +37,16 @@
+ #define SPI_WRITE_FLAG  0xF0
+ #define SPI_READ_FLAG   0xF1
+ 
++#define GOODIX_SPI_BUF_SIZE	256
++
+ struct goodix_spi_data {
+ 	struct platform_device *pdev;
+ 	struct completion resume_done;
+ 	atomic_t suspended;
+ 	atomic_t xfer_active;
++	struct mutex spi_lock;
++	u8 *tx_buf;
++	u8 *rx_buf;
+ };
+ 
+ static int goodix_spi_sync_wait(struct spi_device *spi,
+@@ -92,20 +98,30 @@
+ 	unsigned char *data, unsigned int len)
+ {
+ 	struct spi_device *spi = to_spi_device(dev);
++	struct goodix_spi_data *spi_data = spi_get_drvdata(spi);
+ 	u8 *rx_buf = NULL;
+ 	u8 *tx_buf = NULL;
++	bool use_prealloc = spi_data && spi_data->tx_buf && spi_data->rx_buf &&
++			    len <= GOODIX_SPI_BUF_SIZE - SPI_READ_PREFIX_LEN;
+ 	struct spi_transfer xfers;
+ 	struct spi_message spi_msg;
+ 	int ret = 0;
+ 
+-	rx_buf = kzalloc(SPI_READ_PREFIX_LEN + len, GFP_KERNEL);
+-	tx_buf = kzalloc(SPI_READ_PREFIX_LEN + len, GFP_KERNEL);
+-	if (!rx_buf || !tx_buf) {
+-		ts_err("alloc tx/rx_buf failed, size:%d",
+-			SPI_READ_PREFIX_LEN + len);
+-		kfree(rx_buf);
+-		kfree(tx_buf);
+-		return -ENOMEM;
++	if (use_prealloc) {
++		mutex_lock(&spi_data->spi_lock);
++		rx_buf = spi_data->rx_buf;
++		tx_buf = spi_data->tx_buf;
++		memset(tx_buf + SPI_READ_PREFIX_LEN, 0, len);
++	} else {
++		rx_buf = kzalloc(SPI_READ_PREFIX_LEN + len, GFP_KERNEL);
++		tx_buf = kzalloc(SPI_READ_PREFIX_LEN + len, GFP_KERNEL);
++		if (!rx_buf || !tx_buf) {
++			ts_err("alloc tx/rx_buf failed, size:%u",
++				SPI_READ_PREFIX_LEN + len);
++			kfree(rx_buf);
++			kfree(tx_buf);
++			return -ENOMEM;
++		}
+ 	}
+ 
+ 	spi_message_init(&spi_msg);
+@@ -135,8 +151,12 @@
+ 	memcpy(data, &rx_buf[SPI_READ_PREFIX_LEN], len);
+ 
+ exit:
+-	kfree(rx_buf);
+-	kfree(tx_buf);
++	if (use_prealloc) {
++		mutex_unlock(&spi_data->spi_lock);
++	} else {
++		kfree(rx_buf);
++		kfree(tx_buf);
++	}
+ 	return ret;
+ }
+ 
+@@ -144,20 +164,31 @@
+ 	unsigned char *data, unsigned int len)
+ {
+ 	struct spi_device *spi = to_spi_device(dev);
++	struct goodix_spi_data *spi_data = spi_get_drvdata(spi);
++	const unsigned int prefix = SPI_READ_PREFIX_LEN - 1;
+ 	u8 *rx_buf = NULL;
+ 	u8 *tx_buf = NULL;
++	bool use_prealloc = spi_data && spi_data->tx_buf && spi_data->rx_buf &&
++			    len <= GOODIX_SPI_BUF_SIZE - prefix;
+ 	struct spi_transfer xfers;
+ 	struct spi_message spi_msg;
+ 	int ret = 0;
+ 
+-	rx_buf = kzalloc(SPI_READ_PREFIX_LEN - 1 + len, GFP_KERNEL);
+-	tx_buf = kzalloc(SPI_READ_PREFIX_LEN - 1 + len, GFP_KERNEL);
+-	if (!rx_buf || !tx_buf) {
+-		ts_err("alloc tx/rx_buf failed, size:%d",
+-			SPI_READ_PREFIX_LEN - 1 + len);
+-		kfree(rx_buf);
+-		kfree(tx_buf);
+-		return -ENOMEM;
++	if (use_prealloc) {
++		mutex_lock(&spi_data->spi_lock);
++		rx_buf = spi_data->rx_buf;
++		tx_buf = spi_data->tx_buf;
++		memset(tx_buf + prefix, 0, len);
++	} else {
++		rx_buf = kzalloc(prefix + len, GFP_KERNEL);
++		tx_buf = kzalloc(prefix + len, GFP_KERNEL);
++		if (!rx_buf || !tx_buf) {
++			ts_err("alloc tx/rx_buf failed, size:%u",
++				prefix + len);
++			kfree(rx_buf);
++			kfree(tx_buf);
++			return -ENOMEM;
++		}
+ 	}
+ 
+ 	spi_message_init(&spi_msg);
+@@ -186,8 +217,12 @@
+ 	memcpy(data, &rx_buf[SPI_READ_PREFIX_LEN - 1], len);
+ 
+ exit:
+-	kfree(rx_buf);
+-	kfree(tx_buf);
++	if (use_prealloc) {
++		mutex_unlock(&spi_data->spi_lock);
++	} else {
++		kfree(rx_buf);
++		kfree(tx_buf);
++	}
+ 	return ret;
+ }
+ 
+@@ -203,14 +238,22 @@
+ 		unsigned char *data, unsigned int len)
+ {
+ 	struct spi_device *spi = to_spi_device(dev);
++	struct goodix_spi_data *spi_data = spi_get_drvdata(spi);
+ 	u8 *tx_buf = NULL;
++	bool use_prealloc = spi_data && spi_data->tx_buf &&
++			    len <= GOODIX_SPI_BUF_SIZE - SPI_WRITE_PREFIX_LEN;
+ 	struct spi_transfer xfers;
+ 	struct spi_message spi_msg;
+ 	int ret = 0;
+ 
+-	tx_buf = kzalloc(SPI_WRITE_PREFIX_LEN + len, GFP_KERNEL);
+-	if (!tx_buf)
+-		return -ENOMEM;
++	if (use_prealloc) {
++		mutex_lock(&spi_data->spi_lock);
++		tx_buf = spi_data->tx_buf;
++	} else {
++		tx_buf = kzalloc(SPI_WRITE_PREFIX_LEN + len, GFP_KERNEL);
++		if (!tx_buf)
++			return -ENOMEM;
++	}
+ 
+ 	spi_message_init(&spi_msg);
+ 	memset(&xfers, 0, sizeof(xfers));
+@@ -229,7 +272,10 @@
+ 	if (ret < 0)
+ 		ts_err("spi transfer error:%d", ret);
+ 
+-	kfree(tx_buf);
++	if (use_prealloc)
++		mutex_unlock(&spi_data->spi_lock);
++	else
++		kfree(tx_buf);
+ 	return ret;
+ }
+ 
+@@ -260,6 +306,12 @@
+ 	bus = devm_kzalloc(&spi->dev, sizeof(*bus), GFP_KERNEL);
+ 	if (!bus)
+ 		return -ENOMEM;
++	/* Separate devm_kmalloc allocations guarantee ARCH_DMA_MINALIGN isolation */
++	bus->tx_buf = devm_kmalloc(&spi->dev, GOODIX_SPI_BUF_SIZE, GFP_KERNEL);
++	bus->rx_buf = devm_kmalloc(&spi->dev, GOODIX_SPI_BUF_SIZE, GFP_KERNEL);
++	if (!bus->tx_buf || !bus->rx_buf)
++		return -ENOMEM;
++	mutex_init(&bus->spi_lock);
+ 	init_completion(&bus->resume_done);
+ 	complete_all(&bus->resume_done);
+ 	spi_set_drvdata(spi, bus);
+diff --git a/qcom/opensource/video-driver/driver/platform/waipio/src/msm_vidc_waipio.c b/qcom/opensource/video-driver/driver/platform/waipio/src/msm_vidc_waipio.c
+--- a/qcom/opensource/video-driver/driver/platform/waipio/src/msm_vidc_waipio.c
++++ b/qcom/opensource/video-driver/driver/platform/waipio/src/msm_vidc_waipio.c
+@@ -1650,6 +1650,16 @@
+ 		0, 100,
+ 		1, 100,
+ 		V4L2_CID_MPEG_VIDC_VENC_COMPLEXITY},
++	{SIGNAL_COLOR_INFO, ENC, CODECS_ALL,
++		0, INT_MAX, 1, 0,
++		V4L2_CID_MPEG_VIDC_SIGNAL_COLOR_INFO,
++		HFI_PROP_SIGNAL_COLOR_INFO,
++		CAP_FLAG_INPUT_PORT | CAP_FLAG_DYNAMIC_ALLOWED | CAP_FLAG_ROOT,
++		{0},
++		{0},
++		NULL,
++		msm_vidc_set_signal_color_info
++	},
+ 	{META_MAX_NUM_REORDER_FRAMES, DEC, HEVC | H264,
+ 		V4L2_MPEG_MSM_VIDC_DISABLE, V4L2_MPEG_MSM_VIDC_ENABLE,
+ 		1, V4L2_MPEG_MSM_VIDC_DISABLE,
+@@ -3278,6 +3288,16 @@
+ 		0, 100,
+ 		1, 100,
+ 		V4L2_CID_MPEG_VIDC_VENC_COMPLEXITY},
++	{SIGNAL_COLOR_INFO, ENC, CODECS_ALL,
++		0, INT_MAX, 1, 0,
++		V4L2_CID_MPEG_VIDC_SIGNAL_COLOR_INFO,
++		HFI_PROP_SIGNAL_COLOR_INFO,
++		CAP_FLAG_INPUT_PORT | CAP_FLAG_DYNAMIC_ALLOWED | CAP_FLAG_ROOT,
++		{0},
++		{0},
++		NULL,
++		msm_vidc_set_signal_color_info
++	},
+ 	{META_MAX_NUM_REORDER_FRAMES, DEC, HEVC | H264,
+ 		V4L2_MPEG_MSM_VIDC_DISABLE, V4L2_MPEG_MSM_VIDC_ENABLE,
+ 		1, V4L2_MPEG_MSM_VIDC_DISABLE,
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_control.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_control.c
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_control.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_control.c
+@@ -3690,7 +3690,10 @@
+ 	}
+ 
+ 	hfi_value = inst->capabilities->cap[cap_id].value;
+-
++	/* Without a LEVEL adjust (e.g. waipio) let the firmware pick the level */
++	if (!(inst->capabilities->cap[cap_id].flags & CAP_FLAG_CLIENT_SET) &&
++	    !inst->capabilities->cap[cap_id].adjust)
++		hfi_value = HFI_LEVEL_NONE;
+ 
+ 	rc = msm_vidc_packetize_control(inst, cap_id, HFI_PAYLOAD_U32_ENUM,
+ 		&hfi_value, sizeof(u32), __func__);
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c
+@@ -5985,8 +5985,8 @@
+ 	min_height = capability->cap[FRAME_HEIGHT].min;
+ 	max_height = capability->cap[FRAME_HEIGHT].max;
+ 	fmt = &inst->fmts[INPUT_PORT];
+-	if (!in_range(fmt->fmt.pix_mp.width, min_width, max_width) ||
+-		!in_range(fmt->fmt.pix_mp.height, min_height, max_height)) {
++	if (!is_in_range(fmt->fmt.pix_mp.width, min_width, max_width) ||
++		!is_in_range(fmt->fmt.pix_mp.height, min_height, max_height)) {
+ 		i_vpr_e(inst, "unsupported wxh [%u x %u], allowed [%u x %u] to [%u x %u]\n",
+ 			fmt->fmt.pix_mp.width, fmt->fmt.pix_mp.height,
+ 			min_width, min_height, max_width, max_height);
+@@ -6112,8 +6112,8 @@
+ 
+ 	/* check if input width and height is in supported range */
+ 	if (is_decode_session(inst) || is_encode_session(inst)) {
+-		if (!in_range(width, min_width, max_width) ||
+-			!in_range(height, min_height, max_height)) {
++		if (!is_in_range(width, min_width, max_width) ||
++			!is_in_range(height, min_height, max_height)) {
+ 			i_vpr_e(inst,
+ 				"%s: unsupported input wxh [%u x %u], allowed range: [%u x %u] to [%u x %u]\n",
+ 				__func__, width, height, min_width,
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_main.c b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_main.c
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_main.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_main.c
+@@ -12679,6 +12679,7 @@
+ 	int rx_stats_sent_cnt = 0;
+ 	uint32_t last_rx_mpdu_received;
+ 	uint32_t last_rx_mpdu_missed;
++	bool rtpm_held = false;
+ 
+ 	if (!vdev) {
+ 		dp_err("vdev is null for vdev_id: %u", vdev_id);
+@@ -12692,6 +12693,15 @@
+ 		dp_err("Peer is NULL");
+ 		status = QDF_STATUS_E_INVAL;
+ 		goto out;
++	}
++
++	if (soc->hif_handle) {
++		if (hif_pm_runtime_get_sync(soc->hif_handle,
++					    RTPM_ID_HAL_REO_CMD)) {
++			status = QDF_STATUS_E_AGAIN;
++			goto out;
++		}
++		rtpm_held = true;
+ 	}
+ 
+ 	rx_hw_stats = qdf_mem_malloc(sizeof(*rx_hw_stats));
+@@ -12742,6 +12752,8 @@
+ 	qdf_spin_unlock_bh(&soc->rx_hw_stats_lock);
+ 
+ out:
++	if (rtpm_held)
++		hif_pm_runtime_put(soc->hif_handle, RTPM_ID_HAL_REO_CMD);
+ 	if (peer)
+ 		dp_peer_unref_delete(peer, DP_MOD_ID_CDP);
+ 	if (vdev)
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_reo.c b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_reo.c
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_reo.c
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_reo.c
+@@ -27,6 +27,9 @@
+ #define dp_reo_info(params...) \
+ 	__QDF_TRACE_FL(QDF_TRACE_LEVEL_INFO_HIGH, QDF_MODULE_ID_DP_REO, ## params)
+ #define dp_reo_debug(params...) QDF_TRACE_DEBUG(QDF_MODULE_ID_DP_REO, params)
++
++/* Longer than any wait for a REO status (DP_REO_STATUS_STATS_TIMEOUT) */
++#define DP_REO_CMD_LOST_MS 2000
+ 
+ #ifdef WLAN_FEATURE_DP_EVENT_HISTORY
+ /**
+@@ -96,6 +99,7 @@
+ 		reo_cmd->cmd_type = type;
+ 		reo_cmd->handler = callback_fn;
+ 		reo_cmd->data = data;
++		reo_cmd->post_ts = qdf_get_system_timestamp();
+ 		TAILQ_INSERT_TAIL(&soc->rx.reo_cmd_list, reo_cmd,
+ 				  reo_cmd_list_elem);
+ 	}
+@@ -104,6 +108,39 @@
+ 	dp_reo_cmd_srng_event_record(soc, type, num);
+ 
+ 	return QDF_STATUS_SUCCESS;
++}
++
++/**
++ * dp_reo_cmd_dequeue() - Remove the oldest command posted with this number
++ * @soc: dp soc handle
++ * @num: REO command number, reused at every wrap of the command ring
++ * @lost: set if the status of the returned command was lost, i.e. it is old
++ *        and the same number has been posted again since
++ *
++ * Return: command, NULL if there is none
++ */
++static struct dp_reo_cmd_info *
++dp_reo_cmd_dequeue(struct dp_soc *soc, int num, bool *lost)
++{
++	struct dp_reo_cmd_info *reo_cmd, *found = NULL;
++
++	*lost = false;
++	qdf_spin_lock_bh(&soc->rx.reo_cmd_lock);
++	TAILQ_FOREACH(reo_cmd, &soc->rx.reo_cmd_list, reo_cmd_list_elem) {
++		if (reo_cmd->cmd != num)
++			continue;
++		if (found) {
++			*lost = qdf_get_system_timestamp() - found->post_ts >
++				DP_REO_CMD_LOST_MS;
++			break;
++		}
++		found = reo_cmd;
++	}
++	if (found)
++		TAILQ_REMOVE(&soc->rx.reo_cmd_list, found, reo_cmd_list_elem);
++	qdf_spin_unlock_bh(&soc->rx.reo_cmd_lock);
++
++	return found;
+ }
+ 
+ uint32_t dp_reo_status_ring_handler(struct dp_intr *int_ctx, struct dp_soc *soc)
+@@ -113,6 +150,7 @@
+ 	union hal_reo_status reo_status;
+ 	int num;
+ 	int processed_count = 0;
++	bool lost;
+ 
+ 	if (dp_srng_access_start(int_ctx, soc, soc->reo_status_ring.hal_srng)) {
+ 		return processed_count;
+@@ -132,22 +170,16 @@
+ 		if (status != QDF_STATUS_SUCCESS)
+ 			goto next;
+ 
+-		qdf_spin_lock_bh(&soc->rx.reo_cmd_lock);
+-		TAILQ_FOREACH(reo_cmd, &soc->rx.reo_cmd_list,
+-			reo_cmd_list_elem) {
+-			if (reo_cmd->cmd == num) {
+-				TAILQ_REMOVE(&soc->rx.reo_cmd_list, reo_cmd,
+-				reo_cmd_list_elem);
++		do {
++			union hal_reo_status cb_status = reo_status;
++
++			reo_cmd = dp_reo_cmd_dequeue(soc, num, &lost);
++			if (!reo_cmd)
+ 				break;
+-			}
+-		}
+-		qdf_spin_unlock_bh(&soc->rx.reo_cmd_lock);
+-
+-		if (reo_cmd) {
+-			reo_cmd->handler(soc, reo_cmd->data,
+-					&reo_status);
++
++			reo_cmd->handler(soc, reo_cmd->data, &cb_status);
+ 			qdf_mem_free(reo_cmd);
+-		}
++		} while (lost);
+ 
+ next:
+ 		reo_desc = hal_srng_dst_get_next(soc->hal_soc,
+diff --git a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_types.h b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_types.h
+--- a/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_types.h
++++ b/qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_types.h
+@@ -756,6 +756,7 @@
+ 	enum hal_reo_cmd_type cmd_type;
+ 	void *data;
+ 	void (*handler)(struct dp_soc *, void *, union hal_reo_status *);
++	unsigned long post_ts;
+ 	TAILQ_ENTRY(dp_reo_cmd_info) reo_cmd_list_elem;
+ };
+ 
