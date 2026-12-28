@@ -123,6 +123,8 @@ jobs:
           python3 verification/test-marble-voice-audio-bt.py "$RUNNER_TEMP/marble"
           python3 verification/test-marble-optfix29-fr-wlan-bt-nfc.py --applied "$RUNNER_TEMP/marble/modules"
           python3 verification/test-marble-optfix29-recovery.py "$RUNNER_TEMP/marble"
+          python3 verification/test-marble-standby-fixes.py
+          python3 verification/test-marble-upstream-qpr2-fixes.py
           python3 verification/test-marble-bootconfig-sanitize.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-marble-sched-assist.py "$RUNNER_TEMP/marble/src"
           python3 verification/test-marble-geas-qos.py "$RUNNER_TEMP/marble/src"

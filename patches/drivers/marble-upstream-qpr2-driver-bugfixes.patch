@@ -1,0 +1,242 @@
+From: Marble 6.6 Porting <marble@localhost>
+Subject: [PATCH] marble: sync upstream QPR2 driver bug fixes (tx-macro, DSI, Goodix)
+
+Sync additional verified bug/crash/race fixes from tgiraud2007
+sm8450-modules-6.6 (seventeen / seventeen-qpr2) adapted to Marble 6.6.165:
+- audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c (859dd89fd624 +
+  f9a1bf6bbb70): initialize tx_hs_unmute_dwork in probe, defer publishing
+  g_lpass_cdc_tx_priv past early probe error returns, and clear
+  g_lpass_cdc_tx_priv + cancel_delayed_work_sync(&tx_priv->tx_hs_unmute_dwork)
+  before pm_runtime_disable()/mutex_destroy() in lpass_cdc_tx_macro_remove().
+- display-drivers/msm/dsi/dsi_display.c (6580b2547ce7 + fd90d440bed7 +
+  a2e821869b04): update panel->power_mode to SDE_MODE_DPMS_ON under
+  panel_lock and notify DSI_DISPLAY_MI_POWER outside panel_lock in
+  dsi_display_post_enable() when enabling from DPMS_OFF to DPMS_ON
+  (skipping LP1/LP2 transitions and keeping ESD IRQ control untouched).
+- touch-drivers/goodix_berlin_driver/goodix_brl_hw.c (39ee43429e03 +
+  6de06f149bb8 + 95d53770b96d): zero-initialize stack struct goodix_ts_cmd
+  in brl_switch_report_rate() and brl_gesture(), and defer
+  hw_ops->after_event_handler() until after checksum validation and
+  input_sync() reporting.
+- touch-drivers/goodix_berlin_driver/goodix_ts_core.c (34ca49bca441 +
+  3f7d9a917713 + 6de06f149bb8 + 95d53770b96d): defer xiaomi_touch_init()
+  until after goodix_ts_stage2_init() (with matching remove guard and
+  gesture_wq NULL guard), ACK touch/pen events after input reporting,
+  cancel pending gesture_work on early UNBLANK and queue resume_work on
+  non-early UNBLANK if still suspended, and handle TOUCH_MODE_REPORT_RATE
+  in goodix_get_mode_value().
+---
+diff --git a/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c b/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
+index 07e7b5a..c79fbb0 100644
+--- a/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
++++ b/qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c
+@@ -2135,9 +2135,10 @@ static int lpass_cdc_tx_macro_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 	platform_set_drvdata(pdev, tx_priv);
+ 
++	INIT_DELAYED_WORK(&tx_priv->tx_hs_unmute_dwork,
++			  tx_macro_hs_unmute_dwork);
+ 	mutex_init(&tx_priv->hs_mute_lock);
+ 	tx_priv->hs_muted = false;
+-	g_lpass_cdc_tx_priv = tx_priv;
+ 	tx_priv->dev = &pdev->dev;
+ 	ret = of_property_read_u32(pdev->dev.of_node, "reg",
+ 				   &tx_base_addr);
+@@ -2172,6 +2173,7 @@ static int lpass_cdc_tx_macro_probe(struct platform_device *pdev)
+ 
+ 	mutex_init(&tx_priv->mclk_lock);
+ 	mutex_init(&tx_priv->wlock);
++	g_lpass_cdc_tx_priv = tx_priv;
+ 	lpass_cdc_tx_macro_init_ops(&ops, tx_io_base);
+ 	ops.clk_id_req = TX_CORE_CLK;
+ 	ops.default_clk_id = TX_CORE_CLK;
+@@ -2189,7 +2191,8 @@ static int lpass_cdc_tx_macro_probe(struct platform_device *pdev)
+ 
+ 	return 0;
+ err_reg_macro:
+-	g_lpass_cdc_tx_priv = NULL;
++	if (g_lpass_cdc_tx_priv == tx_priv)
++		g_lpass_cdc_tx_priv = NULL;
+ 	mutex_destroy(&tx_priv->mclk_lock);
+ 	mutex_destroy(&tx_priv->wlock);
+ 	mutex_destroy(&tx_priv->hs_mute_lock);
+@@ -2205,12 +2208,14 @@ static int lpass_cdc_tx_macro_remove(struct platform_device *pdev)
+ 	if (!tx_priv)
+ 		return -EINVAL;
+ 
++	if (g_lpass_cdc_tx_priv == tx_priv)
++		g_lpass_cdc_tx_priv = NULL;
++	cancel_delayed_work_sync(&tx_priv->tx_hs_unmute_dwork);
+ 	pm_runtime_disable(&pdev->dev);
+ 	pm_runtime_set_suspended(&pdev->dev);
+ 	mutex_destroy(&tx_priv->mclk_lock);
+ 	mutex_destroy(&tx_priv->wlock);
+ 	lpass_cdc_unregister_macro(&pdev->dev, TX_MACRO);
+-	g_lpass_cdc_tx_priv = NULL;
+ 	mutex_destroy(&tx_priv->hs_mute_lock);
+ 	return 0;
+ }
+diff --git a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+index fd0d516..ae12a19 100644
+--- a/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
++++ b/qcom/opensource/display-drivers/msm/dsi/dsi_display.c
+@@ -8987,7 +8987,29 @@ int dsi_display_post_enable(struct dsi_display *display)
+ 				display->name, rc);
+ 	}
+ 
+-	dsi_display_mi_set_allowed(display, true);
++	/*
++	 * The connector assumes the panel starts in DPMS_ON, so the first
++	 * commit after boot never calls set_power(ON). Update power_mode under
++	 * panel_lock and notify outside panel_lock once enabled from DPMS_OFF.
++	 * Skip when entering LP1/LP2 (off -> doze): set_power() runs after
++	 * this and reports the LP mode directly.
++	 */
++	{
++		bool notify_on = false;
++
++		dsi_panel_acquire_panel_lock(display->panel);
++		if (display->panel->power_mode == SDE_MODE_DPMS_OFF &&
++		    display->drm_conn &&
++		    sde_connector_get_lp(display->drm_conn) == SDE_MODE_DPMS_ON) {
++			display->panel->power_mode = SDE_MODE_DPMS_ON;
++			notify_on = true;
++		}
++		dsi_panel_release_panel_lock(display->panel);
++		dsi_display_mi_set_allowed(display, true);
++		if (notify_on)
++			dsi_display_mi_notify(display, DSI_DISPLAY_MI_POWER,
++					      SDE_MODE_DPMS_ON);
++	}
+ 
+ 	/* remove the clk vote for CMD mode panels */
+ 	if (display->config.panel_mode == DSI_OP_CMD_MODE)
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
+index dcc8e41..5e0453e 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c
+@@ -356,7 +356,7 @@ exit:
+ #define GOODIX_HIGH_RATE_CMD 0xC0
+ static int brl_switch_report_rate(struct goodix_ts_core *cd, bool high)
+ {
+-	struct goodix_ts_cmd cmd;
++	struct goodix_ts_cmd cmd = { 0 };
+ 	int ret = 0;
+ 
+ 	cmd.cmd = GOODIX_HIGH_RATE_CMD;
+@@ -395,7 +395,7 @@ int brl_resume(struct goodix_ts_core *cd)
+ #define GOODIX_GESTURE_CMD		0xA6
+ int brl_gesture(struct goodix_ts_core *cd, int gesture_type)
+ {
+-	struct goodix_ts_cmd cmd;
++	struct goodix_ts_cmd cmd = { 0 };
+ 	int ret = 0;
+ 
+ 	if (cd->bus->ic_type == IC_TYPE_BERLIN_A)
+@@ -1251,9 +1251,6 @@ static int goodix_touch_handler(struct goodix_ts_core *cd,
+ 		}
+ 	}
+ 
+-	/* read done */
+-	hw_ops->after_event_handler(cd);
+-
+ 	if (touch_num > 0) {
+ 		point_type = buffer[IRQ_EVENT_HEAD_LEN] & 0x0F;
+ 		if (point_type == POINT_TYPE_STYLUS ||
+@@ -1265,6 +1262,7 @@ static int goodix_touch_handler(struct goodix_ts_core *cd,
+ 				ts_debug("touch data checksum error");
+ 				ts_debug("data:%*ph", BYTES_PER_POINT * 2 + 2,
+ 						&buffer[IRQ_EVENT_HEAD_LEN]);
++				hw_ops->after_event_handler(cd);
+ 				return -EINVAL;
+ 			}
+ 		} else {
+@@ -1276,6 +1274,7 @@ static int goodix_touch_handler(struct goodix_ts_core *cd,
+ 				ts_debug("data:%*ph",
+ 						touch_num * BYTES_PER_POINT + 2,
+ 						&buffer[IRQ_EVENT_HEAD_LEN]);
++				hw_ops->after_event_handler(cd);
+ 				return -EINVAL;
+ 			}
+ 		}
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+index 48a50b9..7116209 100644
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
+@@ -715,6 +715,8 @@ static ssize_t goodix_double_tap_read(struct file *file, char __user *buf,
+ 
+ static void goodix_queue_gesture_work(struct goodix_ts_core *cd)
+ {
++	if (!cd->gesture_wq)
++		return;
+ 	if (cd->bus && cd->bus->dev)
+ 		pm_wakeup_event(cd->bus->dev,
+ 				GOODIX_NORMAL_GESTURE_DELAY_MS + 500);
+@@ -2568,6 +2570,10 @@ static irqreturn_t goodix_ts_threadirq_func(int irq, void *data)
+ 		}
+ 		if (ts_event->event_type == EVENT_REQUEST)
+ 			goodix_ts_request_handle(core_data, ts_event);
++		if ((ts_event->event_type == EVENT_TOUCH ||
++		     ts_event->event_type == EVENT_PEN) &&
++		    hw_ops->after_event_handler)
++			hw_ops->after_event_handler(core_data);
+ 	}
+ 
+ 	return IRQ_HANDLED;
+@@ -3352,6 +3358,8 @@ static int goodix_get_mode_value(void *private, enum touch_mode mode)
+ 		return (ts_core->gesture_type & GESTURE_FOD_PRESS) != 0;
+ 	case TOUCH_MODE_NONUI_MODE:
+ 		return ts_core->nonui_enabled ? 2 : 0;
++	case TOUCH_MODE_REPORT_RATE:
++		return ts_core->high_report_rate ? 1 : 0;
+ 	default:
+ 		ts_err("handler got mode %d, not implemented", mode);
+ 		return -EINVAL;
+@@ -3377,8 +3385,12 @@ static void goodix_panel_notifier_callback(enum panel_event_notifier_tag tag,
+ 	switch (notification->notif_type) {
+ 	case DRM_PANEL_EVENT_UNBLANK:
+ 		if (notification->notif_data.early_trigger) {
++			if (core_data->gesture_wq)
++				cancel_delayed_work(&core_data->gesture_work);
+ 			flush_workqueue(core_data->power_wq);
+ 			queue_work(core_data->power_wq, &core_data->resume_work);
++		} else if (atomic_read(&core_data->suspended)) {
++			queue_work(core_data->power_wq, &core_data->resume_work);
+ 		}
+ 		break;
+ 
+@@ -3649,6 +3661,8 @@ static int goodix_send_ic_config(struct goodix_ts_core *cd, int type)
+  * This function respond for get fw version and try upgrade fw and config.
+  * Note: when init encounter error, need release all resource allocated here.
+  */
++static void xiaomi_touch_init(struct goodix_ts_core *ts_core);
++
+ static int goodix_later_init_thread(void *data)
+ {
+ 	int ret, i;
+@@ -3729,6 +3743,7 @@ skip_to_stage2_init:
+ 
+ 	goodix_devinfo_init(cd);
+ 	goodix_game_init(cd);
++	xiaomi_touch_init(cd);
+ 	mutex_unlock(&goodix_later_init_tmutex);
+ 	complete(&cd->init_done);
+ 	return 0;
+@@ -4147,7 +4162,6 @@ skip_to_power_gpio_setup:
+ 	core_data->ready = true;
+ 
+ 	wake_up_process(init_thread);
+-	xiaomi_touch_init(core_data);
+ 
+ 	ts_info("goodix_ts_core probe success");
+ 	return 0;
+@@ -4183,7 +4197,8 @@ static int goodix_ts_remove(struct platform_device *pdev)
+ 		goodix_fw_update_uninit(core_data);
+ 	marble_devinfo_unregister(core_data->tp_entry);
+ 	goodix_game_exit(core_data);
+-	xiaomi_touch_deinit(core_data);
++	if (core_data->init_stage >= CORE_INIT_STAGE2)
++		xiaomi_touch_deinit(core_data);
+ 	if (is_primary)
+ 		goodix_tools_exit();
+ 	if (core_data->init_stage >= CORE_INIT_STAGE2) {

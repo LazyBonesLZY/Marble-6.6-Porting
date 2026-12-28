@@ -1,0 +1,99 @@
+From: Marble 6.6 Porting <marble@localhost>
+Subject: [PATCH] marble: sync upstream QPR2 kernel bug fixes (mtdoops, WALT, RT pull, haptics)
+
+Sync additional verified bug/crash fixes from tgiraud2007 sm8450-6.6
+(seventeen-qpr2) adapted to Marble 6.6.165:
+- drivers/mtd/mtdoops.c: detect DT "no-map" on mtdoops_pmsg / ramoops so
+  memremap() uses MEMREMAP_WC for no-map reserved-memory and MEMREMAP_WB
+  when ramoops remains System RAM (as in Marble's signed dtbo.img),
+  preventing WARN_ONCE("memremap attempted on ram") and NULL pmsg maps.
+- kernel/sched/walt/mvp_locking.c (c72ebbe810d4): guard !already_on_list
+  before dereferencing *already_on_list in android_vh_alter_mutex_list_add().
+- kernel/sched/rt.c (b89dadab7fd9): do not pull an RT task in pull_rt_task()
+  onto a lower-capacity CPU that cannot satisfy its uclamp.min fitness.
+- drivers/input/misc/qcom-hv-haptics.c (048f12de7ef8): drop unsupported
+  FF_DAMPER input capability on Marble.
+---
+diff --git a/drivers/input/misc/qcom-hv-haptics.c b/drivers/input/misc/qcom-hv-haptics.c
+index 628e129..c56a00d 100644
+--- a/drivers/input/misc/qcom-hv-haptics.c
++++ b/drivers/input/misc/qcom-hv-haptics.c
+@@ -6555,7 +6555,6 @@ static int haptics_probe(struct platform_device *pdev)
+ 	if ((chip->effects_count != 0) || (chip->primitives_count != 0)) {
+ 		input_set_capability(input_dev, EV_FF, FF_PERIODIC);
+ 		input_set_capability(input_dev, EV_FF, FF_CUSTOM);
+-		input_set_capability(input_dev, EV_FF, FF_DAMPER);
+ 	}
+ 
+ 	if (chip->effects_count + chip->primitives_count > MAX_EFFECT_COUNT)
+diff --git a/drivers/mtd/mtdoops.c b/drivers/mtd/mtdoops.c
+index 756d12f..45b1cd5 100644
+--- a/drivers/mtd/mtdoops.c
++++ b/drivers/mtd/mtdoops.c
+@@ -620,6 +620,23 @@ static int mtdoops_parse_dt_u32(struct platform_device *pdev,
+ 	return 0;
+ }
+ 
++static bool mtdoops_pmsg_is_nomap(struct device_node *np)
++{
++	struct device_node *ramoops_np;
++	bool no_map;
++
++	if (of_property_read_bool(np, "no-map"))
++		return true;
++
++	ramoops_np = of_find_compatible_node(NULL, NULL, "ramoops");
++	if (!ramoops_np)
++		return false;
++
++	no_map = of_property_read_bool(ramoops_np, "no-map");
++	of_node_put(ramoops_np);
++	return no_map;
++}
++
+ 
+ static int mtdoops_pmsg_probe(struct platform_device *pdev)
+ {
+@@ -658,7 +675,8 @@ static int mtdoops_pmsg_probe(struct platform_device *pdev)
+ 		pmsg_phys = (cxt->pmsg_data.mem_address + cxt->pmsg_data.mem_size) -
+ 			    cxt->pmsg_data.pmsg_size;
+ 		cxt->pmsg_virt = memremap(pmsg_phys, cxt->pmsg_data.pmsg_size,
+-					  MEMREMAP_WC);
++					  mtdoops_pmsg_is_nomap(pdev->dev.of_node) ?
++					  MEMREMAP_WC : MEMREMAP_WB);
+ 		if (!cxt->pmsg_virt)
+ 			dev_warn(&pdev->dev, "failed to map pmsg region\n");
+ 	}
+diff --git a/kernel/sched/rt.c b/kernel/sched/rt.c
+index 242ddbe..d571d8d 100644
+--- a/kernel/sched/rt.c
++++ b/kernel/sched/rt.c
+@@ -2542,6 +2542,15 @@ static void pull_rt_task(struct rq *this_rq)
+ 			if (p->prio < src_rq->curr->prio)
+ 				goto skip;
+ 
++			/*
++			 * Do not pull an RT task onto a lower-capacity CPU that
++			 * cannot satisfy its uclamp.min capacity requirement.
++			 */
++			if (sched_asym_cpucap_active() &&
++			    !rt_task_fits_capacity(p, this_cpu) &&
++			    capacity_orig_of(this_cpu) < capacity_orig_of(src_rq->cpu))
++				goto skip;
++
+ 			if (is_migration_disabled(p)) {
+ 				push_task = get_push_task(src_rq);
+ 			} else {
+diff --git a/kernel/sched/walt/mvp_locking.c b/kernel/sched/walt/mvp_locking.c
+index 63ca0ae..f20f944 100644
+--- a/kernel/sched/walt/mvp_locking.c
++++ b/kernel/sched/walt/mvp_locking.c
+@@ -19,7 +19,7 @@ static void android_vh_alter_mutex_list_add(void *unused, struct mutex *lock,
+ 	if (unlikely(walt_disabled))
+ 		return;
+ 
+-	if (!lock || !waiter || !list || *already_on_list ||
++	if (!lock || !waiter || !list || !already_on_list || *already_on_list ||
+ 	    list != &lock->wait_list || waiter->ww_ctx)
+ 		return;
+ 

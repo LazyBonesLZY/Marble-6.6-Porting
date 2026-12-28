@@ -24,11 +24,19 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 KERNEL_PATCH = REPO / "patches/kernel/marble-upstream-mtdoops-memremap.patch"
+KERNEL_BUGFIX_PATCH = REPO / "patches/kernel/marble-upstream-qpr2-kernel-bugfixes.patch"
 DRIVER_PATCH = REPO / "patches/drivers/marble-upstream-qpr2-module-fixes.patch"
+DRIVER_BUGFIX_PATCH = REPO / "patches/drivers/marble-upstream-qpr2-driver-bugfixes.patch"
 SOURCES_SH = REPO / "ci/marble-sources.sh"
 
 EXPECTED_KERNEL_FILES = [
     "drivers/mtd/mtdoops.c",
+]
+EXPECTED_KERNEL_BUGFIX_FILES = [
+    "drivers/input/misc/qcom-hv-haptics.c",
+    "drivers/mtd/mtdoops.c",
+    "kernel/sched/rt.c",
+    "kernel/sched/walt/mvp_locking.c",
 ]
 EXPECTED_DRIVER_FILES = [
     "qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c",
@@ -42,6 +50,12 @@ EXPECTED_DRIVER_FILES = [
     "qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_main.c",
     "qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_reo.c",
     "qcom/opensource/wlan/qca-wifi-host-cmn/dp/wifi3.0/dp_types.h",
+]
+EXPECTED_DRIVER_BUGFIX_FILES = [
+    "qcom/opensource/audio-kernel/asoc/codecs/lpass-cdc/lpass-cdc-tx-macro.c",
+    "qcom/opensource/display-drivers/msm/dsi/dsi_display.c",
+    "qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c",
+    "qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c",
 ]
 
 HOST_C_TEST = r"""
@@ -154,10 +168,43 @@ static bool goodix_use_prealloc(bool has_bufs, unsigned int prefix, unsigned int
     return has_bufs && len <= GOODIX_SPI_BUF_SIZE - prefix;
 }
 
-/* 7. mtdoops pmsg_size bounds check */
+/* 7. mtdoops pmsg_size bounds check and WB/WC selection */
+#define MOCK_MEMREMAP_WB 1
+#define MOCK_MEMREMAP_WC 2
 static bool mtdoops_can_map(unsigned long mem_size, unsigned long pmsg_size)
 {
     return pmsg_size > 0 && pmsg_size <= mem_size;
+}
+static int mtdoops_memremap_flag(bool dt_nomap, bool ramoops_nomap)
+{
+    return (dt_nomap || ramoops_nomap) ? MOCK_MEMREMAP_WC : MOCK_MEMREMAP_WB;
+}
+
+/* 8. pull_rt_task asymmetric uclamp.min capacity guard */
+static bool pull_rt_should_skip(bool asym, unsigned long uclamp_min,
+                                unsigned long this_cap, unsigned long src_cap)
+{
+    bool fits = this_cap >= uclamp_min;
+    return asym && !fits && this_cap < src_cap;
+}
+
+/* 9. mvp_locking NULL already_on_list guard */
+static bool mvp_locking_allow(void *lock, void *waiter, void *list,
+                              bool *already_on_list, void *wait_list, void *ww_ctx)
+{
+    if (!lock || !waiter || !list || !already_on_list || *already_on_list ||
+        list != wait_list || ww_ctx != NULL)
+        return false;
+    return true;
+}
+
+/* 10. dsi_display_post_enable DPMS_OFF -> DPMS_ON state sync */
+#define MOCK_DPMS_ON 0
+#define MOCK_DPMS_LP1 1
+#define MOCK_DPMS_OFF 5
+static bool post_enable_should_notify_on(int panel_power_mode, bool has_conn, int conn_lp)
+{
+    return panel_power_mode == MOCK_DPMS_OFF && has_conn && conn_lp == MOCK_DPMS_ON;
 }
 
 int main(void)
@@ -223,6 +270,31 @@ int main(void)
     assert(mtdoops_can_map(0x100000, 0) == false);
     assert(mtdoops_can_map(0x100000, 0x200000) == false);
     assert(mtdoops_can_map(0x100000, 0x40000) == true);
+    assert(mtdoops_memremap_flag(false, false) == MOCK_MEMREMAP_WB);
+    assert(mtdoops_memremap_flag(false, true) == MOCK_MEMREMAP_WC);
+    assert(mtdoops_memremap_flag(true, false) == MOCK_MEMREMAP_WC);
+
+    /* 8. pull_rt_task uclamp fitness */
+    assert(pull_rt_should_skip(true, 512, 320, 800) == true);   /* LITTLE must not pull Gold/Prime RT UI */
+    assert(pull_rt_should_skip(true, 128, 320, 800) == false);  /* low-uclamp audio/touch IRQ fits LITTLE */
+    assert(pull_rt_should_skip(true, 512, 800, 800) == false);  /* peer Gold core fits */
+    assert(pull_rt_should_skip(true, 900, 800, 320) == false);  /* migrating UP from LITTLE to Gold allowed */
+
+    /* 9. mvp_locking */
+    int dummy = 0;
+    bool on_list = false;
+    assert(mvp_locking_allow(&dummy, &dummy, &dummy, NULL, &dummy, NULL) == false);
+    assert(mvp_locking_allow(&dummy, &dummy, &dummy, &on_list, &dummy, NULL) == true);
+    on_list = true;
+    assert(mvp_locking_allow(&dummy, &dummy, &dummy, &on_list, &dummy, NULL) == false);
+    on_list = false;
+    assert(mvp_locking_allow(&dummy, &dummy, &dummy, &on_list, &dummy, &dummy) == false);
+
+    /* 10. dsi_display_post_enable */
+    assert(post_enable_should_notify_on(MOCK_DPMS_OFF, true, MOCK_DPMS_ON) == true);
+    assert(post_enable_should_notify_on(MOCK_DPMS_OFF, true, MOCK_DPMS_LP1) == false);
+    assert(post_enable_should_notify_on(MOCK_DPMS_ON, true, MOCK_DPMS_ON) == false);
+    assert(post_enable_should_notify_on(MOCK_DPMS_OFF, false, MOCK_DPMS_ON) == false);
 
     puts("test-marble-upstream-qpr2-fixes host C checks: PASS");
     return 0;
@@ -247,17 +319,29 @@ def check_no_trailing_ws(path: Path) -> None:
 
 def main() -> None:
     kp_text = KERNEL_PATCH.read_text(encoding="utf-8")
+    kbf_text = KERNEL_BUGFIX_PATCH.read_text(encoding="utf-8")
     dp_text = DRIVER_PATCH.read_text(encoding="utf-8")
+    dbf_text = DRIVER_BUGFIX_PATCH.read_text(encoding="utf-8")
     sh_text = SOURCES_SH.read_text(encoding="utf-8")
 
     assert parse_diff_files(kp_text) == EXPECTED_KERNEL_FILES, parse_diff_files(kp_text)
+    assert parse_diff_files(kbf_text) == EXPECTED_KERNEL_BUGFIX_FILES, parse_diff_files(kbf_text)
     assert parse_diff_files(dp_text) == EXPECTED_DRIVER_FILES, parse_diff_files(dp_text)
+    assert parse_diff_files(dbf_text) == EXPECTED_DRIVER_BUGFIX_FILES, parse_diff_files(dbf_text)
     check_no_trailing_ws(KERNEL_PATCH)
+    check_no_trailing_ws(KERNEL_BUGFIX_PATCH)
     check_no_trailing_ws(DRIVER_PATCH)
+    check_no_trailing_ws(DRIVER_BUGFIX_PATCH)
 
     assert 'git -C src apply "$repo/patches/kernel/marble-upstream-mtdoops-memremap.patch"' in sh_text
+    assert 'git -C src apply "$repo/patches/kernel/marble-upstream-qpr2-kernel-bugfixes.patch"' in sh_text
     assert 'git -C modules apply "$repo/patches/drivers/marble-upstream-qpr2-module-fixes.patch"' in sh_text
+    assert 'git -C modules apply "$repo/patches/drivers/marble-upstream-qpr2-driver-bugfixes.patch"' in sh_text
     assert "memremap(pmsg_phys" in kp_text and "memunmap(cxt->pmsg_virt)" in kp_text
+    assert "mtdoops_pmsg_is_nomap(" in kbf_text and "MEMREMAP_WC : MEMREMAP_WB" in kbf_text
+    assert "!already_on_list || *already_on_list" in kbf_text
+    assert "!rt_task_fits_capacity(p, this_cpu)" in kbf_text
+    assert "-		input_set_capability(input_dev, EV_FF, FF_DAMPER);" in kbf_text
     assert "copy_power_srcs_legacy(" in dp_text
     assert "test_and_set_bit(dec_id" in dp_text and "test_and_clear_bit(dec_id" in dp_text
     assert 'sscanf(buf, "%u %u", &pcm_id, &state) != 2' in dp_text
@@ -265,6 +349,14 @@ def main() -> None:
     assert "hif_pm_runtime_get_sync(soc->hif_handle" in dp_text
     assert "dp_reo_cmd_dequeue(" in dp_text and "DP_REO_CMD_LOST_MS" in dp_text
     assert "GOODIX_SPI_BUF_SIZE" in dp_text and "mutex_init(&bus->spi_lock)" in dp_text
+    assert "cancel_delayed_work_sync(&tx_priv->tx_hs_unmute_dwork);" in dbf_text
+    assert "INIT_DELAYED_WORK(&tx_priv->tx_hs_unmute_dwork," in dbf_text
+    assert "sde_connector_get_lp(display->drm_conn) == SDE_MODE_DPMS_ON" in dbf_text
+    assert "dsi_panel_mi_esd_irq_ctrl" not in dbf_text
+    assert "struct goodix_ts_cmd cmd = { 0 };" in dbf_text
+    assert "cancel_delayed_work(&core_data->gesture_work);" in dbf_text
+    assert "case TOUCH_MODE_REPORT_RATE:" in dbf_text
+    assert "+	xiaomi_touch_init(cd);" in dbf_text and "-	xiaomi_touch_init(core_data);" in dbf_text
 
     subprocess.run(["bash", "-n", str(SOURCES_SH)], check=True)
 
