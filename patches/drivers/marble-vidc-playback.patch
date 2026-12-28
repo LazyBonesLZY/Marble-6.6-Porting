@@ -1,0 +1,458 @@
+diff --git a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h
+--- a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h
++++ b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h
+@@ -248,7 +248,7 @@
+ 
+ static inline bool is_session_error(struct msm_vidc_inst *inst)
+ {
+-	return inst->state == MSM_VIDC_ERROR;
++	return READ_ONCE(inst->state) == MSM_VIDC_ERROR;
+ }
+ 
+ static inline bool is_secure_region(enum msm_vidc_buffer_region region)
+diff --git a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_memory.h b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_memory.h
+--- a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_memory.h
++++ b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_memory.h
+@@ -56,7 +56,7 @@
+ int msm_vidc_memory_unmap(struct msm_vidc_core *core,
+ 	struct msm_vidc_map *map);
+ struct dma_buf *msm_vidc_memory_get_dmabuf(struct msm_vidc_inst *inst,
+-	int fd);
++	struct dma_buf *dmabuf);
+ void msm_vidc_memory_put_dmabuf(struct msm_vidc_inst *inst,
+ 	struct dma_buf *dmabuf);
+ void msm_vidc_memory_put_dmabuf_completely(struct msm_vidc_inst *inst,
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vdec.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vdec.c
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vdec.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vdec.c
+@@ -1702,7 +1702,8 @@
+ 		return -EINVAL;
+ 	}
+ 	core = inst->core;
+-	mod_delayed_work(core->batch_workq, &inst->decode_batch.work,
++	/* Bound the batch from the first deferred buffer, not the most recent one. */
++	queue_delayed_work(core->batch_workq, &inst->decode_batch.work,
+ 		msecs_to_jiffies(core->capabilities[DECODE_BATCH_TIMEOUT].value));
+ 
+ 	return 0;
+@@ -2015,6 +2016,10 @@
+ 	if (inst->state != MSM_VIDC_START)
+ 		return MSM_VIDC_ALLOW;
+ 
++	/* With no output buffer in firmware, waiting for more returns can stall decode. */
++	if (!msm_vidc_num_buffers(inst, MSM_VIDC_BUF_OUTPUT, MSM_VIDC_ATTR_QUEUED))
++		return MSM_VIDC_ALLOW;
++
+ 	/* defer qbuf, if pending buffers count less than batch size */
+ 	count = msm_vidc_num_buffers(inst, MSM_VIDC_BUF_OUTPUT, MSM_VIDC_ATTR_DEFERRED);
+ 	if (count < inst->decode_batch.size)
+@@ -2098,13 +2103,17 @@
+ 	list_for_each_entry(ro_buf, &inst->buffers.read_only.list, list) {
+ 		found = false;
+ 		for (i = 0; (i + 3) < MAX_DPB_LIST_ARRAY_SIZE; i = i + 4) {
+-			if (ro_buf->device_addr == inst->dpb_list_payload[i] &&
++			if (lower_32_bits(ro_buf->device_addr) == inst->dpb_list_payload[i] &&
++				upper_32_bits(ro_buf->device_addr) == inst->dpb_list_payload[i + 1] &&
+ 				ro_buf->data_offset == inst->dpb_list_payload[i + 3]) {
+ 				found = true;
+ 				break;
+ 			}
+ 		}
+-		if (!found) {
++		/* A previous pass may have kept non-reference buffers below the threshold. */
++		if (found) {
++			ro_buf->attr |= MSM_VIDC_ATTR_READ_ONLY;
++		} else {
+ 			ro_buf->attr &= ~MSM_VIDC_ATTR_READ_ONLY;
+ 			nonref_ro_count++;
+ 		}
+@@ -2960,7 +2969,6 @@
+ 	}
+ 	core = inst->core;
+ 
+-	INIT_DELAYED_WORK(&inst->decode_batch.work, msm_vidc_batch_handler);
+ 	if (core->capabilities[DECODE_BATCH].value) {
+ 		inst->decode_batch.enable = true;
+ 		inst->decode_batch.size = MAX_DEC_BATCH_SIZE;
+@@ -3056,8 +3064,6 @@
+ 		d_vpr_e("%s: invalid params\n", __func__);
+ 		return -EINVAL;
+ 	}
+-	/* cancel pending batch work */
+-	cancel_batch_work(inst);
+ 	rc = msm_vidc_ctrl_handler_deinit(inst);
+ 	if (rc)
+ 		return rc;
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc.c
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc.c
+@@ -81,12 +81,12 @@
+ 		d_vpr_e("%s: invalid params\n", __func__);
+ 		return POLLERR;
+ 	}
+-	if (is_session_error(inst)) {
+-		i_vpr_e(inst, "%s: inst in error state\n", __func__);
++
++	/* Register before checking the state so an async failure cannot slip past poll. */
++	poll_wait(filp, &inst->event_handler.wait, wait);
++	if (is_session_error(inst))
+ 		return POLLERR;
+-	}
+-
+-	poll_wait(filp, &inst->event_handler.wait, wait);
++
+ 	poll_wait(filp, &inst->vb2q[INPUT_META_PORT].done_wq, wait);
+ 	poll_wait(filp, &inst->vb2q[OUTPUT_META_PORT].done_wq, wait);
+ 	poll_wait(filp, &inst->vb2q[INPUT_PORT].done_wq, wait);
+@@ -898,16 +898,18 @@
+ 	for (i = 0; i < MAX_SIGNAL; i++)
+ 		init_completion(&inst->completions[i]);
+ 
++	INIT_DELAYED_WORK(&inst->response_work, handle_session_response_work_handler);
++	INIT_DELAYED_WORK(&inst->stats_work, msm_vidc_stats_handler);
++	INIT_WORK(&inst->stability_work, msm_vidc_stability_handler);
++	if (is_decode_session(inst))
++		INIT_DELAYED_WORK(&inst->decode_batch.work, msm_vidc_batch_handler);
++
+ 	inst->response_workq = create_singlethread_workqueue("response_workq");
+ 	if (!inst->response_workq) {
+ 		i_vpr_e(inst, "%s: create input_psc_workq failed\n", __func__);
+ 		goto error;
+ 	}
+ 
+-	INIT_DELAYED_WORK(&inst->response_work, handle_session_response_work_handler);
+-	INIT_DELAYED_WORK(&inst->stats_work, msm_vidc_stats_handler);
+-	INIT_WORK(&inst->stability_work, msm_vidc_stability_handler);
+-
+ 	rc = msm_vidc_vmem_alloc(sizeof(struct msm_vidc_inst_capability),
+ 		(void **)&inst->capabilities, "inst capability");
+ 	if (rc)
+@@ -972,6 +974,9 @@
+ 	core = inst->core;
+ 
+ 	i_vpr_h(inst, "%s()\n", __func__);
++	/* Drain the worker before freeing its HFI packet; it takes inst->lock. */
++	if (is_decode_session(inst))
++		cancel_delayed_work_sync(&inst->decode_batch.work);
+ 	inst_lock(inst, __func__);
+ 	/* print final stats */
+ 	msm_vidc_print_stats(inst);
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_driver.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/iommu.h>
++#include <linux/poll.h>
+ #include <linux/workqueue.h>
+ #include <media/v4l2_vidc_extensions.h>
+ #include "msm_media_info.h"
+@@ -1369,6 +1370,8 @@
+ int msm_vidc_change_inst_state(struct msm_vidc_inst *inst,
+ 	enum msm_vidc_inst_state request_state, const char *func)
+ {
++	enum msm_vidc_inst_state old_state;
++
+ 	if (!inst) {
+ 		d_vpr_e("%s: invalid params\n", __func__);
+ 		return -EINVAL;
+@@ -1379,24 +1382,26 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (is_session_error(inst)) {
+-		i_vpr_h(inst,
+-			"%s: inst is in bad state, can not change state to %s\n",
+-			func, state_name(request_state));
+-		return 0;
+-	}
++	/* Forced core teardown publishes ERROR without taking inst->lock. */
++	old_state = READ_ONCE(inst->state);
++	do {
++		if (old_state == MSM_VIDC_ERROR)
++			return 0;
++	} while (!try_cmpxchg(&inst->state, &old_state, request_state));
+ 
+ 	if (request_state == MSM_VIDC_ERROR)
+ 		i_vpr_e(inst, "%s: state changed to %s from %s\n",
+-		   func, state_name(request_state), state_name(inst->state));
++		   func, state_name(request_state), state_name(old_state));
+ 	else
+ 		i_vpr_h(inst, "%s: state changed to %s from %s\n",
+-		   func, state_name(request_state), state_name(inst->state));
+-
+-	trace_msm_vidc_common_state_change(inst, func, state_name(inst->state),
++		   func, state_name(request_state), state_name(old_state));
++
++	trace_msm_vidc_common_state_change(inst, func, state_name(old_state),
+ 			state_name(request_state));
+ 
+-	inst->state = request_state;
++	/* A failed session need not produce another frame or V4L2 event. */
++	if (request_state == MSM_VIDC_ERROR && inst->event_handler.vdev)
++		wake_up_interruptible_poll(&inst->event_handler.wait, EPOLLERR);
+ 
+ 	return 0;
+ }
+@@ -1600,7 +1605,7 @@
+ 		break;
+ 	case HFI_PROP_DPB_LIST:
+ 		if (!allow)
+-			memset(inst->dpb_list_payload, 0, MAX_DPB_LIST_ARRAY_SIZE);
++			memset(inst->dpb_list_payload, 0, sizeof(inst->dpb_list_payload));
+ 		msm_vidc_update_cap_value(inst, DPB_LIST, allow, __func__);
+ 		break;
+ 	default:
+@@ -2881,29 +2886,36 @@
+ 		}
+ 		INIT_LIST_HEAD(&map->list);
+ 		map->type = buf->type;
+-		map->dmabuf = msm_vidc_memory_get_dmabuf(inst, buf->fd);
+-		if (!map->dmabuf)
++		map->dmabuf = msm_vidc_memory_get_dmabuf(inst, buf->dmabuf);
++		if (!map->dmabuf) {
++			msm_memory_free(inst, map);
+ 			return -EINVAL;
++		}
+ 		map->region = call_platform_op(core, buffer_region, inst,
+ 			buf->type, __func__);
+ 		/* delayed unmap feature needed for decoder output buffers */
+ 		if (is_decode_session(inst) && is_output_buffer(buf->type)) {
+ 			rc = msm_vidc_get_delayed_unmap(inst, map);
+-			if (rc) {
+-				msm_vidc_memory_put_dmabuf(inst, map->dmabuf);
+-				msm_memory_free(inst, map);
+-				return rc;
+-			}
+-		}
+-		list_add_tail(&map->list, &mappings->list);
++			if (rc)
++				goto fail;
++		}
+ 	}
+ 	rc = msm_vidc_memory_map(inst->core, map);
+ 	if (rc)
+-		return rc;
+-
++		goto fail;
++
++	if (!found)
++		list_add_tail(&map->list, &mappings->list);
+ 	buf->device_addr = map->device_addr;
+ 
+ 	return 0;
++
++fail:
++	if (!found) {
++		msm_vidc_memory_put_dmabuf(inst, map->dmabuf);
++		msm_memory_free(inst, map);
++	}
++	return rc;
+ }
+ 
+ int msm_vidc_put_driver_buf(struct msm_vidc_inst *inst,
+@@ -2960,7 +2972,8 @@
+ 	if (rc)
+ 		goto error;
+ 
+-	buf->dmabuf = msm_vidc_memory_get_dmabuf(inst, buf->fd);
++	/* vb2 pinned this object at QBUF; the fd may have been reused by STREAMON. */
++	buf->dmabuf = msm_vidc_memory_get_dmabuf(inst, vb2->planes[0].dbuf);
+ 	if (!buf->dmabuf)
+ 		goto error;
+ 
+@@ -2974,7 +2987,8 @@
+ 	return buf;
+ 
+ error:
+-	msm_vidc_memory_put_dmabuf(inst, buf->dmabuf);
++	if (buf->dmabuf)
++		msm_vidc_memory_put_dmabuf(inst, buf->dmabuf);
+ 	list_del(&buf->list);
+ 	msm_memory_free(inst, buf);
+ 	return NULL;
+@@ -3356,14 +3370,14 @@
+ 
+ 	inst = container_of(work, struct msm_vidc_inst, stats_work.work);
+ 	inst = get_inst_ref(g_core, inst);
+-	if (!inst || !inst->packet) {
+-		d_vpr_e("%s: invalid params\n", __func__);
++	if (!inst)
+ 		return;
+-	}
+ 
+ 	inst_lock(inst, __func__);
+-	msm_vidc_print_stats(inst);
+-	schedule_stats_work(inst);
++	if (inst->packet) {
++		msm_vidc_print_stats(inst);
++		schedule_stats_work(inst);
++	}
+ 	inst_unlock(inst, __func__);
+ 
+ 	put_inst(inst);
+@@ -5179,8 +5193,8 @@
+ 
+ 	core = inst->core;
+ 	inst_lock(inst, __func__);
+-	if (is_session_error(inst)) {
+-		i_vpr_e(inst, "%s: failled. Session error\n", __func__);
++	if (!inst->packet || is_session_error(inst)) {
++		i_vpr_h(inst, "%s: session closed or failed\n", __func__);
+ 		goto exit;
+ 	}
+ 
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_memory.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_memory.c
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_memory.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_memory.c
+@@ -67,47 +67,30 @@
+ 	return NULL;
+ }
+ 
+-struct dma_buf *msm_vidc_memory_get_dmabuf(struct msm_vidc_inst *inst, int fd)
+-{
+-	struct msm_memory_dmabuf *buf = NULL;
+-	struct dma_buf *dmabuf = NULL;
+-	bool found = false;
+-
+-	if (!inst) {
++struct dma_buf *msm_vidc_memory_get_dmabuf(struct msm_vidc_inst *inst,
++	struct dma_buf *dmabuf)
++{
++	struct msm_memory_dmabuf *buf;
++
++	if (!inst || IS_ERR_OR_NULL(dmabuf)) {
+ 		d_vpr_e("%s: invalid params\n", __func__);
+ 		return NULL;
+ 	}
+ 
+-	/* get local dmabuf ref for tracking */
+-	dmabuf = dma_buf_get(fd);
+-	if (IS_ERR_OR_NULL(dmabuf)) {
+-		d_vpr_e("Failed to get dmabuf for %d, error %ld\n",
+-				fd, PTR_ERR(dmabuf));
+-		return NULL;
+-	}
+-
+-	/* track dmabuf - inc refcount if already present */
+ 	list_for_each_entry(buf, &inst->dmabuf_tracker, list) {
+ 		if (buf->dmabuf == dmabuf) {
+ 			buf->refcount++;
+-			found = true;
+-			break;
+-		}
+-	}
+-	if (found) {
+-		/* put local dmabuf ref */
+-		dma_buf_put(dmabuf);
+-		return dmabuf;
+-	}
+-
+-	/* get tracker instance from pool */
++			return dmabuf;
++		}
++	}
++
+ 	buf = msm_memory_alloc(inst, MSM_MEM_POOL_DMABUF);
+ 	if (!buf) {
+ 		i_vpr_e(inst, "%s: dmabuf alloc failed\n", __func__);
+-		dma_buf_put(dmabuf);
+ 		return NULL;
+ 	}
+-	/* hold dmabuf strong ref in tracker */
++	/* One strong reference per tracker, including delayed output mappings. */
++	get_dma_buf(dmabuf);
+ 	buf->dmabuf = dmabuf;
+ 	buf->refcount = 1;
+ 	INIT_LIST_HEAD(&buf->list);
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c
+--- a/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/msm_vidc_probe.c
+@@ -277,7 +277,8 @@
+ 		goto exit;
+ 	}
+ 
+-	core->batch_workq = create_singlethread_workqueue("batch_workq");
++	/* Do not consume the batch timeout while the video device is suspended. */
++	core->batch_workq = alloc_ordered_workqueue("batch_workq", WQ_MEM_RECLAIM | WQ_FREEZABLE);
+ 	if (!core->batch_workq) {
+ 		d_vpr_e("%s: create batch workq failed\n", __func__);
+ 		rc = -EINVAL;
+diff --git a/qcom/opensource/video-driver/driver/vidc/src/venus_hfi_response.c b/qcom/opensource/video-driver/driver/vidc/src/venus_hfi_response.c
+--- a/qcom/opensource/video-driver/driver/vidc/src/venus_hfi_response.c
++++ b/qcom/opensource/video-driver/driver/vidc/src/venus_hfi_response.c
+@@ -1046,7 +1046,6 @@
+ 
+ static int handle_dequeue_buffers(struct msm_vidc_inst *inst)
+ {
+-	int rc = 0;
+ 	int i;
+ 	struct msm_vidc_buffers *buffers;
+ 	struct msm_vidc_buffer *buf;
+@@ -1075,10 +1074,11 @@
+ 						"vb2 done already", inst, buf);
+ 				} else {
+ 					buf->attr |= MSM_VIDC_ATTR_BUFFER_DONE;
+-					rc = msm_vidc_dqbuf_cache_operation(inst, buf);
+-					if (rc)
+-						return rc;
+-
++					/* Return ownership even when we cannot expose the payload. */
++					if (msm_vidc_dqbuf_cache_operation(inst, buf)) {
++						buf->flags |= MSM_VIDC_BUF_FLAG_ERROR;
++						buf->data_size = 0;
++					}
+ 					msm_vidc_vb2_buffer_done(inst, buf);
+ 				}
+ 				msm_vidc_put_driver_buf(inst, buf);
+@@ -1086,7 +1086,7 @@
+ 		}
+ 	}
+ 
+-	return rc;
++	return 0;
+ }
+ 
+ static int handle_release_internal_buffer(struct msm_vidc_inst *inst,
+@@ -1359,7 +1359,6 @@
+ 	payload_size = pkt->size - sizeof(struct hfi_packet);
+ 	num_words_in_payload = payload_size / 4;
+ 	payload_start = (u8 *)((u8 *)pkt + sizeof(struct hfi_packet));
+-	memset(inst->dpb_list_payload, 0, MAX_DPB_LIST_ARRAY_SIZE);
+ 
+ 	if (payload_size > MAX_DPB_LIST_PAYLOAD_SIZE) {
+ 		i_vpr_e(inst,
+@@ -1368,6 +1367,8 @@
+ 		msm_vidc_change_inst_state(inst, MSM_VIDC_ERROR, __func__);
+ 		return -EINVAL;
+ 	}
++	/* Each notification replaces the entire list, including any shorter tail. */
++	memset(inst->dpb_list_payload, 0, sizeof(inst->dpb_list_payload));
+ 	memcpy(inst->dpb_list_payload, payload_start, payload_size);
+ 
+ 	for (i = 0; (i + 3) < num_words_in_payload; i = i + 4) {
+@@ -1793,8 +1794,10 @@
+ 	INIT_LIST_HEAD(&work->list);
+ 	work->type = type;
+ 	work->data_size = hdr_size;
+-	if (msm_vidc_vmem_alloc(hdr_size, (void **)&work->data, "Work data"))
++	if (msm_vidc_vmem_alloc(hdr_size, (void **)&work->data, "Work data")) {
++		msm_vidc_vmem_free((void **)&work);
+ 		return -ENOMEM;
++	}
+ 	memcpy(work->data, hdr, hdr_size);
+ 	list_add_tail(&work->list, &inst->response_works);
+ 	queue_delayed_work(inst->response_workq,
+@@ -1885,8 +1888,10 @@
+ 	if (offload) {
+ 		i_vpr_h(inst, "%s: queue response work %#x\n", __func__, type);
+ 		rc = queue_response_work(inst, type, (void *)hdr, hdr->size);
+-		if (rc)
++		if (rc) {
+ 			i_vpr_e(inst, "%s: Offload response work failed\n", __func__);
++			msm_vidc_change_inst_state(inst, MSM_VIDC_ERROR, __func__);
++		}
+ 
+ 		goto exit;
+ 	}
