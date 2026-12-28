@@ -203,7 +203,7 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  	mutex_unlock(&fsa_priv->notification_lock);
  	return rc;
  }
-@@ -614,10 +646,12 @@
+@@ -614,10 +652,12 @@
  	 */
  #if IS_ENABLED(CONFIG_XM_POWER_SUPPLY)
  	rc = fsa4480_usbc_analog_setup_switches(fsa_priv);
@@ -220,7 +220,7 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  #else
  	if (atomic_read(&(fsa_priv->usbc_mode)) == TYPEC_ACCESSORY_AUDIO) {
  		dev_dbg(fsa_priv->dev, "%s: analog adapter already inserted\n",
-@@ -655,7 +689,8 @@
+@@ -655,7 +695,8 @@
  	mutex_lock(&fsa_priv->notification_lock);
  #endif
  
@@ -230,7 +230,7 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  	rc = blocking_notifier_chain_unregister
  					(&fsa_priv->fsa4480_notifier, nb);
  
-@@ -670,9 +705,12 @@
+@@ -670,9 +711,12 @@
  
  static int fsa4480_validate_display_port_settings(struct fsa4480_priv *fsa_priv)
  {
@@ -246,7 +246,7 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  
  	if ((switch_status != 0x23) && (switch_status != 0x1C)) {
  		pr_err("AUX SBU1/2 switch status is invalid = %u\n",
-@@ -693,35 +731,26 @@
+@@ -693,35 +737,26 @@
  int fsa4480_switch_event(struct device_node *node,
  			 enum fsa_function event)
  {
@@ -290,7 +290,7 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  		break;
  	case FSA_USBC_ORIENTATION_CC1:
  	case FSA_USBC_ORIENTATION_CC2:
-@@ -747,12 +776,15 @@
+@@ -747,12 +782,15 @@
  {
  	struct fsa4480_priv *fsa_priv =
  		container_of(work, struct fsa4480_priv, usbc_analog_work);
@@ -307,7 +307,7 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
  	pm_relax(fsa_priv->dev);
  }
  
-@@ -932,7 +964,8 @@
+@@ -932,7 +970,8 @@
  	mutex_unlock(&fsa4480_access);
  	fsa4480_put(fsa_priv);
  	wait_for_completion(&fsa_priv->drained);
@@ -320,14 +320,13 @@ diff --git a/drivers/soc/qcom/fsa4480-i2c.c b/drivers/soc/qcom/fsa4480-i2c.c
 diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink.c
 --- a/drivers/soc/qcom/qti_pmic_glink.c
 +++ b/drivers/soc/qcom/qti_pmic_glink.c
-@@ -32,6 +32,14 @@
+@@ -32,6 +32,13 @@
  		pr_debug(fmt, ##__VA_ARGS__); \
  	} while (0)
  
 +/* A replacement endpoint must not take traffic until the old one drains. */
 +enum pmic_glink_transport_state {
 +	PMIC_LINK_DOWN,
-+	PMIC_LINK_PDR_DOWN,
 +	PMIC_LINK_PENDING,
 +	PMIC_LINK_UP,
 +};
@@ -335,13 +334,14 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  /**
   * struct pmic_glink_dev - Top level data structure for pmic_glink device
   * @rpdev:		rpmsg device from rpmsg framework
-@@ -49,8 +57,8 @@
+@@ -49,8 +56,9 @@
   * @rx_wq:		workqueue for rx messages
   * @rx_list:		list for rx messages
   * @dev_list:		list for pmic_glink_dev_list
 - * @state:		indicates when remote subsystem is up/down
 - * @prev_state:		previous state of remote subsystem
 + * @state:		transport state, including pending endpoint activation
++ * @pdr_down:		service outage, independent of endpoint lifetime (client_lock)
 + * @clients_up:		last state delivered under client_lock
   * @child_probed:	indicates when the children are probed
   * @log_filter:		message owner filter for logging
@@ -354,16 +354,17 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
   */
  struct pmic_glink_dev {
  	struct rpmsg_device	*rpdev;
-@@ -81,7 +88,7 @@
+@@ -81,7 +88,8 @@
  	struct list_head	rx_list;
  	struct list_head	dev_list;
  	atomic_t		state;
 -	atomic_t		prev_state;
++	bool			pdr_down;
 +	bool			clients_up;
  	bool			child_probed;
  	u32			log_filter;
  	bool			log_enable;
-@@ -92,7 +99,6 @@
+@@ -92,7 +100,6 @@
  	void			*pdr_handle;
  	const char		*pdr_service_name;
  	const char		*pdr_path_name;
@@ -371,7 +372,7 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  };
  
  /**
-@@ -134,16 +140,32 @@
+@@ -134,16 +141,34 @@
  {
  	struct pmic_glink_client *pos;
  
@@ -390,17 +391,19 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
 +	pmic_glink_dbg(pgdev, "state_cb done %d\n", state);
 +}
 +
-+static void pmic_glink_restart(struct pmic_glink_dev *pgdev,
-+			       enum pmic_glink_transport_state reason)
++static void pmic_glink_restart(struct pmic_glink_dev *pgdev, bool pdr)
 +{
 +	mutex_lock(&pgdev->client_lock);
-+	/* Remember a service-only outage on a live or pending endpoint.
-+	 * SSR and detach invalidate it even if another PDR DOWN follows.
++	/* A service outage survives a channel change. Do not assume a PD
++	 * notifier exists or has reported anything at initial probe.
 +	 */
-+	down_read(&pgdev->rpdev_sem);
-+	if (atomic_read(&pgdev->state) != PMIC_LINK_DOWN)
-+		atomic_set(&pgdev->state, reason);
-+	up_read(&pgdev->rpdev_sem);
++	if (pdr) {
++		pgdev->pdr_down = true;
++		atomic_cmpxchg(&pgdev->state, PMIC_LINK_UP, PMIC_LINK_PENDING);
++	} else {
++		/* SSR requires a fresh probe, even if the PD returns first. */
++		atomic_set(&pgdev->state, PMIC_LINK_DOWN);
++	}
 +	pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
  	mutex_unlock(&pgdev->client_lock);
 -
@@ -410,41 +413,43 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  }
  
  static int pmic_glink_ssr_notifier_cb(struct notifier_block *nb,
-@@ -156,8 +178,7 @@
+@@ -156,8 +181,7 @@
  
  	switch (code) {
  	case QCOM_SSR_BEFORE_SHUTDOWN:
 -		atomic_set(&pgdev->prev_state, code);
 -		pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
-+		pmic_glink_restart(pgdev, PMIC_LINK_DOWN);
++		pmic_glink_restart(pgdev, false);
  		break;
  	case QCOM_SSR_AFTER_POWERUP:
  		/*
-@@ -184,15 +205,17 @@
+@@ -184,15 +208,19 @@
  	case SERVREG_SERVICE_STATE_DOWN:
  		pmic_glink_dbg(pgdev, "PD state down for %s\n",
  				pgdev->pdr_service_name);
 -		pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
 -		atomic_set(&pgdev->pdr_state, state);
-+		pmic_glink_restart(pgdev, PMIC_LINK_PDR_DOWN);
++		pmic_glink_restart(pgdev, true);
  		break;
  	case SERVREG_SERVICE_STATE_UP:
 -		/*
 -		 * Do not notify PMIC Glink clients here but rather from
 -		 * pmic_glink_init_work which will be run only after rpmsg
 -		 * driver is probed and Glink communication is up.
-+		/* The charger PD can return on the same channel. Use the normal
-+		 * RX drain and UP path, and queue before detach can cancel it.
++		/* The retained or replacement channel can now drain and publish
++		 * UP. Queue under rpdev_sem so detach + cancel cannot miss it.
  		 */
++		mutex_lock(&pgdev->client_lock);
 +		down_read(&pgdev->rpdev_sem);
-+		if (atomic_cmpxchg(&pgdev->state, PMIC_LINK_PDR_DOWN,
-+				   PMIC_LINK_PENDING) == PMIC_LINK_PDR_DOWN)
++		if (pgdev->pdr_down && atomic_read(&pgdev->state) == PMIC_LINK_PENDING)
 +			schedule_work(&pgdev->init_work);
++		pgdev->pdr_down = false;
 +		up_read(&pgdev->rpdev_sem);
++		mutex_unlock(&pgdev->client_lock);
  		pmic_glink_dbg(pgdev, "PD state up for %s\n",
  				pgdev->pdr_service_name);
  		break;
-@@ -236,7 +259,8 @@
+@@ -236,7 +264,8 @@
  
  	down_read(&client->pgdev->rpdev_sem);
  
@@ -454,7 +459,7 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  		pr_err("Error in sending data for client %s\n", client->name);
  		up_read(&client->pgdev->rpdev_sem);
  		return -ENOTCONN;
-@@ -297,14 +321,6 @@
+@@ -297,14 +326,6 @@
  		return ERR_PTR(-ENODEV);
  	}
  
@@ -469,7 +474,7 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  	client = kzalloc(sizeof(*client), GFP_KERNEL);
  	if (!client)
  		return ERR_PTR(-ENOMEM);
-@@ -323,11 +339,13 @@
+@@ -323,11 +344,13 @@
  	client->state_cb = client_data->state_cb;
  
  	mutex_lock(&pgdev->client_lock);
@@ -487,7 +492,7 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  		mutex_unlock(&pgdev->client_lock);
  		kfree(client->name);
  		kfree(client);
-@@ -452,7 +470,8 @@
+@@ -452,7 +475,8 @@
  	 */
  	rcu_read_lock();
  	list_for_each_entry_rcu(pgdev, &pmic_glink_dev_list, dev_list) {
@@ -497,7 +502,7 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  			continue;
  		spin_lock_irqsave(&pgdev->rx_lock, flags);
  		list_add_tail(&pbuf->node, &pgdev->rx_list);
-@@ -469,7 +488,7 @@
+@@ -469,7 +493,7 @@
  static void pmic_glink_detach(struct pmic_glink_dev *pgdev)
  {
  	down_write(&pgdev->rpdev_sem);
@@ -506,7 +511,7 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  	WRITE_ONCE(pgdev->rpdev, NULL);
  	up_write(&pgdev->rpdev_sem);
  }
-@@ -482,6 +501,7 @@
+@@ -482,6 +506,7 @@
  	list_for_each_entry(pgdev, &pmic_glink_dev_list, dev_list) {
  		if (pgdev->rpdev == rpdev) {
  			pmic_glink_detach(pgdev);
@@ -514,7 +519,7 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  			break;
  		}
  	}
-@@ -503,7 +523,7 @@
+@@ -503,7 +528,7 @@
  		}
  		down_write(&pgdev->rpdev_sem);
  		WRITE_ONCE(pgdev->rpdev, rpdev);
@@ -523,7 +528,7 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  		up_write(&pgdev->rpdev_sem);
  		schedule_work(&pgdev->init_work);
  		pmic_glink_dbg(pgdev, "%s probed\n", rpdev->id.name);
-@@ -558,12 +578,33 @@
+@@ -558,12 +583,36 @@
  	struct device *dev = pgdev->dev;
  	int rc;
  
@@ -542,9 +547,11 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
 +		return;
 +	}
 +	pmic_glink_notify_clients(pgdev, PMIC_GLINK_STATE_DOWN);
-+	mutex_unlock(&pgdev->client_lock);
-+	if (atomic_read(&pgdev->state) != PMIC_LINK_PENDING)
++	if (pgdev->pdr_down || atomic_read(&pgdev->state) != PMIC_LINK_PENDING) {
++		mutex_unlock(&pgdev->client_lock);
 +		return;
++	}
++	mutex_unlock(&pgdev->client_lock);
 +
 +	/* Finish old endpoint enqueue and dispatch before allowing new TX. */
 +	if (pgdev->child_probed) {
@@ -553,8 +560,9 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
 +	}
 +
 +	mutex_lock(&pgdev->client_lock);
-+	if (atomic_cmpxchg(&pgdev->state, PMIC_LINK_PENDING,
-+			   PMIC_LINK_UP) != PMIC_LINK_PENDING) {
++	/* A DOWN may have arrived during the RX drain. */
++	if (pgdev->pdr_down ||
++	    atomic_cmpxchg(&pgdev->state, PMIC_LINK_PENDING, PMIC_LINK_UP) != PMIC_LINK_PENDING) {
 +		mutex_unlock(&pgdev->client_lock);
 +		return;
 +	}
@@ -563,7 +571,7 @@ diff --git a/drivers/soc/qcom/qti_pmic_glink.c b/drivers/soc/qcom/qti_pmic_glink
  
  	if (pgdev->child_probed)
  		return;
-@@ -662,8 +703,7 @@
+@@ -662,8 +711,7 @@
  	spin_lock_init(&pgdev->rx_lock);
  	mutex_init(&pgdev->client_lock);
  	idr_init(&pgdev->client_idr);

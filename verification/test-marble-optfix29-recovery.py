@@ -479,7 +479,7 @@ struct pmic_glink_dev {
     struct rpmsg_device *rpdev;
     const char *channel_name;
     int state, client_lock, rpdev_sem;
-    bool clients_up, child_probed;
+    bool pdr_down, clients_up, child_probed;
     struct work_struct init_work, rx_work;
     struct pmic_glink_client *client_dev_list;
 } pg = { .channel_name = "test" }, *pmic_glink_dev_list = &pg;
@@ -523,8 +523,12 @@ static void run(void)
 int main(void)
 {
     struct pmic_glink_client client = { .state_cb = notify };
-    pd(UP);
+    /* A PD outage can predate the very first channel. */
+    pd(DOWN);
     assert(!pg.init_work.pending && !pmic_glink_rpmsg_probe(&ep));
+    run();
+    assert(!pg.clients_up && !populated && pg.state != PMIC_LINK_UP);
+    pd(UP);
     run();
     assert(pg.clients_up && populated == 1);
     pg.client_dev_list = &client;
@@ -551,6 +555,22 @@ int main(void)
     pmic_glink_detach(&pg);
     pd(UP);
     assert(events == 7 && !pg.init_work.pending && populated == 1);
+    /* DOWN while disconnected must also gate a later replacement. */
+    pd(DOWN);
+    assert(!pmic_glink_rpmsg_probe(&next));
+    run();
+    assert(events == 7 && !pg.clients_up && pg.state != PMIC_LINK_UP);
+    pd(UP); pd(UP);
+    run();
+    assert(events == 8 && pg.clients_up && populated == 1);
+    pd(DOWN);
+    pmic_glink_rpmsg_remove(&next);
+    assert(!pmic_glink_rpmsg_probe(&ep));
+    run();
+    assert(events == 9 && !pg.clients_up && !pg.init_work.pending);
+    pd(UP);
+    run();
+    assert(events == 10 && pg.clients_up && populated == 1);
 }
 """
 
