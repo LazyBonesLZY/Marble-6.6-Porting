@@ -9,7 +9,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  	struct work_struct work;
  	bool busy;
  	int initialized;
-@@ -270,13 +269,42 @@
+@@ -270,13 +269,47 @@
  	struct kobject *kobj;
  };
  static struct fw_update_ctrl goodix_fw_update_ctrl;
@@ -23,12 +23,17 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
 + */
 +bool goodix_fw_lock_idle(struct goodix_ts_core *cd, bool wait)
 +{
++	if (!cd)
++		return false;
 +	if (wait)
 +		mutex_lock(&goodix_fw_lock);
 +	else if (!mutex_trylock(&goodix_fw_lock))
 +		return false;
-+	if (goodix_fw_update_ctrl.busy || !completion_done(&cd->init_done) ||
-+	    READ_ONCE(cd->init_stage) != CORE_INIT_STAGE2) {
++	if (goodix_fw_update_ctrl.busy || !READ_ONCE(cd->ready) ||
++	    !completion_done(&cd->init_done) ||
++	    READ_ONCE(cd->init_stage) != CORE_INIT_STAGE2 ||
++	    (goodix_fw_update_ctrl.core_data == cd &&
++	     !goodix_fw_update_ctrl.initialized)) {
 +		mutex_unlock(&goodix_fw_lock);
 +		return false;
 +	}
@@ -455,20 +460,47 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
  
  	if (ret > 0) {
  		offset = 0;
-@@ -1593,6 +1607,8 @@
- 
+@@ -1594,34 +1608,40 @@
  	if (buf[0] != '1')
  		return -EINVAL;
-+	if (!goodix_fw_trylock(core_data))
+ 
+-	hw_ops->irq_enable(core_data, false);
+-
+ 	ret = request_firmware(&cfg_img, GOODIX_DEFAULT_CFG_NAME, dev);
+ 	if (ret < 0) {
+ 		ts_err("cfg file [%s] not available,errno:%d",
+ 			GOODIX_DEFAULT_CFG_NAME, ret);
+ 		goto exit;
+ 	} else
+ 		ts_info("cfg file [%s] is ready", GOODIX_DEFAULT_CFG_NAME);
+ 
+ 	config = kzalloc(sizeof(*config), GFP_KERNEL);
+ 	if (!config)
+ 		goto exit;
+ 
+ 	if (goodix_ts_convert_0x_data(cfg_img->data, cfg_img->size,
+ 			config->data, &config->len)) {
+ 		ts_err("convert config data FAILED");
+ 		goto exit;
+ 	}
+ 
++	/* Load and parse the file before taking the admission lock or masking IRQ. */
++	if (!goodix_fw_trylock(core_data)) {
++		kfree(config);
++		release_firmware(cfg_img);
 +		return -EBUSY;
- 
- 	hw_ops->irq_enable(core_data, false);
- 
-@@ -1622,6 +1638,7 @@
++	}
++	hw_ops->irq_enable(core_data, false);
+ 	if (hw_ops->send_config) {
+ 		ret = hw_ops->send_config(core_data, config->data, config->len);
+ 		if (ret < 0)
+ 			ts_err("send config failed");
+ 	}
++	hw_ops->irq_enable(core_data, true);
++	goodix_fw_unlock();
  
  exit:
- 	hw_ops->irq_enable(core_data, true);
-+	goodix_fw_unlock();
+-	hw_ops->irq_enable(core_data, true);
  	kfree(config);
  	if (cfg_img)
  		release_firmware(cfg_img);
@@ -553,9 +585,10 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
  err_out:
  	ts_err("stage2 init failed");
  	cd->init_stage = CORE_INIT_FAIL;
-@@ -4141,7 +4177,7 @@
+@@ -4141,7 +4181,7 @@
  	wait_for_completion(&core_data->init_done);
- 	core_data->ready = false;
+-	core_data->ready = false;
++	WRITE_ONCE(core_data->ready, false);
  	if (core_data->init_stage >= CORE_INIT_STAGE2)
 -		goodix_fw_update_uninit();
 +		goodix_fw_update_uninit(core_data);

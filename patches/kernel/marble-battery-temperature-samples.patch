@@ -200,7 +200,7 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
  
  		/* Handle digest response uniquely as it's a string */
  		if (bcdev->digest && len == sizeof(*verify_digest_resp_msg)) {
-@@ -2981,33 +3090,56 @@
+@@ -2981,33 +3090,57 @@
  };
  
  #if defined(CONFIG_BQ_FUEL_GAUGE)
@@ -252,12 +252,13 @@ diff --git a/drivers/power/supply/qti_battery_charger.c b/drivers/power/supply/q
 -	*temp = bcdev->thermal_sample * 100;
 +	rc = read_property_id(bcdev, pst, XM_PROP_THERMAL_TEMP);
 +#ifdef CONFIG_OPLUS_BATTERY_TELEMETRY
-+	if (rc == -EINPROGRESS) {
++	if (rc == -EINPROGRESS || rc == -ETIMEDOUT) {
 +		u32 raw;
 +
-+		/* If the XM reply was lost, the battery tripless zone can
-+		 * still read the BQ gauge's BATT_TEMP (centi-C). Require a
-+		 * live, typed battery reply. Never refresh XM from this path.
++		/* If the XM reply timed out or is still draining, the battery
++		 * tripless zone can still read the BQ gauge's BATT_TEMP
++		 * (centi-C). Require a live, typed battery reply. Never
++		 * refresh XM from this path.
 +		 */
 +		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
 +		if (battery_read_property(bcdev, pst, BATT_TEMP, &raw) ||

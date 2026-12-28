@@ -107,7 +107,7 @@ struct battery_chg_dev {
 };
 static struct battery_chg_dev *target;
 static u32 sent_property, sent_opcode, response_value;
-enum transport { OK, WRONG_PROPERTY, OTHER_COMPLETION, OTHER_OPCODE, SEND_ERROR, TIMEOUT, REMOTE_ERROR, FOLLOWED_BY_OTHER_OPCODE, DOWN_IN_FLIGHT, LATE_XM, RX_AT_TIMEOUT };
+enum transport { OK, WRONG_PROPERTY, OTHER_COMPLETION, OTHER_OPCODE, SEND_ERROR, TIMEOUT, REMOTE_ERROR, FOLLOWED_BY_OTHER_OPCODE, DOWN_IN_FLIGHT, LATE_XM, RX_AT_TIMEOUT, TIMEOUT_XM_ONLY };
 static enum transport mode;
 static int txs;
 static void oplus_chg_capture_reply(struct battery_chg_dev *,
@@ -155,6 +155,11 @@ static int pmic_glink_write(void *client, const void *data, int len)
 		return -EIO;
 	case TIMEOUT:
 		return 0;
+	case TIMEOUT_XM_ONLY:
+		if (req->hdr.opcode == BC_XM_STATUS_GET &&
+		    req->property_id == XM_PROP_THERMAL_TEMP)
+			return 0;
+		break;
 	case REMOTE_ERROR:
 		reply.ret_code = 1;
 		break;
@@ -462,8 +467,12 @@ int main(void)
 	response_value = 210;
 	assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) == -ETIMEDOUT);
 	assert(provider.thermal_state == XM_TEMP_IDLE && !xm_props[XM_PROP_THERMAL_TEMP]);
-	mode = TIMEOUT;
-	assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) == -ETIMEDOUT);
+	mode = TIMEOUT_XM_ONLY;
+	response_value = 3150;
+	temp = -1;
+	assert(!power_supply_read_temp(&zone, &temp) && temp == 31500);
+	assert(provider.thermal_state == XM_TEMP_DRAIN && !xm_props[XM_PROP_THERMAL_TEMP] &&
+	       provider.thermal_sample_until == deadline);
 	/* The second read cannot arm a fresh XM request. Even an old response
 	 * during a typed BQ gauge fallback must not supply its value or ACK. */
 	mode = REMOTE_ERROR;
@@ -473,6 +482,13 @@ int main(void)
 	response_value = 3200;
 	assert(!power_supply_read_temp(&zone, &temp) && temp == 32000);
 	assert(!xm_props[XM_PROP_THERMAL_TEMP] && provider.thermal_sample_until == deadline);
+	/* If both XM and the BQ fallback time out, report -EAGAIN and stay draining. */
+	mode = TIMEOUT;
+	temp = -1;
+	assert(power_supply_read_temp(&zone, &temp) == -EAGAIN && temp == -1);
+	assert(provider.thermal_state == XM_TEMP_DRAIN && provider.thermal_sample_until == deadline);
+	inject_xm(210, 0);
+	assert(provider.thermal_state == XM_TEMP_IDLE);
 	mode = DOWN_IN_FLIGHT;
 	assert(read_property_id(&provider, xm, XM_PROP_THERMAL_TEMP) < 0);
 	assert(!provider.thermal_sample_until && provider.thermal_state == XM_TEMP_IDLE);

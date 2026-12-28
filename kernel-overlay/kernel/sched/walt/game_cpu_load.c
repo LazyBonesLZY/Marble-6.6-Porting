@@ -356,6 +356,33 @@ static void game_on_sched_switch(void *unused, bool preempt, struct task_struct 
 	}
 }
 
+static void gcl_sample_cpufreq(u32 *cur_f, u32 *max_f)
+{
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct cpufreq_policy *policy;
+		unsigned int cur, max, member;
+
+		if (max_f[cpu])
+			continue;
+		policy = cpufreq_cpu_get(cpu);
+		if (!policy)
+			continue;
+		cur = READ_ONCE(policy->cur);
+		max = READ_ONCE(policy->cpuinfo.max_freq);
+		/* Seed offline siblings too. The per-CPU event only
+		 * carries kHz, not the hardware normalization limit.
+		 */
+		for_each_cpu(member, policy->related_cpus) {
+			if (cur_f)
+				cur_f[member] = cur;
+			max_f[member] = max;
+		}
+		cpufreq_cpu_put(policy);
+	}
+}
+
 void game_cpu_load_on_bind(pid_t game_tgid)
 {
 	u32 cur_f[NR_CPUS] = {}, max_f[NR_CPUS] = {};
@@ -373,28 +400,8 @@ void game_cpu_load_on_bind(pid_t game_tgid)
 	gcl_sync_hooks();
 
 	/* Do not nest cpufreq_driver_lock under gcl_lock. */
-	if (game_tgid) {
-		for_each_possible_cpu(cpu) {
-			struct cpufreq_policy *policy;
-			unsigned int cur, max, member;
-
-			if (max_f[cpu])
-				continue;
-			policy = cpufreq_cpu_get(cpu);
-			if (!policy)
-				continue;
-			cur = READ_ONCE(policy->cur);
-			max = READ_ONCE(policy->cpuinfo.max_freq);
-			/* Seed offline siblings too. The per-CPU event only
-			 * carries kHz, not the hardware normalization limit.
-			 */
-			for_each_cpu(member, policy->related_cpus) {
-				cur_f[member] = cur;
-				max_f[member] = max;
-			}
-			cpufreq_cpu_put(policy);
-		}
-	}
+	if (game_tgid)
+		gcl_sample_cpufreq(cur_f, max_f);
 
 	raw_spin_lock_irqsave(&gcl_lock, flags);
 	gcl_snap_ts = ktime_get_mono_fast_ns();
@@ -411,7 +418,9 @@ void game_cpu_load_on_bind(pid_t game_tgid)
 		/* A transition during this bind supersedes the unlocked seed. */
 		if (!game_tgid || gcl_cpus[cpu].freq_gen != gcl_bind_gen)
 			gcl_cpus[cpu].cur_freq = cur_f[cpu];
-		gcl_cpus[cpu].max_freq = max_f[cpu];
+		/* Keep known hardware max if a single-CPU cluster is offline at bind. */
+		if (max_f[cpu])
+			gcl_cpus[cpu].max_freq = max_f[cpu];
 	}
 	raw_spin_unlock_irqrestore(&gcl_lock, flags);
 }
@@ -873,6 +882,19 @@ int game_cpu_load_init(struct proc_dir_entry *root,
 	int ret = -ENOMEM;
 
 	for_each_kernel_tracepoint(gcl_find_freq_tp, NULL);
+	{
+		u32 max_f[NR_CPUS] = {};
+		unsigned long flags;
+		int cpu;
+
+		gcl_sample_cpufreq(NULL, max_f);
+		raw_spin_lock_irqsave(&gcl_lock, flags);
+		for_each_possible_cpu(cpu) {
+			if (cpu < NR_CPUS && max_f[cpu])
+				gcl_cpus[cpu].max_freq = max_f[cpu];
+		}
+		raw_spin_unlock_irqrestore(&gcl_lock, flags);
+	}
 	INIT_WORK(&tt_sig_work, tt_sig_work_fn);
 	init_irq_work(&tt_irq_work, tt_irq_fn);
 	hrtimer_init(&tt_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);

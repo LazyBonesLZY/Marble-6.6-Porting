@@ -588,10 +588,19 @@ static int queued;
 #define queue_work(wq, work) (!reject && ++queued)
 #define UPDATE_MODE_DEFAULT 0
 #define UPDATE_MODE_BLOCK 2
+#define CORE_INIT_STAGE2 2
+#define READ_ONCE(x) (x)
+#define completion_done(c) (*(c))
+struct goodix_ts_core {
+    bool ready;
+    int init_done;
+    int init_stage;
+};
 struct goodix_ic_config { int id; };
 struct fw_update_ctrl {
     int mode;
     bool initialized, busy;
+    struct goodix_ts_core *core_data;
     struct goodix_ic_config *ic_config;
 } goodix_fw_update_ctrl;
 static int goodix_fw_update_run(struct fw_update_ctrl *ctrl);
@@ -609,12 +618,29 @@ int main(void)
 {
     struct fw_update_ctrl *u = &goodix_fw_update_ctrl;
     struct goodix_ic_config cfg;
+    struct goodix_ts_core cd = { .ready = true, .init_done = 1, .init_stage = CORE_INIT_STAGE2 };
+    u->core_data = &cd;
+    assert(!goodix_fw_lock_idle(NULL, false));
+    assert(!goodix_fw_lock_idle(&cd, false)); /* !initialized */
     assert(goodix_do_fw_update(NULL, 0) == -ENODEV);
     u->initialized = true;
+    assert(goodix_fw_lock_idle(&cd, false));
+    assert(goodix_fw_lock && !goodix_fw_lock_idle(&cd, false));
+    goodix_fw_unlock();
+    cd.ready = false;
+    assert(!goodix_fw_lock_idle(&cd, true) && !goodix_fw_lock);
+    cd.ready = true;
+    cd.init_done = 0;
+    assert(!goodix_fw_lock_idle(&cd, false) && !goodix_fw_lock);
+    cd.init_done = 1;
+    cd.init_stage = 1;
+    assert(!goodix_fw_lock_idle(&cd, false) && !goodix_fw_lock);
+    cd.init_stage = CORE_INIT_STAGE2;
     mutex_lock(&goodix_fw_lock);
     assert(goodix_do_fw_update(NULL, 0) == -EBUSY);
     mutex_unlock(&goodix_fw_lock);
     assert(!goodix_do_fw_update(&cfg, 1));
+    assert(!goodix_fw_lock_idle(&cd, true) && !goodix_fw_lock);
     assert(goodix_do_fw_update(NULL, 0) == -EBUSY);
     assert(queued == 1 && u->ic_config == &cfg && u->mode == 1);
     assert(goodix_fw_update_run(u) == -EIO);
@@ -717,7 +743,7 @@ def main():
         check(folder, "rmnet-ctl", (vendor / "dataipa/drivers/platform/msm/ipa/ipa_v3/rmnet_ctl_ipa.c").read_text(),
               ["rmnet_ctl_wakeup_ipa"], RMNET_CTL)
         check(folder, "goodix", (vendor / "touch-drivers/goodix_berlin_driver/goodix_brl_fwupdate.c").read_text(),
-              ["goodix_fw_unreserve", "goodix_do_fw_update"], GOODIX)
+              ["goodix_fw_lock_idle", "goodix_fw_unlock", "goodix_fw_unreserve", "goodix_do_fw_update"], GOODIX)
         check(folder, "camera", (vendor / "camera-kernel/drivers/cam_sync/cam_sync.c").read_text(),
               ["cam_sync_get_obj_ref", "cam_sync_signal", "cam_sync_put_obj_ref"], CAM)
         check(folder, "drm", (vendor / "display-drivers/msm/msm_atomic.c").read_text(),
