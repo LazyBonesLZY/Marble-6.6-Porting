@@ -910,6 +910,182 @@ int main(void)
 """
 
 
+VIDC_MATH_DQ = r"""
+#include <stddef.h>
+typedef uint64_t u64;
+typedef int32_t s32;
+struct list_head { struct list_head *next, *prev; };
+static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h->prev = h; }
+static inline void list_add_tail(struct list_head *n, struct list_head *h) {
+    n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
+}
+static inline void list_del(struct list_head *e) {
+    e->prev->next = e->next; e->next->prev = e->prev;
+}
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, typeof(*pos), member); \
+         &pos->member != (head); pos = container_of(pos->member.next, typeof(*pos), member))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = container_of((head)->next, typeof(*pos), member), \
+         n = container_of(pos->member.next, typeof(*pos), member); \
+         &pos->member != (head); pos = n, n = container_of(n->member.next, typeof(*n), member))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define lower_32_bits(n) ((u32)((n) & 0xffffffffU))
+#define upper_32_bits(n) ((u32)(((n) >> 16) >> 16))
+#define div_u64(n, d) ((u64)(n) / (u32)(d))
+#define div64_u64(n, d) ((u64)(n) / (u64)(d))
+#define max(a, b) ({ typeof(a) _a = (a); typeof(b) _b = (b); _a > _b ? _a : _b; })
+#define NSEC_PER_MSEC 1000000ULL
+#define MSEC_PER_SEC 1000UL
+enum { MSM_VIDC_ENCODER = 1, MSM_VIDC_DECODER = 2, MSM_VIDC_VP9 = 4,
+       MSM_VIDC_STAGE_1 = 1, MSM_VIDC_STAGE_2 = 2, MSM_VIDC_PRIORITY_LOW = 1,
+       V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC = 1 };
+enum { PRIORITY, FRAME_RATE, OPERATING_RATE, MB_CYCLES_FW, MB_CYCLES_FW_VPP,
+       MB_CYCLES_LP, MB_CYCLES_VPP, MB_CYCLES_VSP, PIPE, B_FRAME, BIT_RATE,
+       ENTROPY_MODE, STAGE, CAP_MAX };
+enum { MSM_VIDC_ATTR_READ_ONLY = 1 << 1, MSM_VIDC_ATTR_PENDING_RELEASE = 1 << 2,
+       MSM_VIDC_ATTR_DEQUEUED = 1 << 4, MSM_VIDC_ATTR_BUFFER_DONE = 1 << 5 };
+enum { MSM_VIDC_BUF_FLAG_ERROR = 0x40 };
+enum msm_vidc_buffer_type {
+    MSM_VIDC_BUF_INPUT = 1, MSM_VIDC_BUF_OUTPUT = 2,
+    MSM_VIDC_BUF_INPUT_META = 3, MSM_VIDC_BUF_OUTPUT_META = 4,
+};
+struct msm_vidc_buffer {
+    struct list_head list;
+    u64 device_addr;
+    u32 data_offset, data_size, flags, attr;
+};
+struct msm_vidc_buffers { struct list_head list; u32 min_count; };
+struct debug_buf_count { u64 etb, ebd, ftb, fbd; };
+struct msm_vidc_core { struct { struct { u64 clock_rate; } *allowed_clks_tbl; u32 allowed_clks_tbl_size; } *dt; };
+struct msm_vidc_inst {
+    struct msm_vidc_core *core;
+    struct { struct { s32 value; } cap[CAP_MAX]; } *capabilities;
+    u32 domain, codec, priority_level;
+    bool has_bframe;
+    struct debug_buf_count debug_count;
+    struct { struct debug_buf_count count; u64 data_size, time_ms; } stats;
+    struct {
+        struct msm_vidc_buffers input, output, input_meta, output_meta, read_only, release;
+    } buffers;
+    u32 dpb_list_payload[MAX_DPB_LIST_ARRAY_SIZE];
+};
+static u64 fake_ns, last_kbps, last_dt;
+static u32 fake_fps, fake_mbpf, stats_prints, released, done_cnt, put_cnt, cache_fail_idx;
+#define d_vpr_e(...)
+#define i_vpr_e(...)
+#define i_vpr_h(...)
+#define i_vpr_l(...)
+#define i_vpr_p(...)
+#define print_vidc_buffer(...)
+#define i_vpr_hp(inst, fmt, e1, e2, f1, f2, te1, te2, tf1, tf2, kbps, fps, fr, op, pr, dt) \
+    do { stats_prints++; last_kbps = (kbps); last_dt = (dt); } while (0)
+static bool is_realtime_session(struct msm_vidc_inst *i) { return true; }
+static bool is_low_power_session(struct msm_vidc_inst *i) { return false; }
+static u32 msm_vidc_get_mbs_per_frame(struct msm_vidc_inst *i) { return fake_mbpf; }
+static u32 msm_vidc_get_fps(struct msm_vidc_inst *i) { return fake_fps; }
+static u32 msm_vidc_calc_window_avg_framerate(struct msm_vidc_inst *i) { return fake_fps; }
+static u64 msm_vidc_max_freq(struct msm_vidc_inst *i) { return 720000000ULL; }
+static u64 ktime_get_ns(void) { return fake_ns; }
+static int venus_hfi_release_buffer(struct msm_vidc_inst *i, struct msm_vidc_buffer *b) {
+    assert(b->attr & MSM_VIDC_ATTR_READ_ONLY);
+    released++;
+    return 0;
+}
+static struct msm_vidc_buffers *msm_vidc_get_buffers(struct msm_vidc_inst *inst,
+    enum msm_vidc_buffer_type type, const char *fn) {
+    if (type == MSM_VIDC_BUF_OUTPUT) return &inst->buffers.output;
+    if (type == MSM_VIDC_BUF_INPUT) return &inst->buffers.input;
+    if (type == MSM_VIDC_BUF_INPUT_META) return &inst->buffers.input_meta;
+    return &inst->buffers.output_meta;
+}
+static int msm_vidc_dqbuf_cache_operation(struct msm_vidc_inst *inst, struct msm_vidc_buffer *b) {
+    return b->data_offset == cache_fail_idx ? -EINVAL : 0;
+}
+static void msm_vidc_vb2_buffer_done(struct msm_vidc_inst *inst, struct msm_vidc_buffer *b) {
+    done_cnt++;
+}
+static void msm_vidc_put_driver_buf(struct msm_vidc_inst *inst, struct msm_vidc_buffer *b) {
+    list_del(&b->list);
+    put_cnt++;
+}
+@functions@
+int main(void)
+{
+    typeof(*((struct msm_vidc_core *)0)->dt) dt = { .allowed_clks_tbl = (void *)1, .allowed_clks_tbl_size = 1 };
+    struct msm_vidc_core core = { .dt = &dt };
+    typeof(*((struct msm_vidc_inst *)0)->capabilities) caps = { 0 };
+    caps.cap[MB_CYCLES_VPP].value = 200;
+    caps.cap[MB_CYCLES_VSP].value = 25;
+    caps.cap[PIPE].value = 1;
+    caps.cap[ENTROPY_MODE].value = V4L2_MPEG_VIDEO_H264_ENTROPY_MODE_CABAC;
+    caps.cap[STAGE].value = MSM_VIDC_STAGE_2;
+    struct msm_vidc_inst s = { .core = &core, .capabilities = &caps, .domain = MSM_VIDC_DECODER };
+    INIT_LIST_HEAD(&s.buffers.input.list);
+    INIT_LIST_HEAD(&s.buffers.output.list);
+    INIT_LIST_HEAD(&s.buffers.input_meta.list);
+    INIT_LIST_HEAD(&s.buffers.output_meta.list);
+    INIT_LIST_HEAD(&s.buffers.read_only.list);
+    INIT_LIST_HEAD(&s.buffers.release.list);
+
+    /* 64-bit VSP bitrate and VPP cycle products must not wrap at 2^32. */
+    fake_mbpf = 8160;
+    fake_fps = 120;
+    assert(msm_vidc_calc_freq_iris2(&s, 5000000) > 6000000000ULL);
+    fake_mbpf = 32400;
+    fake_fps = 700;
+    assert(msm_vidc_calc_freq_iris2(&s, 1000) > 4500000000ULL);
+
+    /* Zero-duration stats must return early; positive interval must use 64-bit math. */
+    s.stats.time_ms = 5000;
+    s.stats.data_size = 1024ULL * 1024ULL * 1024ULL;
+    fake_ns = 5000ULL * NSEC_PER_MSEC;
+    msm_vidc_print_stats(&s);
+    assert(stats_prints == 0);
+    fake_ns = 6000ULL * NSEC_PER_MSEC;
+    msm_vidc_print_stats(&s);
+    assert(stats_prints == 1 && last_dt == 1000 && last_kbps == 8388608ULL && s.stats.data_size == 0);
+
+    /* 64-bit DPB device_addr matching and READ_ONLY restoration across passes. */
+    struct msm_vidc_buffer ro[MAX_DPB_COUNT + 2];
+    memset(ro, 0, sizeof(ro));
+    s.buffers.output.min_count = 2;
+    for (int i = 0; i < MAX_DPB_COUNT + 2; i++) {
+        ro[i].device_addr = 0x100000000ULL + (u64)i * 0x1000ULL;
+        ro[i].attr = MSM_VIDC_ATTR_READ_ONLY;
+        list_add_tail(&ro[i].list, &s.buffers.read_only.list);
+    }
+    /* Pass 1: ro[0] omitted so its READ_ONLY is cleared, but count stays below threshold. */
+    for (int i = 0; i < 16; i++) {
+        u64 a = ro[i + 1].device_addr;
+        s.dpb_list_payload[i * 4] = lower_32_bits(a);
+        s.dpb_list_payload[i * 4 + 1] = upper_32_bits(a);
+    }
+    s.buffers.output.min_count = MAX_DPB_COUNT + 2;
+    assert(!msm_vdec_release_nonref_buffers(&s));
+    assert(!(ro[0].attr & MSM_VIDC_ATTR_READ_ONLY) && released == 0);
+    /* Pass 2: ro[0] is back in dpb_list_payload and must be re-marked and NOT released. */
+    s.dpb_list_payload[0] = lower_32_bits(ro[0].device_addr);
+    s.dpb_list_payload[1] = upper_32_bits(ro[0].device_addr);
+    s.buffers.output.min_count = 1;
+    assert(!msm_vdec_release_nonref_buffers(&s));
+    assert((ro[0].attr & MSM_VIDC_ATTR_READ_ONLY) && released == MAX_DPB_COUNT + 2 - 16);
+
+    /* Cache-op failure on one output buffer must mark ERROR and still drain the rest. */
+    struct msm_vidc_buffer dq1 = { .data_offset = 1, .data_size = 4096, .attr = MSM_VIDC_ATTR_DEQUEUED };
+    struct msm_vidc_buffer dq2 = { .data_offset = 2, .data_size = 4096, .attr = MSM_VIDC_ATTR_DEQUEUED };
+    list_add_tail(&dq1.list, &s.buffers.output.list);
+    list_add_tail(&dq2.list, &s.buffers.output.list);
+    cache_fail_idx = 1;
+    assert(!handle_dequeue_buffers(&s));
+    assert(done_cnt == 2 && put_cnt == 2);
+    assert((dq1.flags & MSM_VIDC_BUF_FLAG_ERROR) && dq1.data_size == 0);
+    assert(!(dq2.flags & MSM_VIDC_BUF_FLAG_ERROR) && dq2.data_size == 4096);
+}
+"""
+
+
 SDE_VSYNC = r"""
 enum sde_intr_idx { INTR_IDX_VSYNC, INTR_IDX_WB_DONE, INTR_IDX_MAX };
 enum { SDE_ENC_DISABLED, EVT_TIME_OUT_SPLIT = 2 };
@@ -1004,6 +1180,12 @@ def main():
         check(folder, "vidc-playback", video, ["is_session_error", "msm_vidc_change_inst_state",
               "msm_vidc_poll", "handle_dpb_list_property", "msm_vidc_update_property_cap",
               "msm_vdec_allow_queue_deferred_buffers", "schedule_batch_work"], VIDC, limits + "\n")
+        iris2 = (vendor / "video-driver/driver/variant/iris2/src/msm_vidc_power_iris2.c").read_text()
+        dpb_limits = "\n".join(re.findall(r"^#define MAX_DPB_(?:COUNT|LIST_ARRAY_SIZE) .+$", video, re.M))
+        check(folder, "vidc-math-dq", video + "\n" + iris2,
+              ["msm_vidc_calc_freq_iris2", "msm_vidc_print_stats",
+               "msm_vdec_release_nonref_buffers", "handle_dequeue_buffers"],
+              VIDC_MATH_DQ, dpb_limits + "\n")
         check(folder, "bt", (vendor / "bt-kernel/pwr/btpower.c").read_text(),
               ["btpower_register_client", "btpower_handoff_grant", "btpower_access_ctrl"], BT)
 

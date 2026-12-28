@@ -1,7 +1,35 @@
 diff --git a/qcom/opensource/video-driver/driver/variant/iris2/src/msm_vidc_power_iris2.c b/qcom/opensource/video-driver/driver/variant/iris2/src/msm_vidc_power_iris2.c
 --- a/qcom/opensource/video-driver/driver/variant/iris2/src/msm_vidc_power_iris2.c
 +++ b/qcom/opensource/video-driver/driver/variant/iris2/src/msm_vidc_power_iris2.c
-@@ -143,7 +143,7 @@
+@@ -72,8 +72,8 @@
+ 			inst->capabilities->cap[MB_CYCLES_LP].value :
+ 			inst->capabilities->cap[MB_CYCLES_VPP].value;
+ 
+-		vpp_cycles = mbs_per_second * vpp_cycles_per_mb /
+-			inst->capabilities->cap[PIPE].value;
++		vpp_cycles = div_u64((u64)mbs_per_second * vpp_cycles_per_mb,
++			inst->capabilities->cap[PIPE].value);
+ 
+ 		/* Factor 1.25 for IbP and 1.375 for I1B2b1P GOP structure */
+ 		if (inst->capabilities->cap[B_FRAME].value > 1)
+@@ -128,12 +128,13 @@
+ 		if (inst->capabilities->cap[STAGE].value == MSM_VIDC_STAGE_1)
+ 			vsp_cycles = vsp_cycles * 3;
+ 
+-		vsp_cycles += mbs_per_second * base_cycles;
++		vsp_cycles += (u64)mbs_per_second * base_cycles;
+ 
+ 	} else if (inst->domain == MSM_VIDC_DECODER) {
+ 		/* VPP */
+-		vpp_cycles = mbs_per_second * inst->capabilities->cap[MB_CYCLES_VPP].value /
+-			inst->capabilities->cap[PIPE].value;
++		vpp_cycles = div_u64((u64)mbs_per_second *
++			inst->capabilities->cap[MB_CYCLES_VPP].value,
++			inst->capabilities->cap[PIPE].value);
+ 		/* 21 / 20 is minimum overhead factor */
+ 		vpp_cycles += max(vpp_cycles / 20, fw_vpp_cycles);
+ 		/* 1.059 is multi-pipe overhead */
+@@ -143,7 +144,7 @@
  		/* VSP */
  		base_cycles = inst->has_bframe ?
  				80 : inst->capabilities->cap[MB_CYCLES_VSP].value;
@@ -10,6 +38,65 @@ diff --git a/qcom/opensource/video-driver/driver/variant/iris2/src/msm_vidc_powe
  		vsp_cycles = bitrate;
  
  		if (inst->codec == MSM_VIDC_VP9) {
+@@ -161,7 +162,7 @@
+ 		if (inst->capabilities->cap[STAGE].value == MSM_VIDC_STAGE_1)
+ 			vsp_cycles = vsp_cycles * 3;
+ 
+-		vsp_cycles += mbs_per_second * base_cycles;
++		vsp_cycles += (u64)mbs_per_second * base_cycles;
+ 
+ 		/* Add 25 percent extra for 960fps use case */
+ 		if (fps >= 960)
+@@ -309,11 +310,11 @@
+ 	ddr.vsp_write = fp_div(fp_mult(FP_INT(bitrate),
+ 				vsp_write_factor), FP_INT(8));
+ 
+-	ddr.collocated_read = fp_div(FP_INT(lcu_per_frame *
++	ddr.collocated_read = fp_div(FP_INT((u64)lcu_per_frame *
+ 			collocated_bytes_per_lcu * fps), FP_INT(bps(1)));
+ 	ddr.collocated_write = ddr.collocated_read;
+ 
+-	y_bw_no_ubwc_8bpp = fp_div(FP_INT(width * height * fps),
++	y_bw_no_ubwc_8bpp = fp_div(FP_INT((u64)width * height * fps),
+ 		FP_INT(1000 * 1000));
+ 
+ 	if (dpb_bpp != 8) {
+@@ -349,7 +350,7 @@
+ 		fp_mult(dpb_opb_scaling_ratio, opb_write_compression_factor));
+ 
+ 	ddr.line_buffer_read =
+-		fp_div(FP_INT(tnbr_per_lcu * lcu_per_frame * fps),
++		fp_div(FP_INT((u64)tnbr_per_lcu * lcu_per_frame * fps),
+ 			FP_INT(bps(1)));
+ 	ddr.line_buffer_write = ddr.line_buffer_read;
+ 	if (llc_top_line_buf_enabled) {
+@@ -520,7 +521,7 @@
+ 
+ 	dpb_bpp = __bpp(d->color_formats[0]);
+ 
+-	y_bw_no_ubwc_8bpp = fp_div(FP_INT(width * height * fps),
++	y_bw_no_ubwc_8bpp = fp_div(FP_INT((u64)width * height * fps),
+ 		FP_INT(1000 * 1000));
+ 
+ 	if (dpb_bpp != 8) {
+@@ -575,7 +576,7 @@
+ 	collocated_bytes_per_lcu = lcu_size == 16 ? 16 :
+ 				lcu_size == 32 ? 64 : 256;
+ 
+-	ddr.collocated_read = fp_div(FP_INT(lcu_per_frame *
++	ddr.collocated_read = fp_div(FP_INT((u64)lcu_per_frame *
+ 			collocated_bytes_per_lcu * fps), FP_INT(bps(1)));
+ 
+ 	ddr.collocated_write = ddr.collocated_read;
+@@ -620,7 +621,7 @@
+ 		ddr.orig_read *= lcu_size == 32 ? (dpb_bpp == 8 ? 1 : 3) : 2;
+ 
+ 	ddr.line_buffer_read =
+-		fp_div(FP_INT(tnbr_per_lcu * lcu_per_frame * fps),
++		fp_div(FP_INT((u64)tnbr_per_lcu * lcu_per_frame * fps),
+ 			FP_INT(bps(1)));
+ 
+ 	ddr.line_buffer_write = ddr.line_buffer_read;
 diff --git a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h
 --- a/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h
 +++ b/qcom/opensource/video-driver/driver/vidc/inc/msm_vidc_driver.h

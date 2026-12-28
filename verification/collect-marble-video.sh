@@ -1,9 +1,10 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # While playback is stuck (before seeking, leaving the app or restarting):
-# adb shell sh < verification/collect-marble-video.sh > marble-video.txt
+# adb shell sh -s [package] < verification/collect-marble-video.sh > marble-video.txt
 # Read only. Never print layer names, process IDs, media paths or raw logs.
 
+pkg=${1:-com.ss.android.ugc.aweme}
 printf 'kernel: '; uname -r
 printf 'codec variant: '; getprop ro.media.xml_variant.codecs
 for mod in msm_video msm_drm; do
@@ -12,8 +13,8 @@ done
 
 # Use the same layer names for both samples. TextureView may have no separate
 # video layer; a moving app surface alone does not prove video is advancing.
-layers=$(dumpsys -t 3 SurfaceFlinger --list 2>/dev/null | awk '
-    /com\.ss\.android\.ugc\.aweme/ && /SurfaceView|BLAST/ { print; if (++n == 4) exit }')
+layers=$(dumpsys -t 3 SurfaceFlinger --list 2>/dev/null | awk -v pkg="$pkg" '
+    index($0, pkg) && /SurfaceView|BLAST/ { print; if (++n == 4) exit }')
 for sample in 1 2; do
     [ "$sample" = 1 ] || sleep 2
     printf 'sample %s, uptime: ' "$sample"; cut -d' ' -f1 /proc/uptime
