@@ -9,7 +9,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  	struct work_struct work;
  	bool busy;
  	int initialized;
-@@ -270,13 +269,38 @@
+@@ -270,13 +269,42 @@
  	struct kobject *kobj;
  };
  static struct fw_update_ctrl goodix_fw_update_ctrl;
@@ -18,10 +18,14 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
 + */
 +static DEFINE_MUTEX(goodix_fw_lock);
 +
-+/* Direct device writes must not race a queued or running update. */
-+bool goodix_fw_trylock(struct goodix_ts_core *cd)
++/* Last close cannot retry on ordinary lock contention. Even then, wait
++ * only for the admission lock, never for a queued or running update.
++ */
++bool goodix_fw_lock_idle(struct goodix_ts_core *cd, bool wait)
 +{
-+	if (!mutex_trylock(&goodix_fw_lock))
++	if (wait)
++		mutex_lock(&goodix_fw_lock);
++	else if (!mutex_trylock(&goodix_fw_lock))
 +		return false;
 +	if (goodix_fw_update_ctrl.busy || !completion_done(&cd->init_done) ||
 +	    READ_ONCE(cd->init_stage) != CORE_INIT_STAGE2) {
@@ -52,7 +56,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  }
  
  static int get_fw_version_info(struct goodix_fw_version *fw_version)
-@@ -585,8 +609,9 @@
+@@ -585,8 +613,9 @@
  	}
  	ts_info("Success write [8]0x55 to 0x%x", HW_REG_CPU_RUN_FROM);
  
@@ -64,7 +68,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  	/*check isp state */
  	if (get_fw_version_info(&isp_fw_version)) {
  		ts_err("failed read isp version");
-@@ -620,8 +645,9 @@
+@@ -620,8 +649,9 @@
  
  	/*reset IC*/
  	ts_info("firmware update, reset");
@@ -76,7 +80,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  
  	retry = 100;
  	/* Hold cpu*/
-@@ -929,14 +955,15 @@
+@@ -929,14 +959,15 @@
   */
  static int goodix_update_finish(struct fw_update_ctrl *fwu_ctrl, bool *recovered)
  {
@@ -98,7 +102,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  		return 0;
  	}
  
-@@ -982,7 +1009,7 @@
+@@ -982,7 +1013,7 @@
  	}
  
  start_update:
@@ -107,7 +111,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  	do {
  		ret = goodix_update_prepare(fwu_ctrl);
  		if (ret) {
-@@ -996,7 +1023,7 @@
+@@ -996,7 +1027,7 @@
  	}
  
  	/* progress: 20%~100% */
@@ -116,7 +120,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  	ret = goodix_flash_firmware(fwu_ctrl);
  	if (ret < 0 && --retry1 > 0) {
  		ts_err("Bus error, retry firmware update:%d",
-@@ -1046,7 +1073,8 @@
+@@ -1046,7 +1077,8 @@
  		ts_err("fw module uninit");
  		return -EINVAL;
  	}
@@ -126,7 +130,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  		return -EBUSY;
  
  	ts_info("set update mode:0x%x", buf[0]);
-@@ -1090,33 +1118,28 @@
+@@ -1090,33 +1122,28 @@
  	    count > GOODIX_FW_MAX_SIEZE - pos)
  		return -EINVAL;
  
@@ -165,7 +169,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  
  	return count;
  }
-@@ -1133,7 +1156,7 @@
+@@ -1133,7 +1160,7 @@
  	if (!fw_ctrl)
  		return r;
  
@@ -174,7 +178,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  	case UPSTA_PREPARING:
  		scnprintf(str, ARRAY_SIZE(str), "preparing");
  		break;
-@@ -1153,7 +1176,7 @@
+@@ -1153,7 +1180,7 @@
  	}
  
  	r = snprintf(buf, PAGE_SIZE, "result:%s  spend_time:%dms\n",
@@ -183,7 +187,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  
  	return r;
  }
-@@ -1268,6 +1291,14 @@
+@@ -1268,6 +1295,14 @@
  	}
  }
  
@@ -198,7 +202,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  static int goodix_fw_update_run(struct fw_update_ctrl *fwu_ctrl)
  {
  	bool recovered = false;
-@@ -1275,9 +1306,8 @@
+@@ -1275,9 +1310,8 @@
  	int r = -EINVAL;
  
  	start = ktime_get();
@@ -210,7 +214,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  
  	ts_debug("notify update start");
  	goodix_ts_blocking_notify(NOTIFY_FWUPDATE_START, NULL);
-@@ -1322,12 +1352,9 @@
+@@ -1322,12 +1356,9 @@
  		goodix_release_firmware(&fwu_ctrl->fw_data);
  	}
  out:
@@ -224,7 +228,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  		/* A failed same-version reflash may still reset a working IC.
  		 * Identify it for settings replay without reporting a successful write.
  		 */
-@@ -1335,15 +1362,15 @@
+@@ -1335,15 +1366,15 @@
  					  recovered ? fwu_ctrl->core_data : NULL);
  	} else {
  		ts_info("fw update success");
@@ -245,7 +249,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  
  	return r;
  }
-@@ -1356,26 +1383,35 @@
+@@ -1356,26 +1387,35 @@
  int goodix_do_fw_update(struct goodix_ic_config *ic_config, int mode)
  {
  	struct fw_update_ctrl *fwu_ctrl = &goodix_fw_update_ctrl;
@@ -292,7 +296,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  }
  
  int goodix_fw_update_init(struct goodix_ts_core *core_data)
-@@ -1387,16 +1423,25 @@
+@@ -1387,16 +1427,25 @@
  		return -ENODEV;
  	}
  
@@ -321,7 +325,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  		ts_err("failed create fwupate sysfs node");
  		return ret;
  	}
-@@ -1411,18 +1456,23 @@
+@@ -1411,18 +1460,23 @@
  	return 0;
  }
  
@@ -354,7 +358,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_fwupd
  	goodix_fw_update_ctrl.ic_config = NULL;
  	goodix_fw_update_ctrl.core_data = NULL;
  	if (goodix_fw_update_ctrl.fw_data.fw_sysfs) {
-@@ -1430,6 +1480,5 @@
+@@ -1430,6 +1484,5 @@
  		kfree(goodix_fw_update_ctrl.fw_data.fw_sysfs);
  		goodix_fw_update_ctrl.fw_data.fw_sysfs = NULL;
  	}
@@ -402,6 +406,15 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_brl_hw.c 
  	if (delay < 20)
  		usleep_range(delay * 1000, delay * 1000 + 100);
  	else
+@@ -1366,7 +1376,7 @@
+ 	struct goodix_ic_info_misc *misc = &cd->ic_info.misc;
+ 	u8 sync_clean = 0;
+ 
+-	if (cd->tools_ctrl_sync)
++	if (READ_ONCE(cd->tools_ctrl_sync))
+ 		return 0;
+ 	return hw_ops->write(cd, misc->touch_data_addr,
+ 		&sync_clean, 1);
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
@@ -425,7 +438,24 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
  	}
  	return count;
  }
-@@ -1593,6 +1601,8 @@
+@@ -1503,10 +1511,16 @@
+ 	if (!cfg_buf)
+ 		return -ENOMEM;
+ 
++	/* The read protocol writes start/exit commands to the IC. */
++	if (!goodix_fw_trylock(core_data)) {
++		kfree(cfg_buf);
++		return -EBUSY;
++	}
+ 	if (hw_ops->read_config)
+ 		ret = hw_ops->read_config(core_data, cfg_buf, PAGE_SIZE);
+ 	else
+ 		ret = -EINVAL;
++	goodix_fw_unlock();
+ 
+ 	if (ret > 0) {
+ 		offset = 0;
+@@ -1593,6 +1607,8 @@
  
  	if (buf[0] != '1')
  		return -EINVAL;
@@ -434,7 +464,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
  
  	hw_ops->irq_enable(core_data, false);
  
-@@ -1622,6 +1632,7 @@
+@@ -1622,6 +1638,7 @@
  
  exit:
  	hw_ops->irq_enable(core_data, true);
@@ -442,7 +472,20 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
  	kfree(config);
  	if (cfg_img)
  		release_firmware(cfg_img);
-@@ -1764,7 +1775,12 @@
+@@ -1658,7 +1675,12 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (!goodix_fw_trylock(core_data)) {
++		mutex_unlock(&goodix_reg_rw_lock);
++		return -EBUSY;
++	}
+ 	ret = hw_ops->read(core_data, rw_addr, show_buf, rw_len);
++	goodix_fw_unlock();
+ 	if (ret < 0) {
+ 		ts_err("failed read addr(%x) length(%d)", rw_addr, rw_len);
+ 		len = scnprintf(buf, PAGE_SIZE,
+@@ -1764,7 +1786,12 @@
  			ts_info("get data[%d]=0x%x", i, store_buf[i]);
  		}
  	}
@@ -455,7 +498,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
  	if (ret < 0) {
  		ts_err("failed write addr(%x) data %*ph", rw_addr,
  			rw_len, store_buf);
-@@ -1837,10 +1853,10 @@
+@@ -1837,10 +1864,10 @@
  	if (!buf || count <= 0)
  		return -EINVAL;
  
@@ -470,7 +513,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
  	return count;
  }
  
-@@ -1870,6 +1886,8 @@
+@@ -1870,6 +1897,8 @@
  	if (!buf || count <= 0)
  		return -EINVAL;
  
@@ -479,7 +522,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
  	mutex_lock(&core_data->pm_mutex);
  	if (buf[0] != '0') {
  		if (!core_data->esd_initialized)
-@@ -1880,6 +1898,7 @@
+@@ -1880,6 +1909,7 @@
  		goodix_ts_blocking_notify(NOTIFY_ESD_OFF, NULL);
  	}
  	mutex_unlock(&core_data->pm_mutex);
@@ -487,7 +530,21 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
  
  	return ret ? ret : (ssize_t)count;
  }
-@@ -3695,7 +3714,7 @@
+@@ -1984,7 +2014,13 @@
+ 	if (!info)
+ 		return -ENOMEM;
+ 
++	/* Raw capture changes mode and toggles IRQ/ESD under pm_mutex. */
++	if (!goodix_fw_trylock(cd)) {
++		ret = -EBUSY;
++		goto exit;
++	}
+ 	ret = cd->hw_ops->get_capacitance_data(cd, info);
++	goodix_fw_unlock();
+ 	if (ret < 0) {
+ 		ts_err("failed to get_capacitance_data, exit!");
+ 		goto exit;
+@@ -3695,7 +3731,7 @@
  	return 0;
  
  uninit_fw:
@@ -496,7 +553,7 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
  err_out:
  	ts_err("stage2 init failed");
  	cd->init_stage = CORE_INIT_FAIL;
-@@ -4141,7 +4160,7 @@
+@@ -4141,7 +4177,7 @@
  	wait_for_completion(&core_data->init_done);
  	core_data->ready = false;
  	if (core_data->init_stage >= CORE_INIT_STAGE2)
@@ -508,22 +565,141 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.c
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_core.h
-@@ -823,7 +823,9 @@
+@@ -823,7 +823,14 @@
  void goodix_rotate_abcd2cbad(int tx, int rx, s16 *data);
  
  int goodix_fw_update_init(struct goodix_ts_core *core_data);
 -void goodix_fw_update_uninit(void);
 +void goodix_fw_update_uninit(struct goodix_ts_core *cd);
-+bool goodix_fw_trylock(struct goodix_ts_core *cd);
++bool goodix_fw_lock_idle(struct goodix_ts_core *cd, bool wait);
 +void goodix_fw_unlock(void);
++static inline bool goodix_fw_trylock(struct goodix_ts_core *cd)
++{
++	return goodix_fw_lock_idle(cd, false);
++}
++
  int goodix_do_fw_update(struct goodix_ic_config *ic_config, int mode);
  
  int goodix_get_ic_type(struct device_node *node, const struct of_device_id *goodix_dt_ids);
+diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_inspect.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_inspect.c
+--- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_inspect.c
++++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_inspect.c
+@@ -2937,7 +2937,13 @@
+ 	if (!info)
+ 		return -ENOMEM;
+ 
++	/* Cover preparation through reset and normal config/IRQ/ESD restore. */
++	if (!cd || !goodix_fw_trylock(cd)) {
++		kfree(info);
++		return cd ? -EBUSY : -ENODEV;
++	}
+ 	goodix_do_inspect(cd, info);
++	goodix_fw_unlock();
+ 
+ 	ret = snprintf(buf, PAGE_SIZE, "resultInfo: %s", info->result);
+ 
 diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
 --- a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
 +++ b/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.c
-@@ -301,7 +301,10 @@
- 			goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
+@@ -105,7 +105,13 @@
+ 		return -ENOMEM;
+ 	}
+ 
+-	if (hw_ops->read(dev->ts_core, reg_addr, databuf, length)) {
++	if (!goodix_fw_trylock(dev->ts_core)) {
++		ret = -EBUSY;
++		goto err_out;
++	}
++	ret = hw_ops->read(dev->ts_core, reg_addr, databuf, length);
++	goodix_fw_unlock();
++	if (ret) {
+ 		ret = -EBUSY;
+ 		ts_err("Read i2c failed");
+ 		goto err_out;
+@@ -149,7 +155,11 @@
+ 		ts_err("failed alloc memory");
+ 		return -ENOMEM;
+ 	}
+-	/* if reg_addr == 0, read config data with specific flow */
++	/* A config read also sends READ_START and READ_EXIT commands. */
++	if (!goodix_fw_trylock(ts_core)) {
++		ret = -EBUSY;
++		goto err_out;
++	}
+ 	if (!reg_addr) {
+ 		if (ts_core->hw_ops->read_config)
+ 			ret = ts_core->hw_ops->read_config(ts_core, tmp_buf, length);
+@@ -160,6 +170,7 @@
+ 		if (!ret)
+ 			ret = length;
+ 	}
++	goodix_fw_unlock();
+ 	if (ret <= 0)
+ 		goto err_out;
+ 
+@@ -211,7 +222,13 @@
+ 		goto err_out;
+ 	}
+ 
+-	if (hw_ops->write(ts_core, reg_addr, databuf, length)) {
++	if (!goodix_fw_trylock(ts_core)) {
++		ret = -EBUSY;
++		goto err_out;
++	}
++	ret = hw_ops->write(ts_core, reg_addr, databuf, length);
++	goodix_fw_unlock();
++	if (ret) {
+ 		ret = -EBUSY;
+ 		ts_err("Write data to device failed");
+ 	} else {
+@@ -250,8 +267,21 @@
+ 	return 0;
+ }
+ 
++/* Lock order: tools mutex (controller lifetime), firmware admission, PM.
++ * Keep user copies outside the firmware lock.
++ */
++static void goodix_tools_set_esd(struct goodix_ts_core *cd, bool enable)
++{
++	mutex_lock(&cd->pm_mutex);
++	if (!enable)
++		goodix_ts_blocking_notify(NOTIFY_ESD_OFF, NULL);
++	else if (!atomic_read(&cd->suspended) && cd->power_on)
++		goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
++	mutex_unlock(&cd->pm_mutex);
++}
++
+ /**
+- * goodix_tools_ioctl - ioctl implementation
++ * goodix_tools_do_ioctl - ioctl implementation
+  *
+  * @filp: Pointer to file opened
+  * @cmd: Ioctl opertion command
+@@ -281,6 +311,8 @@
+ 
+ 	switch (cmd & NEGLECT_SIZE_MASK) {
+ 	case GTP_IRQ_ENABLE:
++		if (!goodix_fw_trylock(ts_core))
++			return -EBUSY;
+ 		if (arg == 1) {
+ 			hw_ops->irq_enable(ts_core, true);
+ 			dev->ops_mode |= IRQ_FALG;
+@@ -292,16 +324,19 @@
+ 		} else {
+ 			ts_info("Irq aready set with, arg = %ld", arg);
+ 		}
+-		ret = 0;
++		goodix_fw_unlock();
+ 		break;
+ 	case GTP_ESD_ENABLE:
+-		if (arg == 0)
+-			goodix_ts_blocking_notify(NOTIFY_ESD_OFF, NULL);
+-		else
+-			goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
++		if (!goodix_fw_trylock(ts_core))
++			return -EBUSY;
++		goodix_tools_set_esd(ts_core, !!arg);
++		goodix_fw_unlock();
  		break;
  	case GTP_DEV_RESET:
 -		hw_ops->reset(ts_core, GOODIX_NORMAL_RESET_DELAY_MS);
@@ -534,3 +710,99 @@ diff --git a/qcom/opensource/touch-drivers/goodix_berlin_driver/goodix_ts_tools.
  		break;
  	case GTP_SEND_COMMAND:
  		/* deprecated command */
+@@ -312,13 +347,17 @@
+ 		temp_cfg = kzalloc(sizeof(struct goodix_ic_config), GFP_KERNEL);
+ 		if (!temp_cfg) {
+ 			ts_err("Memory allco err");
+-			ret = -ENOMEM;
+-			goto err_out;
++			return -ENOMEM;
+ 		}
+ 
+ 		ret = init_cfg_data(temp_cfg, (void __user *)arg);
+ 		if (!ret && hw_ops->send_config) {
++			if (!goodix_fw_trylock(ts_core)) {
++				ret = -EBUSY;
++				goto free_cfg;
++			}
+ 			ret = hw_ops->send_config(ts_core, temp_cfg->data, temp_cfg->len);
++			goodix_fw_unlock();
+ 			if (ret) {
+ 				ts_err("Failed send config");
+ 				ret = -EAGAIN;
+@@ -327,8 +366,8 @@
+ 				ret = 0;
+ 			}
+ 		}
++free_cfg:
+ 		kfree(temp_cfg);
+-		temp_cfg = NULL;
+ 		break;
+ 	case GTP_READ_CONFIG:
+ 		ret = read_config_data(ts_core, (void __user *)arg);
+@@ -356,8 +395,11 @@
+ 			ts_err("failed copy driver version info to user");
+ 		break;
+ 	case GTP_TOOLS_CTRL_SYNC:
+-		ts_core->tools_ctrl_sync = !!arg;
+-		ts_info("set tools ctrl sync %d", ts_core->tools_ctrl_sync);
++		if (!goodix_fw_trylock(ts_core))
++			return -EBUSY;
++		WRITE_ONCE(ts_core->tools_ctrl_sync, !!arg);
++		goodix_fw_unlock();
++		ts_info("set tools ctrl sync %d", !!arg);
+ 		break;
+ 	default:
+ 		ts_info("Invalid cmd");
+@@ -365,7 +407,6 @@
+ 		break;
+ 	}
+ 
+-err_out:
+ 	return ret;
+ }
+ 
+@@ -409,7 +450,14 @@
+ 		ret = goodix_register_ext_module_no_wait(&dev->module);
+ 		if (ret)
+ 			goto out;
+-		goodix_ts_blocking_notify(NOTIFY_ESD_OFF, NULL);
++		if (!goodix_fw_trylock(dev->ts_core)) {
++			goodix_unregister_ext_module(&dev->module);
++			dev->ts_core = NULL;
++			ret = -EBUSY;
++			goto out;
++		}
++		goodix_tools_set_esd(dev->ts_core, false);
++		goodix_fw_unlock();
+ 	}
+ 	kref_get(&dev->ref);
+ 	dev->users++;
+@@ -428,11 +476,14 @@
+ 	mutex_lock(&dev->mutex);
+ 	ts_core = dev->ts_core;
+ 	if (!--dev->users && ts_core) {
+-		mutex_lock(&ts_core->pm_mutex);
+-		ts_core->tools_ctrl_sync = false;
+-		if (!atomic_read(&ts_core->suspended) && ts_core->power_on)
+-			goodix_ts_blocking_notify(NOTIFY_ESD_ON, NULL);
+-		mutex_unlock(&ts_core->pm_mutex);
++		/* Always drop the software override. A reserved update owns
++		 * ESD restoration through its final success/failure notifier.
++		 */
++		WRITE_ONCE(ts_core->tools_ctrl_sync, false);
++		if (goodix_fw_lock_idle(ts_core, true)) {
++			goodix_tools_set_esd(ts_core, true);
++			goodix_fw_unlock();
++		}
+ 		ret = goodix_unregister_ext_module(&dev->module);
+ 		dev->ts_core = NULL;
+ 	}
+@@ -526,6 +577,7 @@
+ 	 */
+ 	mutex_lock(&dev->mutex);
+ 	if (dev->ts_core) {
++		WRITE_ONCE(dev->ts_core->tools_ctrl_sync, false);
+ 		goodix_unregister_ext_module(&dev->module);
+ 		dev->ts_core = NULL;
+ 	}
