@@ -1,7 +1,52 @@
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_req_mgr_core.c b/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_req_mgr_core.c
+--- a/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_req_mgr_core.c
++++ b/qcom/opensource/camera-kernel/drivers/cam_req_mgr/cam_req_mgr_core.c
+@@ -4422,15 +4422,17 @@
+ 		}
+ #endif
+ 
+-		/* Communicate with dev to establish the link */
+-		dev->ops->link_setup(&link_data);
++		/* A sensor awaiting teardown can reject a new link. */
++		rc = dev->ops->link_setup(&link_data);
++		if (rc < 0)
++			goto error;
++		link->num_devs++;
+ 
+ 		if (dev->dev_info.p_delay > link->max_delay)
+ 			link->max_delay = dev->dev_info.p_delay;
+ 		if (dev->dev_info.p_delay < link->min_delay)
+ 			link->min_delay = dev->dev_info.p_delay;
+ 	}
+-	link->num_devs = num_devices;
+ 
+ #if IS_ENABLED(CONFIG_ISPV3)
+ 	if (link->external_trigger_mask &&
+@@ -4452,6 +4454,8 @@
+ 	return 0;
+ 
+ error:
++	/* Only the successfully linked prefix owns this link handle. */
++	__cam_req_mgr_disconnect_link(link);
+ 	__cam_req_mgr_destroy_link_info(link);
+ 	return rc;
+ }
 diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
 --- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
 +++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_core.c
-@@ -897,6 +897,40 @@
+@@ -435,6 +435,11 @@
+ 	return rc;
+ 
+ end:
++	/* A failed parser can leave a nonempty prefix, not a usable STOP. */
++	if (rc < 0 && i2c_reg_settings == &s_ctrl->i2c_data.streamoff_settings) {
++		delete_request(i2c_reg_settings);
++		s_ctrl->streamoff_count = 0;
++	}
+ 	cam_mem_put_cpu_buf(config.packet_handle);
+ 	return rc;
+ }
+@@ -897,6 +902,57 @@
  	return rc;
  }
  
@@ -14,27 +59,44 @@ diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/
 +		!list_empty(&settings->list_head);
 +}
 +
++static bool cam_sensor_teardown_only(struct cam_sensor_ctrl_t *s_ctrl)
++{
++	return s_ctrl->sensor_state == CAM_SENSOR_STOP_FAILED ||
++		s_ctrl->sensor_state == CAM_SENSOR_POWERED_DOWN;
++}
++
++static int cam_sensor_stream_off(struct cam_sensor_ctrl_t *s_ctrl)
++{
++	struct i2c_data_settings *data = &s_ctrl->i2c_data;
++	int rc = 0;
++
++	if (s_ctrl->hw_no_ops)
++		return 0;
++
++	if (cam_sensor_has_stream_settings(&data->streamoff_settings))
++		rc = cam_sensor_apply_settings(s_ctrl, 0,
++			CAM_SENSOR_PACKET_OPCODE_SENSOR_STREAMOFF);
++	else if (s_ctrl->sensor_state == CAM_SENSOR_STOP_FAILED ||
++		 cam_sensor_has_stream_settings(&data->streamon_settings))
++		rc = -ENOENT;
++
++	if (rc < 0) {
++		/* Keep the stream lists for STOP retry, not queued frame writes. */
++		s_ctrl->sensor_state = CAM_SENSOR_STOP_FAILED;
++		cam_sensor_release_per_frame_resource(s_ctrl);
++		s_ctrl->last_flush_req = 0;
++		CAM_ERR(CAM_SENSOR, "%s STREAMOFF unavailable or failed: %d",
++			s_ctrl->sensor_name, rc);
++	}
++	return rc;
++}
++
 +static void cam_sensor_rollback_start(struct cam_sensor_ctrl_t *s_ctrl,
 +	enum cam_sensor_state_t prev_state)
 +{
-+	int stop_rc = -ENOENT;
-+
-+	if (s_ctrl->hw_no_ops ||
-+	    !cam_sensor_has_stream_settings(&s_ctrl->i2c_data.streamon_settings)) {
-+		s_ctrl->sensor_state = prev_state;
++	if (cam_sensor_has_stream_settings(&s_ctrl->i2c_data.streamon_settings) &&
++	    cam_sensor_stream_off(s_ctrl) < 0)
 +		return;
-+	}
-+
-+	if (cam_sensor_has_stream_settings(&s_ctrl->i2c_data.streamoff_settings))
-+		stop_rc = cam_sensor_apply_settings(s_ctrl, 0,
-+			CAM_SENSOR_PACKET_OPCODE_SENSOR_STREAMOFF);
-+	if (stop_rc < 0) {
-+		/* Keep STOP available so callers can release and power down. */
-+		s_ctrl->sensor_state = CAM_SENSOR_START;
-+		CAM_ERR(CAM_SENSOR, "%s STREAMOFF rollback unavailable or failed: %d",
-+			s_ctrl->sensor_name, stop_rc);
-+		return;
-+	}
 +
 +	s_ctrl->sensor_state = prev_state;
 +}
@@ -42,7 +104,21 @@ diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/
  int32_t cam_sensor_driver_cmd(struct cam_sensor_ctrl_t *s_ctrl,
  	void *arg)
  {
-@@ -1308,6 +1342,7 @@
+@@ -927,6 +983,13 @@
+ 	prev_state = s_ctrl->sensor_state;
+ 	prev_on = s_ctrl->streamon_count;
+ 	prev_off = s_ctrl->streamoff_count;
++	/* Do not parse CONFIG packets or allow another START until recovery. */
++	if (cam_sensor_teardown_only(s_ctrl) && cmd->op_code != CAM_STOP_DEV &&
++	    cmd->op_code != CAM_RELEASE_DEV && cmd->op_code != CAM_QUERY_CAP) {
++		rc = -EIO;
++		goto release_mutex;
++	}
++
+ 	switch (cmd->op_code) {
+ 	case CAM_SENSOR_PROBE_CMD: {
+ 		if (s_ctrl->is_probe_succeed == 1) {
+@@ -1308,6 +1371,7 @@
  				CAM_ERR(CAM_SENSOR,
  					"cannot apply streamon settings for %s",
  					s_ctrl->sensor_name);
@@ -50,7 +126,7 @@ diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/
  				goto release_mutex;
  			}
  		}
-@@ -1323,6 +1358,7 @@
+@@ -1323,6 +1387,7 @@
  				CAM_ERR(CAM_SENSOR,
  					"%s Enable CRM SOF freeze timer failed rc: %d",
  					s_ctrl->sensor_name, rc);
@@ -58,4 +134,115 @@ diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/
  				goto release_mutex;
  			}
  		}
+@@ -1339,7 +1404,8 @@
+ 	}
+ 		break;
+ 	case CAM_STOP_DEV: {
+-		if (s_ctrl->sensor_state != CAM_SENSOR_START) {
++		if (s_ctrl->sensor_state != CAM_SENSOR_START &&
++		    s_ctrl->sensor_state != CAM_SENSOR_STOP_FAILED) {
+ 			rc = -EINVAL;
+ 			CAM_WARN(CAM_SENSOR,
+ 			"Not in right state to stop %s state: %d",
+@@ -1347,16 +1413,9 @@
+ 			goto release_mutex;
+ 		}
  
+-		if (s_ctrl->i2c_data.streamoff_settings.is_settings_valid &&
+-			(s_ctrl->i2c_data.streamoff_settings.request_id == 0)) {
+-			rc = cam_sensor_apply_settings(s_ctrl, 0,
+-				CAM_SENSOR_PACKET_OPCODE_SENSOR_STREAMOFF);
+-			if (rc < 0) {
+-				CAM_ERR(CAM_SENSOR,
+-				"cannot apply streamoff settings for %s",
+-				s_ctrl->sensor_name);
+-			}
+-		}
++		rc = cam_sensor_stream_off(s_ctrl);
++		if (rc < 0)
++			goto release_mutex;
+ 
+ 		cam_sensor_release_per_frame_resource(s_ctrl);
+ 		s_ctrl->last_flush_req = 0;
+@@ -1554,6 +1613,11 @@
+ 
+ 	mutex_lock(&s_ctrl->cam_sensor_mutex);
+ 	if (link->link_enable) {
++		if (cam_sensor_teardown_only(s_ctrl) ||
++		    s_ctrl->bridge_intf.device_hdl != link->dev_hdl) {
++			mutex_unlock(&s_ctrl->cam_sensor_mutex);
++			return -EIO;
++		}
+ 		s_ctrl->bridge_intf.link_hdl = link->link_hdl;
+ 		s_ctrl->bridge_intf.crm_cb = link->crm_cb;
+ 	} else {
+@@ -1568,16 +1632,19 @@
+ int cam_sensor_power(struct v4l2_subdev *sd, int on)
+ {
+ 	struct cam_sensor_ctrl_t *s_ctrl = v4l2_get_subdevdata(sd);
++	int rc = 0;
+ 
+ 	mutex_lock(&(s_ctrl->cam_sensor_mutex));
+-	if (!on && s_ctrl->sensor_state == CAM_SENSOR_START) {
+-		cam_sensor_power_down(s_ctrl);
+-		s_ctrl->sensor_state = CAM_SENSOR_ACQUIRE;
++	if (!on && (s_ctrl->sensor_state == CAM_SENSOR_START ||
++		    s_ctrl->sensor_state == CAM_SENSOR_STOP_FAILED)) {
++		rc = cam_sensor_power_down(s_ctrl);
++		s_ctrl->sensor_state = rc < 0 ? CAM_SENSOR_STOP_FAILED :
++			CAM_SENSOR_POWERED_DOWN;
+ 		cam_sensor_publish_state(s_ctrl);
+ 	}
+ 	mutex_unlock(&(s_ctrl->cam_sensor_mutex));
+ 
+-	return 0;
++	return rc;
+ }
+ 
+ int cam_sensor_power_up(struct cam_sensor_ctrl_t *s_ctrl)
+@@ -1720,7 +1787,8 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (s_ctrl->hw_no_ops)
++	/* RELEASE/shutdown may follow a successful forced power-down. */
++	if (s_ctrl->hw_no_ops || s_ctrl->sensor_state == CAM_SENSOR_POWERED_DOWN)
+ 		return rc;
+ 
+ 	power_info = &s_ctrl->sensordata->power_info;
+@@ -1777,6 +1845,11 @@
+ 	struct i2c_settings_array *i2c_set = NULL;
+ 	struct i2c_settings_list *i2c_list;
+ 
++	/* CRM apply_req and notify_frame_skip bypass cam_sensor_driver_cmd. */
++	if (cam_sensor_teardown_only(s_ctrl) &&
++	    opcode != CAM_SENSOR_PACKET_OPCODE_SENSOR_STREAMOFF)
++		return -EIO;
++
+ 	if (req_id == 0) {
+ 		switch (opcode) {
+ 		case CAM_SENSOR_PACKET_OPCODE_SENSOR_STREAMON: {
+@@ -1817,6 +1890,11 @@
+ 					rc = cam_sensor_i2c_modes_util(
+ 						&(s_ctrl->io_master_info),
+ 						i2c_list);
++				/* CCI/QUP report a poll mismatch as a positive value. */
++				if (opcode == CAM_SENSOR_PACKET_OPCODE_SENSOR_STREAMOFF &&
++				    i2c_list->op_code == CAM_SENSOR_I2C_POLL &&
++				    rc == I2C_COMPARE_MISMATCH)
++					rc = -ETIMEDOUT;
+ 				if (rc < 0) {
+ 					CAM_ERR(CAM_SENSOR,
+ 						"Failed to apply settings: %d",
+diff --git a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.h b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.h
+--- a/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.h
++++ b/qcom/opensource/camera-kernel/drivers/cam_sensor_module/cam_sensor/cam_sensor_dev.h
+@@ -44,6 +44,8 @@
+ 	CAM_SENSOR_ACQUIRE,
+ 	CAM_SENSOR_CONFIG,
+ 	CAM_SENSOR_START,
++	CAM_SENSOR_STOP_FAILED,	/* Stream state unknown; retry STOP or tear down */
++	CAM_SENSOR_POWERED_DOWN,	/* s_power(0) done, handle still acquired */
+ };
+ 
+ /**
