@@ -201,6 +201,7 @@ def verify_contracts_and_static() -> None:
         '    git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/E1-sde-poll-unwind.patch"\n'
         '    git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/E2-sde-idle-detached.patch"\n'
         '    git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/E4-sde-connector-put.patch"\n'
+        '    git -C modules apply --whitespace=error-all "$repo/patches/stability/modules/E5-sde-resume-locks.patch"\n'
         "fi\n",
         'git -C src apply "$repo/patches/kernel/marble-optfix29-fr-intree.patch"\n'
         'git -C src apply "$repo/patches/kernel/marble-optfix29-3-intree.patch"\n'
